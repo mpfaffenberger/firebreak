@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+*.egg-info/
+
+# Builds and CUDA artifacts
+build/
+dist/
+*.o
+*.a
+*.so
+*.dll
+*.exe
+*.ptx
+*.cubin
+*.fatbin
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

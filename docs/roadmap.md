@@ -1,0 +1,53 @@
+# Firebreak roadmap
+
+Each phase should leave something runnable, testable, and benchmarked.
+
+## Phase 0 — Foundations
+
+- [ ] Pick and document the initial rule format and exact matching semantics.
+- [ ] Build a CPU reference rule parser and scalar classifier.
+- [ ] Add a pcap reader (or deterministic pcap fixture generator).
+- [ ] Add a `firebreak pcap` CLI that emits per-packet verdicts and per-rule counters.
+- [ ] Add fixture tests for CIDR boundaries, port ranges, TCP flags, first-match order, and default action.
+- [ ] Add a benchmark harness skeleton comparing CPU replay throughput.
+
+## Phase 1 — GPU fast path
+
+- [ ] Provision and document a working GPU build/test environment on the RTX 3090 host.
+- [ ] Implement batch upload and a GPU packet header parser (Ethernet/IPv4/TCP/UDP first).
+- [ ] Implement GPU 5-tuple hashing and CIDR/LPM matching.
+- [ ] Implement GPU port/flag matching and policy verdict emission.
+- [ ] Add CPU-vs-GPU differential tests on pcap fixtures and fuzz cases.
+- [ ] Add a benchmark report with batch-size sweeps and PCIe transfer overhead.
+
+## Phase 2 — Stateful firewall
+
+- [ ] Add a flow table and connection tracking model.
+- [ ] Add TCP state tracking and timeouts.
+- [ ] Add rule reload/double-buffered updates.
+- [ ] Add NAT as a separate, well-tested stage.
+
+## Phase 3 — IDS and payload matching
+
+- [ ] Add payload signature/regex matching.
+- [ ] Add alert output and per-signature counters.
+- [ ] Add stream-level matching and reassembly only if needed.
+
+## Phase 4 — Live packet path
+
+- [ ] Add AF_XDP or DPDK ingestion.
+- [ ] Apply verdicts safely with fail-closed defaults.
+- [ ] Add live metrics, backpressure, and recovery tests.
+
+## Phase 5 — Ecosystem
+
+- [ ] Rule packs and examples.
+- [ ] Benchmark suite and regression thresholds.
+- [ ] Packaging and setup docs for the 3090 host.
+- [ ] Optional dashboards and telemetry exporters.
+
+## First three tasks
+
+1. Choose the rule format and implement the CPU reference classifier + pcap replay.
+2. Document the 3090 GPU environment and prove a trivial GPU kernel runs there.
+3. Add the first GPU batch header parser and differential test against the CPU reference.
