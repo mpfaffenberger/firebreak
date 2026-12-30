@@ -78,3 +78,15 @@ python -m pytest tests/test_gpu_parser.py -v
 Verified on 2026-12-30 on the RTX 3090: `tests/test_gpu_parser.py` 13 passed
 (CPU-vs-GPU differential fixtures, 400-frame mutation fuzz, multi-block batch,
 CLI output) and the full suite 110 passed.
+
+The Phase 1 GPU classifier and benchmark use the same stack. Verify them on
+the RTX 3090 with:
+
+```powershell
+python -m pytest tests/test_gpu_classifier.py tests/test_gpu_bench.py -v
+# 17 passed + 15 passed
+```
+
+Verified on 2026-12-30 on the RTX 3090: `tests/test_gpu_bench.py` 15 passed
+(batch-size sweep against CPU counters, transfer byte accounting, empty pcap,
+CLI text/JSON) and the full suite 142 passed.

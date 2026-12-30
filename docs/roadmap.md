@@ -18,7 +18,7 @@ Each phase should leave something runnable, testable, and benchmarked.
 - [x] Implement GPU 5-tuple hashing and CIDR/LPM matching.
 - [x] Implement GPU port/flag matching and policy verdict emission.
 - [x] Add CPU-vs-GPU differential tests on pcap fixtures and fuzz cases.
-- [ ] Add a benchmark report with batch-size sweeps and PCIe transfer overhead.
+- [x] Add a benchmark report with batch-size sweeps and PCIe transfer overhead.
 
 ## Phase 2 — Stateful firewall
 
