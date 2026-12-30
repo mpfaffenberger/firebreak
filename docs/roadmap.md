@@ -46,7 +46,11 @@ and tested in `firebreak.livepath` / `firebreak live-apply` with both the CPU
 reference and the RTX 3090 GPU rule tables. The bounded ingress ring and
 pcap-backed source contract for AF_XDP/DPDK adapters is implemented and tested
 in `firebreak.ingest` / `firebreak ingest` (see [ingest.md](ingest.md)).
-Attaching them to real AF_XDP/DPDK sockets, kernel verdict application, and
+The AF_XDP UMEM and descriptor-ring reference model (FILL/RX/TX/COMPLETION
+rings, chunk ownership, TX backpressure, fail-closed verdict sink) is
+implemented and tested offline in `firebreak.xdp` / `firebreak xdp-replay`
+against the CPU reference and the RTX 3090 GPU engine (see [xdp.md](xdp.md)).
+Attaching it to real AF_XDP/DPDK sockets, kernel verdict application, and
 threaded producer/consumer ingestion is still open.
 
 ## Phase 5 — Ecosystem
