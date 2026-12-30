@@ -9,6 +9,7 @@ import sys
 from typing import Any, Sequence
 
 from . import __version__
+from .alerts import AlertLog, alert_to_dict, write_alerts_jsonl
 from .benchmark import BenchmarkResult, benchmark_cpu_replay, result_to_dict
 from .classifier import Classifier, Verdict
 from .flowtable import (
@@ -32,6 +33,7 @@ from .pcap import PcapError, RawFrame, iter_pcap_file, iter_pcap_frames_file
 from .policy import DoubleBufferedPolicy, ReloadableClassifier
 from .rules import RuleError, load_rules_file
 from .signatures import (
+    SEVERITIES,
     SignatureError,
     SignatureScanner,
     load_signatures_file,
@@ -193,9 +195,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--signatures", "-s", required=True, metavar="FILE", help="YAML signature file"
     )
     scan_parser.add_argument(
+        "--alerts",
+        metavar="FILE",
+        help="write JSON Lines alert records to FILE",
+    )
+    scan_parser.add_argument(
         "--json",
         action="store_true",
-        help="emit one JSON document with matches and counters",
+        help="emit one JSON document with matches, alerts and counters",
     )
     scan_parser.add_argument(
         "pcap", metavar="PCAP", help="classic pcap file to scan"
@@ -485,15 +492,20 @@ def format_nat_mapping_text(mapping: Any) -> str:
     )
 
 
-def format_signature_match_text(match: Any) -> str:
+def format_signature_match_text(
+    match: Any, *, severity: str | None = None
+) -> str:
     packet = match.packet
     proto = protocol_name(packet.protocol)
     src = _endpoint(packet.src_ip_text, packet.src_port)
     dst = _endpoint(packet.dst_ip_text, packet.dst_port)
-    return (
+    text = (
         f"{packet.index} {packet.timestamp_text} {proto} {src} -> {dst} "
         f"{match.signature} {match.kind} offset={match.offset} len={match.length}"
     )
+    if severity is not None:
+        text += f" severity={severity}"
+    return text
 
 
 def format_benchmark_text(result: BenchmarkResult) -> str:
@@ -921,6 +933,18 @@ def _run_scan(args: argparse.Namespace) -> int:
         match for packet in packets for match in scanner.scan_packet(packet)
     ]
     summary = scanner.summary()
+    alert_log = AlertLog(signatures)
+    alerts = alert_log.record_all(matches)
+
+    if args.alerts:
+        try:
+            write_alerts_jsonl(args.alerts, alerts)
+        except OSError as exc:
+            print(
+                f"error: cannot write alerts file {args.alerts}: {exc}",
+                file=sys.stderr,
+            )
+            return 1
 
     if args.json:
         document = {
@@ -931,26 +955,33 @@ def _run_scan(args: argparse.Namespace) -> int:
             "unparsed": summary["unparsed"],
             "packets_with_matches": summary["packets_with_matches"],
             "total_matches": summary["total_matches"],
+            "total_alerts": len(alerts),
+            "severity_counts": dict(alert_log.severity_counts),
             "signatures": summary["signatures"],
             "matches": [signature_match_to_dict(match) for match in matches],
+            "alerts": [alert_to_dict(alert) for alert in alerts],
         }
         json.dump(document, sys.stdout, indent=2)
         sys.stdout.write("\n")
         return 0
 
-    for match in matches:
-        print(format_signature_match_text(match))
-    if matches:
+    for alert in alerts:
+        print(format_signature_match_text(alert.match, severity=alert.severity))
+    if alerts:
         print()
     print(
         f"Packets: {summary['packets']} ({summary['packets_with_matches']} "
         f"with matches, {summary['unparsed']} unparsed)"
     )
     print(f"Matches: {summary['total_matches']}")
+    severity_text = ", ".join(
+        f"{level} {alert_log.severity_counts[level]}" for level in SEVERITIES
+    )
+    print(f"Alerts: {len(alerts)} ({severity_text})")
     for item in summary["signatures"]:
         print(
-            f"Signature {item['name']} ({item['kind']}): "
-            f"{item['matches']} matches"
+            f"Signature {item['name']} ({item['kind']}, "
+            f"severity={item['severity']}): {item['matches']} matches"
         )
     return 0
 

@@ -30,6 +30,8 @@ KIND_CONTENT = "content"
 KIND_HEX = "hex"
 KIND_REGEX = "regex"
 PATTERN_KINDS = (KIND_CONTENT, KIND_HEX, KIND_REGEX)
+SEVERITIES = ("info", "low", "medium", "high", "critical")
+DEFAULT_SEVERITY = "medium"
 
 TOP_LEVEL_KEYS = {"version", "signatures"}
 SIGNATURE_KEYS = {
@@ -44,6 +46,8 @@ SIGNATURE_KEYS = {
     "src_port",
     "dst_port",
     "tcp_flags",
+    "severity",
+    "description",
 }
 
 
@@ -68,6 +72,8 @@ class Signature:
     literal: bytes | None = None
     literal_lower: bytes | None = None
     regex: re.Pattern[bytes] | None = None
+    severity: str = DEFAULT_SEVERITY
+    description: str = ""
 
     def header_matches(self, packet: Packet) -> bool:
         """Return True when the optional header predicates match the packet."""
@@ -186,6 +192,8 @@ class SignatureScanner:
                     "name": signature.name,
                     "kind": signature.kind,
                     "pattern": signature.pattern_text,
+                    "severity": signature.severity,
+                    "description": signature.description,
                     "matches": self.signature_hits[signature.name],
                 }
                 for signature in self.signatures.signatures
@@ -319,6 +327,18 @@ def _parse_signature(raw: Any, index: int, source: str) -> Signature:
     else:
         regex, pattern_text = _parse_regex(raw["regex"], nocase, where)
 
+    severity = raw.get("severity", DEFAULT_SEVERITY)
+    if not isinstance(severity, str) or severity not in SEVERITIES:
+        raise SignatureError(
+            f"{where}: 'severity' must be one of {', '.join(SEVERITIES)}, "
+            f"got {severity!r}"
+        )
+    description = raw.get("description", "")
+    if not isinstance(description, str):
+        raise SignatureError(
+            f"{where}: 'description' must be a string, got {description!r}"
+        )
+
     src = _cidr(raw["src"], "src", where) if "src" in raw else None
     dst = _cidr(raw["dst"], "dst", where) if "dst" in raw else None
     protocol = _protocol(raw["protocol"], where) if "protocol" in raw else None
@@ -353,6 +373,8 @@ def _parse_signature(raw: Any, index: int, source: str) -> Signature:
         literal=literal,
         literal_lower=literal_lower,
         regex=regex,
+        severity=severity,
+        description=description,
     )
 
 

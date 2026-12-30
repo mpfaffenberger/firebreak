@@ -47,12 +47,15 @@ signatures:
     content: "GET /"
     protocol: tcp
     dst_port: 80
+    severity: high
+    description: HTTP request line
   - name: ssh-banner
     regex: '^SSH-2\\.0-'
     protocol: tcp
     dst_port: 22
   - name: magic-bytes
     hex: "de ad be ef"
+    severity: low
 """
 
 
@@ -114,6 +117,8 @@ def test_parse_signatures_valid():
     assert http_get.literal == b"GET /"
     assert http_get.literal_lower is None
     assert http_get.pattern_text == "GET /"
+    assert http_get.severity == "medium"
+    assert http_get.description == ""
     assert http_get.predicate.protocol == 6
     assert http_get.predicate.dst_port is not None
     assert (http_get.predicate.dst_port.start, http_get.predicate.dst_port.end) == (
@@ -207,6 +212,22 @@ def test_parse_signatures_empty_document():
         (
             "signatures:\n  - name: a\n    content: x\n    tcp_flags: xyz\n",
             "unknown TCP flag",
+        ),
+        (
+            "signatures:\n  - name: a\n    content: x\n    severity: urgent\n",
+            "'severity' must be one of",
+        ),
+        (
+            "signatures:\n  - name: a\n    content: x\n    severity: HIGH\n",
+            "'severity' must be one of",
+        ),
+        (
+            "signatures:\n  - name: a\n    content: x\n    severity: 1\n",
+            "'severity' must be one of",
+        ),
+        (
+            "signatures:\n  - name: a\n    content: x\n    description: 5\n",
+            "'description' must be a string",
         ),
         ("signatures: [", "invalid YAML"),
     ],
@@ -518,24 +539,32 @@ def test_scanner_summary_and_scan_iterator():
                 "name": "http-get",
                 "kind": "content",
                 "pattern": "GET /",
+                "severity": "medium",
+                "description": "",
                 "matches": 1,
             },
             {
                 "name": "ssh-banner",
                 "kind": "regex",
                 "pattern": "^SSH-2\\.0-",
+                "severity": "medium",
+                "description": "",
                 "matches": 1,
             },
             {
                 "name": "magic-bytes",
                 "kind": "hex",
                 "pattern": "de ad be ef",
+                "severity": "medium",
+                "description": "",
                 "matches": 1,
             },
             {
                 "name": "host-header",
                 "kind": "content",
                 "pattern": "Host:",
+                "severity": "medium",
+                "description": "",
                 "matches": 0,
             },
         ],
@@ -602,22 +631,31 @@ def test_cli_scan_text(tmp_path, capsys):
     lines = captured.out.splitlines()
     assert lines[0] == (
         "0 1700000000.000001 tcp 10.0.0.1:1234 -> 10.0.0.2:80 "
-        "http-get content offset=3 len=5"
+        "http-get content offset=3 len=5 severity=high"
     )
     assert lines[1] == (
         "1 1700000000.000002 tcp 10.0.0.1:1234 -> 10.0.0.2:22 "
-        "ssh-banner regex offset=0 len=8"
+        "ssh-banner regex offset=0 len=8 severity=medium"
     )
     assert lines[2] == (
         "2 1700000000.000003 udp 10.0.0.1:5353 -> 10.0.0.2:9999 "
-        "magic-bytes hex offset=1 len=4"
+        "magic-bytes hex offset=1 len=4 severity=low"
     )
     assert lines[3] == ""
     assert lines[4] == "Packets: 5 (3 with matches, 1 unparsed)"
     assert lines[5] == "Matches: 3"
-    assert lines[6] == "Signature http-get (content): 1 matches"
-    assert lines[7] == "Signature ssh-banner (regex): 1 matches"
-    assert lines[8] == "Signature magic-bytes (hex): 1 matches"
+    assert lines[6] == (
+        "Alerts: 3 (info 0, low 1, medium 1, high 1, critical 0)"
+    )
+    assert lines[7] == (
+        "Signature http-get (content, severity=high): 1 matches"
+    )
+    assert lines[8] == (
+        "Signature ssh-banner (regex, severity=medium): 1 matches"
+    )
+    assert lines[9] == (
+        "Signature magic-bytes (hex, severity=low): 1 matches"
+    )
 
 
 def test_cli_scan_json(tmp_path, capsys):
@@ -634,23 +672,37 @@ def test_cli_scan_json(tmp_path, capsys):
     assert doc["unparsed"] == 1
     assert doc["packets_with_matches"] == 3
     assert doc["total_matches"] == 3
+    assert doc["total_alerts"] == 3
+    assert doc["severity_counts"] == {
+        "info": 0,
+        "low": 1,
+        "medium": 1,
+        "high": 1,
+        "critical": 0,
+    }
     assert doc["signatures"] == [
         {
             "name": "http-get",
             "kind": "content",
             "pattern": "GET /",
+            "severity": "high",
+            "description": "HTTP request line",
             "matches": 1,
         },
         {
             "name": "ssh-banner",
             "kind": "regex",
             "pattern": "^SSH-2\\.0-",
+            "severity": "medium",
+            "description": "",
             "matches": 1,
         },
         {
             "name": "magic-bytes",
             "kind": "hex",
             "pattern": "de ad be ef",
+            "severity": "low",
+            "description": "",
             "matches": 1,
         },
     ]
@@ -672,6 +724,28 @@ def test_cli_scan_json(tmp_path, capsys):
     assert doc["matches"][1]["kind"] == "regex"
     assert doc["matches"][2]["signature"] == "magic-bytes"
     assert doc["matches"][2]["offset"] == 1
+    assert len(doc["alerts"]) == 3
+    assert doc["alerts"][0] == {
+        "alert_id": 1,
+        "index": 0,
+        "timestamp": "1700000000.000001",
+        "protocol": "tcp",
+        "src": "10.0.0.1",
+        "src_port": 1234,
+        "dst": "10.0.0.2",
+        "dst_port": 80,
+        "signature": "http-get",
+        "severity": "high",
+        "description": "HTTP request line",
+        "kind": "content",
+        "pattern": "GET /",
+        "offset": 3,
+        "length": 5,
+    }
+    assert doc["alerts"][1]["alert_id"] == 2
+    assert doc["alerts"][1]["severity"] == "medium"
+    assert doc["alerts"][2]["alert_id"] == 3
+    assert doc["alerts"][2]["severity"] == "low"
 
 
 def test_cli_scan_errors(tmp_path, capsys):
