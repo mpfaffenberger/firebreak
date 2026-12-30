@@ -9,7 +9,7 @@ Each phase should leave something runnable, testable, and benchmarked.
 - [x] Add a pcap reader (or deterministic pcap fixture generator).
 - [x] Add a `firebreak pcap` CLI that emits per-packet verdicts and per-rule counters.
 - [x] Add fixture tests for CIDR boundaries, port ranges, TCP flags, first-match order, and default action.
-- [ ] Add a benchmark harness skeleton comparing CPU replay throughput.
+- [x] Add a benchmark harness skeleton comparing CPU replay throughput.
 
 ## Phase 1 — GPU fast path
 

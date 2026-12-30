@@ -23,7 +23,7 @@ Firebreak puts packet classification, policy lookup, and eventually payload sign
 
 ## Status
 
-Phase 0 offline replay is runnable: parse a YAML rules file, replay a classic pcap through the CPU reference classifier, and emit per-packet verdicts plus per-rule and default counters. See [docs/rule-format.md](docs/rule-format.md) for the rule format and exact matching semantics.
+Phase 0 offline replay is runnable: parse a YAML rules file, replay a classic pcap through the CPU reference classifier, and emit per-packet verdicts plus per-rule and default counters. See [docs/rule-format.md](docs/rule-format.md) for the rule format and exact matching semantics. `firebreak bench` measures CPU replay throughput as the baseline harness for later GPU comparisons.
 
 ## Quick start
 
@@ -31,6 +31,7 @@ Phase 0 offline replay is runnable: parse a YAML rules file, replay a classic pc
 python -m pytest
 python -m firebreak pcap --rules path\to\rules.yaml path\to\trace.pcap
 python -m firebreak pcap --rules path\to\rules.yaml --json path\to\trace.pcap
+python -m firebreak bench --rules path\to\rules.yaml path\to\trace.pcap
 ```
 
 Optional editable install: `python -m pip install -e .[dev]` (provides the `firebreak` console script).
@@ -40,6 +41,7 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
 - [Architecture](docs/architecture.md) — control plane, data plane, safety, and benchmark plan.
 - [Roadmap](docs/roadmap.md) — phases and first tasks.
 - [Rule format](docs/rule-format.md) — v1 YAML rule format, exact matching semantics, pcap scope, and CLI output.
+- [Benchmarking](docs/benchmarking.md) — CPU replay benchmark harness and JSON report format.
 - [GPU environment](docs/gpu-environment.md) — provisioned RTX 3090 test toolchain and smoke test.
 
 ## Development target

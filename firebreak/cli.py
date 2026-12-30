@@ -1,4 +1,4 @@
-"""Command-line interface for Firebreak."""
+﻿"""Command-line interface for Firebreak."""
 
 from __future__ import annotations
 
@@ -8,10 +8,37 @@ import sys
 from typing import Any, Sequence
 
 from . import __version__
+from .benchmark import BenchmarkResult, benchmark_cpu_replay, result_to_dict
 from .classifier import Classifier, Verdict
 from .packet import Packet, protocol_name
 from .pcap import PcapError, iter_pcap_file
 from .rules import RuleError, load_rules_file
+
+
+def _positive_int(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"expected a positive integer, got {value!r}"
+        ) from exc
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"expected a positive integer, got {value!r}")
+    return number
+
+
+def _nonnegative_int(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"expected a non-negative integer, got {value!r}"
+        ) from exc
+    if number < 0:
+        raise argparse.ArgumentTypeError(
+            f"expected a non-negative integer, got {value!r}"
+        )
+    return number
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -37,6 +64,34 @@ def build_parser() -> argparse.ArgumentParser:
         help="emit one JSON document with verdicts and counters",
     )
     pcap_parser.add_argument("pcap", metavar="PCAP", help="classic pcap file to replay")
+
+    bench_parser = subparsers.add_parser(
+        "bench",
+        help="benchmark CPU reference replay throughput for a pcap",
+    )
+    bench_parser.add_argument(
+        "--rules", "-r", required=True, metavar="FILE", help="YAML rules file"
+    )
+    bench_parser.add_argument(
+        "--repeat",
+        type=_positive_int,
+        default=3,
+        metavar="N",
+        help="timed replay runs to record (default: 3)",
+    )
+    bench_parser.add_argument(
+        "--warmup",
+        type=_nonnegative_int,
+        default=1,
+        metavar="N",
+        help="untimed warmup replays before measuring (default: 1)",
+    )
+    bench_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="emit one JSON document with timings and counters",
+    )
+    bench_parser.add_argument("pcap", metavar="PCAP", help="classic pcap file to replay")
     return parser
 
 
@@ -75,6 +130,50 @@ def verdict_to_dict(verdict: Verdict) -> dict[str, Any]:
         "action": verdict.action,
         "rule": verdict.rule,
     }
+
+
+def format_benchmark_text(result: BenchmarkResult) -> str:
+    parse = result.timing_stats("parse_seconds")
+    classify = result.timing_stats("classify_seconds")
+    total = result.timing_stats("total_seconds")
+    throughput = result.throughput()
+    summary = result.summary
+    lines = [
+        "Engine: cpu-reference",
+        f"Pcap: {result.pcap_path} ({result.packets} packets, {result.pcap_bytes} bytes)",
+        f"Rules: {result.rules_path} ({result.rules_count} rules, "
+        f"default {result.default_action})",
+        f"Repeats: {result.repeats} (warmup {result.warmup})",
+        "",
+    ]
+    for index, run in enumerate(result.runs):
+        run_pps = (
+            run.packets / run.total_seconds
+            if run.packets and run.total_seconds > 0
+            else 0.0
+        )
+        lines.append(
+            f"Run {index}: {run.total_seconds * 1000:.3f} ms "
+            f"(parse {run.parse_seconds * 1000:.3f} ms, "
+            f"classify {run.classify_seconds * 1000:.3f} ms) "
+            f"{run_pps:.0f} packets/s"
+        )
+    lines.extend(
+        [
+            "",
+            f"Mean: total {total['mean'] * 1000:.3f} ms "
+            f"(parse {parse['mean'] * 1000:.3f} ms, "
+            f"classify {classify['mean'] * 1000:.3f} ms)",
+            f"Throughput: {throughput['packets_per_second']:.0f} packets/s, "
+            f"{throughput['nanoseconds_per_packet']:.0f} ns/packet, "
+            f"{throughput['pcap_bytes_per_second'] / (1024 * 1024):.3f} MiB/s",
+            f"Counters: {summary['packets']} packets, "
+            f"default ({summary['default_action']}) {summary['default_hits']}",
+        ]
+    )
+    for rule in summary["rules"]:
+        lines.append(f"Rule {rule['name']} ({rule['action']}): {rule['hits']}")
+    return "\n".join(lines)
 
 
 def _run_pcap(args: argparse.Namespace) -> int:
@@ -123,10 +222,46 @@ def _run_pcap(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_bench(args: argparse.Namespace) -> int:
+    try:
+        ruleset = load_rules_file(args.rules)
+    except RuleError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"error: cannot read rules file {args.rules}: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        result = benchmark_cpu_replay(
+            ruleset,
+            args.pcap,
+            repeats=args.repeat,
+            warmup=args.warmup,
+            rules_path=args.rules,
+        )
+    except PcapError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"error: cannot read pcap file {args.pcap}: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        json.dump(result_to_dict(result), sys.stdout, indent=2)
+        sys.stdout.write("\n")
+        return 0
+
+    print(format_benchmark_text(result))
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.command == "pcap":
         return _run_pcap(args)
+    if args.command == "bench":
+        return _run_bench(args)
     parser.error(f"unknown command {args.command!r}")
     return 2
