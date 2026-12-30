@@ -5,7 +5,8 @@ This document describes the Phase 3 CPU reference payload signature matcher
 format for literal, hex, and regex signatures over packet payloads, the exact
 payload extraction and matching semantics, signature severity metadata and
 alert records, and the CLI output. It is the golden implementation for
-Phase 3; a GPU literal-signature kernel and stream reassembly are follow-ups.
+Phase 3; stream reassembly is covered in [streams.md](streams.md) and a GPU
+literal-signature kernel remains a follow-up.
 
 ## Example
 
@@ -119,9 +120,10 @@ payload (for example a bare TCP SYN) has an empty payload.
 5. **Ordering.** Matches are emitted in packet order, and within a packet in
    signature file order. Alerts keep the same order and receive sequential
    1-based `alert_id` values.
-6. **No reassembly yet.** Matching is per packet on the captured transport
-   payload; TCP streams split across segments are not reassembled. Stream-level
-   matching is the next Phase 3 roadmap item after alerts.
+6. **Packet matching only.** Matching is per packet on the captured transport
+   payload; TCP streams split across segments are not reassembled here. Use
+   `firebreak stream-scan` ([streams.md](streams.md)) for directional TCP
+   stream reassembly and stream-level matching with the same signature set.
 7. **No side effects.** Scanning only reports matches, alerts, and counters;
    packets are not modified or dropped.
 
@@ -292,5 +294,5 @@ invalid signatures, invalid pcap, or usage error. Error messages go to stderr.
   is the planned fast-path follow-up.
 - Alert records are local scan output (stdout or `--alerts` JSON Lines) with no
   alert transport/shipping or suppression/rate limiting yet.
-- Stream-level matching and TCP reassembly are intentionally out of scope for
-  this stage.
+- Stream-level matching and TCP reassembly live in `firebreak.streams`
+  ([streams.md](streams.md)); this document covers per-packet matching only.

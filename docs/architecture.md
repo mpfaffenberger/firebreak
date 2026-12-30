@@ -48,6 +48,7 @@ Firebreak is an experimental GPU-accelerated packet classifier and intrusion-det
 ### IDS path
 
 - Phase 3 reference: YAML literal/hex/regex signatures over extracted packet payloads (`firebreak.signatures`, `firebreak scan`), signature severity/description metadata, and sequential alert records (`firebreak.alerts`, `firebreak scan --alerts`); see [signatures.md](signatures.md).
+- Stream-level reference: directional TCP stream reassembly by sequence number and stream-level signature scanning (`firebreak.streams`, `firebreak stream-scan`); see [streams.md](streams.md).
 - Later: GPU literal-signature scanning, alert transport/shipping, and flow-level alerts.
 - Start with header classification; payload matching is added as a separate CPU reference stage before a GPU kernel.
 
@@ -230,3 +231,21 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     `--alerts FILE` writes the JSON Lines alert log. Alert transport/shipping and
     GPU signature scanning remain follow-ups. Exact semantics are in
     [signatures.md](signatures.md).
+
+14. **Phase 3 stream reassembly: CPU reference directional TCP reassembler and
+    stream scanner (`firebreak.streams`, `firebreak stream-scan`).**
+    `Packet.tcp_seq` exposes the TCP sequence number. `TcpReassembler` tracks
+    each direction of a TCP connection as an independent stream keyed by the
+    directional 4-tuple: the first packet anchors stream offset 0 (`seq + 1`
+    for SYN, otherwise the packet sequence number), out-of-order segments are
+    buffered until gaps fill, retransmissions and overlaps keep first-seen
+    bytes, and offsets use signed 32-bit sequence distances so wrap-around
+    works. `StreamScanner` scans the reassembled bytes of every tracked stream
+    with the existing signature set, treats signature header predicates as
+    stream-level eligibility (matching any tracked packet in that direction),
+    reports at most one earliest match per signature per stream with stream
+    offsets, and attributes each match to the packet that delivered its first
+    byte so the existing alert pipeline works unchanged. `firebreak stream-scan`
+    adds text/JSON output and `--alerts FILE` JSON Lines. GPU stream scanning,
+    stream eviction, and IP defragmentation remain follow-ups. Exact semantics
+    are in [streams.md](streams.md).

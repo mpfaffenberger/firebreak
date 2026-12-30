@@ -39,6 +39,7 @@ from .signatures import (
     load_signatures_file,
     signature_match_to_dict,
 )
+from .streams import StreamScanner, stream_match_to_dict
 
 
 def _positive_int(value: str) -> int:
@@ -205,6 +206,31 @@ def build_parser() -> argparse.ArgumentParser:
         help="emit one JSON document with matches, alerts and counters",
     )
     scan_parser.add_argument(
+        "pcap", metavar="PCAP", help="classic pcap file to scan"
+    )
+
+    stream_scan_parser = subparsers.add_parser(
+        "stream-scan",
+        help="reassemble TCP streams in a classic pcap and scan them for signatures",
+    )
+    stream_scan_parser.add_argument(
+        "--signatures",
+        "-s",
+        required=True,
+        metavar="FILE",
+        help="YAML signature file",
+    )
+    stream_scan_parser.add_argument(
+        "--alerts",
+        metavar="FILE",
+        help="write JSON Lines alert records to FILE",
+    )
+    stream_scan_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="emit one JSON document with stream matches, alerts and counters",
+    )
+    stream_scan_parser.add_argument(
         "pcap", metavar="PCAP", help="classic pcap file to scan"
     )
 
@@ -502,6 +528,23 @@ def format_signature_match_text(
     text = (
         f"{packet.index} {packet.timestamp_text} {proto} {src} -> {dst} "
         f"{match.signature} {match.kind} offset={match.offset} len={match.length}"
+    )
+    if severity is not None:
+        text += f" severity={severity}"
+    return text
+
+
+def format_stream_match_text(
+    match: Any, *, severity: str | None = None
+) -> str:
+    packet = match.packet
+    stream = match.stream
+    text = (
+        f"{packet.index} {packet.timestamp_text} tcp "
+        f"{stream.src_ip_text}:{stream.src_port} -> "
+        f"{stream.dst_ip_text}:{stream.dst_port} "
+        f"{match.signature} {match.kind} offset={match.offset} "
+        f"len={match.length}"
     )
     if severity is not None:
         text += f" severity={severity}"
@@ -986,6 +1029,95 @@ def _run_scan(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_stream_scan(args: argparse.Namespace) -> int:
+    try:
+        signatures = load_signatures_file(args.signatures)
+    except SignatureError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(
+            f"error: cannot read signatures file {args.signatures}: {exc}",
+            file=sys.stderr,
+        )
+        return 1
+
+    try:
+        packets = list(iter_pcap_file(args.pcap))
+    except PcapError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"error: cannot read pcap file {args.pcap}: {exc}", file=sys.stderr)
+        return 1
+
+    scanner = StreamScanner(signatures)
+    for packet in packets:
+        scanner.scan_packet(packet)
+    matches = scanner.finish()
+    summary = scanner.summary()
+    alert_log = AlertLog(signatures)
+    alerts = alert_log.record_all(matches)
+
+    if args.alerts:
+        try:
+            write_alerts_jsonl(args.alerts, alerts)
+        except OSError as exc:
+            print(
+                f"error: cannot write alerts file {args.alerts}: {exc}",
+                file=sys.stderr,
+            )
+            return 1
+
+    if args.json:
+        document = {
+            "engine": "cpu-stream-signatures",
+            "pcap": args.pcap,
+            "signature_file": args.signatures,
+            "packets": summary["packets"],
+            "unparsed": summary["unparsed"],
+            "ignored": summary["ignored"],
+            "tracked_packets": summary["tracked_packets"],
+            "streams": summary["streams"],
+            "streams_with_matches": summary["streams_with_matches"],
+            "total_matches": summary["total_matches"],
+            "total_alerts": len(alerts),
+            "severity_counts": dict(alert_log.severity_counts),
+            "reassembly": summary["reassembly"],
+            "signatures": summary["signatures"],
+            "matches": [stream_match_to_dict(match) for match in matches],
+            "alerts": [alert_to_dict(alert) for alert in alerts],
+        }
+        json.dump(document, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+        return 0
+
+    for alert in alerts:
+        print(format_stream_match_text(alert.match, severity=alert.severity))
+    if alerts:
+        print()
+    reassembly = summary["reassembly"]
+    print(
+        f"Packets: {summary['packets']} ({summary['tracked_packets']} tracked TCP, "
+        f"{summary['ignored']} ignored, {summary['unparsed']} unparsed)"
+    )
+    print(
+        f"Streams: {summary['streams']} ({summary['streams_with_matches']} with "
+        f"matches), {reassembly['reassembled_bytes']} bytes reassembled"
+    )
+    print(f"Matches: {summary['total_matches']}")
+    severity_text = ", ".join(
+        f"{level} {alert_log.severity_counts[level]}" for level in SEVERITIES
+    )
+    print(f"Alerts: {len(alerts)} ({severity_text})")
+    for item in summary["signatures"]:
+        print(
+            f"Signature {item['name']} ({item['kind']}, "
+            f"severity={item['severity']}): {item['matches']} matches"
+        )
+    return 0
+
+
 def _run_gpu_parse(args: argparse.Namespace) -> int:
     try:
         frames = list(iter_pcap_frames_file(args.pcap))
@@ -1180,6 +1312,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_nat(args)
     if args.command == "scan":
         return _run_scan(args)
+    if args.command == "stream-scan":
+        return _run_stream_scan(args)
     if args.command == "gpu-parse":
         return _run_gpu_parse(args)
     if args.command == "gpu-classify":
