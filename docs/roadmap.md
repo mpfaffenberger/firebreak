@@ -67,10 +67,11 @@ AF_XDP/DPDK sockets and kernel verdict application are still open.
 - [x] Optional dashboards and telemetry exporters.
 
 Phase 5 note: live-path telemetry exporters are implemented in
-`firebreak.telemetry` / `firebreak live-apply --prometheus/--dashboard`
-(Prometheus text export plus a self-contained HTML dashboard; see
-[telemetry.md](telemetry.md)). An HTTP scrape endpoint, OTLP shipping, and
-metric families for other stages remain open.
+`firebreak.telemetry` / `firebreak live-apply --prometheus/--dashboard/--serve`
+(Prometheus text export, a self-contained HTML dashboard, and an HTTP scrape
+endpoint serving `/metrics`, the dashboard at `/`, and `/healthz`; see
+[telemetry.md](telemetry.md)). OTLP shipping and metric families for other
+stages remain open.
 
 Packaging and setup docs for the 3090 host are in
 [setup.md](setup.md), with the `firebreak doctor` environment self-check

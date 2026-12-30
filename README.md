@@ -78,8 +78,10 @@ candidate CPU/GPU benchmark JSON reports against throughput, latency, and
 correctness thresholds; see [docs/bench-suite.md](docs/bench-suite.md).
 Phase 5 also adds live-path telemetry exporters
 (`firebreak.telemetry`, `firebreak live-apply --prometheus FILE --dashboard FILE`):
-a Prometheus text exporter for the fail-closed live-path counters and a
-self-contained HTML dashboard built from the same metric samples; see
+a Prometheus text exporter for the fail-closed live-path counters, a
+self-contained HTML dashboard built from the same metric samples, and an HTTP
+scrape endpoint (`MetricsHttpServer`, `live-apply --serve [HOST:]PORT`)
+serving `/metrics`, the dashboard at `/`, and `/healthz`; see
 [docs/telemetry.md](docs/telemetry.md). Environment and packaging checks
 (`firebreak.setupcheck`, `firebreak doctor`) plus the RTX 3090 setup and
 packaging guide round out Phase 5. See [docs/setup.md](docs/setup.md).
@@ -102,6 +104,7 @@ python -m firebreak stream-scan --signatures path\to\signatures.yaml --alerts pa
 python -m firebreak live-apply --rules path\to\rules.yaml path\to\trace.pcap
 python -m firebreak live-apply --engine gpu --rules path\to\rules.yaml path\to\trace.pcap
 python -m firebreak live-apply --rules path\to\rules.yaml --prometheus metrics.prom --dashboard dashboard.html path\to\trace.pcap
+python -m firebreak live-apply --rules path\to\rules.yaml --serve 127.0.0.1:9105 path\to\trace.pcap
 python -m firebreak ingest --rules path\to\rules.yaml --ring-capacity 1024 path\to\trace.pcap
 python -m firebreak ingest --rules path\to\rules.yaml --pipeline threaded path\to\trace.pcap
 python -m firebreak xdp-replay --rules path\to\rules.yaml --chunk-size 2048 path\to\trace.pcap
@@ -132,7 +135,8 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
 - [Rule packs](docs/rule-packs.md) — Phase 5 rule/signature packs, `pack.yaml`
   manifest validation, example packs, and `firebreak rulepack`.
 - [Telemetry](docs/telemetry.md) — Phase 5 live-path Prometheus text exporter,
-  static HTML dashboard, metric names/labels, and `live-apply --prometheus`/`--dashboard`.
+  static HTML dashboard, HTTP `/metrics` scrape endpoint, metric names/labels,
+  and `live-apply --prometheus`/`--dashboard`/`--serve`.
 - [Live path](docs/live-path.md) — Phase 4 fail-closed verdict application,
   action mapping, fail-closed drop rules, backpressure, metrics, and `firebreak live-apply`.
 - [Ingest](docs/ingest.md) — Phase 4 bounded ingress ring, pcap source,

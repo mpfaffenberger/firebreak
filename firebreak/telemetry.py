@@ -21,10 +21,15 @@ import html
 import math
 import os
 import re
+import socket
+import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping
+from urllib.parse import urlsplit
 
 from . import __version__
 
@@ -457,3 +462,272 @@ def write_dashboard(
     with Path(path).open("w", encoding="utf-8", newline="\n") as handle:
         handle.write(text)
     return len(samples)
+
+
+# --- HTTP scrape endpoint -------------------------------------------------
+
+
+DEFAULT_SCRAPE_HOST = "127.0.0.1"
+METRICS_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
+DASHBOARD_CONTENT_TYPE = "text/html; charset=utf-8"
+TEXT_CONTENT_TYPE = "text/plain; charset=utf-8"
+
+
+def _url_host(host: str) -> str:
+    if host in ("", "0.0.0.0"):
+        return "127.0.0.1"
+    if host in ("::", "::0"):
+        return "[::1]"
+    if ":" in host and not (host.startswith("[") and host.endswith("]")):
+        return f"[{host}]"
+    return host
+
+
+class _ThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+class _ThreadingHTTPServerV6(_ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+
+class MetricsHttpServer:
+    """Serve telemetry metrics over HTTP for Prometheus scrapes.
+
+    Routes:
+
+    - ``GET /metrics`` returns the Prometheus text exposition format, using
+      the same renderer as ``write_prometheus`` (with current millisecond
+      timestamps when ``include_timestamps`` is set);
+    - ``GET /`` and ``GET /dashboard`` return the self-contained HTML
+      dashboard;
+    - ``GET /healthz`` returns ``ok`` for liveness checks.
+
+    Unknown paths return ``404``, methods other than ``GET``/``HEAD`` return
+    ``405``, and a metric snapshot that raises returns ``500`` without
+    stopping the server.
+
+    ``metrics`` is either a fixed iterable of ``Metric`` samples or a
+    callable re-sampled on every scrape, so a running live path can be
+    scraped while it works. Binding defaults to ``127.0.0.1`` on an
+    ephemeral port (``port=0``); read the bound port from ``port`` or
+    ``metrics_url`` after ``start()``.
+    """
+
+    def __init__(
+        self,
+        metrics: Iterable[Metric] | Callable[[], Iterable[Metric]],
+        *,
+        host: str = DEFAULT_SCRAPE_HOST,
+        port: int = 0,
+        title: str = "Firebreak live path",
+        include_timestamps: bool = False,
+    ) -> None:
+        if not isinstance(host, str) or not host.strip():
+            raise ValueError("host must be a non-empty string")
+        if isinstance(port, bool) or not isinstance(port, int):
+            raise ValueError("port must be an integer")
+        if not 0 <= port <= 65535:
+            raise ValueError("port must be between 0 and 65535")
+        self._host = host.strip()
+        self._bind_port = port
+        self._title = title
+        self._include_timestamps = bool(include_timestamps)
+        self._lock = threading.Lock()
+        self._provider: Callable[[], Iterable[Metric]] | None
+        self._static: tuple[Metric, ...] | None
+        if callable(metrics):
+            self._provider = metrics
+            self._static = None
+        else:
+            samples = tuple(metrics)
+            for sample in samples:
+                _validate_metric(sample)
+            self._provider = None
+            self._static = samples
+        self._httpd: _ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    @property
+    def host(self) -> str:
+        return self._host
+
+    @property
+    def port(self) -> int:
+        if self._httpd is not None:
+            return int(self._httpd.server_address[1])
+        return self._bind_port
+
+    @property
+    def running(self) -> bool:
+        return self._httpd is not None
+
+    @property
+    def metrics_url(self) -> str:
+        return f"http://{_url_host(self._host)}:{self.port}/metrics"
+
+    @property
+    def dashboard_url(self) -> str:
+        return f"http://{_url_host(self._host)}:{self.port}/"
+
+    def snapshot(self) -> list[Metric]:
+        """Return current metric samples, re-sampling a callable provider."""
+        with self._lock:
+            if self._static is not None:
+                return list(self._static)
+            assert self._provider is not None
+            samples = list(self._provider())
+        for sample in samples:
+            _validate_metric(sample)
+        return samples
+
+    def metrics_text(self) -> str:
+        """Render the current snapshot as Prometheus text."""
+        samples = self.snapshot()
+        timestamp_ms = None
+        if self._include_timestamps:
+            timestamp_ms = int(time.time() * 1000)
+        return render_prometheus(samples, timestamp_ms=timestamp_ms)
+
+    def dashboard_html(self) -> str:
+        """Render the current snapshot as the HTML dashboard."""
+        samples = self.snapshot()
+        return render_dashboard(
+            samples,
+            title=self._title,
+            generated_at=datetime.now(timezone.utc),
+        )
+
+    def start(self) -> "MetricsHttpServer":
+        """Bind the socket and serve requests on a daemon thread."""
+        if self._httpd is not None:
+            raise RuntimeError("metrics server is already running")
+        server_cls = (
+            _ThreadingHTTPServerV6
+            if ":" in self._host
+            else _ThreadingHTTPServer
+        )
+        httpd = server_cls(
+            (self._host, self._bind_port), _make_request_handler(self)
+        )
+        thread = threading.Thread(
+            target=httpd.serve_forever,
+            kwargs={"poll_interval": 0.05},
+            name="firebreak-metrics-http",
+            daemon=True,
+        )
+        self._httpd = httpd
+        self._thread = thread
+        thread.start()
+        return self
+
+    def stop(self, timeout: float | None = 5.0) -> None:
+        """Stop serving and close the socket. Safe to call more than once."""
+        httpd = self._httpd
+        thread = self._thread
+        if httpd is None:
+            return
+        self._httpd = None
+        self._thread = None
+        try:
+            httpd.shutdown()
+        finally:
+            httpd.server_close()
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout)
+
+    def serve_forever(self) -> None:
+        """Block serving requests until ``stop()`` or ``KeyboardInterrupt``."""
+        if self._httpd is None:
+            self.start()
+        httpd = self._httpd
+        assert httpd is not None
+        try:
+            httpd.serve_forever(poll_interval=0.05)
+        finally:
+            self.stop()
+
+    def __enter__(self) -> "MetricsHttpServer":
+        return self.start()
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.stop()
+
+
+def _make_request_handler(
+    server: MetricsHttpServer,
+) -> type[BaseHTTPRequestHandler]:
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        server_version = f"firebreak/{__version__}"
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def _send(
+            self,
+            status: int,
+            content_type: str,
+            body: str,
+            *,
+            extra_headers: tuple[tuple[str, str], ...] = (),
+        ) -> None:
+            payload = body.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(payload)))
+            for key, value in extra_headers:
+                self.send_header(key, value)
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(payload)
+
+        def _handle(self) -> None:
+            path = urlsplit(self.path).path or "/"
+            if path == "/healthz":
+                self._send(200, TEXT_CONTENT_TYPE, "ok\n")
+                return
+            if path == "/metrics":
+                try:
+                    body = server.metrics_text()
+                except Exception:
+                    self._send(500, TEXT_CONTENT_TYPE, "internal server error\n")
+                    return
+                self._send(200, METRICS_CONTENT_TYPE, body)
+                return
+            if path in ("/", "/dashboard"):
+                try:
+                    body = server.dashboard_html()
+                except Exception:
+                    self._send(500, TEXT_CONTENT_TYPE, "internal server error\n")
+                    return
+                self._send(200, DASHBOARD_CONTENT_TYPE, body)
+                return
+            self._send(404, TEXT_CONTENT_TYPE, "not found\n")
+
+        def do_GET(self) -> None:
+            self._handle()
+
+        def do_HEAD(self) -> None:
+            self._handle()
+
+        def _method_not_allowed(self) -> None:
+            self.close_connection = True
+            self._send(
+                405,
+                TEXT_CONTENT_TYPE,
+                "method not allowed\n",
+                extra_headers=(
+                    ("Allow", "GET, HEAD"),
+                    ("Connection", "close"),
+                ),
+            )
+
+        do_POST = _method_not_allowed
+        do_PUT = _method_not_allowed
+        do_PATCH = _method_not_allowed
+        do_DELETE = _method_not_allowed
+        do_OPTIONS = _method_not_allowed
+
+    return Handler

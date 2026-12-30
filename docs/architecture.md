@@ -77,10 +77,11 @@ Firebreak is an experimental GPU-accelerated packet classifier and intrusion-det
 ### Telemetry
 
 - Phase 5 reference: `firebreak.telemetry` exports live-path metrics as
-  Prometheus text (`live-apply --prometheus FILE`) and a self-contained
-  HTML dashboard (`live-apply --dashboard FILE`); see
-  [telemetry.md](telemetry.md). A scrape endpoint and exporters for other
-  stages remain open.
+  Prometheus text (`live-apply --prometheus FILE`), a self-contained HTML
+  dashboard (`live-apply --dashboard FILE`), and serves the same samples over
+  HTTP via `MetricsHttpServer` / `live-apply --serve [HOST:]PORT` (`/metrics`,
+  dashboard at `/`, `ok` at `/healthz`); see [telemetry.md](telemetry.md).
+  Exporters for other stages remain open.
 
 ### IDS path
 
@@ -341,8 +342,11 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     self-contained HTML page with inline CSS, escaped text, and relative
     bars. `firebreak live-apply --prometheus FILE --dashboard FILE` writes
     both exports alongside the existing text/JSON output. Exact semantics
-    are in [telemetry.md](telemetry.md); HTTP scrape endpoints, OTLP
-    shipping, and metric families for other stages remain follow-ups.
+    are in [telemetry.md](telemetry.md). `MetricsHttpServer` and
+    `firebreak live-apply --serve [HOST:]PORT` serve the same Prometheus text
+    at `/metrics` (plus the dashboard at `/` and `ok` at `/healthz`) over HTTP
+    so Prometheus can scrape a run while it is live. OTLP shipping and metric
+    families for other stages remain follow-ups.
 
 19. **Phase 4 ingestion contract: bounded ring, pcap source, and reference pump (`firebreak.ingest`, `firebreak ingest`).**
     `FrameSource` is the interface an AF_XDP/DPDK adapter implements:
