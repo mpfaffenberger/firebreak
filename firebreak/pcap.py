@@ -106,6 +106,7 @@ def _parse_ipv4(
     src_port: int | None = None
     dst_port: int | None = None
     tcp_flags: int | None = None
+    tcp_seq: int | None = None
     packet_payload = l4
 
     if frag_offset == 0:
@@ -117,6 +118,7 @@ def _parse_ipv4(
                 return unparsed()
             src_port = int.from_bytes(l4[0:2], "big")
             dst_port = int.from_bytes(l4[2:4], "big")
+            tcp_seq = int.from_bytes(l4[4:8], "big")
             tcp_flags = l4[13]
             packet_payload = l4[data_offset:]
         elif protocol == 17:  # UDP
@@ -143,6 +145,7 @@ def _parse_ipv4(
         src_port=src_port,
         dst_port=dst_port,
         tcp_flags=tcp_flags,
+        tcp_seq=tcp_seq,
         payload=packet_payload,
     )
 

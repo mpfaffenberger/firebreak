@@ -31,7 +31,7 @@ Each phase should leave something runnable, testable, and benchmarked.
 
 - [x] Add payload signature/regex matching.
 - [x] Add alert output and per-signature counters.
-- [ ] Add stream-level matching and reassembly only if needed.
+- [x] Add stream-level matching and reassembly only if needed.
 
 ## Phase 4 — Live packet path
 

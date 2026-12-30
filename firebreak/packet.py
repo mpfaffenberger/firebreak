@@ -29,6 +29,10 @@ class Packet:
     the IPv4 header for ICMP, other protocols, and non-first fragments. It
     is empty for unparsed packets and packets with no payload (for example
     a bare TCP SYN).
+
+    ``tcp_seq`` is the 32-bit TCP sequence number from the TCP header for
+    first-fragment TCP packets, and ``None`` for every other packet. It is
+    the input to TCP stream reassembly in ``firebreak.streams``.
     """
 
     index: int
@@ -43,6 +47,7 @@ class Packet:
     src_port: int | None = None
     dst_port: int | None = None
     tcp_flags: int | None = None
+    tcp_seq: int | None = None
     payload: bytes = b""
 
     @property
