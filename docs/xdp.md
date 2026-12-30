@@ -192,8 +192,8 @@ unavailable, or usage error.
   `poll()`/`recvfrom()` instead of `XdpPeer`.
 - Kernel verdict application (XDP action shim or AF_XDP TX) and zero-copy
   UMEM sharing.
-- A DPDK adapter with the same ring ownership rules (`mbuf` pools in place of
-  chunks, RX/TX descriptor rings in place of the four AF_XDP rings).
+- A real DPDK adapter on a Linux host; the DPDK mbuf/ring ownership rules
+  are now modelled in `firebreak.dpdk` (see [dpdk.md](dpdk.md)).
 - Threaded producer/consumer execution: fill and drain on separate threads
   with wakeups instead of the single-threaded reference pump.
 - Jumbo frames via larger `--chunk-size`, and Prometheus/HTML metric families

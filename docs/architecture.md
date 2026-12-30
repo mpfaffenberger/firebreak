@@ -53,6 +53,11 @@ Firebreak is an experimental GPU-accelerated packet classifier and intrusion-det
   `XdpSource`/`XdpVerdictSink` plug into the ingest contract with
   fail-closed TX handling; `firebreak xdp-replay` replays a pcap through
   it; see [xdp.md](xdp.md).
+- **Phase 4 model:** `firebreak.dpdk` models the DPDK mbuf pool and RX/TX
+  burst descriptor rings, `DpdkPeer` plays the PMD/NIC side, and
+  `DpdkSource`/`DpdkVerdictSink` plug into the ingest contract with
+  fail-closed TX handling; `firebreak dpdk-replay` replays a pcap through
+  it; see [dpdk.md](dpdk.md).
 
 ### Live verdict application
 
@@ -387,3 +392,21 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     summary line, with `--json` adding every `xdp_*` counter. Exact
     semantics are in [xdp.md](xdp.md); real Linux AF_XDP sockets, kernel
     verdict application, DPDK, and threaded execution remain open.
+
+22. **Phase 4 DPDK model: mbuf pool, RX/TX burst ports, and fail-closed verdict
+    sink (`firebreak.dpdk`, `firebreak dpdk-replay`).** `MbufPool` owns
+    fixed-size mbufs addressed by index with explicit alloc/free and size
+    validation. `DpdkRxRing` refills descriptors from the pool and marks the
+    ready prefix at the tail; `DpdkTxRing` accepts partial bursts and returns
+    the accepted count. `DpdkPort` pairs a pool with both rings; `DpdkPeer`
+    simulates the PMD side (RX refill/delivery with RX-missed/no-mbuf
+    stalls, TX consumption and mbuf free); `DpdkSource` implements
+    `FrameSource` and tracks mbuf ownership per in-flight frame;
+    `DpdkVerdictSink` implements `VerdictSink` (TX retry then fail-closed
+    free; drop frees immediately). `pump_dpdk` runs `IngestLoop` until
+    exhausted and drains TX so the pool returns to all-free.
+    `firebreak dpdk-replay` replays a pcap with the CPU or GPU engine and
+    emits decisions, live/ingest/DPDK metrics; `--json` adds every `dpdk_*`
+    counter. Exact semantics are in [dpdk.md](dpdk.md); real DPDK/EAL
+    adapters, multi-queue/multi-segment mbufs, kernel verdict application,
+    and threaded execution remain open.
