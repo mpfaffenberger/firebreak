@@ -6,6 +6,7 @@ import argparse
 import ipaddress
 import json
 import sys
+import time
 from datetime import datetime, timezone
 from typing import Any, Sequence
 
@@ -73,6 +74,8 @@ from .signatures import (
 )
 from .streams import StreamScanner, stream_match_to_dict
 from .telemetry import (
+    DEFAULT_SCRAPE_HOST,
+    MetricsHttpServer,
     live_path_metrics,
     write_dashboard,
     write_prometheus,
@@ -139,6 +142,32 @@ def _reload_spec(value: str) -> tuple[int, str]:
             f"expected a non-negative packet index, got {index_text!r}"
         )
     return index, path
+
+
+def _serve_endpoint(value: str) -> tuple[str, int]:
+    text = value.strip()
+    if not text:
+        raise argparse.ArgumentTypeError(
+            f"expected HOST:PORT or PORT, got {value!r}"
+        )
+    if ":" in text:
+        host_text, _, port_text = text.rpartition(":")
+        if host_text.startswith("[") and host_text.endswith("]"):
+            host_text = host_text[1:-1]
+    else:
+        host_text, port_text = DEFAULT_SCRAPE_HOST, text
+    host_text = host_text.strip() or DEFAULT_SCRAPE_HOST
+    try:
+        port = int(port_text, 10)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"expected HOST:PORT or PORT, got {value!r}"
+        ) from exc
+    if not 0 <= port <= 65535:
+        raise argparse.ArgumentTypeError(
+            f"port must be between 0 and 65535, got {port}"
+        )
+    return host_text, port
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -344,6 +373,23 @@ def build_parser() -> argparse.ArgumentParser:
         "--dashboard",
         metavar="FILE",
         help="write a static HTML metrics dashboard to FILE",
+    )
+    live_apply_parser.add_argument(
+        "--serve",
+        type=_serve_endpoint,
+        default=None,
+        metavar="[HOST:]PORT",
+        help=(
+            "after replay, serve metrics over HTTP at /metrics and / "
+            "(default host 127.0.0.1, port 0 picks a free port)"
+        ),
+    )
+    live_apply_parser.add_argument(
+        "--serve-seconds",
+        type=_positive_int,
+        default=None,
+        metavar="N",
+        help="stop the --serve HTTP endpoint after N seconds",
     )
     live_apply_parser.add_argument(
         "pcap", metavar="PCAP", help="classic pcap file to replay"
@@ -1667,6 +1713,9 @@ def _run_stream_scan(args: argparse.Namespace) -> int:
 
 
 def _run_live_apply(args: argparse.Namespace) -> int:
+    if args.serve_seconds is not None and args.serve is None:
+        print("error: --serve-seconds requires --serve", file=sys.stderr)
+        return 2
     try:
         ruleset = load_rules_file(args.rules)
     except RuleError as exc:
@@ -1713,10 +1762,8 @@ def _run_live_apply(args: argparse.Namespace) -> int:
     metrics = path.metrics()
 
     export_metrics = None
-    if args.prometheus or args.dashboard:
-        export_metrics = live_path_metrics(
-            metrics, engine=engine, gpu=gpu_name
-        )
+    if args.prometheus or args.dashboard or args.serve is not None:
+        export_metrics = live_path_metrics(metrics, engine=engine, gpu=gpu_name)
     if args.prometheus:
         try:
             write_prometheus(args.prometheus, export_metrics)
@@ -1740,6 +1787,25 @@ def _run_live_apply(args: argparse.Namespace) -> int:
             )
             return 1
 
+    server: MetricsHttpServer | None = None
+    if args.serve is not None:
+        serve_host, serve_port = args.serve
+        try:
+            server = MetricsHttpServer(
+                export_metrics, host=serve_host, port=serve_port
+            ).start()
+        except (OSError, ValueError) as exc:
+            print(
+                f"error: cannot serve metrics on {serve_host}:{serve_port}: {exc}",
+                file=sys.stderr,
+            )
+            return 1
+        print(
+            f"metrics scrape endpoint: {server.metrics_url}",
+            file=sys.stderr,
+        )
+        sys.stderr.flush()
+
     if args.json:
         document = {
             "engine": engine,
@@ -1753,14 +1819,25 @@ def _run_live_apply(args: argparse.Namespace) -> int:
         }
         json.dump(document, sys.stdout, indent=2)
         sys.stdout.write("\n")
-        return 0
+    else:
+        for decision in decisions:
+            print(format_live_decision_text(decision))
+        if decisions:
+            print()
+        for line in format_live_metrics_lines(metrics, gpu_name):
+            print(line)
+    sys.stdout.flush()
 
-    for decision in decisions:
-        print(format_live_decision_text(decision))
-    if decisions:
-        print()
-    for line in format_live_metrics_lines(metrics, gpu_name):
-        print(line)
+    if server is not None:
+        try:
+            if args.serve_seconds is None:
+                server.serve_forever()
+            else:
+                time.sleep(args.serve_seconds)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.stop()
     return 0
 
 

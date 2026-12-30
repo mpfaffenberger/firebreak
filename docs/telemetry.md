@@ -7,10 +7,13 @@ renders it two ways:
 - **Prometheus text exposition format** for Prometheus or any
   OpenMetrics-compatible collector (`--prometheus FILE`);
 - a **self-contained static HTML dashboard** with inline CSS and no scripts or
-external assets (`--dashboard FILE`).
+external assets (`--dashboard FILE`);
+- an **HTTP scrape endpoint** (`MetricsHttpServer`) that serves the same
+  Prometheus text at `/metrics`, the dashboard at `/`, and an `ok` liveness
+  probe at `/healthz`.
 
-Both exports are generated from the same metric samples, so the numbers in the
-dashboard and the scraped file always agree.
+All exports are generated from the same metric samples, so the numbers in the
+dashboard, the scraped file, and the HTTP endpoint always agree.
 
 ## Metric model
 
@@ -124,24 +127,68 @@ returns one self-contained HTML page:
 `write_dashboard(path, metrics, title=..., generated_at=None)` writes the page
 with UTF-8 and `\n` line endings and returns the number of metric rows.
 
+## HTTP scrape endpoint
+
+`MetricsHttpServer(metrics, *, host="127.0.0.1", port=0,
+title="Firebreak live path", include_timestamps=False)` serves the metric
+model over HTTP using only the standard library:
+
+| Route | Response |
+| --- | --- |
+| `GET /metrics` | `200`, `text/plain; version=0.0.4; charset=utf-8`, same bytes as `render_prometheus` (per-scrape millisecond timestamps when `include_timestamps=True`) |
+| `GET /` and `GET /dashboard` | `200`, `text/html; charset=utf-8`, the HTML dashboard with a fresh `generated_at` |
+| `GET /healthz` | `200`, `text/plain; charset=utf-8`, `ok` |
+| any other path | `404`, `not found` |
+| any other method | `405`, `method not allowed`, with `Allow: GET, HEAD` |
+
+`HEAD` returns the same headers with no body, query strings are ignored when
+routing, and `405` responses close the connection. `metrics` is either a fixed
+iterable of `Metric` samples or a callable returning samples; a callable is
+re-sampled on every scrape so a running live path can be scraped while it
+works (sampling is serialized across concurrent requests). If the provider
+raises or returns an invalid sample, the scrape returns `500 internal server
+error` and the server keeps serving. Invalid constructor arguments (empty
+host, out-of-range port, invalid static metric) raise `ValueError`.
+
+`start()` binds the socket (port `0` picks an ephemeral port; read it from
+`port`, `metrics_url`, or `dashboard_url`) and serves on a daemon thread;
+`stop()` shuts down and closes the socket and is safe to call twice;
+`serve_forever()` blocks until `stop()` or `KeyboardInterrupt`; the server is
+also a context manager. `running` reports whether it is started. IPv6 hosts
+use an IPv6 socket automatically. Request logging is suppressed.
+
 ## CLI
 
 ```
 firebreak live-apply --rules RULES.yaml [--engine cpu|gpu] [--batch-size N]
     [--max-inflight N] [--threads N] [--json]
-    [--prometheus FILE] [--dashboard FILE] PCAP
+    [--prometheus FILE] [--dashboard FILE]
+    [--serve [HOST:]PORT [--serve-seconds N]] PCAP
 ```
 
 - `--prometheus FILE` writes the Prometheus text export to `FILE`.
 - `--dashboard FILE` writes the HTML dashboard to `FILE` (with the current
   UTC time as `generated_at`).
+- `--serve [HOST:]PORT` starts the metrics HTTP endpoint with the run's final
+  metric snapshot, prints `metrics scrape endpoint:
+  http://HOST:PORT/metrics` to stderr, and blocks until Ctrl+C after the
+  normal output is written. `HOST` defaults to `127.0.0.1`; port `0` picks a
+  free port (the printed URL carries it); IPv6 literals use brackets
+  (`[::1]:9105`).
+- `--serve-seconds N` limits the endpoint lifetime to `N` seconds instead of
+  waiting for Ctrl+C; it requires `--serve` (otherwise the command prints
+  `error: --serve-seconds requires --serve` to stderr and exits `2`).
 
-Both flags are optional and combine freely with each other and with the
+All flags are optional and combine freely with each other and with the
 existing text or `--json` output. Exports are written before the normal
 output is printed. If an export file cannot be written, the command prints
 `error: cannot write metrics file ...` or `error: cannot write dashboard file
-...` to stderr, prints nothing to stdout, and exits `1`. Invalid rules, pcap,
-or GPU usage still exit `2` as in [live-path.md](live-path.md).
+...` to stderr, prints nothing to stdout, and exits `1`. If the scrape
+endpoint cannot bind, the command prints `error: cannot serve metrics on
+HOST:PORT: ...` to stderr, prints nothing to stdout, and exits `1`. The
+endpoint line always goes to stderr so `--json` stdout stays one JSON
+document. Invalid rules, pcap, or GPU usage still exit `2` as in
+[live-path.md](live-path.md).
 
 ## Python API
 
@@ -163,9 +210,21 @@ page = render_dashboard(samples)
 
 Helpers: `format_metric_value`, `escape_label_value`, `escape_help_text`.
 
+Serving the same samples over HTTP:
+
+```python
+from firebreak.telemetry import MetricsHttpServer
+
+server = MetricsHttpServer(samples, host="127.0.0.1", port=9105).start()
+print(server.metrics_url)  # http://127.0.0.1:9105/metrics
+# ... scrape with Prometheus or curl ...
+server.stop()
+```
+
 ## Follow-ups
 
-- An HTTP `/metrics` scrape endpoint or background exporter process.
+- A background exporter process that scrapes a running pipeline without a
+  replay run, and per-stage HTTP endpoints.
 - OTLP / StatsD shipping and multi-run time-series history.
 - Metric families for other stages (flow table, NAT, signature alerts, rule
   generations, benchmark suite) following the same exporter model.
