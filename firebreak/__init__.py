@@ -10,7 +10,8 @@ stage in ``firebreak.nat`` with the ``firebreak nat`` CLI. Phase 3
 starts with the CPU reference payload signature matcher in
 ``firebreak.signatures`` and the ``firebreak scan`` CLI, plus TCP stream
 reassembly and stream-level matching in ``firebreak.streams`` with the
-``firebreak stream-scan`` CLI.
+``firebreak stream-scan`` CLI. Phase 5 starts with rule packs in
+``firebreak.rulepacks`` and the ``firebreak rulepack`` CLI.
 """
 
 __version__ = "0.1.0"

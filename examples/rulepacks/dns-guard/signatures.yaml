@@ -1,0 +1,15 @@
+version: 1
+signatures:
+  - name: dns-long-label
+    regex: "[a-z0-9]{40,}"
+    nocase: true
+    protocol: udp
+    dst_port: 53
+    severity: medium
+    description: Unusually long DNS label (possible tunneling)
+  - name: dns-version-bind
+    hex: "07 76 65 72 73 69 6f 6e 04 62 69 6e 64 00 00 10 00 03"
+    protocol: udp
+    dst_port: 53
+    severity: low
+    description: DNS CHAOS version.bind TXT query

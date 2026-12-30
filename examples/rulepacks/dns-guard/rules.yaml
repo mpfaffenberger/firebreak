@@ -1,0 +1,15 @@
+version: 1
+default_action: drop
+rules:
+  - name: allow-dns-queries
+    action: accept
+    protocol: udp
+    dst_port: 53
+  - name: allow-dns-answers
+    action: accept
+    protocol: udp
+    src_port: 53
+  - name: log-dns-tcp
+    action: log
+    protocol: tcp
+    dst_port: 53

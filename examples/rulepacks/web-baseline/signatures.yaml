@@ -1,0 +1,21 @@
+version: 1
+signatures:
+  - name: http-get-request
+    content: "GET /"
+    protocol: tcp
+    dst_port: 80
+    severity: info
+    description: Cleartext HTTP request line
+  - name: sql-injection-union-select
+    content: "UNION SELECT"
+    nocase: true
+    protocol: tcp
+    dst_port: 80
+    severity: high
+    description: SQL injection keyword in an HTTP request
+  - name: path-traversal
+    content: "../"
+    protocol: tcp
+    dst_port: 80
+    severity: medium
+    description: Directory traversal sequence in an HTTP request

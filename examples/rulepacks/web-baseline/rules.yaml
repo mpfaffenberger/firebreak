@@ -1,0 +1,14 @@
+version: 1
+default_action: drop
+rules:
+  - name: allow-http
+    action: accept
+    protocol: tcp
+    dst_port: 80
+  - name: allow-https
+    action: accept
+    protocol: tcp
+    dst_port: 443
+  - name: log-icmp
+    action: log
+    protocol: icmp

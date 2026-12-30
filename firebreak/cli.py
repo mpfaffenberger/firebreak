@@ -38,6 +38,13 @@ from .nat import (
 from .packet import Packet, protocol_name
 from .pcap import PcapError, RawFrame, iter_pcap_file, iter_pcap_frames_file
 from .policy import DoubleBufferedPolicy, ReloadableClassifier
+from .rulepacks import (
+    RulePackError,
+    discover_rule_packs,
+    find_rule_pack,
+    rule_pack_to_dict,
+    validate_rule_packs,
+)
 from .rules import RuleError, load_rules_file
 from .signatures import (
     SEVERITIES,
@@ -282,6 +289,62 @@ def build_parser() -> argparse.ArgumentParser:
     )
     live_apply_parser.add_argument(
         "pcap", metavar="PCAP", help="classic pcap file to replay"
+    )
+
+    rulepack_parser = subparsers.add_parser(
+        "rulepack",
+        help="list, show and validate rule packs (rules + signatures bundles)",
+    )
+    rulepack_subparsers = rulepack_parser.add_subparsers(
+        dest="rulepack_command", required=True
+    )
+    rulepack_list_parser = rulepack_subparsers.add_parser(
+        "list",
+        help="list rule packs in a packs directory",
+    )
+    rulepack_list_parser.add_argument(
+        "--packs",
+        metavar="DIR",
+        default="examples/rulepacks",
+        help="directory of rule pack subdirectories (default: examples/rulepacks)",
+    )
+    rulepack_list_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="emit one JSON document with pack summaries",
+    )
+    rulepack_show_parser = rulepack_subparsers.add_parser(
+        "show",
+        help="show one rule pack and its rules and signatures",
+    )
+    rulepack_show_parser.add_argument(
+        "--packs",
+        metavar="DIR",
+        default="examples/rulepacks",
+        help="directory of rule pack subdirectories (default: examples/rulepacks)",
+    )
+    rulepack_show_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="emit one JSON document with the pack summary",
+    )
+    rulepack_show_parser.add_argument(
+        "name", metavar="NAME", help="rule pack name from its pack.yaml manifest"
+    )
+    rulepack_validate_parser = rulepack_subparsers.add_parser(
+        "validate",
+        help="validate every rule pack in a packs directory",
+    )
+    rulepack_validate_parser.add_argument(
+        "--packs",
+        metavar="DIR",
+        default="examples/rulepacks",
+        help="directory of rule pack subdirectories (default: examples/rulepacks)",
+    )
+    rulepack_validate_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="emit one JSON document with the validated packs",
     )
 
     gpu_parser = subparsers.add_parser(
@@ -1462,6 +1525,128 @@ def _run_gpu_bench(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_rulepack(args: argparse.Namespace) -> int:
+    command = args.rulepack_command
+    if command == "list":
+        try:
+            packs = discover_rule_packs(args.packs)
+        except RulePackError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        except OSError as exc:
+            print(
+                f"error: cannot read rule packs directory {args.packs}: {exc}",
+                file=sys.stderr,
+            )
+            return 1
+        if args.json:
+            document = {
+                "packs_dir": args.packs,
+                "count": len(packs),
+                "packs": [rule_pack_to_dict(pack) for pack in packs],
+            }
+            json.dump(document, sys.stdout, indent=2)
+            sys.stdout.write("\n")
+            return 0
+        print(f"Rule packs: {args.packs} ({len(packs)} found)")
+        for pack in packs:
+            line = (
+                f"  {pack.name} v{pack.version}: {pack.rule_count} rules, "
+                f"{pack.signature_count} signatures"
+            )
+            if pack.description:
+                line += f" - {pack.description}"
+            print(line)
+        return 0
+
+    if command == "show":
+        try:
+            pack = find_rule_pack(args.packs, args.name)
+        except RulePackError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        except OSError as exc:
+            print(
+                f"error: cannot read rule packs directory {args.packs}: {exc}",
+                file=sys.stderr,
+            )
+            return 1
+        if args.json:
+            json.dump(rule_pack_to_dict(pack), sys.stdout, indent=2)
+            sys.stdout.write("\n")
+            return 0
+        print(f"Pack: {pack.name} v{pack.version}")
+        if pack.description:
+            print(f"Description: {pack.description}")
+        print(f"Path: {pack.path}")
+        if pack.ruleset is not None:
+            print(
+                f"Rules: {pack.rules_file} ({pack.rule_count} rules, "
+                f"default {pack.ruleset.default_action})"
+            )
+            for rule in pack.ruleset.rules:
+                print(f"  {rule.name} ({rule.action})")
+        else:
+            print("Rules: none")
+        if pack.signatures is not None:
+            print(
+                f"Signatures: {pack.signatures_file} "
+                f"({pack.signature_count} signatures)"
+            )
+            for signature in pack.signatures.signatures:
+                print(
+                    f"  {signature.name} ({signature.kind}, "
+                    f"severity={signature.severity})"
+                )
+        else:
+            print("Signatures: none")
+        return 0
+
+    if command == "validate":
+        try:
+            results = validate_rule_packs(args.packs)
+        except RulePackError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        except OSError as exc:
+            print(
+                f"error: cannot read rule packs directory {args.packs}: {exc}",
+                file=sys.stderr,
+            )
+            return 1
+        failures = [result for result in results if not result.valid]
+        for failure in failures:
+            print(f"error: {failure.error}", file=sys.stderr)
+        if failures:
+            return 2
+        if args.json:
+            document = {
+                "packs_dir": args.packs,
+                "valid": True,
+                "validated": len(results),
+                "packs": [
+                    rule_pack_to_dict(result.pack)
+                    for result in results
+                    if result.pack is not None
+                ],
+            }
+            json.dump(document, sys.stdout, indent=2)
+            sys.stdout.write("\n")
+            return 0
+        print(f"Validated {len(results)} rule packs in {args.packs}")
+        for result in results:
+            pack = result.pack
+            assert pack is not None
+            print(
+                f"  {pack.name} v{pack.version}: {pack.rule_count} rules, "
+                f"{pack.signature_count} signatures"
+            )
+        return 0
+
+    print(f"error: unknown rulepack command {command!r}", file=sys.stderr)
+    return 2
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -1479,6 +1664,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_stream_scan(args)
     if args.command == "live-apply":
         return _run_live_apply(args)
+    if args.command == "rulepack":
+        return _run_rulepack(args)
     if args.command == "gpu-parse":
         return _run_gpu_parse(args)
     if args.command == "gpu-classify":

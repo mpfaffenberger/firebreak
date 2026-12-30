@@ -1,0 +1,5 @@
+version: 1
+name: web-baseline
+description: Allow HTTP/HTTPS web traffic, log ICMP, and flag common web exploits.
+rules: rules.yaml
+signatures: signatures.yaml
