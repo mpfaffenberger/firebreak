@@ -1,10 +1,12 @@
-"""GPU batch upload and packet header parser (Phase 1).
+"""GPU batch upload, packet header parser, and rule classifier (Phase 1).
 
 The GPU parser implements the same frame grammar as the CPU reference
 ``firebreak.pcap.parse_frame`` (Ethernet II, 802.1Q/802.1ad VLAN tags, IPv4
 with options, TCP/UDP ports and TCP flags) and emits the same compact integer
-fields. It is the input stage of the GPU fast path; later stages match rules
-on these arrays.
+fields. The GPU classifier hashes each packet's 5-tuple and runs ordered
+first-match rule evaluation (CIDR, protocol, port ranges, TCP flags) with the
+same exact semantics as the CPU reference classifier, emitting one verdict per
+packet and per-rule counters.
 
 Requires NumPy and Numba CUDA with a working CUDA device (see
 ``docs/gpu-environment.md``). Numba is imported lazily so the rest of the
@@ -18,9 +20,38 @@ from typing import Sequence
 
 import numpy as np
 
+from .flow import ABSENT_PORT_WORD
+from .rules import VALID_ACTIONS, RuleSet
+
 
 class GpuUnavailableError(RuntimeError):
     """Raised when the GPU path is requested without a working CUDA device."""
+
+
+ACTION_INDEX = {name: index for index, name in enumerate(VALID_ACTIONS)}
+
+# Column layout of the int64 rule table the GPU kernel reads, one row per rule.
+RULE_META_COLUMNS = 12
+COL_ACTION = 0
+COL_PREDICATES = 1
+COL_SRC_NETWORK = 2
+COL_SRC_MASK = 3
+COL_DST_NETWORK = 4
+COL_DST_MASK = 5
+COL_PROTOCOL = 6
+COL_SRC_PORT_LO = 7
+COL_SRC_PORT_HI = 8
+COL_DST_PORT_LO = 9
+COL_DST_PORT_HI = 10
+COL_TCP_FLAGS = 11
+
+# Predicate presence bits stored in COL_PREDICATES.
+SRC_PREDICATE = 1 << 0
+DST_PREDICATE = 1 << 1
+PROTOCOL_PREDICATE = 1 << 2
+SRC_PORT_PREDICATE = 1 << 3
+DST_PORT_PREDICATE = 1 << 4
+TCP_FLAGS_PREDICATE = 1 << 5
 
 
 @dataclass(frozen=True)
@@ -45,6 +76,53 @@ class HeaderBatch:
     @property
     def parsed_count(self) -> int:
         return int(np.count_nonzero(self.parsed))
+
+
+@dataclass(frozen=True)
+class RuleTable:
+    """Device-ready rule table, one row per rule in file order.
+
+    ``meta`` is an ``int64`` array of shape ``(rule_count, 12)`` laid out in
+    the ``COL_*`` column order above. Rules with an absent predicate have that
+    predicate bit clear and its columns left at zero.
+    """
+
+    meta: np.ndarray
+    rule_names: tuple[str, ...]
+
+    @property
+    def rule_count(self) -> int:
+        return len(self.rule_names)
+
+
+@dataclass(frozen=True)
+class VerdictBatch:
+    """GPU classification results for a batch of frames.
+
+    ``rule_index`` holds the index of the first matching rule (``-1`` when the
+    default action applies, including for unparsed frames). ``action`` is the
+    index into ``VALID_ACTIONS`` of the winning action. ``flow_hash`` is the
+    64-bit 5-tuple hash from ``firebreak.flow.flow_hash``. ``rule_hits`` holds
+    one count per rule in file order and ``default_hits`` the default total.
+    """
+
+    count: int
+    headers: HeaderBatch
+    rule_names: tuple[str, ...]
+    rule_index: np.ndarray
+    action: np.ndarray
+    flow_hash: np.ndarray
+    rule_hits: np.ndarray
+    default_hits: int
+
+    def action_name(self, position: int) -> str:
+        return VALID_ACTIONS[int(self.action[position])]
+
+    def rule_name(self, position: int) -> str | None:
+        index = int(self.rule_index[position])
+        if index < 0:
+            return None
+        return self.rule_names[index]
 
 
 def gpu_available() -> bool:
@@ -93,6 +171,40 @@ def pack_frames(frames: Sequence[bytes]) -> tuple[np.ndarray, np.ndarray]:
             matrix[index, : len(data)] = np.frombuffer(data, dtype=np.uint8)
         lengths[index] = len(data)
     return matrix, lengths
+
+
+def compile_rule_table(ruleset: RuleSet) -> RuleTable:
+    """Compile a ``RuleSet`` into the dense int64 table the GPU kernel reads."""
+    rules = ruleset.rules
+    meta = np.zeros((len(rules), RULE_META_COLUMNS), dtype=np.int64)
+    for index, rule in enumerate(rules):
+        row = meta[index]
+        row[COL_ACTION] = ACTION_INDEX[rule.action]
+        predicates = 0
+        if rule.src is not None:
+            predicates |= SRC_PREDICATE
+            row[COL_SRC_NETWORK] = rule.src.network
+            row[COL_SRC_MASK] = rule.src.mask
+        if rule.dst is not None:
+            predicates |= DST_PREDICATE
+            row[COL_DST_NETWORK] = rule.dst.network
+            row[COL_DST_MASK] = rule.dst.mask
+        if rule.protocol is not None:
+            predicates |= PROTOCOL_PREDICATE
+            row[COL_PROTOCOL] = rule.protocol
+        if rule.src_port is not None:
+            predicates |= SRC_PORT_PREDICATE
+            row[COL_SRC_PORT_LO] = rule.src_port.start
+            row[COL_SRC_PORT_HI] = rule.src_port.end
+        if rule.dst_port is not None:
+            predicates |= DST_PORT_PREDICATE
+            row[COL_DST_PORT_LO] = rule.dst_port.start
+            row[COL_DST_PORT_HI] = rule.dst_port.end
+        if rule.tcp_flags is not None:
+            predicates |= TCP_FLAGS_PREDICATE
+            row[COL_TCP_FLAGS] = rule.tcp_flags
+        row[COL_PREDICATES] = predicates
+    return RuleTable(meta=meta, rule_names=tuple(rule.name for rule in rules))
 
 
 _KERNEL = None
@@ -214,39 +326,120 @@ def _parse_headers_kernel():
     return kernel
 
 
-def parse_headers_gpu(
-    frames: Sequence[bytes],
-    *,
-    threads_per_block: int = 256,
-) -> HeaderBatch:
-    """Upload a frame batch, parse headers on the GPU, and copy fields back."""
-    if threads_per_block < 1:
-        raise ValueError(
-            f"threads_per_block must be at least 1, got {threads_per_block}"
-        )
-    count = len(frames)
-    matrix, lengths = pack_frames(frames)
-    width = int(matrix.shape[1])
-    if count == 0:
-        return HeaderBatch(
-            count=0,
-            width=width,
-            parsed=np.zeros(0, dtype=np.uint8),
-            src_ip=np.zeros(0, dtype=np.uint32),
-            dst_ip=np.zeros(0, dtype=np.uint32),
-            protocol=np.zeros(0, dtype=np.uint8),
-            src_port=np.zeros(0, dtype=np.int32),
-            dst_port=np.zeros(0, dtype=np.int32),
-            tcp_flags=np.zeros(0, dtype=np.int32),
-        )
-    if not gpu_available():
-        raise GpuUnavailableError(
-            "no CUDA device or Numba CUDA toolchain available; "
-            "see docs/gpu-environment.md"
-        )
+_CLASSIFY_KERNEL = None
+
+
+def _classify_kernel():
+    """Return the (cached) Numba CUDA flow-hash + rule-match kernel."""
+    global _CLASSIFY_KERNEL
+    if _CLASSIFY_KERNEL is not None:
+        return _CLASSIFY_KERNEL
+    from numba import cuda
+
+    @cuda.jit
+    def kernel(
+        parsed,
+        src_ip,
+        dst_ip,
+        protocol,
+        src_port,
+        dst_port,
+        tcp_flags,
+        rule_meta,
+        default_action,
+        out_rule,
+        out_action,
+        out_hash,
+    ):
+        row = cuda.grid(1)
+        if row >= parsed.shape[0]:
+            return
+
+        s_addr = np.int64(src_ip[row])
+        d_addr = np.int64(dst_ip[row])
+        proto = np.int64(protocol[row])
+        sport = np.int64(src_port[row])
+        dport = np.int64(dst_port[row])
+        flags = np.int64(tcp_flags[row])
+
+        # 64-bit FNV-1a over (src_ip, dst_ip, protocol, src_port, dst_port),
+        # mirroring firebreak.flow.flow_hash. The offset basis is assembled
+        # from two 32-bit halves so every literal stays a signed int64.
+        h = (np.uint64(0xCBF29CE4) << np.uint64(32)) | np.uint64(0x84222325)
+        prime = np.uint64(1099511628211)
+        h = (h ^ np.uint64(s_addr & 0xFFFFFFFF)) * prime
+        h = (h ^ np.uint64(d_addr & 0xFFFFFFFF)) * prime
+        h = (h ^ np.uint64(proto & 0xFF)) * prime
+        if sport < 0:
+            sport_word = np.uint64(ABSENT_PORT_WORD)
+        else:
+            sport_word = np.uint64(sport & 0xFFFF)
+        if dport < 0:
+            dport_word = np.uint64(ABSENT_PORT_WORD)
+        else:
+            dport_word = np.uint64(dport & 0xFFFF)
+        h = (h ^ sport_word) * prime
+        h = (h ^ dport_word) * prime
+        out_hash[row] = h
+
+        if parsed[row] == 0:
+            out_rule[row] = -1
+            out_action[row] = default_action
+            return
+
+        for index in range(rule_meta.shape[0]):
+            predicates = int(rule_meta[index, 1])
+            ok = True
+            if (predicates & 1) != 0 and (
+                s_addr & rule_meta[index, 3]
+            ) != rule_meta[index, 2]:
+                ok = False
+            if ok and (predicates & 2) != 0 and (
+                d_addr & rule_meta[index, 5]
+            ) != rule_meta[index, 4]:
+                ok = False
+            if ok and (predicates & 4) != 0 and proto != rule_meta[index, 6]:
+                ok = False
+            if ok and (predicates & 8) != 0:
+                if (
+                    sport < 0
+                    or sport < rule_meta[index, 7]
+                    or sport > rule_meta[index, 8]
+                ):
+                    ok = False
+            if ok and (predicates & 16) != 0:
+                if (
+                    dport < 0
+                    or dport < rule_meta[index, 9]
+                    or dport > rule_meta[index, 10]
+                ):
+                    ok = False
+            if ok and (predicates & 32) != 0:
+                flag_mask = rule_meta[index, 11]
+                if proto != 6 or flags < 0 or (flags & flag_mask) != flag_mask:
+                    ok = False
+            if ok:
+                out_rule[row] = np.int32(index)
+                out_action[row] = np.uint8(rule_meta[index, 0])
+                return
+
+        out_rule[row] = -1
+        out_action[row] = default_action
+
+    _CLASSIFY_KERNEL = kernel
+    return kernel
+
+
+def _launch_parse_kernel(
+    matrix: np.ndarray,
+    lengths: np.ndarray,
+    threads_per_block: int,
+) -> tuple[np.ndarray, ...]:
+    """Upload a packed batch and run the parse kernel; return device arrays."""
     from numba import cuda
 
     kernel = _parse_headers_kernel()
+    count = int(matrix.shape[0])
     d_frames = cuda.to_device(matrix)
     d_lengths = cuda.to_device(lengths)
     d_parsed = cuda.device_array(count, dtype=np.uint8)
@@ -268,6 +461,62 @@ def parse_headers_gpu(
         d_dst_port,
         d_tcp_flags,
     )
+    return (
+        d_parsed,
+        d_src_ip,
+        d_dst_ip,
+        d_protocol,
+        d_src_port,
+        d_dst_port,
+        d_tcp_flags,
+    )
+
+
+def _empty_headers() -> HeaderBatch:
+    return HeaderBatch(
+        count=0,
+        width=1,
+        parsed=np.zeros(0, dtype=np.uint8),
+        src_ip=np.zeros(0, dtype=np.uint32),
+        dst_ip=np.zeros(0, dtype=np.uint32),
+        protocol=np.zeros(0, dtype=np.uint8),
+        src_port=np.zeros(0, dtype=np.int32),
+        dst_port=np.zeros(0, dtype=np.int32),
+        tcp_flags=np.zeros(0, dtype=np.int32),
+    )
+
+
+def parse_headers_gpu(
+    frames: Sequence[bytes],
+    *,
+    threads_per_block: int = 256,
+) -> HeaderBatch:
+    """Upload a frame batch, parse headers on the GPU, and copy fields back."""
+    if threads_per_block < 1:
+        raise ValueError(
+            f"threads_per_block must be at least 1, got {threads_per_block}"
+        )
+    count = len(frames)
+    matrix, lengths = pack_frames(frames)
+    width = int(matrix.shape[1])
+    if count == 0:
+        return _empty_headers()
+    if not gpu_available():
+        raise GpuUnavailableError(
+            "no CUDA device or Numba CUDA toolchain available; "
+            "see docs/gpu-environment.md"
+        )
+    from numba import cuda
+
+    (
+        d_parsed,
+        d_src_ip,
+        d_dst_ip,
+        d_protocol,
+        d_src_port,
+        d_dst_port,
+        d_tcp_flags,
+    ) = _launch_parse_kernel(matrix, lengths, threads_per_block)
     cuda.synchronize()
     return HeaderBatch(
         count=count,
@@ -279,4 +528,101 @@ def parse_headers_gpu(
         src_port=d_src_port.copy_to_host(),
         dst_port=d_dst_port.copy_to_host(),
         tcp_flags=d_tcp_flags.copy_to_host(),
+    )
+
+
+def classify_frames_gpu(
+    frames: Sequence[bytes],
+    ruleset: RuleSet,
+    *,
+    threads_per_block: int = 256,
+) -> VerdictBatch:
+    """Parse and classify a frame batch on the GPU in one upload round trip."""
+    if threads_per_block < 1:
+        raise ValueError(
+            f"threads_per_block must be at least 1, got {threads_per_block}"
+        )
+    table = compile_rule_table(ruleset)
+    default_action = np.uint8(ACTION_INDEX[ruleset.default_action])
+    count = len(frames)
+    if count == 0:
+        return VerdictBatch(
+            count=0,
+            headers=_empty_headers(),
+            rule_names=table.rule_names,
+            rule_index=np.zeros(0, dtype=np.int32),
+            action=np.zeros(0, dtype=np.uint8),
+            flow_hash=np.zeros(0, dtype=np.uint64),
+            rule_hits=np.zeros(table.rule_count, dtype=np.int64),
+            default_hits=0,
+        )
+    if not gpu_available():
+        raise GpuUnavailableError(
+            "no CUDA device or Numba CUDA toolchain available; "
+            "see docs/gpu-environment.md"
+        )
+    from numba import cuda
+
+    matrix, lengths = pack_frames(frames)
+    width = int(matrix.shape[1])
+    (
+        d_parsed,
+        d_src_ip,
+        d_dst_ip,
+        d_protocol,
+        d_src_port,
+        d_dst_port,
+        d_tcp_flags,
+    ) = _launch_parse_kernel(matrix, lengths, threads_per_block)
+
+    kernel = _classify_kernel()
+    d_meta = cuda.to_device(table.meta)
+    d_rule = cuda.device_array(count, dtype=np.int32)
+    d_action = cuda.device_array(count, dtype=np.uint8)
+    d_hash = cuda.device_array(count, dtype=np.uint64)
+    blocks = (count + threads_per_block - 1) // threads_per_block
+    kernel[blocks, threads_per_block](
+        d_parsed,
+        d_src_ip,
+        d_dst_ip,
+        d_protocol,
+        d_src_port,
+        d_dst_port,
+        d_tcp_flags,
+        d_meta,
+        default_action,
+        d_rule,
+        d_action,
+        d_hash,
+    )
+    cuda.synchronize()
+
+    headers = HeaderBatch(
+        count=count,
+        width=width,
+        parsed=d_parsed.copy_to_host(),
+        src_ip=d_src_ip.copy_to_host(),
+        dst_ip=d_dst_ip.copy_to_host(),
+        protocol=d_protocol.copy_to_host(),
+        src_port=d_src_port.copy_to_host(),
+        dst_port=d_dst_port.copy_to_host(),
+        tcp_flags=d_tcp_flags.copy_to_host(),
+    )
+    rule_index = d_rule.copy_to_host()
+    if table.rule_count:
+        matched = rule_index[rule_index >= 0]
+        rule_hits = np.bincount(matched, minlength=table.rule_count).astype(
+            np.int64
+        )
+    else:
+        rule_hits = np.zeros(0, dtype=np.int64)
+    return VerdictBatch(
+        count=count,
+        headers=headers,
+        rule_names=table.rule_names,
+        rule_index=rule_index,
+        action=d_action.copy_to_host(),
+        flow_hash=d_hash.copy_to_host(),
+        rule_hits=rule_hits,
+        default_hits=int(np.count_nonzero(rule_index < 0)),
     )
