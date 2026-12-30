@@ -58,6 +58,11 @@ validated as a unit, with example packs under `examples/rulepacks/`; see
 (`firebreak.benchsuite`, `firebreak bench-suite`) compare baseline and
 candidate CPU/GPU benchmark JSON reports against throughput, latency, and
 correctness thresholds; see [docs/bench-suite.md](docs/bench-suite.md).
+Phase 5 also adds live-path telemetry exporters
+(`firebreak.telemetry`, `firebreak live-apply --prometheus FILE --dashboard FILE`):
+a Prometheus text exporter for the fail-closed live-path counters and a
+self-contained HTML dashboard built from the same metric samples; see
+[docs/telemetry.md](docs/telemetry.md).
 
 ## Quick start
 
@@ -75,6 +80,7 @@ python -m firebreak stream-scan --signatures path\to\signatures.yaml path\to\tra
 python -m firebreak stream-scan --signatures path\to\signatures.yaml --alerts path\to\stream-alerts.jsonl path\to\trace.pcap
 python -m firebreak live-apply --rules path\to\rules.yaml path\to\trace.pcap
 python -m firebreak live-apply --engine gpu --rules path\to\rules.yaml path\to\trace.pcap
+python -m firebreak live-apply --rules path\to\rules.yaml --prometheus metrics.prom --dashboard dashboard.html path\to\trace.pcap
 python -m firebreak rulepack list --packs examples\rulepacks
 python -m firebreak rulepack show web-baseline --packs examples\rulepacks
 python -m firebreak rulepack validate --packs examples\rulepacks
@@ -100,6 +106,8 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
 - [TCP streams](docs/streams.md) — Phase 3 CPU reference directional TCP stream reassembly (out-of-order segments, retransmissions/overlaps, sequence wrap) and stream-level signature scanning with `firebreak stream-scan`.
 - [Rule packs](docs/rule-packs.md) — Phase 5 rule/signature packs, `pack.yaml`
   manifest validation, example packs, and `firebreak rulepack`.
+- [Telemetry](docs/telemetry.md) — Phase 5 live-path Prometheus text exporter,
+  static HTML dashboard, metric names/labels, and `live-apply --prometheus`/`--dashboard`.
 - [Live path](docs/live-path.md) — Phase 4 fail-closed verdict application,
   action mapping, fail-closed drop rules, backpressure, metrics, and `firebreak live-apply`.
 - [GPU environment](docs/gpu-environment.md) — provisioned RTX 3090 test toolchain and smoke test.

@@ -51,7 +51,13 @@ AF_XDP/DPDK ingestion and kernel verdict application is still open.
 - [x] Rule packs and examples.
 - [x] Benchmark suite and regression thresholds.
 - [ ] Packaging and setup docs for the 3090 host.
-- [ ] Optional dashboards and telemetry exporters.
+- [x] Optional dashboards and telemetry exporters.
+
+Phase 5 note: live-path telemetry exporters are implemented in
+`firebreak.telemetry` / `firebreak live-apply --prometheus/--dashboard`
+(Prometheus text export plus a self-contained HTML dashboard; see
+[telemetry.md](telemetry.md)). An HTTP scrape endpoint, OTLP shipping, and
+metric families for other stages remain open.
 
 ## First three tasks
 

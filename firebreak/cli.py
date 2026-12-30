@@ -6,6 +6,7 @@ import argparse
 import ipaddress
 import json
 import sys
+from datetime import datetime, timezone
 from typing import Any, Sequence
 
 from . import __version__
@@ -61,6 +62,11 @@ from .signatures import (
     signature_match_to_dict,
 )
 from .streams import StreamScanner, stream_match_to_dict
+from .telemetry import (
+    live_path_metrics,
+    write_dashboard,
+    write_prometheus,
+)
 
 
 def _positive_int(value: str) -> int:
@@ -310,6 +316,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--json",
         action="store_true",
         help="emit one JSON document with decisions and metrics",
+    )
+    live_apply_parser.add_argument(
+        "--prometheus",
+        metavar="FILE",
+        help="write live-path metrics in Prometheus text format to FILE",
+    )
+    live_apply_parser.add_argument(
+        "--dashboard",
+        metavar="FILE",
+        help="write a static HTML metrics dashboard to FILE",
     )
     live_apply_parser.add_argument(
         "pcap", metavar="PCAP", help="classic pcap file to replay"
@@ -1406,6 +1422,34 @@ def _run_live_apply(args: argparse.Namespace) -> int:
     path = LivePath(classifier, max_inflight_batches=args.max_inflight)
     decisions = run_live(path, frames, batch_size=args.batch_size)
     metrics = path.metrics()
+
+    export_metrics = None
+    if args.prometheus or args.dashboard:
+        export_metrics = live_path_metrics(
+            metrics, engine=engine, gpu=gpu_name
+        )
+    if args.prometheus:
+        try:
+            write_prometheus(args.prometheus, export_metrics)
+        except OSError as exc:
+            print(
+                f"error: cannot write metrics file {args.prometheus}: {exc}",
+                file=sys.stderr,
+            )
+            return 1
+    if args.dashboard:
+        try:
+            write_dashboard(
+                args.dashboard,
+                export_metrics,
+                generated_at=datetime.now(timezone.utc),
+            )
+        except OSError as exc:
+            print(
+                f"error: cannot write dashboard file {args.dashboard}: {exc}",
+                file=sys.stderr,
+            )
+            return 1
 
     if args.json:
         document = {
