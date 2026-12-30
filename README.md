@@ -23,16 +23,29 @@ Firebreak puts packet classification, policy lookup, and eventually payload sign
 
 ## Status
 
-Design phase. The first milestone is an offline `firebreak pcap` engine: parse a small rule file, replay a pcap, and emit per-packet verdicts and per-rule counters.
+Phase 0 offline replay is runnable: parse a YAML rules file, replay a classic pcap through the CPU reference classifier, and emit per-packet verdicts plus per-rule and default counters. See [docs/rule-format.md](docs/rule-format.md) for the rule format and exact matching semantics.
+
+## Quick start
+
+```powershell
+python -m pytest
+python -m firebreak pcap --rules path\to\rules.yaml path\to\trace.pcap
+python -m firebreak pcap --rules path\to\rules.yaml --json path\to\trace.pcap
+```
+
+Optional editable install: `python -m pip install -e .[dev]` (provides the `firebreak` console script).
 
 ## Repository guide
 
 - [Architecture](docs/architecture.md) — control plane, data plane, safety, and benchmark plan.
 - [Roadmap](docs/roadmap.md) — phases and first tasks.
+- [Rule format](docs/rule-format.md) — v1 YAML rule format, exact matching semantics, pcap scope, and CLI output.
+- [GPU environment](docs/gpu-environment.md) — provisioned RTX 3090 test toolchain and smoke test.
 
 ## Development target
 
 - GPU test host: Windows `Aureole` with NVIDIA GeForce RTX 3090 (24 GB, compute capability 8.6, driver 556.12).
+- GPU toolchain: Numba CUDA with NVVM and CUDA runtime libraries from the `nvidia` conda channel; setup and verified smoke test in [docs/gpu-environment.md](docs/gpu-environment.md).
 - Start with a CPU reference implementation so GPU kernels can be checked against exact expected outputs.
 
 ## Principles
