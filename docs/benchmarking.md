@@ -131,10 +131,11 @@ With `--json`, one JSON document is printed:
 
 ## Scope and next steps
 
-- CPU baseline only for now. Phase 1 adds GPU engine results (batch upload,
-  header parse, classification, PCIe transfer, kernel time, host overhead)
-  alongside the CPU baseline; the top-level `engine` field and `runs` list are
-  the extension points.
+- This command measures the CPU reference baseline. The Phase 1 GPU companion
+  is `firebreak gpu-bench`: see [gpu-benchmarking.md](gpu-benchmarking.md) for
+  batch-size sweeps, kernel time, PCIe transfer overhead, and the JSON report
+  schema; the top-level `engine` field and `runs` list remain the extension
+  points.
 - Timings are wall-clock and include Python overhead, so treat small fixture
   results as smoke checks rather than steady-state throughput. Use a realistic
   pcap and several repeats for meaningful comparisons, and compare results only

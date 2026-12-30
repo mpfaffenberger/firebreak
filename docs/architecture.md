@@ -62,7 +62,7 @@ Firebreak is an experimental GPU-accelerated packet classifier and intrusion-det
 
 ## Benchmarks
 
-The Phase 0 harness (`firebreak bench`, see [benchmarking.md](benchmarking.md)) records the CPU baseline, fixture and rule-set size, counters, and an environment fingerprint (including GPU identity via `nvidia-smi`). Phase 1 extends the same report with GPU engine timings, batch sizes, and PCIe transfer overhead.
+The Phase 0 harness (`firebreak bench`, see [benchmarking.md](benchmarking.md)) records the CPU baseline, fixture and rule-set size, counters, and an environment fingerprint (including GPU identity via `nvidia-smi`). Phase 1 adds the GPU companion (`firebreak gpu-bench`, see [gpu-benchmarking.md](gpu-benchmarking.md)), which sweeps batch sizes and reports pack, host-to-device upload, CUDA-event kernel time, device-to-host download, residual host/launch overhead, transfer bytes and overhead fraction, and throughput, with every pass checked against the CPU reference counters.
 
 Record for every run:
 
@@ -132,3 +132,19 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
    fixture, boundary and fuzz tests. Linear rule-table scans target small rule
    sets; an LPM/prefix-table acceleration for large rule sets stays a
    follow-up alongside the batch-size benchmark report.
+7. **Phase 1 benchmark: `firebreak gpu-bench` batch-size sweep.**
+   `firebreak.gpubench` replays a pcap in consecutive batches for each requested
+   batch size and reports mean/min/max for `pack`, `h2d`, `kernel`, `d2h`,
+   residual `host`, `transfer` (`h2d + d2h`), and `total`, plus transfer bytes
+   (upload = padded matrix + lengths, download = the same header and verdict
+   outputs `classify_frames_gpu` copies back, 35 bytes/packet), transfer
+   overhead and kernel fractions, throughput, and counters. Kernel time is
+   measured with CUDA events around the parse + classify launches; `h2d`
+   includes device output allocations and sync; `host` is the residual
+   `total - pack - h2d - kernel - d2h`. The rule table is uploaded once outside
+   per-pass timings and both kernels are compiled with one throwaway frame
+   before timing; `--warmup`/`--repeat` default to 1/3 and `--batch-sizes` to
+   `256,1024,4096`. Every pass must match the CPU reference counters or the
+   benchmark aborts. Outputs are text plus a JSON report. Reusing preallocated
+   device buffers and pinned host memory is the noted follow-up for removing
+   per-batch allocation overhead from the transfer timings.

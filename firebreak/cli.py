@@ -42,6 +42,15 @@ def _nonnegative_int(value: str) -> int:
     return number
 
 
+def _batch_sizes_arg(value: str) -> tuple[int, ...]:
+    from .gpubench import parse_batch_sizes
+
+    try:
+        return parse_batch_sizes(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="firebreak",
@@ -133,6 +142,50 @@ def build_parser() -> argparse.ArgumentParser:
     )
     gpu_classify_parser.add_argument(
         "pcap", metavar="PCAP", help="classic pcap file to classify"
+    )
+
+    gpu_bench_parser = subparsers.add_parser(
+        "gpu-bench",
+        help="sweep batch sizes over a pcap and measure GPU pipeline stages",
+    )
+    gpu_bench_parser.add_argument(
+        "--rules", "-r", required=True, metavar="FILE", help="YAML rules file"
+    )
+    gpu_bench_parser.add_argument(
+        "--batch-sizes",
+        type=_batch_sizes_arg,
+        default=(256, 1024, 4096),
+        metavar="N,N,...",
+        help="comma-separated batch sizes to sweep (default: 256,1024,4096)",
+    )
+    gpu_bench_parser.add_argument(
+        "--threads",
+        type=_positive_int,
+        default=256,
+        metavar="N",
+        help="CUDA threads per block (default: 256)",
+    )
+    gpu_bench_parser.add_argument(
+        "--repeat",
+        type=_positive_int,
+        default=3,
+        metavar="N",
+        help="timed passes per batch size (default: 3)",
+    )
+    gpu_bench_parser.add_argument(
+        "--warmup",
+        type=_nonnegative_int,
+        default=1,
+        metavar="N",
+        help="untimed warmup passes per batch size (default: 1)",
+    )
+    gpu_bench_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="emit one JSON document with timings and counters",
+    )
+    gpu_bench_parser.add_argument(
+        "pcap", metavar="PCAP", help="classic pcap file to benchmark"
     )
     return parser
 
@@ -306,6 +359,58 @@ def format_benchmark_text(result: BenchmarkResult) -> str:
             f"Counters: {summary['packets']} packets, "
             f"default ({summary['default_action']}) {summary['default_hits']}",
         ]
+    )
+    for rule in summary["rules"]:
+        lines.append(f"Rule {rule['name']} ({rule['action']}): {rule['hits']}")
+    return "\n".join(lines)
+
+
+def format_gpu_bench_text(result: Any) -> str:
+    stages = ("pack", "h2d", "kernel", "d2h", "host", "transfer")
+    lines = [
+        "Engine: gpu-classifier",
+        f"GPU: {result.gpu_device or 'unknown'}",
+        f"Pcap: {result.pcap_path} ({result.packets} packets, "
+        f"{result.pcap_bytes} bytes)",
+        f"Rules: {result.rules_path} ({result.rules_count} rules, "
+        f"default {result.default_action})",
+        f"Threads per block: {result.threads_per_block}",
+        f"Repeats: {result.repeats} (warmup {result.warmup})",
+        f"Rule table upload: {result.rule_table_upload_seconds * 1000:.3f} ms "
+        f"({result.rule_table_upload_bytes} bytes)",
+        "",
+    ]
+    for sweep in result.sweeps:
+        stats = {
+            stage: sweep.timing_stats(f"{stage}_seconds")["mean"]
+            for stage in stages + ("total",)
+        }
+        throughput = sweep.throughput()
+        lines.append(
+            f"Batch size {sweep.batch_size}: {sweep.batches_per_run} batches/run, "
+            f"mean {stats['total'] * 1000:.3f} ms, "
+            f"{throughput['packets_per_second']:.0f} packets/s "
+            f"({throughput['nanoseconds_per_packet']:.0f} ns/packet)"
+        )
+        stage_text = ", ".join(
+            f"{stage} {stats[stage] * 1000:.3f} ms" for stage in stages
+        )
+        lines.append(f"  {stage_text}")
+        lines.append(
+            f"  transfer {sweep.transfer_overhead_fraction() * 100:.1f}% of total, "
+            f"kernel {sweep.kernel_fraction() * 100:.1f}% of total, "
+            f"bytes/run upload {sweep.upload_bytes}, "
+            f"download {sweep.download_bytes}"
+        )
+        lines.append("")
+    best = result.best_batch_size()
+    if best is not None:
+        lines.append(f"Best batch size by throughput: {best}")
+        lines.append("")
+    summary = result.summary
+    lines.append(
+        f"Counters: {summary['packets']} packets, "
+        f"default ({summary['default_action']}) {summary['default_hits']}"
     )
     for rule in summary["rules"]:
         lines.append(f"Rule {rule['name']} ({rule['action']}): {rule['hits']}")
@@ -521,6 +626,58 @@ def _run_gpu_classify(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_gpu_bench(args: argparse.Namespace) -> int:
+    try:
+        ruleset = load_rules_file(args.rules)
+    except RuleError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"error: cannot read rules file {args.rules}: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        list(iter_pcap_frames_file(args.pcap))
+    except PcapError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"error: cannot read pcap file {args.pcap}: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        from .gpubench import (
+            GpuUnavailableError,
+            benchmark_gpu_classify,
+            result_to_dict as gpu_bench_to_dict,
+        )
+    except ImportError as exc:
+        print(f"error: GPU dependencies are not installed: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        result = benchmark_gpu_classify(
+            ruleset,
+            args.pcap,
+            batch_sizes=args.batch_sizes,
+            repeats=args.repeat,
+            warmup=args.warmup,
+            threads_per_block=args.threads,
+            rules_path=args.rules,
+        )
+    except GpuUnavailableError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.json:
+        json.dump(gpu_bench_to_dict(result), sys.stdout, indent=2)
+        sys.stdout.write("\n")
+        return 0
+
+    print(format_gpu_bench_text(result))
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -532,5 +689,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_gpu_parse(args)
     if args.command == "gpu-classify":
         return _run_gpu_classify(args)
+    if args.command == "gpu-bench":
+        return _run_gpu_bench(args)
     parser.error(f"unknown command {args.command!r}")
     return 2
