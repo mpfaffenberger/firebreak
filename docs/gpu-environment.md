@@ -66,3 +66,15 @@ available: True
 match: True [ 0.  3.  6.  9. 12.]
 device: b'NVIDIA GeForce RTX 3090'
 ```
+
+The Phase 1 GPU header parser uses the same stack (NumPy + Numba CUDA, no
+`nvcc`). Verify it on the RTX 3090 with:
+
+```powershell
+python -m pytest tests/test_gpu_parser.py -v
+# 13 passed
+```
+
+Verified on 2026-12-30 on the RTX 3090: `tests/test_gpu_parser.py` 13 passed
+(CPU-vs-GPU differential fixtures, 400-frame mutation fuzz, multi-block batch,
+CLI output) and the full suite 110 passed.

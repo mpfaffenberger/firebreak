@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import os
 import struct
+from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Iterator
 
@@ -26,6 +27,23 @@ _VLAN_ETHERTYPES = {0x8100, 0x88A8}
 
 class PcapError(ValueError):
     """Raised when a pcap file is malformed or uses an unsupported format."""
+
+
+@dataclass(frozen=True)
+class RawFrame:
+    """Raw bytes and timing metadata for one classic pcap record."""
+
+    index: int
+    ts_sec: int
+    ts_frac: int
+    ts_resolution: int
+    orig_len: int
+    data: bytes
+
+    @property
+    def timestamp_text(self) -> str:
+        digits = 9 if self.ts_resolution == 1_000_000_000 else 6
+        return f"{self.ts_sec}.{self.ts_frac:0{digits}d}"
 
 
 def _empty_packet(
@@ -167,8 +185,8 @@ def parse_frame(
     )
 
 
-def iter_pcap_stream(stream: BinaryIO) -> Iterator[Packet]:
-    """Yield parsed packets from a classic pcap byte stream."""
+def iter_pcap_frames(stream: BinaryIO) -> Iterator[RawFrame]:
+    """Yield raw frame records from a classic pcap byte stream."""
     header = stream.read(24)
     if len(header) < 24:
         raise PcapError("truncated pcap global header")
@@ -212,15 +230,34 @@ def iter_pcap_stream(stream: BinaryIO) -> Iterator[Packet]:
                 f"truncated pcap packet data at packet {index}: "
                 f"expected {incl_len} bytes, got {len(data)}"
             )
-        yield parse_frame(
-            data,
+        yield RawFrame(
             index=index,
             ts_sec=ts_sec,
             ts_frac=ts_frac,
             ts_resolution=resolution,
             orig_len=orig_len,
+            data=data,
         )
         index += 1
+
+
+def iter_pcap_frames_file(path: str | os.PathLike[str]) -> Iterator[RawFrame]:
+    """Yield raw frame records from a classic pcap file on disk."""
+    with Path(path).open("rb") as stream:
+        yield from iter_pcap_frames(stream)
+
+
+def iter_pcap_stream(stream: BinaryIO) -> Iterator[Packet]:
+    """Yield parsed packets from a classic pcap byte stream."""
+    for frame in iter_pcap_frames(stream):
+        yield parse_frame(
+            frame.data,
+            index=frame.index,
+            ts_sec=frame.ts_sec,
+            ts_frac=frame.ts_frac,
+            ts_resolution=frame.ts_resolution,
+            orig_len=frame.orig_len,
+        )
 
 
 def parse_pcap_bytes(data: bytes) -> list[Packet]:

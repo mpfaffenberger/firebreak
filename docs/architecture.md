@@ -110,3 +110,12 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
    parsed, ICMP without ports. Non-first IPv4 fragments match IP/protocol-only
    rules; malformed, truncated, or non-IPv4 frames never match rules and
    receive the default action.
+5. **Phase 1 input stage: padded `uint8` frame matrix + Numba CUDA header
+   parser.** `firebreak.gpu` packs frames into a zero-padded `(count, width)`
+   `uint8` matrix plus an `int32` length array, uploads both to the device, runs
+   one thread per packet (256 threads/block by default), and copies back
+   parallel arrays: `parsed` (`uint8`), `src_ip`/`dst_ip` (`uint32`),
+   `protocol` (`uint8`), and `src_port`/`dst_port`/`tcp_flags` (`int32`, `-1`
+   when absent). The kernel mirrors `parse_frame` exactly and is checked by
+   CPU-vs-GPU differential tests, including a seeded mutation fuzz corpus.
+   `firebreak gpu-parse` runs this stage over a classic pcap for inspection.

@@ -14,7 +14,7 @@ Each phase should leave something runnable, testable, and benchmarked.
 ## Phase 1 — GPU fast path
 
 - [x] Provision and document a working GPU build/test environment on the RTX 3090 host.
-- [ ] Implement batch upload and a GPU packet header parser (Ethernet/IPv4/TCP/UDP first).
+- [x] Implement batch upload and a GPU packet header parser (Ethernet/IPv4/TCP/UDP first).
 - [ ] Implement GPU 5-tuple hashing and CIDR/LPM matching.
 - [ ] Implement GPU port/flag matching and policy verdict emission.
 - [ ] Add CPU-vs-GPU differential tests on pcap fixtures and fuzz cases.

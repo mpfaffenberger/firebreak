@@ -12,6 +12,7 @@ dependencies = ["PyYAML>=6.0"]
 
 [project.optional-dependencies]
 dev = ["pytest>=7.0"]
+gpu = ["numpy>=1.24", "numba>=0.59"]
 
 [project.scripts]
 firebreak = "firebreak.cli:main"

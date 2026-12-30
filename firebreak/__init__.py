@@ -2,6 +2,8 @@
 
 Phase 0 ships the CPU reference engine: rule parsing, scalar packet
 classification, classic pcap replay, and the ``firebreak pcap`` CLI.
+Phase 1 starts with the GPU batch upload and header parser in
+``firebreak.gpu`` and the ``firebreak gpu-parse`` CLI.
 """
 
 __version__ = "0.1.0"
