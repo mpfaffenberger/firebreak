@@ -119,3 +119,16 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
    when absent). The kernel mirrors `parse_frame` exactly and is checked by
    CPU-vs-GPU differential tests, including a seeded mutation fuzz corpus.
    `firebreak gpu-parse` runs this stage over a classic pcap for inspection.
+6. **Phase 1 classify stage: compiled int64 rule table + flow-hash/match
+   kernel.** `compile_rule_table` flattens each rule into a 12-column `int64`
+   row (action index, predicate bitmask, CIDR network/mask pairs, protocol,
+   inclusive port ranges, TCP flag mask). A second kernel runs right after the
+   header parser on the same device arrays: it hashes each packet's 5-tuple
+   with 64-bit FNV-1a (`firebreak.flow.flow_hash`, directional, absent ports
+   as `0xFFFFFFFF`) and scans the table in file order, emitting `rule_index`,
+   action and flow hash per packet; per-rule hits are counted on the host with
+   `bincount`. `firebreak gpu-classify` runs the full parse + classify path and
+   matches the CPU classifier's verdicts and counters exactly in differential
+   fixture, boundary and fuzz tests. Linear rule-table scans target small rule
+   sets; an LPM/prefix-table acceleration for large rule sets stays a
+   follow-up alongside the batch-size benchmark report.
