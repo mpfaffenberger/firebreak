@@ -54,6 +54,14 @@ Firebreak is an experimental GPU-accelerated packet classifier and intrusion-det
   faults and recovery; see [live-path.md](live-path.md).
 - AF_XDP/DPDK ingestion and kernel verdict application remain open.
 
+### Telemetry
+
+- Phase 5 reference: `firebreak.telemetry` exports live-path metrics as
+  Prometheus text (`live-apply --prometheus FILE`) and a self-contained
+  HTML dashboard (`live-apply --dashboard FILE`); see
+  [telemetry.md](telemetry.md). A scrape endpoint and exporters for other
+  stages remain open.
+
 ### IDS path
 
 - Phase 3 reference: YAML literal/hex/regex signatures over extracted packet payloads (`firebreak.signatures`, `firebreak scan`), signature severity/description metadata, and sequential alert records (`firebreak.alerts`, `firebreak scan --alerts`); see [signatures.md](signatures.md).
@@ -300,3 +308,18 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     as text or JSON and exits `0` on pass, `1` on regression, `2` on invalid
     manifest/report input. Exact semantics are in
     [bench-suite.md](bench-suite.md).
+
+18. **Phase 5 telemetry: Prometheus text exporter and static HTML dashboard (`firebreak.telemetry`, `firebreak live-apply --prometheus/--dashboard`).**
+    `live_path_metrics` maps every `LivePath.metrics()` counter and gauge to
+    a `firebreak_live_*` metric (`*_total` for counters, an `engine` label
+    on every sample), adds `firebreak_build_info{version=...}`, and adds
+    `firebreak_live_gpu_info{engine=...,gpu=...}` when the GPU engine names a
+    device; the per-fault record list stays in JSON output only.
+    `render_prometheus` emits the Prometheus text exposition format 0.0.4
+    (one HELP/TYPE per family, escaped labels/help, validated names,
+    optional millisecond timestamps); `render_dashboard` emits a
+    self-contained HTML page with inline CSS, escaped text, and relative
+    bars. `firebreak live-apply --prometheus FILE --dashboard FILE` writes
+    both exports alongside the existing text/JSON output. Exact semantics
+    are in [telemetry.md](telemetry.md); HTTP scrape endpoints, OTLP
+    shipping, and metric families for other stages remain follow-ups.

@@ -291,3 +291,32 @@ def test_gpu_batch_classifier_requires_cuda(monkeypatch):
         GpuBatchClassifier(ruleset)
     with pytest.raises(ValueError):
         GpuBatchClassifier(ruleset, threads_per_block=0)
+
+
+@requires_gpu
+def test_live_apply_cli_gpu_prometheus_export(tmp_path, capsys):
+    rules_path, pcap_path = _write_fixtures(tmp_path)
+    prometheus_path = tmp_path / "gpu.prom"
+    rc = main(
+        [
+            "live-apply",
+            "--engine",
+            "gpu",
+            "--rules",
+            str(rules_path),
+            "--prometheus",
+            str(prometheus_path),
+            str(pcap_path),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.err == ""
+    text = prometheus_path.read_text(encoding="utf-8")
+    assert 'firebreak_live_packets_total{engine="gpu-live"} 5' in text
+    assert 'firebreak_live_passed_total{engine="gpu-live"} 3' in text
+    assert 'firebreak_live_dropped_total{engine="gpu-live"} 2' in text
+    assert 'firebreak_live_unparsed_frames_total{engine="gpu-live"} 1' in text
+    assert 'firebreak_live_gpu_info{engine="gpu-live",gpu="' in text
+    assert "RTX 3090" in text
+    assert 'firebreak_build_info{version="' in text

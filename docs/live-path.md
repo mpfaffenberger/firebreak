@@ -107,7 +107,8 @@ for the verified run and `tests/test_gpu_livepath.py` for the tests.
 
 ```
 firebreak live-apply --rules RULES.yaml [--engine cpu|gpu] [--batch-size N]
-    [--max-inflight N] [--threads N] [--json] PCAP
+    [--max-inflight N] [--threads N] [--json]
+    [--prometheus FILE] [--dashboard FILE] PCAP
 ```
 
 Defaults: `--engine cpu`, `--batch-size 256`, `--max-inflight 4`,
@@ -138,10 +139,17 @@ With `--json`, a single JSON document is printed with `engine`, `gpu`, `pcap`,
 Exit codes: `0` success, `1` file I/O error, `2` invalid rules, invalid pcap,
 GPU unavailable, or usage error. Error messages go to stderr.
 
+`--prometheus FILE` and `--dashboard FILE` write the live-path metrics as
+Prometheus text and as a static HTML dashboard before the text/JSON output;
+see [telemetry.md](telemetry.md). A failed export write prints an error to
+stderr, prints nothing to stdout, and exits `1`.
+
 ## Follow-ups
 
 - AF_XDP or DPDK ingestion feeding `LivePath` batches.
 - Kernel verdict application with these decisions (`pass`/`drop`/`mark`/`log`).
 - Live rule reload wiring: the GPU engine already uses double-buffered device
   rule tables, but `LivePath` does not expose `stage`/`activate` yet.
-- Threaded producer/consumer execution and metric exporters.
+- Threaded producer/consumer execution.
+- HTTP `/metrics` scrape endpoint and OTLP shipping; the Prometheus text
+  and HTML dashboard exporters are in [telemetry.md](telemetry.md).
