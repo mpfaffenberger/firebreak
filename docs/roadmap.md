@@ -53,7 +53,7 @@ threaded producer/consumer ingestion is still open.
 
 - [x] Rule packs and examples.
 - [x] Benchmark suite and regression thresholds.
-- [ ] Packaging and setup docs for the 3090 host.
+- [x] Packaging and setup docs for the 3090 host.
 - [x] Optional dashboards and telemetry exporters.
 
 Phase 5 note: live-path telemetry exporters are implemented in
@@ -61,6 +61,10 @@ Phase 5 note: live-path telemetry exporters are implemented in
 (Prometheus text export plus a self-contained HTML dashboard; see
 [telemetry.md](telemetry.md)). An HTTP scrape endpoint, OTLP shipping, and
 metric families for other stages remain open.
+
+Packaging and setup docs for the 3090 host are in
+[setup.md](setup.md), with the `firebreak doctor` environment self-check
+in `firebreak.setupcheck` / `firebreak doctor`.
 
 ## First three tasks
 

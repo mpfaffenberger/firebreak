@@ -345,3 +345,16 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     CPU or GPU engine. Exact semantics are in [ingest.md](ingest.md);
     AF_XDP/DPDK socket adapters, UMEM/descriptor management, kernel verdict
     application, and threaded execution remain follow-ups.
+
+20. **Phase 5 packaging: host self-check and 3090 setup guide (`firebreak.setupcheck`,
+    `firebreak doctor`).** `run_checks` verifies Python >= 3.10, the firebreak
+    package and whether it is installed or run from a source tree, host info,
+    the required PyYAML dependency, the optional `gpu` (NumPy/Numba) and `dev`
+    (pytest) extras, and the Numba CUDA device name and compute capability.
+    Missing required pieces fail; missing optional pieces warn with setup hints;
+    `--require-gpu` turns an unavailable GPU into a failure. `render_report`
+    prints aligned `[ok]`/`[warn]`/`[fail]` lines, `--json` emits the same
+    report, and the exit code is 0 when there are no failures and 1 otherwise.
+    `docs/setup.md` documents the editable install, conda CUDA libraries, wheel
+    build, verification, and troubleshooting. Exact semantics are in
+    [setup.md](setup.md).

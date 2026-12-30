@@ -13,6 +13,8 @@ reassembly and stream-level matching in ``firebreak.streams`` with the
 ``firebreak stream-scan`` CLI. Phase 5 starts with rule packs in
 ``firebreak.rulepacks`` and the ``firebreak rulepack`` CLI, plus
 live-path telemetry exporters in ``firebreak.telemetry``.
+Environment and packaging self-checks live in ``firebreak.setupcheck``
+and the ``firebreak doctor`` CLI.
 """
 
 __version__ = "0.1.0"
