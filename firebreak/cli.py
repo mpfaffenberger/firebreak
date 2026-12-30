@@ -111,6 +111,29 @@ def build_parser() -> argparse.ArgumentParser:
         help="emit one JSON document with parsed header fields",
     )
     gpu_parser.add_argument("pcap", metavar="PCAP", help="classic pcap file to parse")
+
+    gpu_classify_parser = subparsers.add_parser(
+        "gpu-classify",
+        help="classify a classic pcap against a rules file on the GPU",
+    )
+    gpu_classify_parser.add_argument(
+        "--rules", "-r", required=True, metavar="FILE", help="YAML rules file"
+    )
+    gpu_classify_parser.add_argument(
+        "--threads",
+        type=_positive_int,
+        default=256,
+        metavar="N",
+        help="CUDA threads per block (default: 256)",
+    )
+    gpu_classify_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="emit one JSON document with verdicts and counters",
+    )
+    gpu_classify_parser.add_argument(
+        "pcap", metavar="PCAP", help="classic pcap file to classify"
+    )
     return parser
 
 
@@ -193,6 +216,56 @@ def format_gpu_header_text(frame: RawFrame, batch: Any, position: int) -> str:
     if header["tcp_flags"] is not None:
         text += f" flags=0x{header['tcp_flags']:02x}"
     return text
+
+
+def _gpu_verdict_dict(
+    frame: RawFrame, batch: Any, position: int
+) -> dict[str, Any]:
+    headers = batch.headers
+    flow_hash = f"0x{int(batch.flow_hash[position]):016x}"
+    if not bool(headers.parsed[position]):
+        return {
+            "index": frame.index,
+            "timestamp": frame.timestamp_text,
+            "parsed": False,
+            "protocol": "unparsed",
+            "src": None,
+            "src_port": None,
+            "dst": None,
+            "dst_port": None,
+            "tcp_flags": None,
+            "action": batch.action_name(position),
+            "rule": batch.rule_name(position),
+            "flow_hash": flow_hash,
+        }
+    src_port = int(headers.src_port[position])
+    dst_port = int(headers.dst_port[position])
+    tcp_flags = int(headers.tcp_flags[position])
+    return {
+        "index": frame.index,
+        "timestamp": frame.timestamp_text,
+        "parsed": True,
+        "protocol": protocol_name(int(headers.protocol[position])),
+        "src": str(ipaddress.IPv4Address(int(headers.src_ip[position]))),
+        "src_port": src_port if src_port >= 0 else None,
+        "dst": str(ipaddress.IPv4Address(int(headers.dst_ip[position]))),
+        "dst_port": dst_port if dst_port >= 0 else None,
+        "tcp_flags": tcp_flags if tcp_flags >= 0 else None,
+        "action": batch.action_name(position),
+        "rule": batch.rule_name(position),
+        "flow_hash": flow_hash,
+    }
+
+
+def format_gpu_verdict_text(frame: RawFrame, batch: Any, position: int) -> str:
+    data = _gpu_verdict_dict(frame, batch, position)
+    src = _endpoint(data["src"], data["src_port"])
+    dst = _endpoint(data["dst"], data["dst_port"])
+    rule_label = data["rule"] if data["rule"] is not None else "default"
+    return (
+        f"{data['index']} {data['timestamp']} {data['protocol']} "
+        f"{src} -> {dst} {data['action']} {rule_label}"
+    )
 
 
 def format_benchmark_text(result: BenchmarkResult) -> str:
@@ -373,6 +446,81 @@ def _run_gpu_parse(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_gpu_classify(args: argparse.Namespace) -> int:
+    try:
+        ruleset = load_rules_file(args.rules)
+    except RuleError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"error: cannot read rules file {args.rules}: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        frames = list(iter_pcap_frames_file(args.pcap))
+    except PcapError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"error: cannot read pcap file {args.pcap}: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        from .gpu import (
+            GpuUnavailableError,
+            classify_frames_gpu,
+            gpu_device_name,
+        )
+    except ImportError as exc:
+        print(f"error: GPU dependencies are not installed: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        batch = classify_frames_gpu(
+            [frame.data for frame in frames],
+            ruleset,
+            threads_per_block=args.threads,
+        )
+    except GpuUnavailableError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.json:
+        document = {
+            "engine": "gpu-classifier",
+            "gpu": gpu_device_name(),
+            "packets": batch.count,
+            "default_action": ruleset.default_action,
+            "default_hits": batch.default_hits,
+            "rules": [
+                {
+                    "name": rule.name,
+                    "action": rule.action,
+                    "hits": int(batch.rule_hits[index]),
+                }
+                for index, rule in enumerate(ruleset.rules)
+            ],
+            "verdicts": [
+                _gpu_verdict_dict(frame, batch, position)
+                for position, frame in enumerate(frames)
+            ],
+        }
+        json.dump(document, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+        return 0
+
+    for position, frame in enumerate(frames):
+        print(format_gpu_verdict_text(frame, batch, position))
+    if frames:
+        print()
+    print(f"GPU: {gpu_device_name() or 'unknown'}")
+    print(f"Packets: {batch.count}")
+    print(f"Default ({ruleset.default_action}): {batch.default_hits}")
+    for index, rule in enumerate(ruleset.rules):
+        print(f"Rule {rule.name} ({rule.action}): {int(batch.rule_hits[index])}")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -382,5 +530,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_bench(args)
     if args.command == "gpu-parse":
         return _run_gpu_parse(args)
+    if args.command == "gpu-classify":
+        return _run_gpu_classify(args)
     parser.error(f"unknown command {args.command!r}")
     return 2
