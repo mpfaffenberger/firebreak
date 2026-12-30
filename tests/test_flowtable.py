@@ -83,8 +83,8 @@ def test_tcp_handshake_data_and_teardown():
         (False, "forward", FLOW_ESTABLISHED, "established"),
         (False, "forward", FLOW_ESTABLISHED, "established"),
         (False, "reverse", FLOW_ESTABLISHED, "established"),
-        (False, "forward", FLOW_CLOSING, "fin_wait"),
-        (False, "reverse", FLOW_CLOSED, "closed"),
+        (False, "forward", FLOW_CLOSING, "fin_wait_1"),
+        (False, "reverse", FLOW_CLOSED, "time_wait"),
     ]
     assert updates[0].key.text() == "tcp 10.0.0.1:40000 <-> 10.0.0.2:80"
     assert all(update.key == updates[0].key for update in updates)
@@ -213,8 +213,9 @@ def test_fin_in_one_direction_keeps_flow_closing():
         packet(2, 35.2, "10.0.0.2", "10.0.0.1", sport=80, dport=4000, flags=ACK)
     )
     assert fin.state == FLOW_CLOSING
-    assert fin.tcp_state == "fin_wait"
+    assert fin.tcp_state == "fin_wait_1"
     assert ack.state == FLOW_CLOSING
+    assert ack.tcp_state == "fin_wait_2"
     assert table.summary()["flows_closed"] == 0
 
 
@@ -344,6 +345,7 @@ def test_custom_timeouts_and_direct_expire():
         tcp_new=1.0,
         tcp_established=2.0,
         tcp_closing=1.0,
+        tcp_time_wait=6.0,
         tcp_closed=1.0,
         udp=5.0,
         icmp=3.0,
@@ -353,6 +355,9 @@ def test_custom_timeouts_and_direct_expire():
     assert timeouts.timeout_for(6, FLOW_ESTABLISHED) == 2.0
     assert timeouts.timeout_for(6, FLOW_CLOSING) == 1.0
     assert timeouts.timeout_for(6, FLOW_CLOSED) == 1.0
+    assert timeouts.timeout_for(6, FLOW_CLOSED, "time_wait") == 6.0
+    assert timeouts.timeout_for(6, FLOW_CLOSED, "last_ack") == 1.0
+    assert timeouts.timeout_for(6, FLOW_CLOSING, "fin_wait_1") == 1.0
     assert timeouts.timeout_for(17, FLOW_NEW) == 5.0
     assert timeouts.timeout_for(1, FLOW_NEW) == 3.0
     assert timeouts.timeout_for(47, FLOW_NEW) == 4.0
@@ -520,3 +525,168 @@ def test_cli_flows_bad_and_missing_pcap(tmp_path, capsys):
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "cannot read pcap file" in captured.err
+
+
+def test_tcp_graceful_close_walks_fin_wait_states_and_time_wait_timeout():
+    table = FlowTable()
+    seq = [
+        packet(0, 100.0, "10.0.0.1", "10.0.0.2", sport=40000, dport=80, flags=SYN),
+        packet(1, 100.1, "10.0.0.2", "10.0.0.1", sport=80, dport=40000, flags=SYN_ACK),
+        packet(2, 100.2, "10.0.0.1", "10.0.0.2", sport=40000, dport=80, flags=ACK),
+        packet(3, 100.3, "10.0.0.1", "10.0.0.2", sport=40000, dport=80, flags=FIN_ACK),
+        packet(4, 100.4, "10.0.0.2", "10.0.0.1", sport=80, dport=40000, flags=ACK),
+        packet(5, 100.5, "10.0.0.2", "10.0.0.1", sport=80, dport=40000, flags=FIN_ACK),
+    ]
+    updates = [table.process(pkt) for pkt in seq]
+    assert [(u.state, u.tcp_state) for u in updates] == [
+        (FLOW_NEW, "syn_sent"),
+        (FLOW_NEW, "syn_received"),
+        (FLOW_ESTABLISHED, "established"),
+        (FLOW_CLOSING, "fin_wait_1"),
+        (FLOW_CLOSING, "fin_wait_2"),
+        (FLOW_CLOSED, "time_wait"),
+    ]
+    key = updates[0].key
+    summary = table.summary()
+    assert summary["flows_closed"] == 1
+    assert summary["flows_active"] == 1
+    assert summary["active_states"]["closed"] == 1
+
+    # time_wait keeps the 120s timeout, not the 10s closed timeout.
+    past_closed = table.process(
+        packet(6, 110.6, "10.0.0.9", "10.0.0.10", protocol=17, sport=1111, dport=2222)
+    )
+    assert key not in past_closed.expired
+    at_time_wait = table.process(
+        packet(7, 220.5, "10.0.0.11", "10.0.0.12", protocol=17, sport=1111, dport=2222)
+    )
+    assert key not in at_time_wait.expired
+    past_time_wait = table.process(
+        packet(8, 220.6, "10.0.0.13", "10.0.0.14", protocol=17, sport=1111, dport=2222)
+    )
+    assert key in past_time_wait.expired
+    entry = table.all_flows[0]
+    assert entry.state == FLOW_EXPIRED
+    assert entry.tcp_state == "time_wait"
+    # The tcp flow plus the first probe udp flow (idle from 110.6) expired.
+    assert table.summary()["flows_expired"] == 2
+
+
+def test_tcp_simultaneous_close_via_closing():
+    table = FlowTable()
+    seq = [
+        packet(0, 200.0, "10.0.0.1", "10.0.0.2", sport=4000, dport=80, flags=ACK),
+        packet(1, 200.1, "10.0.0.1", "10.0.0.2", sport=4000, dport=80, flags=FIN_ACK),
+        packet(2, 200.2, "10.0.0.2", "10.0.0.1", sport=80, dport=4000, flags=FIN),
+        packet(3, 200.3, "10.0.0.2", "10.0.0.1", sport=80, dport=4000, flags=ACK),
+    ]
+    updates = [table.process(pkt) for pkt in seq]
+    assert [(u.state, u.tcp_state) for u in updates] == [
+        (FLOW_ESTABLISHED, "established"),
+        (FLOW_CLOSING, "fin_wait_1"),
+        (FLOW_CLOSING, "closing"),
+        (FLOW_CLOSED, "time_wait"),
+    ]
+    assert table.summary()["flows_closed"] == 1
+
+
+def test_tcp_passive_close_close_wait_and_last_ack():
+    table = FlowTable()
+    seq = [
+        packet(0, 300.0, "10.0.0.1", "10.0.0.2", sport=4000, dport=80, flags=ACK),
+        packet(1, 300.1, "10.0.0.2", "10.0.0.1", sport=80, dport=4000, flags=FIN_ACK),
+        packet(2, 300.2, "10.0.0.1", "10.0.0.2", sport=4000, dport=80, flags=FIN_ACK),
+        packet(3, 300.3, "10.0.0.2", "10.0.0.1", sport=80, dport=4000, flags=ACK),
+    ]
+    updates = [table.process(pkt) for pkt in seq]
+    assert [(u.state, u.tcp_state) for u in updates] == [
+        (FLOW_ESTABLISHED, "established"),
+        (FLOW_CLOSING, "close_wait"),
+        (FLOW_CLOSED, "last_ack"),
+        (FLOW_CLOSED, "closed"),
+    ]
+    assert table.summary()["flows_closed"] == 1
+    entry = table.all_flows[0]
+    assert entry.tcp_state == "closed"
+    # closed TCP flows expire on the 10s closed timeout.
+    assert table.expire(310.3) == []
+    expired = table.expire(310.4)
+    assert len(expired) == 1
+    assert entry.state == FLOW_EXPIRED
+    assert entry.tcp_state == "closed"
+
+
+def test_tcp_fresh_syn_after_time_wait_creates_new_flow():
+    table = FlowTable()
+    for index, (ts, src, dst, sport, dport, flags) in enumerate(
+        [
+            (400.0, "10.0.0.1", "10.0.0.2", 40000, 80, SYN),
+            (400.1, "10.0.0.2", "10.0.0.1", 80, 40000, SYN_ACK),
+            (400.2, "10.0.0.1", "10.0.0.2", 40000, 80, ACK),
+            (400.3, "10.0.0.1", "10.0.0.2", 40000, 80, FIN_ACK),
+            (400.4, "10.0.0.2", "10.0.0.1", 80, 40000, FIN_ACK),
+        ]
+    ):
+        last = table.process(packet(index, ts, src, dst, sport=sport, dport=dport, flags=flags))
+    assert last.tcp_state == "time_wait"
+    assert last.state == FLOW_CLOSED
+    reused = table.process(
+        packet(5, 400.5, "10.0.0.1", "10.0.0.2", sport=40000, dport=80, flags=SYN)
+    )
+    assert reused.created is True
+    assert reused.state == FLOW_NEW
+    assert reused.tcp_state == "syn_sent"
+    assert table.summary()["flows_created"] == 2
+    assert table.summary()["flows_closed"] == 1
+
+
+def test_tcp_state_timeout_selection():
+    timeouts = FlowTimeouts()
+    assert timeouts.timeout_for(6, FLOW_NEW, "syn_sent") == 60.0
+    assert timeouts.timeout_for(6, FLOW_NEW, "syn_received") == 60.0
+    assert timeouts.timeout_for(6, FLOW_ESTABLISHED, "established") == 300.0
+    assert timeouts.timeout_for(6, FLOW_CLOSING, "fin_wait_1") == 30.0
+    assert timeouts.timeout_for(6, FLOW_CLOSING, "fin_wait_2") == 30.0
+    assert timeouts.timeout_for(6, FLOW_CLOSING, "close_wait") == 30.0
+    assert timeouts.timeout_for(6, FLOW_CLOSING, "closing") == 30.0
+    assert timeouts.timeout_for(6, FLOW_CLOSED, "last_ack") == 30.0
+    assert timeouts.timeout_for(6, FLOW_CLOSED, "time_wait") == 120.0
+    assert timeouts.timeout_for(6, FLOW_CLOSED, "closed") == 10.0
+    # Two-argument calls keep the old flow-state-based behavior.
+    assert timeouts.timeout_for(6, FLOW_CLOSED) == 10.0
+    assert timeouts.timeout_for(6, FLOW_CLOSING) == 30.0
+
+
+def test_cli_flows_json_includes_tcp_states(tmp_path, capsys):
+    frames = [
+        (1700000000, 1, _frame("10.0.0.1", "10.0.0.2", 40000, 80, SYN)),
+        (1700000000, 2, _frame("10.0.0.2", "10.0.0.1", 80, 40000, SYN_ACK)),
+        (1700000000, 3, _frame("10.0.0.1", "10.0.0.2", 40000, 80, ACK)),
+        (1700000000, 4, _frame("10.0.0.1", "10.0.0.2", 40000, 80, FIN_ACK)),
+        (1700000000, 5, _frame("10.0.0.2", "10.0.0.1", 80, 40000, ACK)),
+        (1700000000, 6, _frame("10.0.0.2", "10.0.0.1", 80, 40000, FIN_ACK)),
+    ]
+    pcap_path = tmp_path / "close.pcap"
+    pcap_path.write_bytes(pcapgen.pcap(frames))
+    rc = main(["flows", "--json", str(pcap_path)])
+    captured = capsys.readouterr()
+    assert rc == 0
+    doc = json.loads(captured.out)
+    assert [u["tcp_state"] for u in doc["updates"]] == [
+        "syn_sent",
+        "syn_received",
+        "established",
+        "fin_wait_1",
+        "fin_wait_2",
+        "time_wait",
+    ]
+    assert [u["state"] for u in doc["updates"]] == [
+        "new",
+        "new",
+        "established",
+        "closing",
+        "closing",
+        "closed",
+    ]
+    assert doc["flows_closed"] == 1
+    assert doc["flows"][0]["tcp_state"] == "time_wait"

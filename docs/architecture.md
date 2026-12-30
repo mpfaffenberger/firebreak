@@ -160,3 +160,16 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
    timestamps before each tracked packet; a fresh SYN on a closed key starts a
    new flow entry. Full semantics are in [flow-table.md](flow-table.md). There is
    no GPU flow table yet; that is a follow-up to check against this reference.
+
+9. **Phase 2 TCP state tracking: full initiator-side TCP state machine + TIME_WAIT timeout.**
+   `firebreak.flowtable` now tracks ten `tcp_state` values (`syn_sent`,
+   `syn_received`, `established`, `fin_wait_1`, `fin_wait_2`, `close_wait`,
+   `closing`, `last_ack`, `time_wait`, `closed`) driven by packet direction
+   and FIN/SYN/ACK/RST flags, with the flow-level `state` derived from the
+   TCP state (`new`, `established`, `closing`, `closed`). `time_wait` has its
+   own `tcp_time_wait` idle timeout (default 120s); the other teardown states
+   share `tcp_closing` (30s) and `closed` keeps `tcp_closed` (10s).
+   `FlowTimeouts.timeout_for` takes an optional `tcp_state`; two-argument
+   calls keep the old behavior. Fresh SYNs on a closed or `time_wait` key
+   still start a new flow entry. Exact transitions and timeout semantics are
+   in [flow-table.md](flow-table.md).

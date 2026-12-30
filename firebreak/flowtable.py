@@ -1,9 +1,9 @@
 """CPU reference flow table and connection tracking model.
 
 Groups parsed packets into bidirectional flows keyed by a canonical
-5-tuple, tracks a lightweight connection state (TCP handshake and
-FIN/RST teardown; new vs established for UDP/ICMP), and expires idle
-flows using packet timestamps as the clock.
+5-tuple, tracks connection state (a full initiator-side TCP state
+machine with half-close and TIME_WAIT states; new vs established for
+UDP/ICMP), and expires idle flows using packet timestamps as the clock.
 
 This module is the scalar reference implementation. Any later GPU flow
 table must match its state transitions, counters, and timeouts exactly.
@@ -38,27 +38,87 @@ FLOW_STATES = (FLOW_NEW, FLOW_ESTABLISHED, FLOW_CLOSING, FLOW_CLOSED)
 TCP_SYN_SENT = "syn_sent"
 TCP_SYN_RECEIVED = "syn_received"
 TCP_ESTABLISHED = "established"
-TCP_FIN_WAIT = "fin_wait"
+TCP_FIN_WAIT_1 = "fin_wait_1"
+TCP_FIN_WAIT_2 = "fin_wait_2"
+TCP_CLOSE_WAIT = "close_wait"
+TCP_CLOSING = "closing"
+TCP_LAST_ACK = "last_ack"
+TCP_TIME_WAIT = "time_wait"
 TCP_CLOSED = "closed"
+
+TCP_STATES = (
+    TCP_SYN_SENT,
+    TCP_SYN_RECEIVED,
+    TCP_ESTABLISHED,
+    TCP_FIN_WAIT_1,
+    TCP_FIN_WAIT_2,
+    TCP_CLOSE_WAIT,
+    TCP_CLOSING,
+    TCP_LAST_ACK,
+    TCP_TIME_WAIT,
+    TCP_CLOSED,
+)
+
+# Teardown states that share the ``tcp_closing`` idle timeout.
+TCP_CLOSING_STATES = (
+    TCP_FIN_WAIT_1,
+    TCP_FIN_WAIT_2,
+    TCP_CLOSE_WAIT,
+    TCP_CLOSING,
+    TCP_LAST_ACK,
+)
+
+_TCP_FLOW_STATE = {
+    TCP_SYN_SENT: FLOW_NEW,
+    TCP_SYN_RECEIVED: FLOW_NEW,
+    TCP_ESTABLISHED: FLOW_ESTABLISHED,
+    TCP_FIN_WAIT_1: FLOW_CLOSING,
+    TCP_FIN_WAIT_2: FLOW_CLOSING,
+    TCP_CLOSE_WAIT: FLOW_CLOSING,
+    TCP_CLOSING: FLOW_CLOSING,
+    TCP_LAST_ACK: FLOW_CLOSED,
+    TCP_TIME_WAIT: FLOW_CLOSED,
+    TCP_CLOSED: FLOW_CLOSED,
+}
 
 DIRECTION_FORWARD = "forward"
 DIRECTION_REVERSE = "reverse"
 
 
+def _flow_state_for_tcp(tcp_state: str) -> str:
+    return _TCP_FLOW_STATE[tcp_state]
+
+
 @dataclass(frozen=True)
 class FlowTimeouts:
-    """Idle timeouts in seconds for flow states, keyed by protocol/state."""
+    """Idle timeouts in seconds for flow states, keyed by protocol/state.
+
+    TCP ``time_wait`` has its own timeout (``tcp_time_wait``); the other
+    teardown states (``fin_wait_1``, ``fin_wait_2``, ``close_wait``,
+    ``closing``, ``last_ack``) use ``tcp_closing``, handshake states use
+    ``tcp_new``, and ``closed`` uses ``tcp_closed``.
+    """
 
     tcp_new: float = 60.0
     tcp_established: float = 300.0
     tcp_closing: float = 30.0
+    tcp_time_wait: float = 120.0
     tcp_closed: float = 10.0
     udp: float = 30.0
     icmp: float = 30.0
     other: float = 30.0
 
-    def timeout_for(self, protocol: int | None, state: str) -> float:
+    def timeout_for(
+        self,
+        protocol: int | None,
+        state: str,
+        tcp_state: str | None = None,
+    ) -> float:
         if protocol == PROTOCOL_TCP:
+            if tcp_state == TCP_TIME_WAIT:
+                return self.tcp_time_wait
+            if tcp_state in TCP_CLOSING_STATES:
+                return self.tcp_closing
             if state == FLOW_NEW:
                 return self.tcp_new
             if state == FLOW_ESTABLISHED:
@@ -157,8 +217,6 @@ class FlowEntry:
     bytes: int = 0
     forward_bytes: int = 0
     reverse_bytes: int = 0
-    fin_forward: bool = False
-    fin_reverse: bool = False
 
     @property
     def initiator(self) -> Endpoint:
@@ -186,23 +244,34 @@ class FlowUpdate:
 
 
 class FlowTable:
-    """Bidirectional flow table with lightweight connection tracking.
+    """Bidirectional flow table with connection tracking.
 
     Time is driven by packet timestamps. Before each packet is tracked,
     any active flow whose idle time exceeds its protocol/state timeout is
     expired. Expired entries leave ``flows`` (the active table) but stay
     in ``all_flows`` in creation order with state ``expired``.
 
-    TCP state model:
+    TCP state model (states are from the initiator's perspective):
 
-    - SYN without ACK starts a new flow in ``syn_sent``.
-    - A reverse SYN+ACK moves ``syn_sent`` to ``syn_received``.
-    - A non-SYN ACK moves a ``new`` flow to ``established``; a flow whose
-      first packet is not SYN (mid-stream capture or portless TCP) starts
-      ``established``.
-    - FIN marks that direction; the flow enters ``closing`` until FIN has
-      been seen in both directions, then ``closed``. RST closes at once.
-    - A fresh SYN on a closed key starts a new flow entry (port reuse).
+    - SYN without ACK starts a flow in ``syn_sent``; a reverse SYN+ACK
+      moves it to ``syn_received``; an initiator ACK then moves it to
+      ``established``. A flow whose first packet is not SYN (mid-stream
+      capture or portless TCP) starts ``established``.
+    - An initiator FIN in ``established`` enters ``fin_wait_1``; a
+      responder FIN enters ``close_wait``.
+    - ``fin_wait_1`` + responder ACK -> ``fin_wait_2``; responder FIN+ACK
+      -> ``time_wait``; responder FIN without ACK (simultaneous close)
+      -> ``closing``, then a responder ACK -> ``time_wait``.
+    - ``fin_wait_2`` + responder FIN -> ``time_wait``.
+    - ``close_wait`` + initiator FIN -> ``last_ack``; responder ACK ->
+      ``closed``.
+    - RST closes immediately. A fresh SYN on a closed key starts a new
+      flow entry (port reuse). SYN retransmissions leave state unchanged.
+
+    Flow-level ``state`` is derived from ``tcp_state``: handshake states
+    are ``new``, ``established`` is ``established``, the half-closed
+    teardown states are ``closing``, and ``last_ack``/``time_wait``/
+    ``closed`` are ``closed``.
 
     UDP/ICMP/other flows start ``new`` and become ``established`` on the
     first packet from the responder; they never enter closing/closed and
@@ -258,7 +327,9 @@ class FlowTable:
         """Expire and return active flows idle longer than their timeout."""
         expired: list[FlowEntry] = []
         for key, entry in list(self.flows.items()):
-            timeout = self.timeouts.timeout_for(entry.key.protocol, entry.state)
+            timeout = self.timeouts.timeout_for(
+                entry.key.protocol, entry.state, entry.tcp_state
+            )
             if now - entry.last_seen > timeout:
                 entry.state = FLOW_EXPIRED
                 del self.flows[key]
@@ -292,20 +363,15 @@ class FlowTable:
         if packet.protocol == PROTOCOL_TCP:
             flags = packet.tcp_flags or 0
             if flags & TCP_RST:
-                self._enter_closed(entry, TCP_CLOSED)
+                self._set_tcp(entry, TCP_CLOSED)
             elif flags & TCP_FIN:
-                self._mark_fin(entry, direction)
-                entry.state = FLOW_CLOSING
-                entry.tcp_state = TCP_FIN_WAIT
+                self._set_tcp(entry, TCP_FIN_WAIT_1)
             elif flags & TCP_SYN and not flags & TCP_ACK:
-                entry.state = FLOW_NEW
-                entry.tcp_state = TCP_SYN_SENT
+                self._set_tcp(entry, TCP_SYN_SENT)
             elif flags & TCP_SYN and flags & TCP_ACK:
-                entry.state = FLOW_NEW
-                entry.tcp_state = TCP_SYN_RECEIVED
+                self._set_tcp(entry, TCP_SYN_RECEIVED)
             else:
-                entry.state = FLOW_ESTABLISHED
-                entry.tcp_state = TCP_ESTABLISHED
+                self._set_tcp(entry, TCP_ESTABLISHED)
         else:
             entry.state = FLOW_NEW
         return entry
@@ -321,42 +387,70 @@ class FlowTable:
 
     def _advance_tcp(self, entry: FlowEntry, packet: Packet, direction: str) -> None:
         flags = packet.tcp_flags or 0
-        from_initiator = entry.from_initiator(direction)
         if flags & TCP_RST:
-            self._enter_closed(entry, TCP_CLOSED)
+            self._set_tcp(entry, TCP_CLOSED)
             return
-        if entry.state == FLOW_CLOSED:
+        tcp_state = entry.tcp_state or TCP_ESTABLISHED
+        if tcp_state == TCP_CLOSED:
             return
-        if flags & TCP_FIN:
-            self._mark_fin(entry, direction)
-            if entry.fin_forward and entry.fin_reverse:
-                self._enter_closed(entry, TCP_CLOSED)
-            else:
-                entry.state = FLOW_CLOSING
-                entry.tcp_state = TCP_FIN_WAIT
-            return
+        fin = bool(flags & TCP_FIN)
         syn = bool(flags & TCP_SYN)
         ack = bool(flags & TCP_ACK)
-        if entry.state == FLOW_NEW:
-            if entry.tcp_state == TCP_SYN_SENT and not from_initiator and syn and ack:
-                entry.tcp_state = TCP_SYN_RECEIVED
+        from_initiator = entry.from_initiator(direction)
+
+        if tcp_state == TCP_SYN_SENT:
+            if from_initiator:
+                return  # SYN retransmission or stray packet
+            if syn and ack:
+                self._set_tcp(entry, TCP_SYN_RECEIVED)
             elif ack and not syn:
-                entry.state = FLOW_ESTABLISHED
-                entry.tcp_state = TCP_ESTABLISHED
+                self._set_tcp(entry, TCP_ESTABLISHED)
+            return
+        if tcp_state == TCP_SYN_RECEIVED:
+            if from_initiator and ack and not syn:
+                self._set_tcp(entry, TCP_ESTABLISHED)
+            return
+        if tcp_state == TCP_ESTABLISHED:
+            if fin:
+                if from_initiator:
+                    self._set_tcp(entry, TCP_FIN_WAIT_1)
+                else:
+                    self._set_tcp(entry, TCP_CLOSE_WAIT)
+            return
+        if tcp_state == TCP_FIN_WAIT_1:
+            if from_initiator:
+                return
+            if fin:
+                if ack:
+                    self._set_tcp(entry, TCP_TIME_WAIT)
+                else:
+                    self._set_tcp(entry, TCP_CLOSING)
+            elif ack and not syn:
+                self._set_tcp(entry, TCP_FIN_WAIT_2)
+            return
+        if tcp_state == TCP_FIN_WAIT_2:
+            if not from_initiator and fin:
+                self._set_tcp(entry, TCP_TIME_WAIT)
+            return
+        if tcp_state == TCP_CLOSE_WAIT:
+            if from_initiator and fin:
+                self._set_tcp(entry, TCP_LAST_ACK)
+            return
+        if tcp_state == TCP_CLOSING:
+            if not from_initiator and ack and not syn and not fin:
+                self._set_tcp(entry, TCP_TIME_WAIT)
+            return
+        if tcp_state == TCP_LAST_ACK:
+            if not from_initiator and ack and not syn and not fin:
+                self._set_tcp(entry, TCP_CLOSED)
+            return
 
-    def _enter_closed(self, entry: FlowEntry, tcp_state: str | None) -> None:
-        if entry.state != FLOW_CLOSED:
+    def _set_tcp(self, entry: FlowEntry, tcp_state: str) -> None:
+        new_state = _flow_state_for_tcp(tcp_state)
+        if new_state == FLOW_CLOSED and entry.state != FLOW_CLOSED:
             self.flows_closed += 1
-        entry.state = FLOW_CLOSED
-        if tcp_state is not None:
-            entry.tcp_state = tcp_state
-
-    @staticmethod
-    def _mark_fin(entry: FlowEntry, direction: str) -> None:
-        if direction == DIRECTION_FORWARD:
-            entry.fin_forward = True
-        else:
-            entry.fin_reverse = True
+        entry.tcp_state = tcp_state
+        entry.state = new_state
 
     @staticmethod
     def _account(
