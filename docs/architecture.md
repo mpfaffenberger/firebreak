@@ -45,6 +45,15 @@ Firebreak is an experimental GPU-accelerated packet classifier and intrusion-det
 - **v0:** pcap replay; deterministic, repeatable, easy to inspect.
 - **Later:** AF_XDP or DPDK rings for live traffic, with an XDP/eBPF or AF_XDP action shim for verdict application.
 
+### Live verdict application
+
+- Phase 4 reference: `firebreak.livepath` maps rule verdicts to fail-closed
+  pass/drop decisions (plus log/mark flags), drops any frame it cannot
+  classify or whose verdict is missing or malformed, queues batches in a
+  bounded buffer that signals backpressure instead of growing, and counts
+  faults and recovery; see [live-path.md](live-path.md).
+- AF_XDP/DPDK ingestion and kernel verdict application remain open.
+
 ### IDS path
 
 - Phase 3 reference: YAML literal/hex/regex signatures over extracted packet payloads (`firebreak.signatures`, `firebreak scan`), signature severity/description metadata, and sequential alert records (`firebreak.alerts`, `firebreak scan --alerts`); see [signatures.md](signatures.md).
@@ -249,3 +258,19 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     adds text/JSON output and `--alerts FILE` JSON Lines. GPU stream scanning,
     stream eviction, and IP defragmentation remain follow-ups. Exact semantics
     are in [streams.md](streams.md).
+
+15. **Phase 4 start: fail-closed live verdict application (`firebreak.livepath`,
+    `firebreak live-apply`).** A batch of frames is classified by either the CPU
+    reference (`CpuBatchClassifier`) or the double-buffered GPU rule tables
+    (`GpuBatchClassifier`), and each verdict maps to an explicit enforcement
+    action: `accept` → pass, `drop` → drop, `mark` → pass + mark,
+    `log` → pass + log. Anything unexpected fails closed to drop with `log`
+    set: unknown or absent verdict actions, missing or mis-indexed verdicts,
+    classifier exceptions (the whole batch is dropped and recorded as a fault),
+    and unparsed frames even when the rule default is `accept`. Batches queue
+    in a bounded FIFO; `submit` returns `False` and increments
+    `backpressure_events` when full instead of growing or overwriting. Faults
+    are contained to their batch and later batches are counted as recovered.
+    Metrics cover pass/drop/log/mark counts, faults, recovery and backpressure.
+    Exact semantics are in [live-path.md](live-path.md); AF_XDP/DPDK ingestion,
+    kernel verdict application and reload wiring remain follow-ups.
