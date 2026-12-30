@@ -188,3 +188,17 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     `firebreak pcap --reload INDEX=FILE` demonstrates staged reloads in
     replay. Exact semantics are in [rule-reload.md](rule-reload.md); rollback
     and live-loop integration remain follow-ups.
+
+11. **Phase 2 NAT: separate stateful SNAT/DNAT stage (`firebreak.nat`, `firebreak nat`).**
+    Ordered first-match YAML NAT rules (`snat` with an optional translated
+    port pool, `dnat` with an optional fixed port) feed a mapping table
+    keyed by directional 5-tuple. Forward packets create or reuse a mapping
+    and translate their endpoints; reply packets match the reverse key and
+    are translated back. SNAT port allocation prefers the original source
+    port inside the pool and then the lowest free port, rejecting collisions
+    with active reverse keys; when no mapping can be allocated the packet is
+    left unchanged with status `exhausted` so a live path can fail closed.
+    Idle mappings expire on packet timestamps with per-protocol timeouts
+    (TCP 300s, UDP 30s, ICMP 30s). The stage rewrites parsed header fields
+    only; raw frame bytes, checksum recomputation, and a GPU NAT kernel are
+    follow-ups. Exact semantics are in [nat.md](nat.md).

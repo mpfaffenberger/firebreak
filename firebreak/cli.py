@@ -19,6 +19,14 @@ from .flowtable import (
     flow_entry_to_dict,
     flow_update_to_dict,
 )
+from .nat import (
+    STATUS_EXHAUSTED,
+    NatError,
+    NatTable,
+    load_nat_rules_file,
+    nat_mapping_to_dict,
+    nat_outcome_to_dict,
+)
 from .packet import Packet, protocol_name
 from .pcap import PcapError, RawFrame, iter_pcap_file, iter_pcap_frames_file
 from .policy import DoubleBufferedPolicy, ReloadableClassifier
@@ -152,6 +160,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="emit one JSON document with flow updates and flows",
     )
     flows_parser.add_argument(
+        "pcap", metavar="PCAP", help="classic pcap file to replay"
+    )
+
+    nat_parser = subparsers.add_parser(
+        "nat",
+        help="replay a classic pcap through the CPU reference NAT stage",
+    )
+    nat_parser.add_argument(
+        "--nat", "-n", required=True, metavar="FILE", help="YAML NAT rules file"
+    )
+    nat_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="emit one JSON document with translations and mappings",
+    )
+    nat_parser.add_argument(
         "pcap", metavar="PCAP", help="classic pcap file to replay"
     )
 
@@ -407,6 +431,36 @@ def format_flow_entry_text(entry: FlowEntry) -> str:
         f"hash=0x{key.hash():016x}"
     )
     return text
+
+
+def format_nat_outcome_text(outcome: Any) -> str:
+    packet = outcome.packet
+    proto = protocol_name(packet.protocol) if packet.parsed else "unparsed"
+    src = _endpoint(packet.src_ip_text, packet.src_port)
+    dst = _endpoint(packet.dst_ip_text, packet.dst_port)
+    head = f"{packet.index} {packet.timestamp_text} {proto} {src} -> {dst}"
+    if outcome.status == STATUS_EXHAUSTED:
+        return f"{head} exhausted {outcome.rule}"
+    if not outcome.changed:
+        return f"{head} {outcome.status}"
+    translated = outcome.translated_packet
+    new_src = _endpoint(translated.src_ip_text, translated.src_port)
+    new_dst = _endpoint(translated.dst_ip_text, translated.dst_port)
+    return (
+        f"{head} => {new_src} -> {new_dst} "
+        f"{outcome.direction} {outcome.rule}"
+    )
+
+
+def format_nat_mapping_text(mapping: Any) -> str:
+    return (
+        f"{protocol_name(mapping.protocol)} "
+        f"{mapping.original_src.text()} -> {mapping.original_dst.text()} => "
+        f"{mapping.translated_src.text()} -> {mapping.translated_dst.text()} "
+        f"action={mapping.action} rule={mapping.rule} state={mapping.state} "
+        f"packets={mapping.packets} ({mapping.forward_packets}/"
+        f"{mapping.reverse_packets}) bytes={mapping.bytes}"
+    )
 
 
 def format_benchmark_text(result: BenchmarkResult) -> str:
@@ -727,6 +781,86 @@ def _run_flows(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_nat(args: argparse.Namespace) -> int:
+    try:
+        nat_rules = load_nat_rules_file(args.nat)
+    except NatError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(
+            f"error: cannot read NAT rules file {args.nat}: {exc}",
+            file=sys.stderr,
+        )
+        return 1
+
+    try:
+        packets = list(iter_pcap_file(args.pcap))
+    except PcapError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"error: cannot read pcap file {args.pcap}: {exc}", file=sys.stderr)
+        return 1
+
+    table = NatTable(nat_rules)
+    outcomes = [table.process(packet) for packet in packets]
+    summary = table.summary()
+
+    if args.json:
+        document = {
+            "engine": "cpu-nat",
+            "pcap": args.pcap,
+            "nat": args.nat,
+            "packets": summary["packets"],
+            "translated": summary["translated"],
+            "forward": summary["forward"],
+            "reverse": summary["reverse"],
+            "passthrough": summary["passthrough"],
+            "exhausted": summary["exhausted"],
+            "mappings_created": summary["mappings_created"],
+            "mappings_active": summary["mappings_active"],
+            "mappings_expired": summary["mappings_expired"],
+            "rules": summary["rules"],
+            "outcomes": [
+                nat_outcome_to_dict(outcome) for outcome in outcomes
+            ],
+            "mappings": [
+                nat_mapping_to_dict(mapping) for mapping in table.all_mappings
+            ],
+        }
+        json.dump(document, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+        return 0
+
+    for outcome in outcomes:
+        print(format_nat_outcome_text(outcome))
+    if outcomes:
+        print()
+    print(
+        f"Packets: {summary['packets']} ({summary['translated']} translated "
+        f"[{summary['forward']} forward, {summary['reverse']} reverse], "
+        f"{summary['passthrough']} passthrough, "
+        f"{summary['exhausted']} exhausted)"
+    )
+    print(
+        f"Mappings: {summary['mappings_created']} created, "
+        f"{summary['mappings_active']} active, "
+        f"{summary['mappings_expired']} expired"
+    )
+    for rule in summary["rules"]:
+        print(
+            f"Rule {rule['name']} ({rule['action']}): "
+            f"{rule['translations']} translations"
+        )
+    if table.all_mappings:
+        print()
+        print("Mappings:")
+        for mapping in table.all_mappings:
+            print(format_nat_mapping_text(mapping))
+    return 0
+
+
 def _run_gpu_parse(args: argparse.Namespace) -> int:
     try:
         frames = list(iter_pcap_frames_file(args.pcap))
@@ -917,6 +1051,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_bench(args)
     if args.command == "flows":
         return _run_flows(args)
+    if args.command == "nat":
+        return _run_nat(args)
     if args.command == "gpu-parse":
         return _run_gpu_parse(args)
     if args.command == "gpu-classify":
