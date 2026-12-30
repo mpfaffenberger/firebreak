@@ -89,4 +89,22 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
 
 ## Decision log
 
-No decisions frozen yet. Add entries here as the project commits to choices.
+1. **Rule format (v1): YAML.** Ordered first-match rules with a required default
+   action; initial fields are IPv4 src/dst CIDR, protocol, src/dst port, TCP
+   flags, and action (`accept`, `drop`, `mark`, `log`). Exact semantics live in
+   [rule-format.md](rule-format.md). PyYAML keeps parsing/validation small; a
+   custom DSL can replace it later if config volume justifies it.
+2. **CPU reference engine: Python 3.12 package + `firebreak pcap` CLI.** The
+   scalar classifier and classic pcap reader (Ethernet linktype, IPv4,
+   TCP/UDP/ICMP) are written for clarity as the golden implementation and run
+   with pytest. IP addresses/ports are kept as integers so GPU kernels can use
+   the same compact representation.
+3. **GPU stack for Phase 1: Python + Numba CUDA.** Provisioned on the RTX 3090
+   host with `cuda-nvvm` and `cuda-cudart` conda packages from the `nvidia`
+   channel; no full CUDA Toolkit or `nvcc` is required for Numba CUDA kernels.
+   See [gpu-environment.md](gpu-environment.md).
+4. **v0 packet scope.** Classic pcap only (no pcapng), DLT_EN10MB only, IPv4
+   only, 802.1Q/802.1ad VLAN tags skipped, TCP/UDP ports and TCP flag byte
+   parsed, ICMP without ports. Non-first IPv4 fragments match IP/protocol-only
+   rules; malformed, truncated, or non-IPv4 frames never match rules and
+   receive the default action.

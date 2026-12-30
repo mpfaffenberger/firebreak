@@ -4,16 +4,16 @@ Each phase should leave something runnable, testable, and benchmarked.
 
 ## Phase 0 — Foundations
 
-- [ ] Pick and document the initial rule format and exact matching semantics.
-- [ ] Build a CPU reference rule parser and scalar classifier.
-- [ ] Add a pcap reader (or deterministic pcap fixture generator).
-- [ ] Add a `firebreak pcap` CLI that emits per-packet verdicts and per-rule counters.
-- [ ] Add fixture tests for CIDR boundaries, port ranges, TCP flags, first-match order, and default action.
+- [x] Pick and document the initial rule format and exact matching semantics.
+- [x] Build a CPU reference rule parser and scalar classifier.
+- [x] Add a pcap reader (or deterministic pcap fixture generator).
+- [x] Add a `firebreak pcap` CLI that emits per-packet verdicts and per-rule counters.
+- [x] Add fixture tests for CIDR boundaries, port ranges, TCP flags, first-match order, and default action.
 - [ ] Add a benchmark harness skeleton comparing CPU replay throughput.
 
 ## Phase 1 — GPU fast path
 
-- [ ] Provision and document a working GPU build/test environment on the RTX 3090 host.
+- [x] Provision and document a working GPU build/test environment on the RTX 3090 host.
 - [ ] Implement batch upload and a GPU packet header parser (Ethernet/IPv4/TCP/UDP first).
 - [ ] Implement GPU 5-tuple hashing and CIDR/LPM matching.
 - [ ] Implement GPU port/flag matching and policy verdict emission.

@@ -1,0 +1,68 @@
+# GPU build/test environment on the RTX 3090 host
+
+This records the minimal working GPU toolchain provisioned on the Windows test
+host so later runs can reuse it instead of re-installing.
+
+## Host and device
+
+- Host: Windows `Aureole` (host id `d2389ccd-a3d9-41d0-92a7-7eb7e7824208`)
+- GPU: NVIDIA GeForce RTX 3090, 24 GB, compute capability 8.6
+- Driver: 556.12 (`C:\Windows\System32\nvcuda.dll` present)
+- Python: 3.12.4 (Anaconda base environment)
+- NumPy: 1.26.4, Numba: 0.59.1, llvmlite: 0.42.0
+
+## Starting state
+
+- `nvidia-smi` could see the RTX 3090.
+- No CUDA toolkit / `nvcc` was installed (`C:\Program Files\NVIDIA GPU Computing Toolkit` absent).
+- Numba was installed, but `numba.cuda.is_available()` returned `False` because
+  Numba could not find `libNVVM`, libdevice, or CUDA runtime DLLs.
+
+## Minimal toolchain provisioning
+
+The stack for Phase 1 is Python + Numba CUDA. Numba compiles CUDA kernels to
+PTX with NVVM and loads/executes them through the installed NVIDIA driver; a
+full CUDA Toolkit and `nvcc` are not required.
+
+Installed into the existing Anaconda base environment from the `nvidia` conda
+channel (~27 MB total):
+
+```powershell
+conda install -y -c nvidia cuda-nvvm=12.6.85 cuda-cudart=12.6.77
+```
+
+This provides:
+
+- `%CONDA_PREFIX%\Library\nvvm\bin\nvvm64.dll` and `Library\nvvm\libdevice`
+  (Numba auto-detects these NVIDIA conda package locations), and
+- CUDA runtime DLLs in `%CONDA_PREFIX%\Library\bin`.
+
+Note: on Windows the installer's activation hook can print a harmless
+`'tivate" reactivate' is not recognized` warning and return a nonzero exit
+code even when installation succeeds. Verify with `conda list | findstr cuda`
+and the checks below.
+
+Not installed (not needed for the Numba CUDA path): `nvcc`, CUDA C++ compiler,
+CuPy, PyTorch. If a later phase needs `nvcc` or C++/CuPy kernels, install
+`cuda-nvcc` / `cuda-toolkit` from the `nvidia` channel and update this document.
+
+## Verification
+
+```powershell
+python -c "from numba import cuda; print(cuda.is_available())"
+# True
+
+python -m pytest tests/test_gpu_smoke.py -v
+# 1 passed
+```
+
+`tests/test_gpu_smoke.py` uploads two NumPy arrays to the device, runs a Numba
+CUDA vector-add kernel, copies the result back, and checks exact equality. It
+is skipped automatically when no CUDA device/toolchain is available. Verified
+on 2026-12-30 on the RTX 3090:
+
+```
+available: True
+match: True [ 0.  3.  6.  9. 12.]
+device: b'NVIDIA GeForce RTX 3090'
+```

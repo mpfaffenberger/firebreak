@@ -1,0 +1,60 @@
+"""Decoded packet metadata shared by the pcap reader and classifiers."""
+
+from __future__ import annotations
+
+import ipaddress
+from dataclasses import dataclass
+
+PROTOCOL_NAMES = {1: "icmp", 6: "tcp", 17: "udp"}
+
+
+def protocol_name(protocol: int | None) -> str:
+    """Return a short protocol label for an IPv4 protocol number."""
+    if protocol is None:
+        return "unknown"
+    return PROTOCOL_NAMES.get(protocol, str(protocol))
+
+
+@dataclass(frozen=True)
+class Packet:
+    """Parsed packet fields used for rule matching and verdict output.
+
+    Addresses and ports are plain integers so the CPU reference and later
+    GPU kernels operate on the same compact representation. ``parsed`` is
+    False for non-IPv4, malformed, or truncated frames; such packets never
+    match rules and receive the default action.
+    """
+
+    index: int
+    ts_sec: int
+    ts_frac: int
+    ts_resolution: int
+    parsed: bool
+    orig_len: int = 0
+    src_ip: int | None = None
+    dst_ip: int | None = None
+    protocol: int | None = None
+    src_port: int | None = None
+    dst_port: int | None = None
+    tcp_flags: int | None = None
+
+    @property
+    def timestamp(self) -> float:
+        return self.ts_sec + (self.ts_frac / self.ts_resolution)
+
+    @property
+    def timestamp_text(self) -> str:
+        digits = 9 if self.ts_resolution == 1_000_000_000 else 6
+        return f"{self.ts_sec}.{self.ts_frac:0{digits}d}"
+
+    @property
+    def src_ip_text(self) -> str | None:
+        if self.src_ip is None:
+            return None
+        return str(ipaddress.IPv4Address(self.src_ip))
+
+    @property
+    def dst_ip_text(self) -> str | None:
+        if self.dst_ip is None:
+            return None
+        return str(ipaddress.IPv4Address(self.dst_ip))
