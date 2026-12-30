@@ -62,6 +62,8 @@ Firebreak is an experimental GPU-accelerated packet classifier and intrusion-det
 
 ## Benchmarks
 
+The Phase 0 harness (`firebreak bench`, see [benchmarking.md](benchmarking.md)) records the CPU baseline, fixture and rule-set size, counters, and an environment fingerprint (including GPU identity via `nvidia-smi`). Phase 1 extends the same report with GPU engine timings, batch sizes, and PCIe transfer overhead.
+
 Record for every run:
 
 - Packets per second and nanoseconds per packet for CPU vs GPU.
