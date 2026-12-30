@@ -191,7 +191,9 @@ unavailable, or usage error.
   `rte_eth_rx_burst`/`rte_eth_tx_burst` instead of `DpdkPeer`.
 - Multi-queue and multi-segment mbufs, offload flags, and hardware RX/TX
   descriptor status.
-- Threaded producer/consumer execution: fill and drain on separate threads
-  with wakeups instead of the single-threaded reference pump.
+- Threaded producer/consumer execution is in `firebreak.threaded` /
+  `firebreak ingest --pipeline threaded` (see
+  [threaded-ingest.md](threaded-ingest.md)); feeding `DpdkSource` from a
+  threaded pipeline stays compatible with the same `FrameSource` contract.
 - Prometheus/HTML metric families for the DPDK counters and jumbo frames via
   larger `--mbuf-size`.

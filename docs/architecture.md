@@ -48,6 +48,11 @@ Firebreak is an experimental GPU-accelerated packet classifier and intrusion-det
   (`FrameSource` -> `IngestRing` -> `LivePath` -> `VerdictSink`), with a
   lazily-read `PcapSource` and the single-threaded `IngestLoop` reference pump;
   see [ingest.md](ingest.md).
+- **Phase 4 threaded pump:** `firebreak.threaded` runs the same
+  `FrameSource` -> `IngestRing` -> `LivePath` -> `VerdictSink` contract with a
+  producer thread filling the lock-guarded ring and a consumer thread
+  classifying and draining under condition wakeups; see
+  [threaded-ingest.md](threaded-ingest.md).
 - **Phase 4 model:** `firebreak.xdp` models the AF_XDP UMEM and
   FILL/RX/TX/COMPLETION rings, `XdpPeer` plays the kernel/NIC side, and
   `XdpSource`/`XdpVerdictSink` plug into the ingest contract with
@@ -354,8 +359,9 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     `LivePath.submit` reports backpressure, and exposes ring/submission
     counters. `firebreak ingest` replays a pcap through this stage with the
     CPU or GPU engine. Exact semantics are in [ingest.md](ingest.md);
-    AF_XDP/DPDK socket adapters, UMEM/descriptor management, kernel verdict
-    application, and threaded execution remain follow-ups.
+    AF_XDP/DPDK socket adapters, UMEM/descriptor management, and kernel verdict
+    application remain follow-ups; threaded execution is in `firebreak.threaded`
+    (see [threaded-ingest.md](threaded-ingest.md)).
 
 20. **Phase 5 packaging: host self-check and 3090 setup guide (`firebreak.setupcheck`,
     `firebreak doctor`).** `run_checks` verifies Python >= 3.10, the firebreak
@@ -391,7 +397,8 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     emits the decision lines, live metrics, ingest ring line, and an XDP
     summary line, with `--json` adding every `xdp_*` counter. Exact
     semantics are in [xdp.md](xdp.md); real Linux AF_XDP sockets, kernel
-    verdict application, DPDK, and threaded execution remain open.
+    verdict application, and DPDK remain open; threaded execution is in
+    `firebreak.threaded` (see [threaded-ingest.md](threaded-ingest.md)).
 
 22. **Phase 4 DPDK model: mbuf pool, RX/TX burst ports, and fail-closed verdict
     sink (`firebreak.dpdk`, `firebreak dpdk-replay`).** `MbufPool` owns
@@ -408,5 +415,25 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     `firebreak dpdk-replay` replays a pcap with the CPU or GPU engine and
     emits decisions, live/ingest/DPDK metrics; `--json` adds every `dpdk_*`
     counter. Exact semantics are in [dpdk.md](dpdk.md); real DPDK/EAL
-    adapters, multi-queue/multi-segment mbufs, kernel verdict application,
-    and threaded execution remain open.
+    adapters, multi-queue/multi-segment mbufs, and kernel verdict application
+    remain open; threaded execution is in `firebreak.threaded` (see
+    [threaded-ingest.md](threaded-ingest.md)).
+
+23. **Phase 4 threaded ingestion: producer/consumer pipeline (`firebreak.threaded`,
+    `firebreak ingest --pipeline threaded`).** `ThreadedIngest` fills the bounded
+    `IngestRing` on a producer thread and classifies/drains batches into
+    `LivePath` on a consumer thread, handing off ring space, ring data, idle
+    polls, completion, and stop requests with a condition variable plus a
+    bounded `poll_interval`. The producer asks the source for at most the free
+    ring slots and waits when the ring is full; the consumer pops a batch on a
+    full batch, a full ring, producer completion, a momentarily idle source, or
+    stop, drains the path at `max_inflight_batches`, and drains and retries on
+    `LivePath.submit` backpressure, preserving decision order and fail-closed
+    semantics. Source errors and sink errors stop both threads and surface from
+    `run()`; `stop()` drains frames already in the ring and marks
+    `stopped_early`. Metrics extend the ingest counters with `producer_waits`,
+    `consumer_waits`, `idle_polls`, `stopped_early`, and `remaining_ring`; the
+    CLI adds `--pipeline serial|threaded` and a threaded summary line, tested
+    against the CPU reference and the RTX 3090 GPU engine. Exact semantics are
+    in [threaded-ingest.md](threaded-ingest.md); real socket adapters and kernel
+    verdict application remain follow-ups.

@@ -1,4 +1,4 @@
-﻿"""Command-line interface for Firebreak."""
+"""Command-line interface for Firebreak."""
 
 from __future__ import annotations
 
@@ -37,6 +37,7 @@ from .flowtable import (
     flow_update_to_dict,
 )
 from .ingest import IngestLoop, PcapSource
+from .threaded import ThreadedIngest
 from .livepath import (
     CpuBatchClassifier,
     GpuBatchClassifier,
@@ -381,6 +382,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=4,
         metavar="N",
         help="maximum queued batches before backpressure (default: 4)",
+    )
+    ingest_parser.add_argument(
+        "--pipeline",
+        choices=("serial", "threaded"),
+        default="serial",
+        help="ingestion pump: serial or producer/consumer (default: serial)",
     )
     ingest_parser.add_argument(
         "--threads",
@@ -993,6 +1000,16 @@ def format_ingest_ring_line(metrics: dict[str, Any]) -> str:
         f"peak occupancy {metrics['ring_peak_occupancy']}, "
         f"full events {metrics['ring_full_events']}, "
         f"live backpressure retries {metrics['live_backpressure_retries']}"
+    )
+
+
+def format_threaded_line(metrics: dict[str, Any]) -> str:
+    return (
+        f"Threaded: producer waited {metrics['producer_waits']} times, "
+        f"consumer waited {metrics['consumer_waits']} times, "
+        f"idle polls {metrics['idle_polls']}, "
+        f"stopped early {'yes' if metrics['stopped_early'] else 'no'}, "
+        f"frames left in ring {metrics['remaining_ring']}"
     )
 
 
@@ -1781,12 +1798,20 @@ def _run_ingest(args: argparse.Namespace) -> int:
         engine = "cpu-live"
 
     path = LivePath(classifier, max_inflight_batches=args.max_inflight)
-    loop = IngestLoop(
-        PcapSource(args.pcap),
-        path,
-        ring_capacity=args.ring_capacity,
-        batch_size=args.batch_size,
-    )
+    if args.pipeline == "threaded":
+        loop: Any = ThreadedIngest(
+            PcapSource(args.pcap),
+            path,
+            ring_capacity=args.ring_capacity,
+            batch_size=args.batch_size,
+        )
+    else:
+        loop = IngestLoop(
+            PcapSource(args.pcap),
+            path,
+            ring_capacity=args.ring_capacity,
+            batch_size=args.batch_size,
+        )
     try:
         decisions = loop.run()
     except PcapError as exc:
@@ -1808,6 +1833,7 @@ def _run_ingest(args: argparse.Namespace) -> int:
             "gpu": gpu_name,
             "pcap": args.pcap,
             "rules": args.rules,
+            "pipeline": args.pipeline,
             "batch_size": args.batch_size,
             **ingest_metrics,
             **live_metrics,
@@ -1824,6 +1850,8 @@ def _run_ingest(args: argparse.Namespace) -> int:
     for line in format_live_metrics_lines(live_metrics, gpu_name):
         print(line)
     print(format_ingest_ring_line(ingest_metrics))
+    if ingest_metrics.get("threaded"):
+        print(format_threaded_line(ingest_metrics))
     return 0
 
 

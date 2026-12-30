@@ -16,6 +16,12 @@ DPDK mbuf/burst-port model lives in [dpdk.md](dpdk.md); real AF_XDP/DPDK
 socket adapters and kernel verdict application remain open;
 see [Follow-ups](#follow-ups).
 
+The contract can be driven by the single-threaded `IngestLoop` or by the
+threaded producer/consumer pipeline in `firebreak.threaded`
+(`firebreak ingest --pipeline threaded`), which fills the ring on a producer
+thread and classifies/enforces batches on a consumer thread; see
+[threaded-ingest.md](threaded-ingest.md).
+
 ## Interfaces
 
 - `FrameSource` (protocol): `receive(max_frames) -> list[RawFrame]` returns up
@@ -133,8 +139,10 @@ without silently losing frames.
   model is in `firebreak.dpdk` / [dpdk.md](dpdk.md); real sockets, zero-copy
   RX, and TX completion remain open).
 - Kernel verdict application implementing `VerdictSink`.
-- Threaded producer/consumer execution: fill and drain on separate threads with
-  wakeups instead of the single-threaded reference pump.
+- Threaded producer/consumer execution is implemented in `firebreak.threaded`
+  (`firebreak ingest --pipeline threaded`); see
+  [threaded-ingest.md](threaded-ingest.md). Real socket-backed producers remain
+  open.
 - Live rule reload wiring inside `LivePath`.
 - Prometheus/HTML metric families for the ingestion ring (currently the
   exporters cover the live-path counters; see [telemetry.md](telemetry.md)).

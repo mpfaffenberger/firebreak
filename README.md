@@ -59,6 +59,12 @@ engine. The DPDK mbuf-pool and RX/TX burst-port reference model
 (`firebreak.dpdk`, `firebreak dpdk-replay`) models DPDK descriptor rings,
 mbuf ownership, partial TX bursts, and a fail-closed verdict sink, also
 differentially tested with the CPU reference and the RTX 3090 GPU engine.
+Threaded producer/consumer ingestion (`firebreak.threaded`, `firebreak ingest
+--pipeline threaded`) fills the bounded ingress ring on a producer thread and
+classifies/enforces batches on a consumer thread with condition wakeups,
+matching the single-threaded pump's decision order and fail-closed behavior
+on both the CPU reference and the RTX 3090 GPU engine; see
+[docs/threaded-ingest.md](docs/threaded-ingest.md).
 Real AF_XDP/DPDK socket adapters and kernel enforcement remain open. See
 [docs/live-path.md](docs/live-path.md), [docs/ingest.md](docs/ingest.md),
 [docs/xdp.md](docs/xdp.md), and [docs/dpdk.md](docs/dpdk.md).
@@ -97,6 +103,7 @@ python -m firebreak live-apply --rules path\to\rules.yaml path\to\trace.pcap
 python -m firebreak live-apply --engine gpu --rules path\to\rules.yaml path\to\trace.pcap
 python -m firebreak live-apply --rules path\to\rules.yaml --prometheus metrics.prom --dashboard dashboard.html path\to\trace.pcap
 python -m firebreak ingest --rules path\to\rules.yaml --ring-capacity 1024 path\to\trace.pcap
+python -m firebreak ingest --rules path\to\rules.yaml --pipeline threaded path\to\trace.pcap
 python -m firebreak xdp-replay --rules path\to\rules.yaml --chunk-size 2048 path\to\trace.pcap
 python -m firebreak dpdk-replay --rules path\to\rules.yaml --mbuf-size 2048 path\to\trace.pcap
 python -m firebreak rulepack list --packs examples\rulepacks
@@ -130,6 +137,9 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
   action mapping, fail-closed drop rules, backpressure, metrics, and `firebreak live-apply`.
 - [Ingest](docs/ingest.md) — Phase 4 bounded ingress ring, pcap source,
   AF_XDP/DPDK adapter contract, and `firebreak ingest`.
+- [Threaded ingestion](docs/threaded-ingest.md) — Phase 4 producer/consumer
+  ingestion pipeline, wakeups, backpressure, metrics, and
+  `firebreak ingest --pipeline threaded`.
 - [AF_XDP model](docs/xdp.md) — Phase 4 AF_XDP UMEM and descriptor-ring
   reference model, chunk ownership, fail-closed verdict sink, and
   `firebreak xdp-replay`.
