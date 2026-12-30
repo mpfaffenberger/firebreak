@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import sys
 from typing import Any, Sequence
@@ -11,7 +12,7 @@ from . import __version__
 from .benchmark import BenchmarkResult, benchmark_cpu_replay, result_to_dict
 from .classifier import Classifier, Verdict
 from .packet import Packet, protocol_name
-from .pcap import PcapError, iter_pcap_file
+from .pcap import PcapError, RawFrame, iter_pcap_file, iter_pcap_frames_file
 from .rules import RuleError, load_rules_file
 
 
@@ -92,6 +93,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="emit one JSON document with timings and counters",
     )
     bench_parser.add_argument("pcap", metavar="PCAP", help="classic pcap file to replay")
+
+    gpu_parser = subparsers.add_parser(
+        "gpu-parse",
+        help="parse packet headers from a classic pcap on the GPU",
+    )
+    gpu_parser.add_argument(
+        "--threads",
+        type=_positive_int,
+        default=256,
+        metavar="N",
+        help="CUDA threads per block (default: 256)",
+    )
+    gpu_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="emit one JSON document with parsed header fields",
+    )
+    gpu_parser.add_argument("pcap", metavar="PCAP", help="classic pcap file to parse")
     return parser
 
 
@@ -130,6 +149,50 @@ def verdict_to_dict(verdict: Verdict) -> dict[str, Any]:
         "action": verdict.action,
         "rule": verdict.rule,
     }
+
+
+def _gpu_header_dict(frame: RawFrame, batch: Any, position: int) -> dict[str, Any]:
+    if not bool(batch.parsed[position]):
+        return {
+            "index": frame.index,
+            "timestamp": frame.timestamp_text,
+            "parsed": False,
+            "protocol": "unparsed",
+            "src": None,
+            "src_port": None,
+            "dst": None,
+            "dst_port": None,
+            "tcp_flags": None,
+        }
+    src_port = int(batch.src_port[position])
+    dst_port = int(batch.dst_port[position])
+    tcp_flags = int(batch.tcp_flags[position])
+    return {
+        "index": frame.index,
+        "timestamp": frame.timestamp_text,
+        "parsed": True,
+        "protocol": protocol_name(int(batch.protocol[position])),
+        "src": str(ipaddress.IPv4Address(int(batch.src_ip[position]))),
+        "src_port": src_port if src_port >= 0 else None,
+        "dst": str(ipaddress.IPv4Address(int(batch.dst_ip[position]))),
+        "dst_port": dst_port if dst_port >= 0 else None,
+        "tcp_flags": tcp_flags if tcp_flags >= 0 else None,
+    }
+
+
+def format_gpu_header_text(frame: RawFrame, batch: Any, position: int) -> str:
+    header = _gpu_header_dict(frame, batch, position)
+    if not header["parsed"]:
+        return f"{header['index']} {header['timestamp']} unparsed - -> -"
+    src = _endpoint(header["src"], header["src_port"])
+    dst = _endpoint(header["dst"], header["dst_port"])
+    text = (
+        f"{header['index']} {header['timestamp']} {header['protocol']} "
+        f"{src} -> {dst}"
+    )
+    if header["tcp_flags"] is not None:
+        text += f" flags=0x{header['tcp_flags']:02x}"
+    return text
 
 
 def format_benchmark_text(result: BenchmarkResult) -> str:
@@ -256,6 +319,60 @@ def _run_bench(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_gpu_parse(args: argparse.Namespace) -> int:
+    try:
+        frames = list(iter_pcap_frames_file(args.pcap))
+    except PcapError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"error: cannot read pcap file {args.pcap}: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        from .gpu import GpuUnavailableError, gpu_device_name, parse_headers_gpu
+    except ImportError as exc:
+        print(f"error: GPU dependencies are not installed: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        batch = parse_headers_gpu(
+            [frame.data for frame in frames],
+            threads_per_block=args.threads,
+        )
+    except GpuUnavailableError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.json:
+        parsed = batch.parsed_count
+        document = {
+            "engine": "gpu-header-parser",
+            "gpu": gpu_device_name(),
+            "packets": batch.count,
+            "parsed": parsed,
+            "unparsed": batch.count - parsed,
+            "headers": [
+                _gpu_header_dict(frame, batch, position)
+                for position, frame in enumerate(frames)
+            ],
+        }
+        json.dump(document, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+        return 0
+
+    for position, frame in enumerate(frames):
+        print(format_gpu_header_text(frame, batch, position))
+    if frames:
+        print()
+    parsed = batch.parsed_count
+    print(f"GPU: {gpu_device_name() or 'unknown'}")
+    print(f"Packets: {batch.count}")
+    print(f"Parsed: {parsed}")
+    print(f"Unparsed: {batch.count - parsed}")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -263,5 +380,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_pcap(args)
     if args.command == "bench":
         return _run_bench(args)
+    if args.command == "gpu-parse":
+        return _run_gpu_parse(args)
     parser.error(f"unknown command {args.command!r}")
     return 2
