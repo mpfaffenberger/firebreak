@@ -115,3 +115,18 @@ python -m pytest tests/test_nat.py -v
 Verified on 2026-12-30 on the RTX 3090: `tests/test_nat.py` 41 passed and
 the full suite 220 passed (including the GPU parser/classifier/benchmark
 and double-buffered rule-table tests on the device).
+
+The Phase 4 live path stage (`firebreak.livepath`) has a CPU engine and a GPU
+engine that reuses `firebreak.gpu.GpuRuleBuffers`. Verify the differential
+live-decision tests on the RTX 3090 with:
+
+```powershell
+python -m pytest tests/test_gpu_livepath.py -v
+# 8 passed
+```
+
+Verified on 2026-12-30 on the RTX 3090: `tests/test_gpu_livepath.py` 8 passed
+(GPU vs CPU live decisions and counters, unparsed-frame fail-closed with an
+`accept` default, 120-frame multi-block batch, simulated GPU fault drops the
+batch and recovers, CLI CPU/GPU parity and GPU-unavailable guard) and the
+full suite 343 passed.

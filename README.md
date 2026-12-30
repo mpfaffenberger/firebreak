@@ -42,6 +42,15 @@ segments, retransmissions/overlaps, and sequence wrap) and scan the
 reassembled streams, catching signatures that span segment boundaries; see
 [docs/streams.md](docs/streams.md).
 
+Phase 4 has started with the fail-closed live verdict application stage
+(`firebreak.livepath`, `firebreak live-apply`): rule verdicts map to explicit
+pass/drop enforcement plus log/mark flags, anything unexpected (unknown
+actions, unparsed frames, missing or mis-indexed verdicts, classifier faults)
+drops, batches move through a bounded queue that signals backpressure instead
+of growing, and fault/recovery counters are exposed. Both the CPU reference
+and the GPU rule tables can back the stage; AF_XDP/DPDK ingestion and kernel
+enforcement remain open. See [docs/live-path.md](docs/live-path.md).
+
 ## Quick start
 
 ```powershell
@@ -56,6 +65,8 @@ python -m firebreak scan --signatures path\to\signatures.yaml path\to\trace.pcap
 python -m firebreak scan --signatures path\to\signatures.yaml --alerts path\to\alerts.jsonl path\to\trace.pcap
 python -m firebreak stream-scan --signatures path\to\signatures.yaml path\to\trace.pcap
 python -m firebreak stream-scan --signatures path\to\signatures.yaml --alerts path\to\stream-alerts.jsonl path\to\trace.pcap
+python -m firebreak live-apply --rules path\to\rules.yaml path\to\trace.pcap
+python -m firebreak live-apply --engine gpu --rules path\to\rules.yaml path\to\trace.pcap
 python -m firebreak gpu-parse path\to\trace.pcap
 python -m firebreak gpu-classify --rules path\to\rules.yaml path\to\trace.pcap
 python -m firebreak gpu-bench --rules path\to\rules.yaml --batch-sizes 64,256,1024,4096 path\to\trace.pcap
@@ -74,6 +85,8 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
 - [Rule reload](docs/rule-reload.md) — Phase 2 double-buffered rule reload, generations, per-generation counters, and `firebreak pcap --reload`.
 - [Payload signatures](docs/signatures.md) — Phase 3 CPU reference literal/hex/regex payload matcher, payload extraction, severity metadata, alert records, and `firebreak scan`.
 - [TCP streams](docs/streams.md) — Phase 3 CPU reference directional TCP stream reassembly (out-of-order segments, retransmissions/overlaps, sequence wrap) and stream-level signature scanning with `firebreak stream-scan`.
+- [Live path](docs/live-path.md) — Phase 4 fail-closed verdict application,
+  action mapping, fail-closed drop rules, backpressure, metrics, and `firebreak live-apply`.
 - [GPU environment](docs/gpu-environment.md) — provisioned RTX 3090 test toolchain and smoke test.
 - [GPU header parser](docs/gpu-header-parser.md) — Phase 1 batch upload, CUDA header parser, and `firebreak gpu-parse`.
 - [GPU flow hashing and classifier](docs/gpu-classifier.md) — Phase 1 5-tuple hash, rule table, CUDA first-match classifier, and `firebreak gpu-classify`.

@@ -20,6 +20,13 @@ from .flowtable import (
     flow_entry_to_dict,
     flow_update_to_dict,
 )
+from .livepath import (
+    CpuBatchClassifier,
+    GpuBatchClassifier,
+    LiveDecision,
+    LivePath,
+    run_live,
+)
 from .nat import (
     STATUS_EXHAUSTED,
     NatError,
@@ -232,6 +239,49 @@ def build_parser() -> argparse.ArgumentParser:
     )
     stream_scan_parser.add_argument(
         "pcap", metavar="PCAP", help="classic pcap file to scan"
+    )
+
+    live_apply_parser = subparsers.add_parser(
+        "live-apply",
+        help="apply fail-closed live verdicts to a classic pcap in batches",
+    )
+    live_apply_parser.add_argument(
+        "--rules", "-r", required=True, metavar="FILE", help="YAML rules file"
+    )
+    live_apply_parser.add_argument(
+        "--engine",
+        choices=("cpu", "gpu"),
+        default="cpu",
+        help="classification engine (default: cpu)",
+    )
+    live_apply_parser.add_argument(
+        "--batch-size",
+        type=_positive_int,
+        default=256,
+        metavar="N",
+        help="frames per batch (default: 256)",
+    )
+    live_apply_parser.add_argument(
+        "--max-inflight",
+        type=_positive_int,
+        default=4,
+        metavar="N",
+        help="maximum queued batches before backpressure (default: 4)",
+    )
+    live_apply_parser.add_argument(
+        "--threads",
+        type=_positive_int,
+        default=256,
+        metavar="N",
+        help="CUDA threads per block for --engine gpu (default: 256)",
+    )
+    live_apply_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="emit one JSON document with decisions and metrics",
+    )
+    live_apply_parser.add_argument(
+        "pcap", metavar="PCAP", help="classic pcap file to replay"
     )
 
     gpu_parser = subparsers.add_parser(
@@ -549,6 +599,49 @@ def format_stream_match_text(
     if severity is not None:
         text += f" severity={severity}"
     return text
+
+
+def format_live_decision_text(decision: LiveDecision) -> str:
+    verdict_label = decision.verdict_action or "fault"
+    rule_label = decision.rule if decision.rule is not None else "-"
+    text = f"{decision.index} {decision.action} {verdict_label} {rule_label}"
+    if decision.log:
+        text += " log"
+    if decision.mark:
+        text += " mark"
+    if decision.reason not in ("rule", "default"):
+        text += f" reason={decision.reason}"
+    return text
+
+
+def format_live_metrics_lines(
+    metrics: dict[str, Any], gpu_name: str | None
+) -> list[str]:
+    lines = []
+    if gpu_name:
+        lines.append(f"GPU: {gpu_name}")
+    lines.append(
+        f"Packets: {metrics['packets']} ({metrics['passed']} passed, "
+        f"{metrics['dropped']} dropped; {metrics['logged']} logged, "
+        f"{metrics['marked']} marked)"
+    )
+    lines.append(
+        f"Batches: {metrics['batches']} (queue limit "
+        f"{metrics['max_inflight_batches']}, backpressure events "
+        f"{metrics['backpressure_events']})"
+    )
+    lines.append(
+        f"Faults: {metrics['fault_batches']} batches, "
+        f"{metrics['fault_packets']} packets dropped "
+        f"({metrics['recovered_batches']} batches processed after faults)"
+    )
+    lines.append(
+        f"Fail-closed: {metrics['invalid_action_packets']} invalid actions, "
+        f"{metrics['unparsed_frames']} unparsed frames, "
+        f"{metrics['missing_verdict_packets']} missing verdicts, "
+        f"{metrics['mismatched_verdict_packets']} mismatched verdicts"
+    )
+    return lines
 
 
 def format_benchmark_text(result: BenchmarkResult) -> str:
@@ -1118,6 +1211,76 @@ def _run_stream_scan(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_live_apply(args: argparse.Namespace) -> int:
+    try:
+        ruleset = load_rules_file(args.rules)
+    except RuleError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"error: cannot read rules file {args.rules}: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        frames = list(iter_pcap_frames_file(args.pcap))
+    except PcapError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"error: cannot read pcap file {args.pcap}: {exc}", file=sys.stderr)
+        return 1
+
+    gpu_name: str | None = None
+    if args.engine == "gpu":
+        try:
+            from .gpu import GpuUnavailableError, gpu_device_name
+
+            classifier: Any = GpuBatchClassifier(
+                ruleset, threads_per_block=args.threads
+            )
+        except ImportError as exc:
+            print(
+                f"error: GPU dependencies are not installed: {exc}",
+                file=sys.stderr,
+            )
+            return 2
+        except GpuUnavailableError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        gpu_name = gpu_device_name()
+        engine = "gpu-live"
+    else:
+        classifier = CpuBatchClassifier(ruleset)
+        engine = "cpu-live"
+
+    path = LivePath(classifier, max_inflight_batches=args.max_inflight)
+    decisions = run_live(path, frames, batch_size=args.batch_size)
+    metrics = path.metrics()
+
+    if args.json:
+        document = {
+            "engine": engine,
+            "gpu": gpu_name,
+            "pcap": args.pcap,
+            "rules": args.rules,
+            "batch_size": args.batch_size,
+            "max_inflight_batches": args.max_inflight,
+            **metrics,
+            "decisions": [decision.to_dict() for decision in decisions],
+        }
+        json.dump(document, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+        return 0
+
+    for decision in decisions:
+        print(format_live_decision_text(decision))
+    if decisions:
+        print()
+    for line in format_live_metrics_lines(metrics, gpu_name):
+        print(line)
+    return 0
+
+
 def _run_gpu_parse(args: argparse.Namespace) -> int:
     try:
         frames = list(iter_pcap_frames_file(args.pcap))
@@ -1314,6 +1477,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_scan(args)
     if args.command == "stream-scan":
         return _run_stream_scan(args)
+    if args.command == "live-apply":
+        return _run_live_apply(args)
     if args.command == "gpu-parse":
         return _run_gpu_parse(args)
     if args.command == "gpu-classify":
