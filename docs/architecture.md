@@ -48,6 +48,11 @@ Firebreak is an experimental GPU-accelerated packet classifier and intrusion-det
   (`FrameSource` -> `IngestRing` -> `LivePath` -> `VerdictSink`), with a
   lazily-read `PcapSource` and the single-threaded `IngestLoop` reference pump;
   see [ingest.md](ingest.md).
+- **Phase 4 model:** `firebreak.xdp` models the AF_XDP UMEM and
+  FILL/RX/TX/COMPLETION rings, `XdpPeer` plays the kernel/NIC side, and
+  `XdpSource`/`XdpVerdictSink` plug into the ingest contract with
+  fail-closed TX handling; `firebreak xdp-replay` replays a pcap through
+  it; see [xdp.md](xdp.md).
 
 ### Live verdict application
 
@@ -56,7 +61,8 @@ Firebreak is an experimental GPU-accelerated packet classifier and intrusion-det
   classify or whose verdict is missing or malformed, queues batches in a
   bounded buffer that signals backpressure instead of growing, and counts
   faults and recovery; see [live-path.md](live-path.md).
-- AF_XDP/DPDK ingestion and kernel verdict application remain open.
+- Real AF_XDP/DPDK socket ingestion and kernel verdict application remain
+  open.
 
 ### Telemetry
 
@@ -358,3 +364,26 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     `docs/setup.md` documents the editable install, conda CUDA libraries, wheel
     build, verification, and troubleshooting. Exact semantics are in
     [setup.md](setup.md).
+
+21. **Phase 4 AF_XDP model: UMEM, descriptor rings, and fail-closed verdict
+    sink (`firebreak.xdp`, `firebreak xdp-replay`).** `Umem` allocates and
+    frees fixed-size chunks addressed by byte offset with alignment
+    validation. `XdpRing` implements single-producer/single-consumer
+    descriptor rings with AF_XDP index semantics: power-of-two sizing,
+    free-running producer/consumer indexes with slot wraparound,
+    `reserve`/`write`/`submit` and `peek`/`read`/`release`, and
+    full-ring reserve-failure counters. `XdpSocket` pairs the UMEM with
+    FILL/RX (sized `rx_ring_size`) and TX/COMPLETION (sized
+    `tx_ring_size`) rings; `XdpPeer` simulates the kernel/NIC side
+    (FILL -> RX descriptors, TX -> COMPLETION); `XdpSource` implements
+    `FrameSource` over RX and tracks chunk ownership per in-flight frame;
+    `XdpVerdictSink` implements `VerdictSink`: `pass` queues TX, `drop`
+    frees the chunk, a full TX ring drains completions and retries, and a
+    still-full TX ring fails closed (chunk freed, counted in
+    `tx_full_drops`). `pump_xdp` runs `IngestLoop` until the source is
+    exhausted and recycles TX completions. `firebreak xdp-replay`
+    replays a pcap through this path with the CPU or GPU engine and
+    emits the decision lines, live metrics, ingest ring line, and an XDP
+    summary line, with `--json` adding every `xdp_*` counter. Exact
+    semantics are in [xdp.md](xdp.md); real Linux AF_XDP sockets, kernel
+    verdict application, DPDK, and threaded execution remain open.

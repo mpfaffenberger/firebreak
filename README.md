@@ -50,9 +50,14 @@ drops, batches move through a bounded queue that signals backpressure instead
 of growing, and fault/recovery counters are exposed. Both the CPU reference
 and the GPU rule tables can back the stage. The bounded ingress ring and
 pcap source contract (`firebreak.ingest`, `firebreak ingest`) defines what
-an AF_XDP/DPDK adapter plugs into and exercises it end to end; real
-AF_XDP/DPDK socket adapters and kernel enforcement remain open. See
-[docs/live-path.md](docs/live-path.md) and [docs/ingest.md](docs/ingest.md).
+an AF_XDP/DPDK adapter plugs into and exercises it end to end. The
+AF_XDP UMEM and descriptor-ring reference model (`firebreak.xdp`,
+`firebreak xdp-replay`) adds the FILL/RX/TX/COMPLETION rings, UMEM
+chunk ownership, a simulated peer, and a fail-closed verdict sink,
+differentially tested with the CPU reference and the RTX 3090 GPU
+engine; real AF_XDP/DPDK socket adapters and kernel enforcement remain
+open. See [docs/live-path.md](docs/live-path.md),
+[docs/ingest.md](docs/ingest.md), and [docs/xdp.md](docs/xdp.md).
 
 Phase 5 has started with rule packs (`firebreak.rulepacks`, `firebreak rulepack`):
 a `pack.yaml` manifest bundles a named rules file with an optional signature file,
@@ -88,6 +93,7 @@ python -m firebreak live-apply --rules path\to\rules.yaml path\to\trace.pcap
 python -m firebreak live-apply --engine gpu --rules path\to\rules.yaml path\to\trace.pcap
 python -m firebreak live-apply --rules path\to\rules.yaml --prometheus metrics.prom --dashboard dashboard.html path\to\trace.pcap
 python -m firebreak ingest --rules path\to\rules.yaml --ring-capacity 1024 path\to\trace.pcap
+python -m firebreak xdp-replay --rules path\to\rules.yaml --chunk-size 2048 path\to\trace.pcap
 python -m firebreak rulepack list --packs examples\rulepacks
 python -m firebreak rulepack show web-baseline --packs examples\rulepacks
 python -m firebreak rulepack validate --packs examples\rulepacks
@@ -119,6 +125,9 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
   action mapping, fail-closed drop rules, backpressure, metrics, and `firebreak live-apply`.
 - [Ingest](docs/ingest.md) — Phase 4 bounded ingress ring, pcap source,
   AF_XDP/DPDK adapter contract, and `firebreak ingest`.
+- [AF_XDP model](docs/xdp.md) — Phase 4 AF_XDP UMEM and descriptor-ring
+  reference model, chunk ownership, fail-closed verdict sink, and
+  `firebreak xdp-replay`.
 - [Setup](docs/setup.md) — packaging, RTX 3090 host setup, editable
   installs, wheel builds, and `firebreak doctor`.
 - [GPU environment](docs/gpu-environment.md) — provisioned RTX 3090 test toolchain and smoke test.

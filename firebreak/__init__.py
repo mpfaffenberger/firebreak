@@ -10,7 +10,11 @@ stage in ``firebreak.nat`` with the ``firebreak nat`` CLI. Phase 3
 starts with the CPU reference payload signature matcher in
 ``firebreak.signatures`` and the ``firebreak scan`` CLI, plus TCP stream
 reassembly and stream-level matching in ``firebreak.streams`` with the
-``firebreak stream-scan`` CLI. Phase 5 starts with rule packs in
+``firebreak stream-scan`` CLI. Phase 4 live-path verdict
+application and ingress live in ``firebreak.livepath`` and
+``firebreak.ingest``, with the AF_XDP UMEM and descriptor-ring model
+in ``firebreak.xdp`` and the ``firebreak xdp-replay`` CLI. Phase 5
+starts with rule packs in
 ``firebreak.rulepacks`` and the ``firebreak rulepack`` CLI, plus
 live-path telemetry exporters in ``firebreak.telemetry``.
 Environment and packaging self-checks live in ``firebreak.setupcheck``
