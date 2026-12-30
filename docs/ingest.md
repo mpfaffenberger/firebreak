@@ -1,0 +1,136 @@
+# Packet ingestion: bounded ring and pcap source (Phase 4)
+
+Phase 4 adds live packet ingestion. `firebreak.ingest` defines the
+transport-independent ingestion contract that AF_XDP or DPDK adapters plug
+into, and ships an offline reference implementation over `firebreak.livepath`:
+
+```
+FrameSource -> IngestRing -> LivePath (Cpu/Gpu classifier) -> VerdictSink
+```
+
+The contract mirrors an RX descriptor ring: the source hands over frames in
+bounded batches, the ring has a fixed capacity, and backpressure is signalled
+explicitly instead of dropping frames or buffering without limit. Real
+AF_XDP/DPDK socket adapters, UMEM/descriptor management and kernel verdict
+application remain open; see [Follow-ups](#follow-ups).
+
+## Interfaces
+
+- `FrameSource` (protocol): `receive(max_frames) -> list[RawFrame]` returns up
+to `max_frames` frames in arrival order, and `exhausted` is true only when no
+more frames will ever arrive. Returning `[]` while not exhausted means no
+frames are available right now; a live socket adapter always has
+`exhausted == False`. A source must never return more frames than requested
+(`IngestLoop` rejects an overfill with `ValueError`).
+- `PcapSource(path)`: classic pcap replay reference source. Frames are read
+lazily from the file as the ring has room, never loaded all at once; `pulled`
+counts frames read. Pcap and I/O errors surface unchanged from `receive`.
+- `ListSource(frames)`: in-memory source for tests and synthetic bursts.
+- `VerdictSink` (protocol): `emit(decision) -> None`, the boundary where a
+future NIC/kernel adapter would apply `pass`/`drop`/`mark`/`log` decisions.
+`RecordingSink` keeps decisions in order for inspection.
+
+## Bounded ring
+
+`IngestRing(capacity=1024)` is a fixed-capacity FIFO of raw frames:
+
+- `push(frame)` returns `True` and enqueues the frame, or returns `False` and
+  increments `full_events` when the ring is at capacity. It never grows past
+  `capacity` and never overwrites a queued frame.
+- `push_many(frames)` pushes in order until full and returns how many frames
+  were accepted.
+- `pop_batch(max_frames)` removes up to `max_frames` frames in FIFO order,
+  decrementing occupancy and incrementing `dequeued`.
+- `occupancy`, `full`, `peak_occupancy`, `stats()`, and `clear()` expose ring
+  state.
+
+## Ingest loop
+
+`IngestLoop(source, path, ring=None, ring_capacity=1024, batch_size=256,
+sink=None)` pumps a source through a ring into a `LivePath`:
+
+- It asks the source for at most the ring's free slots (`min` of capacity minus
+  occupancy), so a well-behaved source never hits a full ring.
+- A batch is popped when the ring holds `batch_size` frames, when the ring is
+  full (a ring smaller than `batch_size` flushes what it holds), when the
+  source is exhausted, or when the source currently has no frames.
+- `LivePath.submit(batch)` returning `False` (the batch queue is full) drains
+  the live path and retries the same batch, so backpressure never drops or
+  reorders frames. `live_backpressure_retries` counts those retries.
+- When the source returns no frames and is not exhausted, the pump flushes what
+the ring holds and returns; the caller can call `run()` again later.
+- Decisions are passed to `sink` as they are produced and returned by `run()`
+in frame order. The same fail-closed rules as `live-apply` apply (unparsed
+frames drop, classifier faults drop their batch and recover).
+
+`run_ingest(source, path, ring_capacity=..., batch_size=..., sink=None)` is a
+convenience wrapper around one loop.
+
+## Metrics
+
+`IngestLoop.metrics()` returns:
+
+| Key | Meaning |
+| --- | --- |
+| `ring_capacity` | Ring capacity in frames |
+| `ring_enqueued`, `ring_dequeued` | Frames pushed into and popped from the ring |
+| `ring_occupancy`, `ring_peak_occupancy` | Current and high-water ring depth |
+| `ring_full_events` | `push` calls rejected because the ring was full |
+| `source_frames` | Frames received from the source |
+| `batches_submitted`, `frames_submitted` | Batches/frames accepted by `LivePath` |
+| `live_backpressure_retries` | Retries after `LivePath.submit` returned `False` |
+
+`LivePath.metrics()` reports the classification, enforcement, fault and
+backpressure counters described in [live-path.md](live-path.md).
+
+## CLI
+
+```
+firebreak ingest --rules RULES.yaml [--engine cpu|gpu] [--batch-size N]
+    [--ring-capacity N] [--max-inflight N] [--threads N] [--json] PCAP
+```
+
+Defaults: `--engine cpu`, `--batch-size 256`, `--ring-capacity 1024`,
+`--max-inflight 4`, `--threads 256`. The CLI replays a pcap through
+`PcapSource -> IngestRing -> LivePath` and prints one line per decision (same
+format as `live-apply`), the live metrics lines, then a ring line:
+
+```
+Ring: capacity 1024, 5 enqueued, 5 dequeued, peak occupancy 5, full events 0, live backpressure retries 0
+```
+
+With `--json`, a single JSON document is printed with `engine`, `gpu`, `pcap`,
+`rules`, `batch_size`, every ingest metric, every live-path metric, and
+`decisions`. With `--engine gpu`, a `GPU: <device>` line is printed and the
+JSON `engine` is `gpu-live`; see [gpu-environment.md](gpu-environment.md) for
+the RTX 3090 verification.
+
+Exit codes: `0` success, `1` file I/O error, `2` invalid rules, invalid pcap,
+GPU unavailable, or usage error.
+
+## AF_XDP/DPDK adapter contract
+
+An AF_XDP or DPDK ingestion adapter only needs to:
+
+1. Implement `FrameSource`: pull frames from the RX ring into `RawFrame`
+   records (index, timestamp, captured bytes) in arrival order, return at most
+   `max_frames` per call, and report `exhausted` as `False` while the socket or
+   port is open.
+2. Feed `IngestLoop` with a `LivePath` using the CPU or GPU classifier.
+3. Implement `VerdictSink.emit` to write decisions back to the enforcement
+   point (XDP action / AF_XDP TX / DPDK mbuf release), dropping on `drop`.
+
+Because `IngestLoop` pulls only what fits and drains on live-path backpressure,
+a real adapter can map ring full and submit failures onto the same signals
+without silently losing frames.
+
+## Follow-ups
+
+- AF_XDP or DPDK socket adapters implementing `FrameSource` (UMEM/descriptor
+  rings, zero-copy RX, TX completion).
+- Kernel verdict application implementing `VerdictSink`.
+- Threaded producer/consumer execution: fill and drain on separate threads with
+  wakeups instead of the single-threaded reference pump.
+- Live rule reload wiring inside `LivePath`.
+- Prometheus/HTML metric families for the ingestion ring (currently the
+  exporters cover the live-path counters; see [telemetry.md](telemetry.md)).

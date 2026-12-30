@@ -44,6 +44,10 @@ Firebreak is an experimental GPU-accelerated packet classifier and intrusion-det
 
 - **v0:** pcap replay; deterministic, repeatable, easy to inspect.
 - **Later:** AF_XDP or DPDK rings for live traffic, with an XDP/eBPF or AF_XDP action shim for verdict application.
+- **Phase 4 contract:** `firebreak.ingest` defines what a live adapter implements
+  (`FrameSource` -> `IngestRing` -> `LivePath` -> `VerdictSink`), with a
+  lazily-read `PcapSource` and the single-threaded `IngestLoop` reference pump;
+  see [ingest.md](ingest.md).
 
 ### Live verdict application
 
@@ -323,3 +327,21 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     both exports alongside the existing text/JSON output. Exact semantics
     are in [telemetry.md](telemetry.md); HTTP scrape endpoints, OTLP
     shipping, and metric families for other stages remain follow-ups.
+
+19. **Phase 4 ingestion contract: bounded ring, pcap source, and reference pump (`firebreak.ingest`, `firebreak ingest`).**
+    `FrameSource` is the interface an AF_XDP/DPDK adapter implements:
+    `receive(max_frames)` returns up to that many `RawFrame`s in arrival order
+    and `exhausted` reports whether more frames will ever arrive.
+    `IngestRing(capacity)` is a fixed-capacity FIFO: `push` returns `False` and
+    counts `full_events` at capacity instead of growing or overwriting, and
+    `pop_batch` pops up to `max_frames` in FIFO order. `PcapSource` reads a
+    classic pcap lazily as the ring has room, `ListSource` backs tests, and
+    `VerdictSink.emit` is the enforcement boundary (`RecordingSink` for
+    inspection). `IngestLoop` pulls only free ring slots, pops batches of
+    `batch_size` (or a partial batch when the ring is full, the source is
+    exhausted, or it has no frames right now), drains and retries when
+    `LivePath.submit` reports backpressure, and exposes ring/submission
+    counters. `firebreak ingest` replays a pcap through this stage with the
+    CPU or GPU engine. Exact semantics are in [ingest.md](ingest.md);
+    AF_XDP/DPDK socket adapters, UMEM/descriptor management, kernel verdict
+    application, and threaded execution remain follow-ups.
