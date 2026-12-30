@@ -16,11 +16,12 @@ package works without it.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Sequence
+from typing import Any, Sequence
 
 import numpy as np
 
 from .flow import ABSENT_PORT_WORD
+from .policy import DoubleBufferedPolicy
 from .rules import VALID_ACTIONS, RuleSet
 
 
@@ -93,6 +94,14 @@ class RuleTable:
     @property
     def rule_count(self) -> int:
         return len(self.rule_names)
+
+
+@dataclass(frozen=True)
+class GpuRulePayload:
+    """Compiled host rule table plus its uploaded device copy."""
+
+    table: RuleTable
+    device_meta: Any
 
 
 @dataclass(frozen=True)
@@ -531,31 +540,34 @@ def parse_headers_gpu(
     )
 
 
-def classify_frames_gpu(
+def _empty_verdict_batch(table: RuleTable) -> VerdictBatch:
+    return VerdictBatch(
+        count=0,
+        headers=_empty_headers(),
+        rule_names=table.rule_names,
+        rule_index=np.zeros(0, dtype=np.int32),
+        action=np.zeros(0, dtype=np.uint8),
+        flow_hash=np.zeros(0, dtype=np.uint64),
+        rule_hits=np.zeros(table.rule_count, dtype=np.int64),
+        default_hits=0,
+    )
+
+
+def _classify_with_device_table(
     frames: Sequence[bytes],
-    ruleset: RuleSet,
-    *,
-    threads_per_block: int = 256,
+    device_meta: Any,
+    table: RuleTable,
+    default_action: str,
+    threads_per_block: int,
 ) -> VerdictBatch:
-    """Parse and classify a frame batch on the GPU in one upload round trip."""
+    """Run parse + classify kernels using an already-uploaded rule table."""
     if threads_per_block < 1:
         raise ValueError(
             f"threads_per_block must be at least 1, got {threads_per_block}"
         )
-    table = compile_rule_table(ruleset)
-    default_action = np.uint8(ACTION_INDEX[ruleset.default_action])
     count = len(frames)
     if count == 0:
-        return VerdictBatch(
-            count=0,
-            headers=_empty_headers(),
-            rule_names=table.rule_names,
-            rule_index=np.zeros(0, dtype=np.int32),
-            action=np.zeros(0, dtype=np.uint8),
-            flow_hash=np.zeros(0, dtype=np.uint64),
-            rule_hits=np.zeros(table.rule_count, dtype=np.int64),
-            default_hits=0,
-        )
+        return _empty_verdict_batch(table)
     if not gpu_available():
         raise GpuUnavailableError(
             "no CUDA device or Numba CUDA toolchain available; "
@@ -563,6 +575,7 @@ def classify_frames_gpu(
         )
     from numba import cuda
 
+    default_action_index = np.uint8(ACTION_INDEX[default_action])
     matrix, lengths = pack_frames(frames)
     width = int(matrix.shape[1])
     (
@@ -576,7 +589,6 @@ def classify_frames_gpu(
     ) = _launch_parse_kernel(matrix, lengths, threads_per_block)
 
     kernel = _classify_kernel()
-    d_meta = cuda.to_device(table.meta)
     d_rule = cuda.device_array(count, dtype=np.int32)
     d_action = cuda.device_array(count, dtype=np.uint8)
     d_hash = cuda.device_array(count, dtype=np.uint64)
@@ -589,8 +601,8 @@ def classify_frames_gpu(
         d_src_port,
         d_dst_port,
         d_tcp_flags,
-        d_meta,
-        default_action,
+        device_meta,
+        default_action_index,
         d_rule,
         d_action,
         d_hash,
@@ -626,3 +638,95 @@ def classify_frames_gpu(
         rule_hits=rule_hits,
         default_hits=int(np.count_nonzero(rule_index < 0)),
     )
+
+
+def classify_frames_gpu(
+    frames: Sequence[bytes],
+    ruleset: RuleSet,
+    *,
+    threads_per_block: int = 256,
+) -> VerdictBatch:
+    """Parse and classify a frame batch on the GPU in one upload round trip."""
+    if threads_per_block < 1:
+        raise ValueError(
+            f"threads_per_block must be at least 1, got {threads_per_block}"
+        )
+    table = compile_rule_table(ruleset)
+    if len(frames) == 0:
+        return _empty_verdict_batch(table)
+    if not gpu_available():
+        raise GpuUnavailableError(
+            "no CUDA device or Numba CUDA toolchain available; "
+            "see docs/gpu-environment.md"
+        )
+    from numba import cuda
+
+    device_meta = cuda.to_device(table.meta)
+    return _classify_with_device_table(
+        frames,
+        device_meta,
+        table,
+        ruleset.default_action,
+        threads_per_block,
+    )
+
+
+def _prepare_gpu_rule_payload(ruleset: RuleSet) -> GpuRulePayload:
+    if not gpu_available():
+        raise GpuUnavailableError(
+            "no CUDA device or Numba CUDA toolchain available; "
+            "see docs/gpu-environment.md"
+        )
+    from numba import cuda
+
+    table = compile_rule_table(ruleset)
+    return GpuRulePayload(
+        table=table,
+        device_meta=cuda.to_device(table.meta),
+    )
+
+
+class GpuRuleBuffers(DoubleBufferedPolicy):
+    """Double-buffered device rule tables swapped at a batch boundary.
+
+    Each policy buffer holds a compiled host ``RuleTable`` and its uploaded
+    device ``int64`` meta array. ``stage`` compiles and uploads the next rule
+    set into the inactive device buffer while the active buffer keeps
+    classifying; ``activate`` swaps them. A batch that already took a
+    reference to the active buffer finishes against that buffer unchanged.
+    """
+
+    def __init__(
+        self, ruleset: RuleSet, *, source: str | None = None
+    ) -> None:
+        super().__init__(
+            ruleset,
+            source=source,
+            prepare=_prepare_gpu_rule_payload,
+        )
+
+    @property
+    def active_table(self) -> RuleTable:
+        payload: GpuRulePayload = self.active_slot.payload
+        return payload.table
+
+    def classify_frames(
+        self,
+        frames: Sequence[bytes],
+        *,
+        threads_per_block: int = 256,
+    ) -> VerdictBatch:
+        """Classify a batch with the active device rule table."""
+        if threads_per_block < 1:
+            raise ValueError(
+                f"threads_per_block must be at least 1, got {threads_per_block}"
+            )
+        slot = self.active_slot
+        payload: GpuRulePayload = slot.payload
+        return _classify_with_device_table(
+            frames,
+            payload.device_meta,
+            payload.table,
+            slot.snapshot.default_action,
+            threads_per_block,
+        )

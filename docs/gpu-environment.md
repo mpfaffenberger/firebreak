@@ -90,3 +90,16 @@ python -m pytest tests/test_gpu_classifier.py tests/test_gpu_bench.py -v
 Verified on 2026-12-30 on the RTX 3090: `tests/test_gpu_bench.py` 15 passed
 (batch-size sweep against CPU counters, transfer byte accounting, empty pcap,
 CLI text/JSON) and the full suite 142 passed.
+
+The Phase 2 double-buffered GPU rule tables (`firebreak.gpu.GpuRuleBuffers`)
+use the same stack. Verify them on the RTX 3090 with:
+
+```powershell
+python -m pytest tests/test_gpu_reload.py -v
+# 4 passed
+```
+
+Verified on 2026-12-30 on the RTX 3090: `tests/test_gpu_reload.py` 4 passed
+(staged rules leave the active device table and results unchanged, activation
+switches each generation to the CPU reference output, pending replacement,
+multi-block batches and the no-CUDA guard) and the full suite 179 passed.

@@ -21,6 +21,7 @@ from .flowtable import (
 )
 from .packet import Packet, protocol_name
 from .pcap import PcapError, RawFrame, iter_pcap_file, iter_pcap_frames_file
+from .policy import DoubleBufferedPolicy, ReloadableClassifier
 from .rules import RuleError, load_rules_file
 
 
@@ -59,6 +60,25 @@ def _batch_sizes_arg(value: str) -> tuple[int, ...]:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
+def _reload_spec(value: str) -> tuple[int, str]:
+    index_text, separator, path = value.partition("=")
+    if not separator or not index_text.strip() or not path:
+        raise argparse.ArgumentTypeError(
+            f"expected INDEX=FILE, got {value!r}"
+        )
+    try:
+        index = int(index_text.strip())
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"expected a non-negative packet index, got {index_text!r}"
+        ) from exc
+    if index < 0:
+        raise argparse.ArgumentTypeError(
+            f"expected a non-negative packet index, got {index_text!r}"
+        )
+    return index, path
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="firebreak",
@@ -75,6 +95,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     pcap_parser.add_argument(
         "--rules", "-r", required=True, metavar="FILE", help="YAML rules file"
+    )
+    pcap_parser.add_argument(
+        "--reload",
+        action="append",
+        type=_reload_spec,
+        default=None,
+        metavar="INDEX=FILE",
+        help=(
+            "stage and activate a new rules file before packet INDEX "
+            "(repeatable)"
+        ),
     )
     pcap_parser.add_argument(
         "--json",
@@ -219,21 +250,26 @@ def _endpoint(ip_text: str | None, port: int | None) -> str:
     return ip_text
 
 
-def format_verdict_text(verdict: Verdict) -> str:
+def format_verdict_text(
+    verdict: Verdict, *, show_generation: bool = False
+) -> str:
     packet = verdict.packet
     proto = protocol_name(packet.protocol) if packet.parsed else "unparsed"
     src = _endpoint(packet.src_ip_text, packet.src_port)
     dst = _endpoint(packet.dst_ip_text, packet.dst_port)
     rule_label = verdict.rule if verdict.rule is not None else "default"
-    return (
+    text = (
         f"{packet.index} {packet.timestamp_text} {proto} "
         f"{src} -> {dst} {verdict.action} {rule_label}"
     )
+    if show_generation and verdict.generation is not None:
+        text += f" generation={verdict.generation}"
+    return text
 
 
 def verdict_to_dict(verdict: Verdict) -> dict[str, Any]:
     packet: Packet = verdict.packet
-    return {
+    data: dict[str, Any] = {
         "index": packet.index,
         "timestamp": packet.timestamp_text,
         "parsed": packet.parsed,
@@ -246,6 +282,9 @@ def verdict_to_dict(verdict: Verdict) -> dict[str, Any]:
         "action": verdict.action,
         "rule": verdict.rule,
     }
+    if verdict.generation is not None:
+        data["generation"] = verdict.generation
+    return data
 
 
 def _gpu_header_dict(frame: RawFrame, batch: Any, position: int) -> dict[str, Any]:
@@ -466,6 +505,21 @@ def format_gpu_bench_text(result: Any) -> str:
     return "\n".join(lines)
 
 
+def _format_generation_summary(summary: dict[str, Any]) -> list[str]:
+    rules = summary["rules"]
+    rule_word = "rule" if len(rules) == 1 else "rules"
+    source = summary.get("source") or "-"
+    lines = [
+        f"Generation {summary['generation']} ({len(rules)} {rule_word}, "
+        f"default {summary['default_action']}, {source}): "
+        f"{summary['packets']} packets, default "
+        f"({summary['default_action']}) {summary['default_hits']}"
+    ]
+    for rule in rules:
+        lines.append(f"  Rule {rule['name']} ({rule['action']}): {rule['hits']}")
+    return lines
+
+
 def _run_pcap(args: argparse.Namespace) -> int:
     try:
         ruleset = load_rules_file(args.rules)
@@ -476,6 +530,21 @@ def _run_pcap(args: argparse.Namespace) -> int:
         print(f"error: cannot read rules file {args.rules}: {exc}", file=sys.stderr)
         return 1
 
+    reload_specs = sorted(args.reload or [], key=lambda item: item[0])
+    reload_rules: list[tuple[int, Any, str]] = []
+    for index, path in reload_specs:
+        try:
+            reload_rules.append((index, load_rules_file(path), path))
+        except RuleError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        except OSError as exc:
+            print(
+                f"error: cannot read rules file {path}: {exc}",
+                file=sys.stderr,
+            )
+            return 1
+
     try:
         packets = list(iter_pcap_file(args.pcap))
     except PcapError as exc:
@@ -484,6 +553,59 @@ def _run_pcap(args: argparse.Namespace) -> int:
     except OSError as exc:
         print(f"error: cannot read pcap file {args.pcap}: {exc}", file=sys.stderr)
         return 1
+
+    if reload_rules:
+        for index, _, _ in reload_rules:
+            if index >= len(packets):
+                print(
+                    f"error: reload index {index} is out of range for "
+                    f"{len(packets)} packets",
+                    file=sys.stderr,
+                )
+                return 2
+        policy = DoubleBufferedPolicy(ruleset, source=str(args.rules))
+        reloadable = ReloadableClassifier(policy)
+        pending = list(reload_rules)
+        verdicts = []
+        for packet in packets:
+            while pending and pending[0][0] <= packet.index:
+                _, next_ruleset, path = pending.pop(0)
+                policy.stage(next_ruleset, source=path)
+                policy.activate(at=packet.index)
+            verdicts.append(reloadable.classify_packet(packet))
+        summary = reloadable.summary()
+        sources = {
+            snapshot.generation: snapshot.source
+            for snapshot in policy.history
+        }
+        generation_summaries = [
+            {**item, "source": sources.get(item["generation"])}
+            for item in reloadable.all_summaries()
+        ]
+        if args.json:
+            document = {
+                "packets": len(packets),
+                "generation": summary["generation"],
+                "default_action": summary["default_action"],
+                "default_hits": summary["default_hits"],
+                "rules": summary["rules"],
+                "generations": generation_summaries,
+                "reloads": [event.to_dict() for event in policy.reloads],
+                "verdicts": [verdict_to_dict(v) for v in verdicts],
+            }
+            json.dump(document, sys.stdout, indent=2)
+            sys.stdout.write("\n")
+            return 0
+
+        for verdict in verdicts:
+            print(format_verdict_text(verdict, show_generation=True))
+        if verdicts:
+            print()
+        print(f"Packets: {len(packets)}")
+        for gen_summary in generation_summaries:
+            for line in _format_generation_summary(gen_summary):
+                print(line)
+        return 0
 
     classifier = Classifier(ruleset)
     verdicts = list(classifier.classify(packets))
