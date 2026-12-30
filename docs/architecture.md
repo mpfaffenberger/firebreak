@@ -274,3 +274,14 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     Metrics cover pass/drop/log/mark counts, faults, recovery and backpressure.
     Exact semantics are in [live-path.md](live-path.md); AF_XDP/DPDK ingestion,
     kernel verdict application and reload wiring remain follow-ups.
+
+16. **Phase 5 start: rule packs (`firebreak.rulepacks`, `firebreak rulepack`).**
+    A rule pack is a directory with a `pack.yaml` manifest (`version`, `name`,
+    `description`, optional relative `rules` and `signatures` paths) plus the
+    files it references; at least one of rules or signatures is required.
+    Packs are validated as a unit with the existing rule and signature loaders,
+    reject unknown keys, non-relative or escaping paths, duplicate names, and
+    missing or invalid files, and expose `RulePack` summaries.
+    `firebreak rulepack list|show|validate` inspects a packs directory (default
+    `examples/rulepacks`, which ships `web-baseline` and `dns-guard`). Exact
+    semantics are in [rule-packs.md](rule-packs.md).

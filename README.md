@@ -51,6 +51,11 @@ of growing, and fault/recovery counters are exposed. Both the CPU reference
 and the GPU rule tables can back the stage; AF_XDP/DPDK ingestion and kernel
 enforcement remain open. See [docs/live-path.md](docs/live-path.md).
 
+Phase 5 has started with rule packs (`firebreak.rulepacks`, `firebreak rulepack`):
+a `pack.yaml` manifest bundles a named rules file with an optional signature file,
+validated as a unit, with example packs under `examples/rulepacks/`; see
+[docs/rule-packs.md](docs/rule-packs.md).
+
 ## Quick start
 
 ```powershell
@@ -67,6 +72,9 @@ python -m firebreak stream-scan --signatures path\to\signatures.yaml path\to\tra
 python -m firebreak stream-scan --signatures path\to\signatures.yaml --alerts path\to\stream-alerts.jsonl path\to\trace.pcap
 python -m firebreak live-apply --rules path\to\rules.yaml path\to\trace.pcap
 python -m firebreak live-apply --engine gpu --rules path\to\rules.yaml path\to\trace.pcap
+python -m firebreak rulepack list --packs examples\rulepacks
+python -m firebreak rulepack show web-baseline --packs examples\rulepacks
+python -m firebreak rulepack validate --packs examples\rulepacks
 python -m firebreak gpu-parse path\to\trace.pcap
 python -m firebreak gpu-classify --rules path\to\rules.yaml path\to\trace.pcap
 python -m firebreak gpu-bench --rules path\to\rules.yaml --batch-sizes 64,256,1024,4096 path\to\trace.pcap
@@ -85,6 +93,8 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
 - [Rule reload](docs/rule-reload.md) — Phase 2 double-buffered rule reload, generations, per-generation counters, and `firebreak pcap --reload`.
 - [Payload signatures](docs/signatures.md) — Phase 3 CPU reference literal/hex/regex payload matcher, payload extraction, severity metadata, alert records, and `firebreak scan`.
 - [TCP streams](docs/streams.md) — Phase 3 CPU reference directional TCP stream reassembly (out-of-order segments, retransmissions/overlaps, sequence wrap) and stream-level signature scanning with `firebreak stream-scan`.
+- [Rule packs](docs/rule-packs.md) — Phase 5 rule/signature packs, `pack.yaml`
+  manifest validation, example packs, and `firebreak rulepack`.
 - [Live path](docs/live-path.md) — Phase 4 fail-closed verdict application,
   action mapping, fail-closed drop rules, backpressure, metrics, and `firebreak live-apply`.
 - [GPU environment](docs/gpu-environment.md) — provisioned RTX 3090 test toolchain and smoke test.
