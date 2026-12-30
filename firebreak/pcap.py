@@ -106,6 +106,7 @@ def _parse_ipv4(
     src_port: int | None = None
     dst_port: int | None = None
     tcp_flags: int | None = None
+    packet_payload = l4
 
     if frag_offset == 0:
         if protocol == 6:  # TCP
@@ -117,12 +118,15 @@ def _parse_ipv4(
             src_port = int.from_bytes(l4[0:2], "big")
             dst_port = int.from_bytes(l4[2:4], "big")
             tcp_flags = l4[13]
+            packet_payload = l4[data_offset:]
         elif protocol == 17:  # UDP
             if len(l4) < 8:
                 return unparsed()
             src_port = int.from_bytes(l4[0:2], "big")
             dst_port = int.from_bytes(l4[2:4], "big")
-        # ICMP and other protocols carry no L4 ports in v0.
+            packet_payload = l4[8:]
+        # ICMP and other protocols carry no L4 ports in v0; their payload
+        # stays the full IP payload after the IPv4 header.
     # Non-first fragments (frag_offset != 0) have no L4 header in this frame;
     # they remain parsed and can match IP/protocol-only rules.
 
@@ -139,6 +143,7 @@ def _parse_ipv4(
         src_port=src_port,
         dst_port=dst_port,
         tcp_flags=tcp_flags,
+        payload=packet_payload,
     )
 
 

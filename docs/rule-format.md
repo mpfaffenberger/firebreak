@@ -106,6 +106,7 @@ expected.
   eight classic flag bits in the TCP flags byte are exposed; NS is ignored.
 - UDP header must be at least 8 bytes. ICMP and other IPv4 protocols carry no
   ports or flags in v0.
+- Captured payload bytes are exposed on `Packet.payload`: TCP bytes after the TCP header (options skipped), UDP bytes after the 8-byte header, and all bytes after the IPv4 header for ICMP, other protocols, and non-first fragments. Payload signature matching is documented in [signatures.md](signatures.md).
 - Truncated or malformed headers make the packet unparsed (rule 7 above).
 
 ## CLI output
