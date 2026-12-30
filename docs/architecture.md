@@ -47,8 +47,8 @@ Firebreak is an experimental GPU-accelerated packet classifier and intrusion-det
 
 ### IDS path
 
-- Phase 3 reference: YAML literal/hex/regex signatures over extracted packet payloads (`firebreak.signatures`, `firebreak scan`); see [signatures.md](signatures.md).
-- Later: GPU literal-signature scanning, alert output, and flow-level alerts.
+- Phase 3 reference: YAML literal/hex/regex signatures over extracted packet payloads (`firebreak.signatures`, `firebreak scan`), signature severity/description metadata, and sequential alert records (`firebreak.alerts`, `firebreak scan --alerts`); see [signatures.md](signatures.md).
+- Later: GPU literal-signature scanning, alert transport/shipping, and flow-level alerts.
 - Start with header classification; payload matching is added as a separate CPU reference stage before a GPU kernel.
 
 ## Data flow
@@ -218,3 +218,15 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     regex matches are skipped. Regex scanning is Python `re` on the CPU reference
     only; a GPU literal-signature kernel, stream reassembly, and alert pipeline
     remain follow-ups. Exact semantics are in [signatures.md](signatures.md).
+
+13. **Phase 3 alert output: signature severity/description metadata and sequential alert records (`firebreak.alerts`, `firebreak scan --alerts`).**
+    YAML signatures accept optional `severity` (`info`, `low`, `medium`, `high`,
+    `critical`; default `medium`) and `description`. `AlertLog` numbers matches
+    sequentially (`alert_id` starting at 1), attaches severity/description/pattern
+    from the signature, and counts alerts per severity; `alert_to_dict` defines
+    the record schema and `write_alerts_jsonl` writes one compact JSON object per
+    line. `firebreak scan` text and JSON output include match severities, an
+    `Alerts:` summary, `total_alerts`/`severity_counts`, and the full alert list;
+    `--alerts FILE` writes the JSON Lines alert log. Alert transport/shipping and
+    GPU signature scanning remain follow-ups. Exact semantics are in
+    [signatures.md](signatures.md).

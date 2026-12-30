@@ -31,7 +31,10 @@ Phase 2 has started with the CPU reference flow table and connection tracking mo
 signature matcher (`firebreak.signatures`, `firebreak scan`): a YAML signature format
 for literal `content`, `hex`, and `regex` patterns with optional rule-format header
 predicates, payload extraction on `Packet.payload`, earliest-match offsets, and
-per-signature counters with text and JSON CLI output. See
+per-signature counters with text and JSON CLI output. Signatures also carry
+optional `severity`/`description` metadata, and `firebreak.alerts` turns
+matches into sequential alert records with per-severity counters
+(`firebreak scan --alerts FILE` writes them as JSON Lines). See
 [docs/signatures.md](docs/signatures.md).
 
 ## Quick start
@@ -45,6 +48,7 @@ python -m firebreak bench --rules path\to\rules.yaml path\to\trace.pcap
 python -m firebreak flows path\to\trace.pcap
 python -m firebreak nat --nat path\to\nat.yaml path\to\trace.pcap
 python -m firebreak scan --signatures path\to\signatures.yaml path\to\trace.pcap
+python -m firebreak scan --signatures path\to\signatures.yaml --alerts path\to\alerts.jsonl path\to\trace.pcap
 python -m firebreak gpu-parse path\to\trace.pcap
 python -m firebreak gpu-classify --rules path\to\rules.yaml path\to\trace.pcap
 python -m firebreak gpu-bench --rules path\to\rules.yaml --batch-sizes 64,256,1024,4096 path\to\trace.pcap
@@ -61,7 +65,7 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
 - [Flow table](docs/flow-table.md) — Phase 2 CPU reference flow table, full TCP state tracking, per-state timeouts, and `firebreak flows`.
 - [NAT](docs/nat.md) — Phase 2 CPU reference SNAT/DNAT stage, mapping table, port allocation, and `firebreak nat`.
 - [Rule reload](docs/rule-reload.md) — Phase 2 double-buffered rule reload, generations, per-generation counters, and `firebreak pcap --reload`.
-- [Payload signatures](docs/signatures.md) — Phase 3 CPU reference literal/hex/regex payload matcher, payload extraction, and `firebreak scan`.
+- [Payload signatures](docs/signatures.md) — Phase 3 CPU reference literal/hex/regex payload matcher, payload extraction, severity metadata, alert records, and `firebreak scan`.
 - [GPU environment](docs/gpu-environment.md) — provisioned RTX 3090 test toolchain and smoke test.
 - [GPU header parser](docs/gpu-header-parser.md) — Phase 1 batch upload, CUDA header parser, and `firebreak gpu-parse`.
 - [GPU flow hashing and classifier](docs/gpu-classifier.md) — Phase 1 5-tuple hash, rule table, CUDA first-match classifier, and `firebreak gpu-classify`.

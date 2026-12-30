@@ -1,10 +1,11 @@
 # Firebreak payload signatures (Phase 3 reference)
 
 This document describes the Phase 3 CPU reference payload signature matcher
-(`firebreak.signatures` and `firebreak scan`): a small YAML format for literal,
-hex and regex signatures over packet payloads, the exact payload extraction
-and matching semantics, and the CLI output. It is the golden implementation for
-Phase 3; a GPU literal-signature kernel and alert output are follow-ups.
+(`firebreak.signatures`, `firebreak.alerts`, and `firebreak scan`): a small YAML
+format for literal, hex, and regex signatures over packet payloads, the exact
+payload extraction and matching semantics, signature severity metadata and
+alert records, and the CLI output. It is the golden implementation for
+Phase 3; a GPU literal-signature kernel and stream reassembly are follow-ups.
 
 ## Example
 
@@ -15,10 +16,13 @@ signatures:
     content: "GET /"
     protocol: tcp
     dst_port: 80
+    severity: high
+    description: HTTP request line in cleartext
   - name: ssh-banner
     regex: '^SSH-2\.0-'
     protocol: tcp
     dst_port: 22
+    severity: low
   - name: http-host
     content: "Host:"
     nocase: true
@@ -26,6 +30,7 @@ signatures:
     dst_port: 8000-8080
   - name: elf-magic
     hex: "7f 45 4c 46"
+    description: ELF binary header
 ```
 
 ## File structure
@@ -48,6 +53,8 @@ Unknown top-level keys are rejected.
 | `hex` | one of three | string | Literal byte pattern as hex pairs. Must not be empty. |
 | `regex` | one of three | string | Python `re` pattern over bytes. Must not be empty. |
 | `nocase` | no | bool | ASCII case-insensitive matching. Valid with `content` and `regex` only. |
+| `severity` | no | string | Alert severity: `info`, `low`, `medium`, `high`, or `critical` (lowercase). Default `medium`. |
+| `description` | no | string | Free-form alert description included in alert records. Default empty string. |
 | `src` | no | string | Source IPv4 address or CIDR. Absent means any source. |
 | `dst` | no | string | Destination IPv4 address or CIDR. Absent means any destination. |
 | `protocol` | no | string/int | `tcp`, `udp`, `icmp`, `any`, or an IPv4 protocol number `0-255`. Absent or `any` means any protocol. |
@@ -110,16 +117,52 @@ payload (for example a bare TCP SYN) has an empty payload.
    occurrences of the same signature in the same packet are not reported
    separately.
 5. **Ordering.** Matches are emitted in packet order, and within a packet in
-   signature file order.
+   signature file order. Alerts keep the same order and receive sequential
+   1-based `alert_id` values.
 6. **No reassembly yet.** Matching is per packet on the captured transport
    payload; TCP streams split across segments are not reassembled. Stream-level
    matching is the next Phase 3 roadmap item after alerts.
-7. **No side effects.** Scanning only reports matches and counters; packets
-   are not modified or dropped.
+7. **No side effects.** Scanning only reports matches, alerts, and counters;
+   packets are not modified or dropped.
+
+## Signature metadata and alert records
+
+- `Signature.severity` defaults to `medium` and must be one of the five
+  lowercase levels (`info`, `low`, `medium`, `high`, `critical`);
+  `Signature.description` defaults to `""`. Both are validated at load time.
+- `firebreak.alerts.AlertLog` turns matches into sequential `Alert` records:
+  `alert_id` starts at 1 and increments in match order, and each alert carries
+  the matching signature's `severity`, `description`, and pattern text.
+- `AlertLog.severity_counts` counts alerts per level (all five levels are
+  always present, including zeros); `AlertLog.summary()` returns
+  `{"alerts": N, "severities": {...}}`.
+- `alert_to_dict(alert)` returns the alert record schema: the same packet
+  fields as `signature_match_to_dict`, plus `alert_id`, `severity`,
+  `description`, and `pattern`.
+- `write_alerts_jsonl(path, alerts)` writes one compact JSON object per line
+  (JSON Lines), creating or truncating the file with `\n` line endings, and
+  returns the number of alerts written.
+
+Alert record fields:
+
+| Key | Meaning |
+| --- | --- |
+| `alert_id` | 1-based sequential alert number in scan order. |
+| `index` | Packet index in the pcap. |
+| `timestamp` | Packet timestamp as `seconds.fraction` text. |
+| `protocol` | `tcp`, `udp`, `icmp`, protocol number, or `unparsed`. |
+| `src`, `src_port`, `dst`, `dst_port` | Packet endpoints (`null` when unavailable). |
+| `signature` | Signature name. |
+| `severity` | Signature severity level. |
+| `description` | Signature description (`""` when unset). |
+| `kind` | `content`, `hex`, or `regex`. |
+| `pattern` | Original pattern text from the signature file. |
+| `offset`, `length` | Earliest match offset and byte length in the payload. |
 
 ## Python API
 
 ```python
+from firebreak.alerts import AlertLog, alert_to_dict, write_alerts_jsonl
 from firebreak.signatures import (
     SignatureScanner,
     load_signatures_file,
@@ -128,9 +171,12 @@ from firebreak.signatures import (
 
 sigset = load_signatures_file("signatures.yaml")
 scanner = SignatureScanner(sigset)
+alert_log = AlertLog(sigset)
 for packet in packets:
-    for match in scanner.scan_packet(packet):
-        print(match.packet.index, match.signature, match.offset, match.length)
+    alerts = alert_log.record_all(scanner.scan_packet(packet))
+    for alert in alerts:
+        print(alert.alert_id, alert.severity, alert.match.signature)
+write_alerts_jsonl("alerts.jsonl", alert_log.alerts)
 summary = scanner.summary()
 ```
 
@@ -139,32 +185,42 @@ summary = scanner.summary()
   failures raise `SignatureError`.
 - `SignatureScanner.scan_packet(packet)` returns the packet's matches in
   signature order; `scan(packets)` yields every match across an iterable;
-  `summary()` returns packet and per-signature counters.
+  `summary()` returns packet and per-signature counters (including each
+  signature's `severity` and `description`).
 - `SignatureMatch` carries `packet`, `signature` (name), `kind` (`content`,
   `hex`, or `regex`), `offset`, and `length`.
-- `signature_match_to_dict(match)` converts a match to the alert-style JSON
-  fields used by `firebreak scan --json`.
+- `signature_match_to_dict(match)` converts a match to the match JSON fields
+  used by `firebreak scan --json`.
+- `AlertLog.record(match)` / `record_all(matches)` produce `Alert` records;
+  `Alert` carries `alert_id`, `match`, `severity`, `description`, `pattern`,
+  and a `signature` property; `alert_to_dict(alert)` returns the alert record.
 
 ## CLI output
 
-`firebreak scan --signatures SIGNATURES.yaml PCAP [--json]`
+`firebreak scan --signatures SIGNATURES.yaml PCAP [--json] [--alerts FILE]`
 
-Text output prints one line per match, then counters:
+Text output prints one line per alert, then counters:
 
 ```
-0 1700000000.000001 tcp 10.0.0.1:1234 -> 10.0.0.2:80 http-get content offset=3 len=5
-1 1700000000.000002 tcp 10.0.0.1:1234 -> 10.0.0.2:22 ssh-banner regex offset=0 len=8
-2 1700000000.000003 udp 10.0.0.1:5353 -> 10.0.0.2:9999 magic-bytes hex offset=1 len=4
+0 1700000000.000001 tcp 10.0.0.1:1234 -> 10.0.0.2:80 http-get content offset=3 len=5 severity=high
+1 1700000000.000002 tcp 10.0.0.1:1234 -> 10.0.0.2:22 ssh-banner regex offset=0 len=8 severity=medium
+2 1700000000.000003 udp 10.0.0.1:5353 -> 10.0.0.2:9999 magic-bytes hex offset=1 len=4 severity=low
 
 Packets: 5 (3 with matches, 1 unparsed)
 Matches: 3
-Signature http-get (content): 1 matches
-Signature ssh-banner (regex): 1 matches
-Signature magic-bytes (hex): 1 matches
+Alerts: 3 (info 0, low 1, medium 1, high 1, critical 0)
+Signature http-get (content, severity=high): 1 matches
+Signature ssh-banner (regex, severity=medium): 1 matches
+Signature magic-bytes (hex, severity=low): 1 matches
 ```
 
 Line format:
-`index timestamp protocol src[:port] -> dst[:port] signature kind offset=N len=M`.
+`index timestamp protocol src[:port] -> dst[:port] signature kind offset=N len=M severity=LEVEL`.
+
+With `--alerts FILE`, the alerts are also written to `FILE` as JSON Lines in
+scan order (one compact alert record per line, using the schema above).
+`--alerts` works with both text and JSON stdout; a write failure prints an
+error to stderr and exits with code `1`.
 
 With `--json`, a single JSON document is printed:
 
@@ -177,8 +233,17 @@ With `--json`, a single JSON document is printed:
   "unparsed": 1,
   "packets_with_matches": 3,
   "total_matches": 3,
+  "total_alerts": 3,
+  "severity_counts": {"info": 0, "low": 1, "medium": 1, "high": 1, "critical": 0},
   "signatures": [
-    {"name": "http-get", "kind": "content", "pattern": "GET /", "matches": 1}
+    {
+      "name": "http-get",
+      "kind": "content",
+      "pattern": "GET /",
+      "severity": "high",
+      "description": "HTTP request line",
+      "matches": 1
+    }
   ],
   "matches": [
     {
@@ -194,19 +259,38 @@ With `--json`, a single JSON document is printed:
       "offset": 3,
       "length": 5
     }
+  ],
+  "alerts": [
+    {
+      "alert_id": 1,
+      "index": 0,
+      "timestamp": "1700000000.000001",
+      "protocol": "tcp",
+      "src": "10.0.0.1",
+      "src_port": 1234,
+      "dst": "10.0.0.2",
+      "dst_port": 80,
+      "signature": "http-get",
+      "severity": "high",
+      "description": "HTTP request line",
+      "kind": "content",
+      "pattern": "GET /",
+      "offset": 3,
+      "length": 5
+    }
   ]
 }
 ```
 
-Exit codes: `0` success, `1` file I/O error, `2` invalid signatures, invalid
-pcap, or usage error. Error messages go to stderr.
+Exit codes: `0` success, `1` file I/O error (including alert log writes), `2`
+invalid signatures, invalid pcap, or usage error. Error messages go to stderr.
 
 ## Limits and follow-ups
 
 - CPU reference only; payload bytes are not yet parsed or uploaded by the GPU
   path. A GPU literal-signature matching kernel checked against this reference
   is the planned fast-path follow-up.
-- Alert output (severity, rule metadata, alert records) and per-signature
-  counters in the pcap/policy pipeline are the next Phase 3 roadmap item.
+- Alert records are local scan output (stdout or `--alerts` JSON Lines) with no
+  alert transport/shipping or suppression/rate limiting yet.
 - Stream-level matching and TCP reassembly are intentionally out of scope for
   this stage.
