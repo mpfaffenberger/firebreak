@@ -11,8 +11,9 @@ FrameSource -> IngestRing -> LivePath (Cpu/Gpu classifier) -> VerdictSink
 The contract mirrors an RX descriptor ring: the source hands over frames in
 bounded batches, the ring has a fixed capacity, and backpressure is signalled
 explicitly instead of dropping frames or buffering without limit. The
-AF_XDP UMEM and descriptor-ring model lives in [xdp.md](xdp.md); real
-AF_XDP/DPDK socket adapters and kernel verdict application remain open;
+AF_XDP UMEM and descriptor-ring model lives in [xdp.md](xdp.md), and the
+DPDK mbuf/burst-port model lives in [dpdk.md](dpdk.md); real AF_XDP/DPDK
+socket adapters and kernel verdict application remain open;
 see [Follow-ups](#follow-ups).
 
 ## Interfaces
@@ -128,8 +129,9 @@ without silently losing frames.
 ## Follow-ups
 
 - AF_XDP or DPDK socket adapters implementing `FrameSource` (the offline
-  UMEM/descriptor-ring model is in `firebreak.xdp`; see [xdp.md](xdp.md);
-  real sockets, zero-copy RX, and TX completion remain open).
+  AF_XDP model is in `firebreak.xdp` / [xdp.md](xdp.md) and the offline DPDK
+  model is in `firebreak.dpdk` / [dpdk.md](dpdk.md); real sockets, zero-copy
+  RX, and TX completion remain open).
 - Kernel verdict application implementing `VerdictSink`.
 - Threaded producer/consumer execution: fill and drain on separate threads with
   wakeups instead of the single-threaded reference pump.

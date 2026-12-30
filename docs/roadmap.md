@@ -50,7 +50,11 @@ The AF_XDP UMEM and descriptor-ring reference model (FILL/RX/TX/COMPLETION
 rings, chunk ownership, TX backpressure, fail-closed verdict sink) is
 implemented and tested offline in `firebreak.xdp` / `firebreak xdp-replay`
 against the CPU reference and the RTX 3090 GPU engine (see [xdp.md](xdp.md)).
-Attaching it to real AF_XDP/DPDK sockets, kernel verdict application, and
+The DPDK mbuf pool and RX/TX burst-port reference model (descriptor refill,
+partial TX bursts, mbuf ownership, fail-closed verdict sink) is implemented
+and tested offline in `firebreak.dpdk` / `firebreak dpdk-replay` against the
+CPU reference and the RTX 3090 GPU engine (see [dpdk.md](dpdk.md)). Attaching
+either model to real AF_XDP/DPDK sockets, kernel verdict application, and
 threaded producer/consumer ingestion is still open.
 
 ## Phase 5 — Ecosystem
