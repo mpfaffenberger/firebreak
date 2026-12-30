@@ -47,8 +47,9 @@ Firebreak is an experimental GPU-accelerated packet classifier and intrusion-det
 
 ### IDS path
 
-- Later: regex/signature sets, payload scanning, flow-level alerts.
-- Start with header classification; add payload matching only after the reward model and memory layout are understood.
+- Phase 3 reference: YAML literal/hex/regex signatures over extracted packet payloads (`firebreak.signatures`, `firebreak scan`); see [signatures.md](signatures.md).
+- Later: GPU literal-signature scanning, alert output, and flow-level alerts.
+- Start with header classification; payload matching is added as a separate CPU reference stage before a GPU kernel.
 
 ## Data flow
 
@@ -202,3 +203,18 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     (TCP 300s, UDP 30s, ICMP 30s). The stage rewrites parsed header fields
     only; raw frame bytes, checksum recomputation, and a GPU NAT kernel are
     follow-ups. Exact semantics are in [nat.md](nat.md).
+
+12. **Phase 3 start: CPU reference payload signature matcher (`firebreak.signatures`,
+    `firebreak scan`).** `Packet.payload` now exposes captured payload bytes: TCP
+    bytes after the TCP header, UDP bytes after the 8-byte header, and bytes after
+    the IPv4 header for ICMP, other protocols, and non-first fragments (empty for
+    unparsed or payload-less packets). A YAML signature file (`version: 1`,
+    `signatures:` list) defines each signature as exactly one of literal `content`
+    (UTF-8, optional ASCII `nocase`), `hex` byte patterns, or Python `regex` over
+    bytes, plus optional rule-format header predicates. `SignatureScanner` checks
+    every signature in file order for each parsed packet with a non-empty payload,
+    reports at most one match per signature per packet (earliest non-empty match
+    with byte offset and length), and keeps per-signature counters; zero-length
+    regex matches are skipped. Regex scanning is Python `re` on the CPU reference
+    only; a GPU literal-signature kernel, stream reassembly, and alert pipeline
+    remain follow-ups. Exact semantics are in [signatures.md](signatures.md).

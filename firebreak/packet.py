@@ -23,6 +23,12 @@ class Packet:
     GPU kernels operate on the same compact representation. ``parsed`` is
     False for non-IPv4, malformed, or truncated frames; such packets never
     match rules and receive the default action.
+
+    ``payload`` holds the captured transport payload: TCP bytes after the
+    TCP header, UDP bytes after the 8-byte UDP header, and all bytes after
+    the IPv4 header for ICMP, other protocols, and non-first fragments. It
+    is empty for unparsed packets and packets with no payload (for example
+    a bare TCP SYN).
     """
 
     index: int
@@ -37,6 +43,7 @@ class Packet:
     src_port: int | None = None
     dst_port: int | None = None
     tcp_flags: int | None = None
+    payload: bytes = b""
 
     @property
     def timestamp(self) -> float:

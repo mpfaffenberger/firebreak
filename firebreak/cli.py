@@ -31,6 +31,12 @@ from .packet import Packet, protocol_name
 from .pcap import PcapError, RawFrame, iter_pcap_file, iter_pcap_frames_file
 from .policy import DoubleBufferedPolicy, ReloadableClassifier
 from .rules import RuleError, load_rules_file
+from .signatures import (
+    SignatureError,
+    SignatureScanner,
+    load_signatures_file,
+    signature_match_to_dict,
+)
 
 
 def _positive_int(value: str) -> int:
@@ -177,6 +183,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     nat_parser.add_argument(
         "pcap", metavar="PCAP", help="classic pcap file to replay"
+    )
+
+    scan_parser = subparsers.add_parser(
+        "scan",
+        help="scan packet payloads in a classic pcap for signatures",
+    )
+    scan_parser.add_argument(
+        "--signatures", "-s", required=True, metavar="FILE", help="YAML signature file"
+    )
+    scan_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="emit one JSON document with matches and counters",
+    )
+    scan_parser.add_argument(
+        "pcap", metavar="PCAP", help="classic pcap file to scan"
     )
 
     gpu_parser = subparsers.add_parser(
@@ -460,6 +482,17 @@ def format_nat_mapping_text(mapping: Any) -> str:
         f"action={mapping.action} rule={mapping.rule} state={mapping.state} "
         f"packets={mapping.packets} ({mapping.forward_packets}/"
         f"{mapping.reverse_packets}) bytes={mapping.bytes}"
+    )
+
+
+def format_signature_match_text(match: Any) -> str:
+    packet = match.packet
+    proto = protocol_name(packet.protocol)
+    src = _endpoint(packet.src_ip_text, packet.src_port)
+    dst = _endpoint(packet.dst_ip_text, packet.dst_port)
+    return (
+        f"{packet.index} {packet.timestamp_text} {proto} {src} -> {dst} "
+        f"{match.signature} {match.kind} offset={match.offset} len={match.length}"
     )
 
 
@@ -861,6 +894,67 @@ def _run_nat(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_scan(args: argparse.Namespace) -> int:
+    try:
+        signatures = load_signatures_file(args.signatures)
+    except SignatureError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(
+            f"error: cannot read signatures file {args.signatures}: {exc}",
+            file=sys.stderr,
+        )
+        return 1
+
+    try:
+        packets = list(iter_pcap_file(args.pcap))
+    except PcapError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"error: cannot read pcap file {args.pcap}: {exc}", file=sys.stderr)
+        return 1
+
+    scanner = SignatureScanner(signatures)
+    matches = [
+        match for packet in packets for match in scanner.scan_packet(packet)
+    ]
+    summary = scanner.summary()
+
+    if args.json:
+        document = {
+            "engine": "cpu-signatures",
+            "pcap": args.pcap,
+            "signature_file": args.signatures,
+            "packets": summary["packets"],
+            "unparsed": summary["unparsed"],
+            "packets_with_matches": summary["packets_with_matches"],
+            "total_matches": summary["total_matches"],
+            "signatures": summary["signatures"],
+            "matches": [signature_match_to_dict(match) for match in matches],
+        }
+        json.dump(document, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+        return 0
+
+    for match in matches:
+        print(format_signature_match_text(match))
+    if matches:
+        print()
+    print(
+        f"Packets: {summary['packets']} ({summary['packets_with_matches']} "
+        f"with matches, {summary['unparsed']} unparsed)"
+    )
+    print(f"Matches: {summary['total_matches']}")
+    for item in summary["signatures"]:
+        print(
+            f"Signature {item['name']} ({item['kind']}): "
+            f"{item['matches']} matches"
+        )
+    return 0
+
+
 def _run_gpu_parse(args: argparse.Namespace) -> int:
     try:
         frames = list(iter_pcap_frames_file(args.pcap))
@@ -1053,6 +1147,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_flows(args)
     if args.command == "nat":
         return _run_nat(args)
+    if args.command == "scan":
+        return _run_scan(args)
     if args.command == "gpu-parse":
         return _run_gpu_parse(args)
     if args.command == "gpu-classify":

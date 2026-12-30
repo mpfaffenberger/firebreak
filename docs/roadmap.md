@@ -29,7 +29,7 @@ Each phase should leave something runnable, testable, and benchmarked.
 
 ## Phase 3 — IDS and payload matching
 
-- [ ] Add payload signature/regex matching.
+- [x] Add payload signature/regex matching.
 - [ ] Add alert output and per-signature counters.
 - [ ] Add stream-level matching and reassembly only if needed.
 

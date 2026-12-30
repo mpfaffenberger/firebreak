@@ -6,7 +6,9 @@ Phase 1 starts with the GPU batch upload and header parser in
 ``firebreak.gpu`` and the ``firebreak gpu-parse`` CLI. Phase 2 starts
 with the CPU reference flow table and connection tracking model in
 ``firebreak.flowtable`` and the ``firebreak flows`` CLI, and the NAT
-stage in ``firebreak.nat`` with the ``firebreak nat`` CLI.
+stage in ``firebreak.nat`` with the ``firebreak nat`` CLI. Phase 3
+starts with the CPU reference payload signature matcher in
+``firebreak.signatures`` and the ``firebreak scan`` CLI.
 """
 
 __version__ = "0.1.0"
