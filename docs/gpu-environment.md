@@ -2,6 +2,8 @@
 
 This records the minimal working GPU toolchain provisioned on the Windows test
 host so later runs can reuse it instead of re-installing.
+For packaging, editable installs, wheel builds, and the `firebreak doctor`
+self-check, see [setup.md](setup.md).
 
 ## Host and device
 

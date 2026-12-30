@@ -522,6 +522,21 @@ def build_parser() -> argparse.ArgumentParser:
     gpu_bench_parser.add_argument(
         "pcap", metavar="PCAP", help="classic pcap file to benchmark"
     )
+
+    doctor_parser = subparsers.add_parser(
+        "doctor",
+        help="check the Python, dependency, and GPU setup on this host",
+    )
+    doctor_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="emit one JSON document with the check results",
+    )
+    doctor_parser.add_argument(
+        "--require-gpu",
+        action="store_true",
+        help="fail when the CUDA GPU path is unavailable",
+    )
     return parser
 
 
@@ -1920,6 +1935,18 @@ def _run_rulepack(args: argparse.Namespace) -> int:
     return 2
 
 
+def _run_doctor(args: argparse.Namespace) -> int:
+    from .setupcheck import doctor_exit_code, render_report, run_checks
+
+    report = run_checks(gpu_required=args.require_gpu)
+    if args.json:
+        json.dump(report.to_dict(), sys.stdout, indent=2)
+        sys.stdout.write("\n")
+    else:
+        print(render_report(report))
+    return doctor_exit_code(report)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -1949,5 +1976,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_gpu_classify(args)
     if args.command == "gpu-bench":
         return _run_gpu_bench(args)
+    if args.command == "doctor":
+        return _run_doctor(args)
     parser.error(f"unknown command {args.command!r}")
     return 2

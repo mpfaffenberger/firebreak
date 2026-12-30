@@ -65,12 +65,15 @@ Phase 5 also adds live-path telemetry exporters
 (`firebreak.telemetry`, `firebreak live-apply --prometheus FILE --dashboard FILE`):
 a Prometheus text exporter for the fail-closed live-path counters and a
 self-contained HTML dashboard built from the same metric samples; see
-[docs/telemetry.md](docs/telemetry.md).
+[docs/telemetry.md](docs/telemetry.md). Environment and packaging checks
+(`firebreak.setupcheck`, `firebreak doctor`) plus the RTX 3090 setup and
+packaging guide round out Phase 5. See [docs/setup.md](docs/setup.md).
 
 ## Quick start
 
 ```powershell
 python -m pytest
+python -m firebreak doctor --require-gpu
 python -m firebreak pcap --rules path\to\rules.yaml path\to\trace.pcap
 python -m firebreak pcap --rules path\to\rules.yaml --json path\to\trace.pcap
 python -m firebreak pcap --rules path\to\rules.yaml --reload 2=path\to\strict.yaml path\to\trace.pcap
@@ -116,6 +119,8 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
   action mapping, fail-closed drop rules, backpressure, metrics, and `firebreak live-apply`.
 - [Ingest](docs/ingest.md) — Phase 4 bounded ingress ring, pcap source,
   AF_XDP/DPDK adapter contract, and `firebreak ingest`.
+- [Setup](docs/setup.md) — packaging, RTX 3090 host setup, editable
+  installs, wheel builds, and `firebreak doctor`.
 - [GPU environment](docs/gpu-environment.md) — provisioned RTX 3090 test toolchain and smoke test.
 - [GPU header parser](docs/gpu-header-parser.md) — Phase 1 batch upload, CUDA header parser, and `firebreak gpu-parse`.
 - [GPU flow hashing and classifier](docs/gpu-classifier.md) — Phase 1 5-tuple hash, rule table, CUDA first-match classifier, and `firebreak gpu-classify`.
