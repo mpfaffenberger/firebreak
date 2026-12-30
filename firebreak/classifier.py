@@ -15,6 +15,7 @@ class Verdict:
     action: str
     rule: str | None
     packet: Packet
+    generation: int | None = None
 
 
 class Classifier:

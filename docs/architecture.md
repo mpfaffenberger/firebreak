@@ -173,3 +173,18 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
    calls keep the old behavior. Fresh SYNs on a closed or `time_wait` key
    still start a new flow entry. Exact transitions and timeout semantics are
    in [flow-table.md](flow-table.md).
+
+10. **Phase 2 rule reload: double-buffered policy slots with generations.**
+    `firebreak.policy` keeps two policy buffers (active + staging) around an
+    immutable `PolicySnapshot` (rule set, source, generation). `stage` builds
+    the next generation in the inactive buffer and runs any compile/upload
+    hook before installing anything, so a failed prepare leaves the active and
+    pending policies untouched; `activate` swaps the buffers at a packet or
+    batch boundary and records a `ReloadEvent` with an optional boundary
+    marker. `ReloadableClassifier` keeps counters per generation and stamps
+    verdicts with the generation. `firebreak.gpu.GpuRuleBuffers` uses the same
+    core to precompile and upload an inactive device `int64` rule table and
+    swap it at a batch boundary; the active device table is never mutated.
+    `firebreak pcap --reload INDEX=FILE` demonstrates staged reloads in
+    replay. Exact semantics are in [rule-reload.md](rule-reload.md); rollback
+    and live-loop integration remain follow-ups.

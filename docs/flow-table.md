@@ -148,6 +148,7 @@ JSON output (`--json`) emits one document:
 
 This reference still does not track TCP sequence/acknowledgment numbers,
 windows, retransmissions, or keepalive probes, and there is no GPU flow table
-yet. Next Phase 2 steps: stateful rule matching against flow state, rule
-reload with double-buffered updates, NAT as a separate stage, and a GPU flow
-table checked against this reference.
+yet. Rule reload with double-buffered updates is covered in
+[rule-reload.md](rule-reload.md). Next Phase 2 steps: stateful rule matching
+against flow state, NAT as a separate stage, and a GPU flow table checked
+against this reference.

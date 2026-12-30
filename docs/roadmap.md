@@ -24,7 +24,7 @@ Each phase should leave something runnable, testable, and benchmarked.
 
 - [x] Add a flow table and connection tracking model.
 - [x] Add TCP state tracking and timeouts.
-- [ ] Add rule reload/double-buffered updates.
+- [x] Add rule reload/double-buffered updates.
 - [ ] Add NAT as a separate, well-tested stage.
 
 ## Phase 3 — IDS and payload matching
