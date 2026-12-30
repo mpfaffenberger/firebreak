@@ -11,6 +11,14 @@ from typing import Any, Sequence
 from . import __version__
 from .benchmark import BenchmarkResult, benchmark_cpu_replay, result_to_dict
 from .classifier import Classifier, Verdict
+from .flowtable import (
+    FLOW_STATES,
+    FlowEntry,
+    FlowTable,
+    FlowUpdate,
+    flow_entry_to_dict,
+    flow_update_to_dict,
+)
 from .packet import Packet, protocol_name
 from .pcap import PcapError, RawFrame, iter_pcap_file, iter_pcap_frames_file
 from .rules import RuleError, load_rules_file
@@ -102,6 +110,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="emit one JSON document with timings and counters",
     )
     bench_parser.add_argument("pcap", metavar="PCAP", help="classic pcap file to replay")
+
+    flows_parser = subparsers.add_parser(
+        "flows",
+        help="replay a classic pcap through the CPU reference flow table",
+    )
+    flows_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="emit one JSON document with flow updates and flows",
+    )
+    flows_parser.add_argument(
+        "pcap", metavar="PCAP", help="classic pcap file to replay"
+    )
 
     gpu_parser = subparsers.add_parser(
         "gpu-parse",
@@ -321,6 +342,34 @@ def format_gpu_verdict_text(frame: RawFrame, batch: Any, position: int) -> str:
     )
 
 
+def format_flow_update_text(update: FlowUpdate) -> str:
+    packet = update.packet
+    proto = protocol_name(packet.protocol)
+    src = _endpoint(packet.src_ip_text, packet.src_port)
+    dst = _endpoint(packet.dst_ip_text, packet.dst_port)
+    text = (
+        f"{packet.index} {packet.timestamp_text} {proto} "
+        f"{src} -> {dst} {update.direction} {update.state}"
+    )
+    if update.tcp_state is not None:
+        text += f" tcp={update.tcp_state}"
+    return text
+
+
+def format_flow_entry_text(entry: FlowEntry) -> str:
+    key = entry.key
+    text = f"{key.text()} state={entry.state}"
+    if entry.tcp_state is not None:
+        text += f" tcp={entry.tcp_state}"
+    text += (
+        f" packets={entry.packets} ({entry.forward_packets}/"
+        f"{entry.reverse_packets}) bytes={entry.bytes} "
+        f"({entry.forward_bytes}/{entry.reverse_bytes}) "
+        f"hash=0x{key.hash():016x}"
+    )
+    return text
+
+
 def format_benchmark_text(result: BenchmarkResult) -> str:
     parse = result.timing_stats("parse_seconds")
     classify = result.timing_stats("classify_seconds")
@@ -494,6 +543,65 @@ def _run_bench(args: argparse.Namespace) -> int:
         return 0
 
     print(format_benchmark_text(result))
+    return 0
+
+
+def _run_flows(args: argparse.Namespace) -> int:
+    try:
+        packets = list(iter_pcap_file(args.pcap))
+    except PcapError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"error: cannot read pcap file {args.pcap}: {exc}", file=sys.stderr)
+        return 1
+
+    table = FlowTable()
+    updates = [
+        update for update in (table.process(packet) for packet in packets)
+        if update is not None
+    ]
+    summary = table.summary()
+
+    if args.json:
+        document = {
+            "engine": "cpu-flow-table",
+            "pcap": args.pcap,
+            "packets": summary["packets"],
+            "unparsed": summary["unparsed"],
+            "flows_created": summary["flows_created"],
+            "flows_expired": summary["flows_expired"],
+            "flows_closed": summary["flows_closed"],
+            "flows_active": summary["flows_active"],
+            "active_states": summary["active_states"],
+            "updates": [flow_update_to_dict(update) for update in updates],
+            "flows": [flow_entry_to_dict(entry) for entry in table.all_flows],
+        }
+        json.dump(document, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+        return 0
+
+    for update in updates:
+        print(format_flow_update_text(update))
+    if updates:
+        print()
+    print(f"Packets: {summary['packets']} tracked, {summary['unparsed']} unparsed")
+    print(
+        f"Flows: {summary['flows_created']} created, "
+        f"{summary['flows_active']} active, "
+        f"{summary['flows_expired']} expired, "
+        f"{summary['flows_closed']} closed"
+    )
+    states = summary["active_states"]
+    print(
+        "Active states: "
+        + ", ".join(f"{name} {states[name]}" for name in FLOW_STATES)
+    )
+    if table.all_flows:
+        print()
+        print("Flows:")
+        for entry in table.all_flows:
+            print(format_flow_entry_text(entry))
     return 0
 
 
@@ -685,6 +793,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_pcap(args)
     if args.command == "bench":
         return _run_bench(args)
+    if args.command == "flows":
+        return _run_flows(args)
     if args.command == "gpu-parse":
         return _run_gpu_parse(args)
     if args.command == "gpu-classify":

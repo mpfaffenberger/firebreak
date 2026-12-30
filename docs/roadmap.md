@@ -22,7 +22,7 @@ Each phase should leave something runnable, testable, and benchmarked.
 
 ## Phase 2 — Stateful firewall
 
-- [ ] Add a flow table and connection tracking model.
+- [x] Add a flow table and connection tracking model.
 - [ ] Add TCP state tracking and timeouts.
 - [ ] Add rule reload/double-buffered updates.
 - [ ] Add NAT as a separate, well-tested stage.
