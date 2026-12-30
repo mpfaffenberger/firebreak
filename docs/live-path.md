@@ -146,7 +146,9 @@ stderr, prints nothing to stdout, and exits `1`.
 
 ## Follow-ups
 
-- AF_XDP or DPDK ingestion feeding `LivePath` batches.
+- AF_XDP or DPDK ingestion feeding `LivePath` batches. The bounded ring and
+  source contract they plug into is in [ingest.md](ingest.md)
+  (`firebreak.ingest`, `firebreak ingest`); real socket adapters remain open.
 - Kernel verdict application with these decisions (`pass`/`drop`/`mark`/`log`).
 - Live rule reload wiring: the GPU engine already uses double-buffered device
   rule tables, but `LivePath` does not expose `stage`/`activate` yet.

@@ -130,3 +130,15 @@ Verified on 2026-12-30 on the RTX 3090: `tests/test_gpu_livepath.py` 8 passed
 `accept` default, 120-frame multi-block batch, simulated GPU fault drops the
 batch and recovers, CLI CPU/GPU parity and GPU-unavailable guard) and the
 full suite 343 passed.
+
+The Phase 4 ingress ring and live path (`firebreak.ingest`) use the same
+GPU engine through `firebreak ingest --engine gpu`. Verify them on the RTX
+3090 with:
+
+```powershell
+python -m pytest tests/test_gpu_ingest.py -v
+# 4 passed
+```
+Verified on 2026-12-30 on the RTX 3090: `tests/test_gpu_ingest.py` 4 passed
+(GPU vs CPU ingest decisions and ring counters, GPU/CPU CLI JSON parity,
+GPU text output naming the RTX 3090, GPU-unavailable guard).

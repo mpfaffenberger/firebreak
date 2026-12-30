@@ -43,8 +43,11 @@ Phase 4 note: fail-closed decision semantics (action mapping, unparsed-frame
 and malformed-verdict drops, classifier-fault batch drops), a bounded
 backpressure queue, live counters, and fault/recovery tests are implemented
 and tested in `firebreak.livepath` / `firebreak live-apply` with both the CPU
-reference and the RTX 3090 GPU rule tables. Attaching them to real
-AF_XDP/DPDK ingestion and kernel verdict application is still open.
+reference and the RTX 3090 GPU rule tables. The bounded ingress ring and
+pcap-backed source contract for AF_XDP/DPDK adapters is implemented and tested
+in `firebreak.ingest` / `firebreak ingest` (see [ingest.md](ingest.md)).
+Attaching them to real AF_XDP/DPDK sockets, kernel verdict application, and
+threaded producer/consumer ingestion is still open.
 
 ## Phase 5 — Ecosystem
 

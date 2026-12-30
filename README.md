@@ -48,8 +48,11 @@ pass/drop enforcement plus log/mark flags, anything unexpected (unknown
 actions, unparsed frames, missing or mis-indexed verdicts, classifier faults)
 drops, batches move through a bounded queue that signals backpressure instead
 of growing, and fault/recovery counters are exposed. Both the CPU reference
-and the GPU rule tables can back the stage; AF_XDP/DPDK ingestion and kernel
-enforcement remain open. See [docs/live-path.md](docs/live-path.md).
+and the GPU rule tables can back the stage. The bounded ingress ring and
+pcap source contract (`firebreak.ingest`, `firebreak ingest`) defines what
+an AF_XDP/DPDK adapter plugs into and exercises it end to end; real
+AF_XDP/DPDK socket adapters and kernel enforcement remain open. See
+[docs/live-path.md](docs/live-path.md) and [docs/ingest.md](docs/ingest.md).
 
 Phase 5 has started with rule packs (`firebreak.rulepacks`, `firebreak rulepack`):
 a `pack.yaml` manifest bundles a named rules file with an optional signature file,
@@ -81,6 +84,7 @@ python -m firebreak stream-scan --signatures path\to\signatures.yaml --alerts pa
 python -m firebreak live-apply --rules path\to\rules.yaml path\to\trace.pcap
 python -m firebreak live-apply --engine gpu --rules path\to\rules.yaml path\to\trace.pcap
 python -m firebreak live-apply --rules path\to\rules.yaml --prometheus metrics.prom --dashboard dashboard.html path\to\trace.pcap
+python -m firebreak ingest --rules path\to\rules.yaml --ring-capacity 1024 path\to\trace.pcap
 python -m firebreak rulepack list --packs examples\rulepacks
 python -m firebreak rulepack show web-baseline --packs examples\rulepacks
 python -m firebreak rulepack validate --packs examples\rulepacks
@@ -110,6 +114,8 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
   static HTML dashboard, metric names/labels, and `live-apply --prometheus`/`--dashboard`.
 - [Live path](docs/live-path.md) — Phase 4 fail-closed verdict application,
   action mapping, fail-closed drop rules, backpressure, metrics, and `firebreak live-apply`.
+- [Ingest](docs/ingest.md) — Phase 4 bounded ingress ring, pcap source,
+  AF_XDP/DPDK adapter contract, and `firebreak ingest`.
 - [GPU environment](docs/gpu-environment.md) — provisioned RTX 3090 test toolchain and smoke test.
 - [GPU header parser](docs/gpu-header-parser.md) — Phase 1 batch upload, CUDA header parser, and `firebreak gpu-parse`.
 - [GPU flow hashing and classifier](docs/gpu-classifier.md) — Phase 1 5-tuple hash, rule table, CUDA first-match classifier, and `firebreak gpu-classify`.
