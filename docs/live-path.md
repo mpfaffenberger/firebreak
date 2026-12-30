@@ -152,6 +152,7 @@ stderr, prints nothing to stdout, and exits `1`.
 - Kernel verdict application with these decisions (`pass`/`drop`/`mark`/`log`).
 - Live rule reload wiring: the GPU engine already uses double-buffered device
   rule tables, but `LivePath` does not expose `stage`/`activate` yet.
-- Threaded producer/consumer execution.
+- Threaded producer/consumer execution is in `firebreak.threaded` (see
+  [threaded-ingest.md](threaded-ingest.md)).
 - HTTP `/metrics` scrape endpoint and OTLP shipping; the Prometheus text
   and HTML dashboard exporters are in [telemetry.md](telemetry.md).

@@ -194,7 +194,9 @@ unavailable, or usage error.
   UMEM sharing.
 - A real DPDK adapter on a Linux host; the DPDK mbuf/ring ownership rules
   are now modelled in `firebreak.dpdk` (see [dpdk.md](dpdk.md)).
-- Threaded producer/consumer execution: fill and drain on separate threads
-  with wakeups instead of the single-threaded reference pump.
+- Threaded producer/consumer execution is in `firebreak.threaded` /
+  `firebreak ingest --pipeline threaded` (see
+  [threaded-ingest.md](threaded-ingest.md)); feeding `XdpSource` from a
+  threaded pipeline stays compatible with the same `FrameSource` contract.
 - Jumbo frames via larger `--chunk-size`, and Prometheus/HTML metric families
   for the XDP counters.
