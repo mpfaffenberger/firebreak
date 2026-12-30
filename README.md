@@ -27,7 +27,7 @@ Phase 0 offline replay is runnable: parse a YAML rules file, replay a classic pc
 
 Phase 1 has started with the GPU batch upload, packet header parser (`firebreak.gpu`, `firebreak gpu-parse`), and the GPU 5-tuple flow hash plus first-match rule classifier (`firebreak gpu-classify`), all differentially tested against the CPU references on the RTX 3090. `firebreak gpu-bench` (`firebreak.gpubench`) sweeps batch sizes and reports kernel time versus PCIe transfer overhead.
 
-Phase 2 has started with the CPU reference flow table and connection tracking model (`firebreak.flowtable`, `firebreak flows`): canonical bidirectional 5-tuple keys, a full initiator-side TCP state machine (`syn_sent` through `fin_wait_1`/`fin_wait_2`/`close_wait`/`closing`/`last_ack`/`time_wait`), per-state idle timeouts, and per-flow counters. Rule reload is covered by double-buffered policy slots (`firebreak.policy`, `firebreak pcap --reload`): a staged rule set is validated and compiled into the inactive buffer and atomically activated at a packet or batch boundary, with per-generation counters and matching double-buffered GPU rule tables (`firebreak.gpu.GpuRuleBuffers`).
+Phase 2 has started with the CPU reference flow table and connection tracking model (`firebreak.flowtable`, `firebreak flows`): canonical bidirectional 5-tuple keys, a full initiator-side TCP state machine (`syn_sent` through `fin_wait_1`/`fin_wait_2`/`close_wait`/`closing`/`last_ack`/`time_wait`), per-state idle timeouts, and per-flow counters. Rule reload is covered by double-buffered policy slots (`firebreak.policy`, `firebreak pcap --reload`): a staged rule set is validated and compiled into the inactive buffer and atomically activated at a packet or batch boundary, with per-generation counters and matching double-buffered GPU rule tables (`firebreak.gpu.GpuRuleBuffers`). The NAT stage (`firebreak.nat`, `firebreak nat`) adds ordered SNAT/DNAT rules with a stateful mapping table: deterministic source-port allocation, reverse translation for return traffic, and per-protocol idle timeout expiry.
 
 ## Quick start
 
@@ -38,6 +38,7 @@ python -m firebreak pcap --rules path\to\rules.yaml --json path\to\trace.pcap
 python -m firebreak pcap --rules path\to\rules.yaml --reload 2=path\to\strict.yaml path\to\trace.pcap
 python -m firebreak bench --rules path\to\rules.yaml path\to\trace.pcap
 python -m firebreak flows path\to\trace.pcap
+python -m firebreak nat --nat path\to\nat.yaml path\to\trace.pcap
 python -m firebreak gpu-parse path\to\trace.pcap
 python -m firebreak gpu-classify --rules path\to\rules.yaml path\to\trace.pcap
 python -m firebreak gpu-bench --rules path\to\rules.yaml --batch-sizes 64,256,1024,4096 path\to\trace.pcap
@@ -52,6 +53,7 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
 - [Rule format](docs/rule-format.md) — v1 YAML rule format, exact matching semantics, pcap scope, and CLI output.
 - [Benchmarking](docs/benchmarking.md) — CPU replay benchmark harness and JSON report format.
 - [Flow table](docs/flow-table.md) — Phase 2 CPU reference flow table, full TCP state tracking, per-state timeouts, and `firebreak flows`.
+- [NAT](docs/nat.md) — Phase 2 CPU reference SNAT/DNAT stage, mapping table, port allocation, and `firebreak nat`.
 - [Rule reload](docs/rule-reload.md) — Phase 2 double-buffered rule reload, generations, per-generation counters, and `firebreak pcap --reload`.
 - [GPU environment](docs/gpu-environment.md) — provisioned RTX 3090 test toolchain and smoke test.
 - [GPU header parser](docs/gpu-header-parser.md) — Phase 1 batch upload, CUDA header parser, and `firebreak gpu-parse`.

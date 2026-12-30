@@ -103,3 +103,15 @@ Verified on 2026-12-30 on the RTX 3090: `tests/test_gpu_reload.py` 4 passed
 (staged rules leave the active device table and results unchanged, activation
 switches each generation to the CPU reference output, pending replacement,
 multi-block batches and the no-CUDA guard) and the full suite 179 passed.
+
+The Phase 2 CPU reference NAT stage (`firebreak.nat`) uses no GPU code but
+is verified with the same full-suite run on the RTX 3090 host:
+
+```powershell
+python -m pytest tests/test_nat.py -v
+# 41 passed
+```
+
+Verified on 2026-12-30 on the RTX 3090: `tests/test_nat.py` 41 passed and
+the full suite 220 passed (including the GPU parser/classifier/benchmark
+and double-buffered rule-table tests on the device).
