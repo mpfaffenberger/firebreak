@@ -148,3 +148,15 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
    benchmark aborts. Outputs are text plus a JSON report. Reusing preallocated
    device buffers and pinned host memory is the noted follow-up for removing
    per-batch allocation overhead from the transfer timings.
+
+8. **Phase 2 start: CPU reference flow table (`firebreak.flowtable`, `firebreak flows`).**
+   Canonical bidirectional 5-tuple keys (protocol plus endpoints ordered by IP and
+   port, with absent ports for ICMP and non-first fragments) reuse the frozen
+   `flow_hash`. The table tracks flow state (`new`, `established`, `closing`,
+   `closed`, `expired`), a lightweight TCP state (`syn_sent`, `syn_received`,
+   `established`, `fin_wait`, `closed`), per-direction packet/byte counters, and
+   idle timeouts per protocol/state (TCP new 60s, established 300s, closing 30s,
+   closed 10s; UDP/ICMP/other 30s). Expiration is lazy and driven by packet
+   timestamps before each tracked packet; a fresh SYN on a closed key starts a
+   new flow entry. Full semantics are in [flow-table.md](flow-table.md). There is
+   no GPU flow table yet; that is a follow-up to check against this reference.

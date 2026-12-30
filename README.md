@@ -27,6 +27,8 @@ Phase 0 offline replay is runnable: parse a YAML rules file, replay a classic pc
 
 Phase 1 has started with the GPU batch upload, packet header parser (`firebreak.gpu`, `firebreak gpu-parse`), and the GPU 5-tuple flow hash plus first-match rule classifier (`firebreak gpu-classify`), all differentially tested against the CPU references on the RTX 3090. `firebreak gpu-bench` (`firebreak.gpubench`) sweeps batch sizes and reports kernel time versus PCIe transfer overhead.
 
+Phase 2 has started with the CPU reference flow table and connection tracking model (`firebreak.flowtable`, `firebreak flows`): canonical bidirectional 5-tuple keys, lightweight TCP/UDP/ICMP flow state, idle timeouts, and per-flow counters.
+
 ## Quick start
 
 ```powershell
@@ -34,6 +36,7 @@ python -m pytest
 python -m firebreak pcap --rules path\to\rules.yaml path\to\trace.pcap
 python -m firebreak pcap --rules path\to\rules.yaml --json path\to\trace.pcap
 python -m firebreak bench --rules path\to\rules.yaml path\to\trace.pcap
+python -m firebreak flows path\to\trace.pcap
 python -m firebreak gpu-parse path\to\trace.pcap
 python -m firebreak gpu-classify --rules path\to\rules.yaml path\to\trace.pcap
 python -m firebreak gpu-bench --rules path\to\rules.yaml --batch-sizes 64,256,1024,4096 path\to\trace.pcap
@@ -47,6 +50,7 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
 - [Roadmap](docs/roadmap.md) — phases and first tasks.
 - [Rule format](docs/rule-format.md) — v1 YAML rule format, exact matching semantics, pcap scope, and CLI output.
 - [Benchmarking](docs/benchmarking.md) — CPU replay benchmark harness and JSON report format.
+- [Flow table](docs/flow-table.md) — Phase 2 CPU reference flow table, connection tracking states, timeouts, and `firebreak flows`.
 - [GPU environment](docs/gpu-environment.md) — provisioned RTX 3090 test toolchain and smoke test.
 - [GPU header parser](docs/gpu-header-parser.md) — Phase 1 batch upload, CUDA header parser, and `firebreak gpu-parse`.
 - [GPU flow hashing and classifier](docs/gpu-classifier.md) — Phase 1 5-tuple hash, rule table, CUDA first-match classifier, and `firebreak gpu-classify`.
