@@ -131,6 +131,10 @@ With `--json`, one JSON document is printed:
 
 ## Scope and next steps
 
+- The Phase 5 regression gate (`firebreak bench-suite`, see
+  [bench-suite.md](bench-suite.md)) compares baseline and candidate reports
+  from `firebreak bench --json` and `firebreak gpu-bench --json` against
+  throughput, latency, and counter-equality thresholds.
 - This command measures the CPU reference baseline. The Phase 1 GPU companion
   is `firebreak gpu-bench`: see [gpu-benchmarking.md](gpu-benchmarking.md) for
   batch-size sweeps, kernel time, PCIe transfer overhead, and the JSON report

@@ -75,6 +75,8 @@ Firebreak is an experimental GPU-accelerated packet classifier and intrusion-det
 
 The Phase 0 harness (`firebreak bench`, see [benchmarking.md](benchmarking.md)) records the CPU baseline, fixture and rule-set size, counters, and an environment fingerprint (including GPU identity via `nvidia-smi`). Phase 1 adds the GPU companion (`firebreak gpu-bench`, see [gpu-benchmarking.md](gpu-benchmarking.md)), which sweeps batch sizes and reports pack, host-to-device upload, CUDA-event kernel time, device-to-host download, residual host/launch overhead, transfer bytes and overhead fraction, and throughput, with every pass checked against the CPU reference counters.
 
+The Phase 5 regression gate (`firebreak bench-suite`, see [bench-suite.md](bench-suite.md)) compares baseline and candidate reports from both harnesses and fails on throughput or latency regressions, counter mismatches, or a throughput floor.
+
 Record for every run:
 
 - Packets per second and nanoseconds per packet for CPU vs GPU.
@@ -285,3 +287,16 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     `firebreak rulepack list|show|validate` inspects a packs directory (default
     `examples/rulepacks`, which ships `web-baseline` and `dns-guard`). Exact
     semantics are in [rule-packs.md](rule-packs.md).
+
+17. **Phase 5 benchmark suite: regression thresholds (`firebreak.benchsuite`,
+    `firebreak bench-suite`).** A YAML suite manifest pairs baseline and
+    candidate JSON reports from `firebreak bench` (`cpu-reference`) or
+    `firebreak gpu-bench` (`gpu-classifier`) and applies per-check limits:
+    classification counters must match exactly, throughput may not drop by
+    more than `max_throughput_regression`, mean total latency may not rise by
+    more than `max_latency_regression`, and candidate throughput must clear an
+    optional `min_packets_per_second` floor. GPU checks select a `batch_size`
+    sweep or default to the report's best batch size. The CLI reports deltas
+    as text or JSON and exits `0` on pass, `1` on regression, `2` on invalid
+    manifest/report input. Exact semantics are in
+    [bench-suite.md](bench-suite.md).

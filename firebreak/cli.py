@@ -11,6 +11,13 @@ from typing import Any, Sequence
 from . import __version__
 from .alerts import AlertLog, alert_to_dict, write_alerts_jsonl
 from .benchmark import BenchmarkResult, benchmark_cpu_replay, result_to_dict
+from .benchsuite import (
+    BenchSuiteError,
+    SuiteResult,
+    evaluate_suite,
+    load_suite_file,
+    suite_result_to_dict,
+)
 from .classifier import Classifier, Verdict
 from .flowtable import (
     FLOW_STATES,
@@ -172,6 +179,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="emit one JSON document with timings and counters",
     )
     bench_parser.add_argument("pcap", metavar="PCAP", help="classic pcap file to replay")
+
+    bench_suite_parser = subparsers.add_parser(
+        "bench-suite",
+        help="check benchmark reports against baseline regression thresholds",
+    )
+    bench_suite_parser.add_argument(
+        "--suite",
+        "-s",
+        required=True,
+        metavar="FILE",
+        help="YAML benchmark suite manifest",
+    )
+    bench_suite_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="emit one JSON document with check results",
+    )
 
     flows_parser = subparsers.add_parser(
         "flows",
@@ -751,6 +775,47 @@ def format_benchmark_text(result: BenchmarkResult) -> str:
     return "\n".join(lines)
 
 
+def format_bench_suite_text(result: SuiteResult) -> str:
+    lines = [f"Suite: {result.suite.name} ({len(result.results)} checks)"]
+    if result.suite.description:
+        lines.append(f"Description: {result.suite.description}")
+    for item in result.results:
+        status = "PASS" if item.passed else "FAIL"
+        report = item.candidate
+        label_parts = [report.engine]
+        if report.batch_size is not None:
+            label_parts.append(f"batch {report.batch_size}")
+        if report.gpu:
+            label_parts.append(report.gpu)
+        label = ", ".join(label_parts)
+        throughput = (
+            f"throughput {item.baseline.packets_per_second:.0f} -> "
+            f"{report.packets_per_second:.0f} packets/s"
+        )
+        if item.throughput_change_fraction is not None:
+            throughput += f" ({item.throughput_change_fraction * 100:+.1f}%)"
+        latency = (
+            f"latency {item.baseline.mean_total_seconds * 1000:.3f} -> "
+            f"{report.mean_total_seconds * 1000:.3f} ms"
+        )
+        if item.latency_change_fraction is not None:
+            latency += f" ({item.latency_change_fraction * 100:+.1f}%)"
+        counters = "counters match" if item.counters_match else "counters differ"
+        lines.append(
+            f"{status} {item.check.name} ({label}): {throughput}, "
+            f"{latency}, {counters}"
+        )
+        for failure in item.failures:
+            lines.append(f"  - {failure}")
+    passed = len(result.results) - len(result.failures)
+    verdict = "passed" if result.passed else "failed"
+    lines.append("")
+    lines.append(
+        f"Suite {verdict}: {passed}/{len(result.results)} checks passed"
+    )
+    return "\n".join(lines)
+
+
 def format_gpu_bench_text(result: Any) -> str:
     stages = ("pack", "h2d", "kernel", "d2h", "host", "transfer")
     lines = [
@@ -964,6 +1029,28 @@ def _run_bench(args: argparse.Namespace) -> int:
 
     print(format_benchmark_text(result))
     return 0
+
+
+def _run_bench_suite(args: argparse.Namespace) -> int:
+    try:
+        suite = load_suite_file(args.suite)
+        result = evaluate_suite(suite)
+    except BenchSuiteError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(
+            f"error: cannot read benchmark suite {args.suite}: {exc}",
+            file=sys.stderr,
+        )
+        return 2
+
+    if args.json:
+        json.dump(suite_result_to_dict(result), sys.stdout, indent=2)
+        sys.stdout.write("\n")
+    else:
+        print(format_bench_suite_text(result))
+    return 0 if result.passed else 1
 
 
 def _run_flows(args: argparse.Namespace) -> int:
@@ -1654,6 +1741,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_pcap(args)
     if args.command == "bench":
         return _run_bench(args)
+    if args.command == "bench-suite":
+        return _run_bench_suite(args)
     if args.command == "flows":
         return _run_flows(args)
     if args.command == "nat":

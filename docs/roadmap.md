@@ -49,7 +49,7 @@ AF_XDP/DPDK ingestion and kernel verdict application is still open.
 ## Phase 5 — Ecosystem
 
 - [x] Rule packs and examples.
-- [ ] Benchmark suite and regression thresholds.
+- [x] Benchmark suite and regression thresholds.
 - [ ] Packaging and setup docs for the 3090 host.
 - [ ] Optional dashboards and telemetry exporters.
 

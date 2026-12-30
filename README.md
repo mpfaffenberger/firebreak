@@ -54,7 +54,10 @@ enforcement remain open. See [docs/live-path.md](docs/live-path.md).
 Phase 5 has started with rule packs (`firebreak.rulepacks`, `firebreak rulepack`):
 a `pack.yaml` manifest bundles a named rules file with an optional signature file,
 validated as a unit, with example packs under `examples/rulepacks/`; see
-[docs/rule-packs.md](docs/rule-packs.md).
+[docs/rule-packs.md](docs/rule-packs.md). Benchmark suite regression checks
+(`firebreak.benchsuite`, `firebreak bench-suite`) compare baseline and
+candidate CPU/GPU benchmark JSON reports against throughput, latency, and
+correctness thresholds; see [docs/bench-suite.md](docs/bench-suite.md).
 
 ## Quick start
 
@@ -78,6 +81,7 @@ python -m firebreak rulepack validate --packs examples\rulepacks
 python -m firebreak gpu-parse path\to\trace.pcap
 python -m firebreak gpu-classify --rules path\to\rules.yaml path\to\trace.pcap
 python -m firebreak gpu-bench --rules path\to\rules.yaml --batch-sizes 64,256,1024,4096 path\to\trace.pcap
+python -m firebreak bench-suite --suite path\to\bench-suite.yaml
 ```
 
 Optional editable install: `python -m pip install -e .[dev]` (provides the `firebreak` console script); add the `gpu` extra (`.[dev,gpu]`, NumPy + Numba) for the GPU path.
@@ -88,6 +92,7 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
 - [Roadmap](docs/roadmap.md) — phases and first tasks.
 - [Rule format](docs/rule-format.md) — v1 YAML rule format, exact matching semantics, pcap scope, and CLI output.
 - [Benchmarking](docs/benchmarking.md) — CPU replay benchmark harness and JSON report format.
+- [Benchmark suite](docs/bench-suite.md) — Phase 5 benchmark suite manifest, regression thresholds, and `firebreak bench-suite`.
 - [Flow table](docs/flow-table.md) — Phase 2 CPU reference flow table, full TCP state tracking, per-state timeouts, and `firebreak flows`.
 - [NAT](docs/nat.md) — Phase 2 CPU reference SNAT/DNAT stage, mapping table, port allocation, and `firebreak nat`.
 - [Rule reload](docs/rule-reload.md) — Phase 2 double-buffered rule reload, generations, per-generation counters, and `firebreak pcap --reload`.
