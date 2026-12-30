@@ -1,0 +1,270 @@
+"""Real RTX 3090 tests for the AF_XDP model with GPU classification."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+np = pytest.importorskip("numpy")
+
+import firebreak.gpu as gpu_module  # noqa: E402
+from firebreak.cli import main  # noqa: E402
+from firebreak.gpu import gpu_available  # noqa: E402
+from firebreak.ingest import IngestLoop  # noqa: E402
+from firebreak.livepath import (  # noqa: E402
+    CpuBatchClassifier,
+    GpuBatchClassifier,
+    LivePath,
+)
+from firebreak.pcap import RawFrame  # noqa: E402
+from firebreak.rules import parse_rules_text  # noqa: E402
+from firebreak.xdp import (  # noqa: E402
+    XdpPeer,
+    XdpSocket,
+    XdpSource,
+    XdpVerdictSink,
+    pump_xdp,
+    xdp_metrics,
+)
+from tests import pcapgen  # noqa: E402
+
+GPU_REASON = "CUDA GPU or Numba CUDA toolchain unavailable"
+requires_gpu = pytest.mark.skipif(not gpu_available(), reason=GPU_REASON)
+
+RULES = """
+version: 1
+default_action: drop
+rules:
+  - name: allow-web
+    action: accept
+    protocol: tcp
+    dst_port: 80
+  - name: dns-mark
+    action: mark
+    protocol: udp
+    dst_port: 53
+  - name: log-icmp
+    action: log
+    protocol: icmp
+"""
+
+
+def _raw_frame(data: bytes, index: int) -> RawFrame:
+    return RawFrame(
+        index=index,
+        ts_sec=1700000000,
+        ts_frac=index + 1,
+        ts_resolution=1_000_000,
+        orig_len=len(data),
+        data=data,
+    )
+
+
+def _frames(count: int = 1) -> list[RawFrame]:
+    base = [
+        pcapgen.ethernet(
+            pcapgen.ipv4("10.0.0.1", "10.0.0.2", 6, pcapgen.tcp(40000, 80))
+        ),
+        pcapgen.ethernet(
+            pcapgen.ipv4("10.0.0.1", "10.0.0.2", 6, pcapgen.tcp(40000, 23))
+        ),
+        pcapgen.ethernet(
+            pcapgen.ipv4("10.0.0.1", "10.0.0.2", 17, pcapgen.udp(5353, 53))
+        ),
+        pcapgen.ethernet(
+            pcapgen.ipv4("10.0.0.1", "10.0.0.2", 1, pcapgen.icmp())
+        ),
+        pcapgen.ethernet(b"\x00" * 28, ethertype=0x0806),
+    ]
+    data = base * count
+    return [_raw_frame(frame, index) for index, frame in enumerate(data)]
+
+
+def _decisions_without_generation(decisions):
+    return [
+        {k: v for k, v in decision.to_dict().items() if k != "generation"}
+        for decision in decisions
+    ]
+
+
+def _write_fixtures(tmp_path: Path):
+    rules_path = tmp_path / "rules.yaml"
+    rules_path.write_text(RULES, encoding="utf-8")
+    pcap_path = tmp_path / "sample.pcap"
+    pcap_path.write_bytes(
+        pcapgen.pcap(
+            [(frame.ts_sec, frame.ts_frac, frame.data) for frame in _frames()]
+        )
+    )
+    return rules_path, pcap_path
+
+
+def _run_xdp(classifier, frames):
+    socket = XdpSocket(
+        chunk_size=256, chunk_count=8, rx_ring_size=4, tx_ring_size=4
+    )
+    peer = XdpPeer(socket, frames, capture_tx=True)
+    source = XdpSource(socket, peer)
+    sink = XdpVerdictSink(source)
+    path = LivePath(classifier, max_inflight_batches=2)
+    loop = IngestLoop(
+        source, path, ring_capacity=8, batch_size=3, sink=sink
+    )
+    decisions = pump_xdp(loop, source)
+    return decisions, path, sink, xdp_metrics(socket, peer, source, sink), peer
+
+
+@requires_gpu
+def test_gpu_xdp_pipeline_matches_cpu_reference():
+    ruleset = parse_rules_text(RULES)
+    frames = _frames(count=2)
+    cpu = _run_xdp(CpuBatchClassifier(ruleset), frames)
+    gpu = _run_xdp(GpuBatchClassifier(ruleset), frames)
+    assert _decisions_without_generation(gpu[0]) == _decisions_without_generation(
+        cpu[0]
+    )
+    assert all(decision.generation == 1 for decision in gpu[0])
+    assert gpu[4].captured_tx == cpu[4].captured_tx
+    for key in (
+        "packets",
+        "passed",
+        "dropped",
+        "logged",
+        "marked",
+        "unparsed_frames",
+        "fault_batches",
+    ):
+        assert gpu[1].metrics()[key] == cpu[1].metrics()[key], key
+    for key in (
+        "xdp_frames_received",
+        "xdp_enforced_passed",
+        "xdp_enforced_dropped",
+        "xdp_tx_full_drops",
+        "xdp_unmatched_decisions",
+        "xdp_frames_in_flight",
+        "xdp_peer_delivered",
+        "xdp_peer_tx_consumed",
+        "xdp_completions_recycled",
+        "xdp_rx_consumed",
+        "xdp_umem_chunks_in_use",
+    ):
+        assert gpu[3][key] == cpu[3][key], key
+    assert gpu[3]["xdp_frames_in_flight"] == 0
+    assert gpu[3]["xdp_tx_full_drops"] == 0
+    assert gpu[3]["xdp_enforced_passed"] == gpu[1].metrics()["passed"]
+
+
+@requires_gpu
+def test_gpu_xdp_cli_matches_cpu(tmp_path, capsys):
+    rules_path, pcap_path = _write_fixtures(tmp_path)
+    common = [
+        "--rules",
+        str(rules_path),
+        "--batch-size",
+        "2",
+        "--ring-capacity",
+        "3",
+        "--chunk-size",
+        "256",
+        "--chunks",
+        "8",
+        "--rx-ring-size",
+        "4",
+        "--tx-ring-size",
+        "4",
+        "--json",
+        str(pcap_path),
+    ]
+    rc = main(["xdp-replay", *common])
+    cpu_doc = json.loads(capsys.readouterr().out)
+    assert rc == 0
+
+    rc = main(["xdp-replay", "--engine", "gpu", *common])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.err == ""
+    gpu_doc = json.loads(captured.out)
+    assert gpu_doc["engine"] == "gpu-live"
+    assert gpu_doc["gpu"] and "RTX 3090" in gpu_doc["gpu"]
+    for doc in (cpu_doc, gpu_doc):
+        for decision in doc["decisions"]:
+            decision.pop("generation", None)
+    assert gpu_doc["decisions"] == cpu_doc["decisions"]
+    for key in (
+        "batch_size",
+        "ring_capacity",
+        "ring_enqueued",
+        "ring_dequeued",
+        "ring_peak_occupancy",
+        "ring_full_events",
+        "source_frames",
+        "batches_submitted",
+        "frames_submitted",
+        "live_backpressure_retries",
+        "packets",
+        "passed",
+        "dropped",
+        "fault_batches",
+        "xdp_chunk_size",
+        "xdp_chunk_count",
+        "xdp_frames_received",
+        "xdp_enforced_passed",
+        "xdp_enforced_dropped",
+        "xdp_tx_full_drops",
+        "xdp_unmatched_decisions",
+        "xdp_frames_in_flight",
+        "xdp_peer_delivered",
+        "xdp_peer_tx_consumed",
+        "xdp_completions_recycled",
+        "xdp_rx_consumed",
+        "xdp_umem_chunks_in_use",
+    ):
+        assert gpu_doc[key] == cpu_doc[key], key
+
+
+@requires_gpu
+def test_gpu_xdp_cli_text(tmp_path, capsys):
+    rules_path, pcap_path = _write_fixtures(tmp_path)
+    rc = main(
+        [
+            "xdp-replay",
+            "--engine",
+            "gpu",
+            "--rules",
+            str(rules_path),
+            "--ring-capacity",
+            "4",
+            "--chunk-size",
+            "256",
+            str(pcap_path),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.err == ""
+    lines = captured.out.splitlines()
+    assert lines[0] == "0 pass accept allow-web"
+    assert any(line.startswith("GPU: ") for line in lines)
+    assert any(line.startswith("Ring: capacity 4, 5 enqueued") for line in lines)
+    assert any(line.startswith("XDP: 5 received, 3 transmitted") for line in lines)
+    assert "RTX 3090" in captured.out
+
+
+def test_xdp_cli_gpu_unavailable(tmp_path, capsys, monkeypatch):
+    rules_path, pcap_path = _write_fixtures(tmp_path)
+    monkeypatch.setattr(gpu_module, "gpu_available", lambda: False)
+    rc = main(
+        [
+            "xdp-replay",
+            "--engine",
+            "gpu",
+            "--rules",
+            str(rules_path),
+            str(pcap_path),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "error:" in captured.err

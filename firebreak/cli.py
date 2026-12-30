@@ -68,6 +68,14 @@ from .telemetry import (
     write_dashboard,
     write_prometheus,
 )
+from .xdp import (
+    XdpPeer,
+    XdpSocket,
+    XdpSource,
+    XdpVerdictSink,
+    pump_xdp,
+    xdp_metrics,
+)
 
 
 def _positive_int(value: str) -> int:
@@ -379,6 +387,84 @@ def build_parser() -> argparse.ArgumentParser:
         help="emit one JSON document with decisions, ring and live metrics",
     )
     ingest_parser.add_argument(
+        "pcap", metavar="PCAP", help="classic pcap file to replay"
+    )
+
+    xdp_parser = subparsers.add_parser(
+        "xdp-replay",
+        help="replay a pcap through the modelled AF_XDP UMEM/ring path",
+    )
+    xdp_parser.add_argument(
+        "--rules", "-r", required=True, metavar="FILE", help="YAML rules file"
+    )
+    xdp_parser.add_argument(
+        "--engine",
+        choices=("cpu", "gpu"),
+        default="cpu",
+        help="classification engine (default: cpu)",
+    )
+    xdp_parser.add_argument(
+        "--batch-size",
+        type=_positive_int,
+        default=256,
+        metavar="N",
+        help="frames per ring batch (default: 256)",
+    )
+    xdp_parser.add_argument(
+        "--ring-capacity",
+        type=_positive_int,
+        default=1024,
+        metavar="N",
+        help="bounded ingress ring capacity in frames (default: 1024)",
+    )
+    xdp_parser.add_argument(
+        "--max-inflight",
+        type=_positive_int,
+        default=4,
+        metavar="N",
+        help="maximum queued batches before backpressure (default: 4)",
+    )
+    xdp_parser.add_argument(
+        "--chunk-size",
+        type=_positive_int,
+        default=2048,
+        metavar="N",
+        help="UMEM chunk size in bytes (default: 2048)",
+    )
+    xdp_parser.add_argument(
+        "--chunks",
+        type=_positive_int,
+        default=256,
+        metavar="N",
+        help="UMEM chunk count (default: 256)",
+    )
+    xdp_parser.add_argument(
+        "--rx-ring-size",
+        type=_positive_int,
+        default=64,
+        metavar="N",
+        help="FILL/RX ring size, a power of two (default: 64)",
+    )
+    xdp_parser.add_argument(
+        "--tx-ring-size",
+        type=_positive_int,
+        default=64,
+        metavar="N",
+        help="TX/COMPLETION ring size, a power of two (default: 64)",
+    )
+    xdp_parser.add_argument(
+        "--threads",
+        type=_positive_int,
+        default=256,
+        metavar="N",
+        help="CUDA threads per block for --engine gpu (default: 256)",
+    )
+    xdp_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="emit one JSON document with decisions, xdp, ring, and live metrics",
+    )
+    xdp_parser.add_argument(
         "pcap", metavar="PCAP", help="classic pcap file to replay"
     )
 
@@ -821,6 +907,18 @@ def format_ingest_ring_line(metrics: dict[str, Any]) -> str:
         f"peak occupancy {metrics['ring_peak_occupancy']}, "
         f"full events {metrics['ring_full_events']}, "
         f"live backpressure retries {metrics['live_backpressure_retries']}"
+    )
+
+
+def format_xdp_line(metrics: dict[str, Any]) -> str:
+    return (
+        f"XDP: {metrics['xdp_frames_received']} received, "
+        f"{metrics['xdp_enforced_passed']} transmitted, "
+        f"{metrics['xdp_enforced_dropped']} dropped, "
+        f"{metrics['xdp_tx_full_drops']} tx-full drops, "
+        f"{metrics['xdp_completions_recycled']} completions recycled, "
+        f"{metrics['xdp_umem_chunks_in_use']} of {metrics['xdp_chunk_count']} "
+        f"x {metrics['xdp_chunk_size']}-byte chunks in use"
     )
 
 
@@ -1632,6 +1730,111 @@ def _run_ingest(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_xdp_replay(args: argparse.Namespace) -> int:
+    try:
+        ruleset = load_rules_file(args.rules)
+    except RuleError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"error: cannot read rules file {args.rules}: {exc}", file=sys.stderr)
+        return 1
+
+    gpu_name: str | None = None
+    if args.engine == "gpu":
+        try:
+            from .gpu import GpuUnavailableError, gpu_device_name
+
+            classifier: Any = GpuBatchClassifier(
+                ruleset, threads_per_block=args.threads
+            )
+        except ImportError as exc:
+            print(
+                f"error: GPU dependencies are not installed: {exc}",
+                file=sys.stderr,
+            )
+            return 2
+        except GpuUnavailableError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        gpu_name = gpu_device_name()
+        engine = "gpu-live"
+    else:
+        classifier = CpuBatchClassifier(ruleset)
+        engine = "cpu-live"
+
+    try:
+        socket = XdpSocket(
+            chunk_size=args.chunk_size,
+            chunk_count=args.chunks,
+            rx_ring_size=args.rx_ring_size,
+            tx_ring_size=args.tx_ring_size,
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        frames = list(iter_pcap_frames_file(args.pcap))
+    except PcapError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(
+            f"error: cannot read pcap file {args.pcap}: {exc}",
+            file=sys.stderr,
+        )
+        return 1
+
+    try:
+        peer = XdpPeer(socket, frames)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    source = XdpSource(socket, peer)
+    sink = XdpVerdictSink(source)
+    path = LivePath(classifier, max_inflight_batches=args.max_inflight)
+    loop = IngestLoop(
+        source,
+        path,
+        ring_capacity=args.ring_capacity,
+        batch_size=args.batch_size,
+        sink=sink,
+    )
+    decisions = pump_xdp(loop, source)
+
+    ingest_metrics = loop.metrics()
+    live_metrics = path.metrics()
+    xdp_doc = xdp_metrics(socket, peer, source, sink)
+
+    if args.json:
+        document = {
+            "engine": engine,
+            "gpu": gpu_name,
+            "pcap": args.pcap,
+            "rules": args.rules,
+            "batch_size": args.batch_size,
+            **xdp_doc,
+            **ingest_metrics,
+            **live_metrics,
+            "decisions": [decision.to_dict() for decision in decisions],
+        }
+        json.dump(document, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+        return 0
+
+    for decision in decisions:
+        print(format_live_decision_text(decision))
+    if decisions:
+        print()
+    for line in format_live_metrics_lines(live_metrics, gpu_name):
+        print(line)
+    print(format_ingest_ring_line(ingest_metrics))
+    print(format_xdp_line(xdp_doc))
+    return 0
+
+
 def _run_gpu_parse(args: argparse.Namespace) -> int:
     try:
         frames = list(iter_pcap_frames_file(args.pcap))
@@ -1968,6 +2171,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_live_apply(args)
     if args.command == "ingest":
         return _run_ingest(args)
+    if args.command == "xdp-replay":
+        return _run_xdp_replay(args)
     if args.command == "rulepack":
         return _run_rulepack(args)
     if args.command == "gpu-parse":
