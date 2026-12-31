@@ -1,5 +1,6 @@
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -1490,3 +1491,261 @@ def test_rulepack_usage_errors_match_python_exit_code(blood_exe):
         assert py.returncode == bl.returncode == 2, args
         assert py.stdout == bl.stdout == b"", args
         assert py.stderr.strip() != b"" and bl.stderr.strip() != b"", args
+
+
+SCAN_EXPORT_PCAPS = [
+    "scan-sample.pcap",
+    "sample-us.pcap",
+    "sample-ns-be.pcap",
+    "scan-empty.pcap",
+]
+
+_DASHBOARD_STAMP = re.compile(r" at \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC")
+_OTLP_STAMP = re.compile(r'"(timeUnixNano|startTimeUnixNano)":"\d+"')
+
+
+def _normalize_scan_dashboard(text: str) -> str:
+    return _DASHBOARD_STAMP.sub(" at __GENERATED_AT__", _normalize_newlines(text))
+
+
+def _normalize_scan_otlp(text: str) -> str:
+    return _OTLP_STAMP.sub(
+        r'"\1":"__TIME_UNIX_NANO__"', _normalize_newlines(text)
+    )
+
+
+def _expected_scan_dashboard(pcap_name: str) -> str:
+    name = pcap_name.replace(".pcap", ".scan.expected.html")
+    return _normalize_newlines((FIXTURES / name).read_text(encoding="utf-8"))
+
+
+def _expected_scan_otlp(pcap_name: str) -> str:
+    name = pcap_name.replace(".pcap", ".scan.expected.otlp.json")
+    return _normalize_newlines((FIXTURES / name).read_text(encoding="utf-8"))
+
+
+def _scan_export_args(pcap_name: str, dashboard_path, otlp_path, json_output=False):
+    args = [
+        "scan",
+        "--signatures",
+        "blood/fixtures/signatures.yaml",
+        "--dashboard",
+        str(dashboard_path),
+        "--otlp-file",
+        str(otlp_path),
+    ]
+    if json_output:
+        args.append("--json")
+    args.append(f"blood/fixtures/{pcap_name}")
+    return args
+
+
+@pytest.mark.parametrize("pcap_name", SCAN_EXPORT_PCAPS)
+def test_blood_cli_scan_dashboard_and_otlp_match_python_reference(
+    pcap_name, tmp_path, blood_exe
+):
+    blood_dashboard = tmp_path / "blood.html"
+    blood_otlp = tmp_path / "blood.otlp.json"
+    python_dashboard = tmp_path / "python.html"
+    python_otlp = tmp_path / "python.otlp.json"
+    blood_result = subprocess.run(
+        [str(blood_exe)]
+        + _scan_export_args(pcap_name, blood_dashboard, blood_otlp),
+        cwd=ROOT,
+        capture_output=True,
+    )
+    python_result = subprocess.run(
+        [sys.executable, "-m", "firebreak"]
+        + _scan_export_args(pcap_name, python_dashboard, python_otlp),
+        cwd=ROOT,
+        capture_output=True,
+    )
+    assert blood_result.returncode == 0, blood_result.stderr.decode(
+        "utf-8", errors="replace"
+    )
+    assert python_result.returncode == 0, python_result.stderr.decode(
+        "utf-8", errors="replace"
+    )
+    blood_html = _normalize_scan_dashboard(
+        blood_dashboard.read_text(encoding="utf-8")
+    )
+    python_html = _normalize_scan_dashboard(
+        python_dashboard.read_text(encoding="utf-8")
+    )
+    assert blood_html == _expected_scan_dashboard(pcap_name)
+    assert python_html == _expected_scan_dashboard(pcap_name)
+    assert blood_html == python_html
+    blood_body = _normalize_scan_otlp(blood_otlp.read_text(encoding="utf-8"))
+    python_body = _normalize_scan_otlp(python_otlp.read_text(encoding="utf-8"))
+    assert blood_body == _expected_scan_otlp(pcap_name)
+    assert python_body == _expected_scan_otlp(pcap_name)
+    assert blood_body == python_body
+    assert _normalize_newlines(blood_result.stdout.decode("utf-8")) == (
+        _normalize_newlines(python_result.stdout.decode("utf-8"))
+    )
+    assert "\r\n" not in blood_dashboard.read_text(encoding="utf-8")
+    assert "\r\n" not in blood_otlp.read_text(encoding="utf-8")
+    assert blood_dashboard.read_text(encoding="utf-8").endswith("</html>\n")
+    assert blood_otlp.read_text(encoding="utf-8").endswith("}\n")
+
+
+def test_blood_cli_scan_all_exports_with_json_match_python_reference(
+    tmp_path, blood_exe
+):
+    signatures = "blood/fixtures/signatures.yaml"
+    pcap = "blood/fixtures/scan-sample.pcap"
+    outputs = {}
+    for label in ("blood", "python"):
+        outputs[label] = {
+            "alerts": tmp_path / f"{label}.alerts.jsonl",
+            "prom": tmp_path / f"{label}.prom",
+            "html": tmp_path / f"{label}.html",
+            "otlp": tmp_path / f"{label}.otlp.json",
+        }
+
+    def export_args(label):
+        paths = outputs[label]
+        return [
+            "scan",
+            "--signatures",
+            signatures,
+            "--json",
+            "--alerts",
+            str(paths["alerts"]),
+            "--prometheus",
+            str(paths["prom"]),
+            "--dashboard",
+            str(paths["html"]),
+            "--otlp-file",
+            str(paths["otlp"]),
+            pcap,
+        ]
+
+    blood_result = subprocess.run(
+        [str(blood_exe)] + export_args("blood"), cwd=ROOT, capture_output=True
+    )
+    python_result = subprocess.run(
+        [sys.executable, "-m", "firebreak"] + export_args("python"),
+        cwd=ROOT,
+        capture_output=True,
+    )
+    assert blood_result.returncode == 0, blood_result.stderr.decode(
+        "utf-8", errors="replace"
+    )
+    assert python_result.returncode == 0, python_result.stderr.decode(
+        "utf-8", errors="replace"
+    )
+    assert _normalize_newlines(blood_result.stdout.decode("utf-8")) == (
+        _normalize_newlines(python_result.stdout.decode("utf-8"))
+    )
+    expected_alerts = (FIXTURES / "scan-sample.alerts.expected.jsonl").read_bytes()
+    for label in ("blood", "python"):
+        paths = outputs[label]
+        assert _normalize_newlines(paths["prom"].read_text(encoding="utf-8")) == (
+            _expected_scan_prom("scan-sample.pcap")
+        )
+        assert _normalize_scan_dashboard(
+            paths["html"].read_text(encoding="utf-8")
+        ) == _expected_scan_dashboard("scan-sample.pcap")
+        assert _normalize_scan_otlp(
+            paths["otlp"].read_text(encoding="utf-8")
+        ) == _expected_scan_otlp("scan-sample.pcap")
+        assert paths["alerts"].read_bytes() == expected_alerts
+
+
+def test_blood_cli_scan_export_errors_match_python(tmp_path, blood_exe):
+    signatures = "blood/fixtures/signatures.yaml"
+    pcap = "blood/fixtures/scan-sample.pcap"
+    missing = str(tmp_path / "missing")
+    cases = [
+        (
+            [
+                "scan",
+                "--signatures",
+                signatures,
+                "--dashboard",
+                missing + "/dash.html",
+                pcap,
+            ],
+            1,
+            "cannot write dashboard file",
+        ),
+        (
+            [
+                "scan",
+                "--signatures",
+                signatures,
+                "--otlp-file",
+                missing + "/otlp.json",
+                pcap,
+            ],
+            1,
+            "cannot write OTLP file",
+        ),
+        (["scan", "--signatures", signatures, "--dashboard"], 2, "usage:"),
+        (
+            [
+                "scan",
+                "--signatures",
+                signatures,
+                "--dashboard",
+                "--json",
+                pcap,
+            ],
+            2,
+            "usage:",
+        ),
+        (["scan", "--signatures", signatures, "--otlp-file"], 2, "usage:"),
+        (
+            [
+                "scan",
+                "--signatures",
+                signatures,
+                "--otlp-file",
+                "--json",
+                pcap,
+            ],
+            2,
+            "usage:",
+        ),
+    ]
+    for args, expected_code, fragment in cases:
+        blood_result = subprocess.run(
+            [str(blood_exe)] + args, cwd=ROOT, capture_output=True
+        )
+        assert blood_result.returncode == expected_code, args
+        assert blood_result.stdout == b"", args
+        assert fragment in blood_result.stderr.decode("utf-8", errors="replace"), (
+            args,
+            blood_result.stderr,
+        )
+        reference = subprocess.run(
+            [sys.executable, "-m", "firebreak"] + args, cwd=ROOT, capture_output=True
+        )
+        assert reference.returncode == expected_code, args
+        assert reference.stdout == b"", args
+        assert fragment in reference.stderr.decode("utf-8", errors="replace"), args
+
+
+def test_blood_cli_scan_empty_export_paths_are_skipped_like_python(
+    tmp_path, blood_exe
+):
+    signatures = "blood/fixtures/signatures.yaml"
+    pcap = "blood/fixtures/scan-sample.pcap"
+    for prefix in ([str(blood_exe)], [sys.executable, "-m", "firebreak"]):
+        result = subprocess.run(
+            prefix
+            + [
+                "scan",
+                "--signatures",
+                signatures,
+                "--dashboard",
+                "",
+                "--otlp-file",
+                "",
+                pcap,
+            ],
+            cwd=ROOT,
+            capture_output=True,
+        )
+        assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
