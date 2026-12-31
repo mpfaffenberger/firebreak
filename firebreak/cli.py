@@ -166,6 +166,10 @@ from .xdpexec import (
     describe_xdp_socket,
     execute_xdp_socket,
 )
+from .xdpload import (
+    describe_xdp_program_load,
+    load_xdp_program,
+)
 from .xdpprogram import (
     build_verdict_program,
 )
@@ -1585,6 +1589,89 @@ def build_parser() -> argparse.ArgumentParser:
         "--json",
         action="store_true",
         help="emit one JSON document with the verdict program",
+    )
+
+    xdp_load_parser = subparsers.add_parser(
+        "xdp-load",
+        help=(
+            "load the XDP verdict program with the real verdict-map fd "
+            "patched in"
+        ),
+    )
+    xdp_load_parser.add_argument(
+        "--ifindex",
+        type=_positive_int,
+        default=1,
+        metavar="N",
+        help="network interface index for the XDP link (default: 1)",
+    )
+    xdp_load_parser.add_argument(
+        "--map-slots",
+        type=_positive_int,
+        default=256,
+        metavar="N",
+        help="verdict map slots, a power of two (default: 256)",
+    )
+    xdp_load_parser.add_argument(
+        "--generation",
+        type=_nonnegative_int,
+        default=0,
+        metavar="N",
+        help="policy generation the program accepts (default: 0)",
+    )
+    xdp_load_parser.add_argument(
+        "--map-flags",
+        type=_map_flags_arg,
+        default=None,
+        metavar="FLAGS",
+        help=(
+            "comma-separated map flags: no-prealloc, numa-node, rdonly, "
+            "wronly, mmapable (default: none)"
+        ),
+    )
+    xdp_load_parser.add_argument(
+        "--map-name",
+        default="firebreak_vmap",
+        metavar="NAME",
+        help=(
+            "BPF map name, up to 15 ASCII characters "
+            "(default: firebreak_vmap)"
+        ),
+    )
+    xdp_load_parser.add_argument(
+        "--license",
+        default="GPL",
+        metavar="TEXT",
+        help="license string the kernel sees for the program (default: GPL)",
+    )
+    xdp_load_parser.add_argument(
+        "--prog-name",
+        default="firebreak_xdp",
+        metavar="NAME",
+        help=(
+            "BPF program name, up to 15 ASCII characters "
+            "(default: firebreak_xdp)"
+        ),
+    )
+    xdp_load_parser.add_argument(
+        "--prog-flags",
+        type=_prog_flags_arg,
+        default=None,
+        metavar="FLAGS",
+        help=(
+            "comma-separated program flags: strict-alignment, "
+            "any-alignment, test-state-freq, sleepable (default: none)"
+        ),
+    )
+    xdp_load_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help=("resolve the load and map-fd patch without issuing bpf() syscalls"),
+    )
+    xdp_load_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="emit one JSON document with the loaded verdict program",
     )
 
     dpdk_plan_parser = subparsers.add_parser(
@@ -4181,6 +4268,112 @@ def format_xdp_program_lines(document: dict[str, Any]) -> list[str]:
     return lines
 
 
+def format_xdp_load_lines(document: dict[str, Any]) -> list[str]:
+    if "load" in document:
+        program = document["program"]
+        lines = [
+            f"XDP program loaded: ifindex {document['ifindex']}, "
+            f"generation {document['generation']}, map_fd "
+            f"{document['map_fd']}, prog_fd {document['prog_fd']}, "
+            f"link_fd {document['link_fd']}",
+            f"  program: {program['insn_count']} instructions, "
+            f"{program['program_size']} bytes, map_fd "
+            f"{program['map_fd']}",
+            f"  map: {program['map_slots']} slots (slot mask "
+            f"0x{program['slot_mask']:x}), value size "
+            f"{program['value_size']} bytes",
+            "Disassembly:",
+        ]
+        for line in program["disassembly"]:
+            lines.append(f"  {line}")
+        return lines
+    map_info = document["map"]
+    prog = document["program"]
+    link = document["link"]
+    patch = document["map_fd_patch"]
+    lines = [
+        f"XDP load (dry run): ifindex {document['ifindex']}, "
+        f"generation {document['generation']}, map slots "
+        f"{map_info['slots']} (slot mask 0x{map_info['slot_mask']:x}), "
+        f"value size {map_info['value_size']}",
+        f"Map: {map_info['name']}, type {map_info['type_name']} "
+        f"({map_info['type']}), max entries {map_info['slots']}, "
+        f"bpf_attr {map_info['attr_size']} bytes",
+        f"Program: {prog['name']}, type {prog['type_name']} "
+        f"({prog['type']}), {prog['insn_count']} instructions "
+        f"({prog['program_size']} bytes), license {prog['license']}, "
+        f"map_fd placeholder {prog['map_fd_placeholder']}, "
+        f"bpf_attr {prog['attr_size']} bytes",
+        f"Link: ifindex {link['target_ifindex']}, attach type "
+        f"{link['attach_type_name']} ({link['attach_type']}), "
+        f"bpf_attr {link['attr_size']} bytes",
+        f"Map fd patch: {patch['encoding']} {patch['mnemonic']} "
+        f"immediate {patch['placeholder']} <- {patch['source']}",
+        "FD flow:",
+    ]
+    for step in document["fd_flow"]:
+        lines.append(f"  {step}")
+    lines.append("Syscalls:")
+    for index, call in enumerate(document["syscalls"], start=1):
+        lines.append(
+            f"  {index}. {call['name']} ({call['command']}): "
+            f"{call['length']} bytes -> {call['result']}"
+        )
+    lines.append("Disassembly (map_fd placeholder):")
+    for line in prog["disassembly"]:
+        lines.append(f"  {line}")
+    return lines
+
+
+def _run_xdp_load(args: argparse.Namespace) -> int:
+    options = {
+        "map_slots": args.map_slots,
+        "generation": args.generation,
+        "map_flags": 0 if args.map_flags is None else args.map_flags,
+        "map_name": args.map_name,
+        "license": args.license,
+        "prog_name": args.prog_name,
+        "prog_flags": 0 if args.prog_flags is None else args.prog_flags,
+    }
+    if args.dry_run:
+        try:
+            document = describe_xdp_program_load(args.ifindex, **options)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        if args.json:
+            json.dump(document, sys.stdout, indent=2)
+            sys.stdout.write("\n")
+        else:
+            for line in format_xdp_load_lines(document):
+                print(line)
+        sys.stdout.flush()
+        return 0
+    try:
+        session = load_xdp_program(args.ifindex, **options)
+    except BpfExecError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    document = session.to_dict()
+    try:
+        session.close()
+    except BpfExecError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    document["closed"] = True
+    if args.json:
+        json.dump(document, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+    else:
+        for line in format_xdp_load_lines(document):
+            print(line)
+    sys.stdout.flush()
+    return 0
+
+
 def _run_xdp_apply(args: argparse.Namespace) -> int:
     if _serve_seconds_requires_serve(args):
         return 2
@@ -5382,6 +5575,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_bpf_exec(args)
     if args.command == "xdp-program":
         return _run_xdp_program(args)
+    if args.command == "xdp-load":
+        return _run_xdp_load(args)
     if args.command == "xdp-config":
         return _run_xdp_config(args)
     if args.command == "xdp-exec":

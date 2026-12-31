@@ -157,9 +157,18 @@ a label-resolving assembler and disassembler, the 16-byte verdict map value,
 the 23-instruction XDP verdict program mirroring `XdpActionShim`, and an
 in-process interpreter with fail-closed safety errors;
 `firebreak xdp-program --output FILE` writes bytes for `bpf-plan`/
-`bpf-exec --program`. A live Linux socket beyond that offline adapter, a
-Linux `libdpdk` runtime behind the DPDK executor, and real kernel program
-loading remain open.
+`bpf-exec --program`. The end-to-end verdict program loader is
+implemented in `firebreak.xdpload` / `firebreak xdp-load` (see
+[xdp-load.md](xdp-load.md)): it builds the verdict program and its `bpf()`
+load plan, patches the real map fd returned by `BPF_MAP_CREATE` into the
+instruction buffer before `BPF_PROG_LOAD` (via the new
+`execute_bpf_load(program_for_map_fd=...)` hook), and returns an
+`XdpProgramSession` that publishes/reads 16-byte verdict entries, clears
+slots fail-closed, and evaluates the loaded bytecode over the live map;
+tested with a simulated `bpf()` kernel and on the RTX 3090. A live Linux
+socket beyond that offline adapter, a Linux `libdpdk` runtime behind the
+DPDK executor, and running the loader against a real Linux kernel remain
+open.
 
 ## Phase 5 — Ecosystem
 

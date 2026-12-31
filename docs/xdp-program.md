@@ -12,7 +12,9 @@ This is still a model: it makes no `bpf()` syscalls, creates no maps, and does
 not load programs into a real kernel. `firebreak xdp-program --output FILE`
 writes raw instruction bytes that `firebreak bpf-plan --program FILE` and
 `firebreak bpf-exec --program FILE` accept directly, so the pieces compose
-once a Linux host runs them.
+once a Linux host runs them. The placeholder map fd in those bytes is
+replaced with the real `BPF_MAP_CREATE` fd by the end-to-end loader in
+[xdp-load.md](xdp-load.md) (`firebreak.xdpload` / `firebreak xdp-load`).
 
 ## Verdict map value
 
