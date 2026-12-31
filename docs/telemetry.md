@@ -341,6 +341,7 @@ include_build_info=True)` builds samples from a `dpdk_metrics()` mapping
 | `dpdk_enforced_passed` | `firebreak_dpdk_enforced_passed_total` | counter |
 | `dpdk_enforced_dropped` | `firebreak_dpdk_enforced_dropped_total` | counter |
 | `dpdk_tx_full_drops` | `firebreak_dpdk_tx_full_drops_total` | counter |
+| `dpdk_tx_headroom_drains` | `firebreak_dpdk_tx_headroom_drains_total` | counter |
 | `dpdk_unmatched_decisions` | `firebreak_dpdk_unmatched_decisions_total` | counter |
 | `dpdk_logged` | `firebreak_dpdk_logged_total` | counter |
 | `dpdk_marked` | `firebreak_dpdk_marked_total` | counter |
@@ -403,6 +404,7 @@ live-path and ingest families (`--prometheus`, `--dashboard`,
 | `dpdk_mq_enforced_passed` | `firebreak_dpdk_mq_enforced_passed_total` | counter |
 | `dpdk_mq_enforced_dropped` | `firebreak_dpdk_mq_enforced_dropped_total` | counter |
 | `dpdk_mq_tx_full_drops` | `firebreak_dpdk_mq_tx_full_drops_total` | counter |
+| `dpdk_mq_tx_headroom_drains` | `firebreak_dpdk_mq_tx_headroom_drains_total` | counter |
 | `dpdk_mq_unmatched_decisions` | `firebreak_dpdk_mq_unmatched_decisions_total` | counter |
 | `dpdk_mq_logged` | `firebreak_dpdk_mq_logged_total` | counter |
 | `dpdk_mq_marked` | `firebreak_dpdk_mq_marked_total` | counter |

@@ -670,6 +670,12 @@ class DpdkQueueVerdictSink:
     the mbuf immediately. Decisions with no in-flight frame are counted in
     ``unmatched_decisions`` and closed.
 
+    ``tx_free_thresh`` (0 disables) keeps a headroom margin on each
+    queue-affine TX ring: when the target ring's free descriptor count is
+    at or below the threshold before a passed frame is enqueued, queued
+    TX descriptors are drained through the peer first and the drain is
+    counted in ``tx_headroom_drains``.
+
     With a sharded ``verdict_map`` (``xdpaction.ShardedVerdictMap`` with one
     shard per RX queue) each matched decision is first published into its RX
     queue's shard stamped with ``generation`` and then applied through the
@@ -691,6 +697,7 @@ class DpdkQueueVerdictSink:
         shim: ShardedActionShim | None = None,
         *,
         generation: int = 0,
+        tx_free_thresh: int = 0,
     ) -> None:
         self.source = source
         if shim is not None and verdict_map is None:
@@ -714,6 +721,23 @@ class DpdkQueueVerdictSink:
                 "generation must be a non-negative integer, "
                 f"got {generation!r}"
             )
+        if (
+            isinstance(tx_free_thresh, bool)
+            or not isinstance(tx_free_thresh, int)
+            or tx_free_thresh < 0
+        ):
+            raise ValueError(
+                "tx_free_thresh must be a non-negative integer, "
+                f"got {tx_free_thresh!r}"
+            )
+        tx_ring_size = source.port.tx_rings[0].size
+        if tx_free_thresh >= tx_ring_size:
+            raise ValueError(
+                "tx_free_thresh must be smaller than the TX ring size "
+                f"({tx_ring_size}), got {tx_free_thresh}"
+            )
+        self.tx_free_thresh = tx_free_thresh
+        self.tx_headroom_drains = 0
         self.verdict_map = verdict_map
         self.shim = shim
         self.generation = generation
@@ -752,6 +776,13 @@ class DpdkQueueVerdictSink:
             log = result.log
             mark = result.mark
         if passed:
+            tx_ring = port.tx_rings[tx_queue]
+            if (
+                self.tx_free_thresh
+                and tx_ring.free <= self.tx_free_thresh
+            ):
+                self.source.peer.poll_tx()
+                self.tx_headroom_drains += 1
             descriptor = DpdkDescriptor(mbuf, length)
             accepted = port.tx_burst(tx_queue, [descriptor])
             if accepted == 0:
@@ -777,6 +808,7 @@ class DpdkQueueVerdictSink:
             "dpdk_mq_enforced_passed": self.transmitted,
             "dpdk_mq_enforced_dropped": self.dropped_freed,
             "dpdk_mq_tx_full_drops": self.tx_full_drops,
+            "dpdk_mq_tx_headroom_drains": self.tx_headroom_drains,
             "dpdk_mq_unmatched_decisions": self.unmatched_decisions,
             "dpdk_mq_logged": self.logged,
             "dpdk_mq_marked": self.marked,

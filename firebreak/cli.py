@@ -970,6 +970,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="TX descriptor ring size, a power of two (default: 64)",
     )
     dpdk_parser.add_argument(
+        "--tx-free-thresh",
+        type=_nonnegative_int,
+        default=0,
+        metavar="N",
+        help=(
+            "drain queued TX descriptors when free TX slots reach N "
+            "before enqueueing a passed frame (default: 0, disabled)"
+        ),
+    )
+    dpdk_parser.add_argument(
         "--threads",
         type=_positive_int,
         default=256,
@@ -1092,6 +1102,16 @@ def build_parser() -> argparse.ArgumentParser:
         default=64,
         metavar="N",
         help="TX descriptor ring size, a power of two (default: 64)",
+    )
+    dpdk_mq_parser.add_argument(
+        "--tx-free-thresh",
+        type=_nonnegative_int,
+        default=0,
+        metavar="N",
+        help=(
+            "drain queued TX descriptors when free TX slots reach N "
+            "before enqueueing a passed frame (default: 0, disabled)"
+        ),
     )
     dpdk_mq_parser.add_argument(
         "--threads",
@@ -1742,6 +1762,10 @@ def format_dpdk_line(metrics: dict[str, Any]) -> str:
     )
     if metrics.get("dpdk_segmented_frames"):
         line += f", {metrics['dpdk_segmented_frames']} segmented"
+    if metrics.get("dpdk_tx_headroom_drains"):
+        line += (
+            f", {metrics['dpdk_tx_headroom_drains']} tx headroom drains"
+        )
     return line
 
 
@@ -3222,6 +3246,12 @@ def format_dpdk_mq_line(metrics: dict[str, Any]) -> str:
     )
     if metrics.get("dpdk_mq_segmented_frames"):
         line += f", {metrics['dpdk_mq_segmented_frames']} segmented"
+    if metrics.get("dpdk_mq_tx_headroom_drains"):
+        line += (
+            ", "
+            f"{metrics['dpdk_mq_tx_headroom_drains']} "
+            "tx headroom drains"
+        )
     return line
 
 
@@ -3296,7 +3326,15 @@ def _run_dpdk_replay(args: argparse.Namespace) -> int:
         if args.verdict_map_slots is not None
         else None
     )
-    sink = DpdkVerdictSink(source, verdict_path=verdict_path)
+    try:
+        sink = DpdkVerdictSink(
+            source,
+            verdict_path=verdict_path,
+            tx_free_thresh=args.tx_free_thresh,
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     path = LivePath(
         classifier,
         max_inflight_batches=args.max_inflight,
@@ -3440,17 +3478,24 @@ def _run_dpdk_mq_replay(args: argparse.Namespace) -> int:
         return 2
 
     source = DpdkQueueSource(port, peer)
-    if args.verdict_map_slots is not None:
-        sharded_map = ShardedVerdictMap(
-            port.rx_queues, args.verdict_map_slots
-        )
-        sink = DpdkQueueVerdictSink(
-            source,
-            verdict_map=sharded_map,
-            shim=ShardedActionShim(sharded_map),
-        )
-    else:
-        sink = DpdkQueueVerdictSink(source)
+    try:
+        if args.verdict_map_slots is not None:
+            sharded_map = ShardedVerdictMap(
+                port.rx_queues, args.verdict_map_slots
+            )
+            sink = DpdkQueueVerdictSink(
+                source,
+                verdict_map=sharded_map,
+                shim=ShardedActionShim(sharded_map),
+                tx_free_thresh=args.tx_free_thresh,
+            )
+        else:
+            sink = DpdkQueueVerdictSink(
+                source, tx_free_thresh=args.tx_free_thresh
+            )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     path = LivePath(
         classifier,
         max_inflight_batches=args.max_inflight,

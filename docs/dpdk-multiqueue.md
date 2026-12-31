@@ -63,7 +63,11 @@ The matching CLI is `firebreak dpdk-mq-replay`.
   decision attempts a TX burst on the RX queue's mapped TX queue; if that TX
   ring is full it drains queued TX descriptors through the peer and retries
   once, then frees the whole mbuf chain fail-closed and increments
-  `tx_full_drops` if still blocked. A `drop` decision frees the whole mbuf chain
+  `tx_full_drops` if still blocked. With `tx_free_thresh` (default 0,
+  disabled) a passed frame that finds at most that many free slots on its
+  TX ring first drains queued TX descriptors through the peer and increments
+  `tx_headroom_drains` (`dpdk_mq_tx_headroom_drains`), keeping TX headroom.
+  A `drop` decision frees the whole mbuf chain
   immediately. Decisions with no in-flight frame are closed and counted as
   `unmatched_decisions`. An optional sharded `verdict_map`
   (`xdpaction.ShardedVerdictMap`, one shard per RX queue) with an
@@ -97,11 +101,16 @@ firebreak dpdk-mq-replay --rules rules.yaml \
   --mbuf-size 512 --mbuf-segments 3 --pool-size 256 jumbo.pcap
 firebreak dpdk-mq-replay --rules rules.yaml --engine gpu --json sample.pcap
 firebreak dpdk-mq-replay --rules rules.yaml --verdict-map-slots 64 sample.pcap
+firebreak dpdk-mq-replay --rules rules.yaml \
+  --tx-desc-size 64 --tx-free-thresh 8 sample.pcap
 ```
 
 The command shares `--batch-size`, `--ring-capacity`, `--max-inflight`,
 `--quarantine-after`, `--threads`, and `--engine cpu|gpu` with the other replay
 commands, and `--mbuf-segments N` (default 1) sets the port's `max_segments`.
+`--tx-free-thresh N` (default 0; must be smaller than the TX ring size)
+drains queued TX descriptors before enqueueing a passed frame whenever its
+queue-affine TX ring has at most `N` free slots.
 Text output prints decisions, live-path metrics, the ingest ring line,
 and a `DPDK-MQ:` summary such as:
 
@@ -110,7 +119,8 @@ DPDK-MQ: 5 received, 3 transmitted, 2 dropped, 0 tx-full drops, 0 of 8 x 256-byt
 ```
 
 When any frame was delivered as a multi-segment chain, the line ends with
-`, N segmented`:
+`, N segmented`; when TX headroom draining ran, it ends with
+`, N tx headroom drains`:
 
 ```
 DPDK-MQ: 2 received, 1 transmitted, 1 dropped, 0 tx-full drops, 0 of 12 x 64-byte mbufs in use, 2 RX / 2 TX queues, 0 RSS fallbacks, 2 segmented
@@ -155,7 +165,10 @@ With `--serve` the same combined samples are served over HTTP on `/metrics`,
   ownership, multi-segment chains (capacity validation, shared-pool chain
   allocation, jumbo delivery/read/TX round-trip, pool exhaustion mid-chain,
   chain freeing on drop and TX-full, jumbo pipeline parity with `run_live`,
-  and `--mbuf-segments` CLI text/JSON/error paths), sharded per-RX-queue
+  and `--mbuf-segments` CLI text/JSON/error paths), TX free-threshold
+  headroom draining (validation, drain-before-full behavior, JSON/text/
+  Prometheus CLI, and error paths in `tests/test_dpdk_headroom.py`),
+  sharded per-RX-queue
   verdict maps (parity with the plain sink, one-slot overwrite counting,
   shim fail-closed enforcement, invalid/unmatched decisions, wiring
   validation, and `--verdict-map-slots` CLI text/JSON/Prometheus/error

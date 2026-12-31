@@ -160,16 +160,24 @@ firebreak dpdk-replay --rules RULES.yaml [--engine cpu|gpu] [--batch-size N]
     [--ring-capacity N] [--max-inflight N] [--quarantine-after N]
     [--mbuf-size N] [--mbuf-segments N] [--pool-size N]
     [--verdict-map-slots N]
-    [--rx-desc-size N] [--tx-desc-size N] [--threads N] [--json]
+    [--rx-desc-size N] [--tx-desc-size N] [--tx-free-thresh N]
+    [--threads N] [--json]
     [--serve [HOST:]PORT [--serve-seconds N]] PCAP
 ```
 
 Defaults: `--engine cpu`, `--batch-size 256`, `--ring-capacity 1024`,
 `--max-inflight 4`, `--quarantine-after` disabled, `--mbuf-size 2048`,
 `--mbuf-segments 1`, `--pool-size 256`,
-`--rx-desc-size 64`, `--tx-desc-size 64`, `--threads 256`,
+`--rx-desc-size 64`, `--tx-desc-size 64`, `--tx-free-thresh 0`,
+`--threads 256`,
 `--verdict-map-slots` disabled. Descriptor sizes
-must be powers of two; all sizes/counts must be positive. `--mbuf-segments N`
+must be powers of two; all sizes/counts must be positive.
+`--tx-free-thresh N` must be smaller than the TX ring size and keeps TX
+headroom: before a passed frame is enqueued, when the TX ring has at most
+`N` free descriptors, queued TX descriptors are drained through the peer
+first (counting `tx_headroom_drains`) so the ring never reaches zero free
+slots; `0` disables the drain (reactive full-ring retry only).
+`--mbuf-segments N`
 allows jumbo frames up to `N * mbuf-size` bytes by chaining up to `N` mbufs;
 the default `1` rejects larger frames. The CLI loads the
 pcap into a `DpdkPeer`, runs `DpdkSource -> IngestRing -> LivePath ->
@@ -181,7 +189,9 @@ DPDK: 5 received, 3 transmitted, 2 dropped, 0 tx-full drops, 0 of 8 x 256-byte m
 ```
 
 When any frame was delivered as a multi-segment chain, the line ends with
-`, N segmented`. With `--verdict-map-slots N`, decisions also pass through
+`, N segmented`; when TX headroom draining ran, it ends with
+`, N tx headroom drains`. With `--verdict-map-slots N`, decisions also
+pass through
 the verdict map and action shim and a second summary line is printed after
 the DPDK line:
 
@@ -229,6 +239,7 @@ unavailable, or usage error.
 | `dpdk_peer_rx_missed`, `dpdk_peer_rx_nombuf` | RX ring-full and no-mbuf delivery stalls |
 | `dpdk_enforced_passed`, `dpdk_enforced_dropped` | Frames sent on TX / mbufs freed on drop |
 | `dpdk_tx_full_drops` | Passed frames dropped because TX stayed full after backpressure |
+| `dpdk_tx_headroom_drains` | Passed frames that drained TX headroom before enqueueing |
 | `dpdk_unmatched_decisions` | Decisions with no in-flight mbuf |
 | `dpdk_logged`, `dpdk_marked` | Decisions carrying log/mark flags |
 | `dpdk_verdict_map_slots`, `dpdk_verdict_map_overwrites`, `dpdk_verdict_published` | Verdict shim path map configuration and publish counters (slots 0 when disabled) |
@@ -241,7 +252,8 @@ unavailable, or usage error.
 - `tests/test_dpdk.py` covers mbuf pool alloc/free bounds and stats, RX/TX
   ring refill/mark/consume and partial-burst wraparound, ring/port validation,
   peer RX-missed/no-mbuf stalls, TX capture and mbuf release, synthetic and
-  duplicate-index handling, TX-full retry and fail-closed fallback, unmatched
+  duplicate-index handling, TX-full retry and fail-closed fallback, TX
+  free-threshold headroom draining, unmatched
   decisions, mbuf-chain allocation/linking/read/write/free and atomic
   allocation failure, multi-segment delivery/TX/drop and oversize rejection,
   and the full pipeline against `run_live` on the CPU reference across small
@@ -249,7 +261,9 @@ unavailable, or usage error.
   sink, small-map overwrites, every shim fail-closed reason (including a
   multi-segment chain freed on fail-closed drop), invalid/unmatched
   decisions, plus CLI text/JSON/validation paths including `--mbuf-segments`
-  and `--verdict-map-slots`.
+  and `--verdict-map-slots`. TX headroom draining (validation,
+  drain-before-full behavior, JSON/text/Prometheus CLI, and error paths) is
+  covered in `tests/test_dpdk_headroom.py`.
 - `tests/test_gpu_dpdk.py` runs the same pipeline and `firebreak dpdk-replay
   --engine gpu` on the NVIDIA GeForce RTX 3090 and compares decisions, live
   metrics, DPDK counters, transmitted payloads, and mbuf ownership with the
