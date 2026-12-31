@@ -256,7 +256,7 @@ fn sort_reload_specs(mut specs: Vec<ReloadSpec>) {
 
 fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(
-        "usage: firebreak pcap --rules RULES.yaml [--json] [--reload INDEX=FILE]... PCAPFILE\n       firebreak flows [--json] PCAPFILE\n       firebreak nat --nat NAT.yaml [--json] PCAPFILE\n       firebreak scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak stream-scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] PCAPFILE\n       firebreak rulepack list|show|validate [--packs DIR] [--json] [NAME]"
+        "usage: firebreak pcap --rules RULES.yaml [--json] [--reload INDEX=FILE]... PCAPFILE\n       firebreak flows [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak nat --nat NAT.yaml [--json] PCAPFILE\n       firebreak scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak stream-scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] PCAPFILE\n       firebreak rulepack list|show|validate [--packs DIR] [--json] [NAME]"
     )
 }
 
@@ -310,25 +310,47 @@ pub fn format_flow_entry_text(entry: FlowEntry) -> str {
     s
 }
 
-/// Full text report for a flow-table replay (update lines, summary, flows).
-pub fn run_flows_text(move packets: Vec<Packet>) -> str {
+/// A completed flow-table replay: the table state plus the per-packet update
+/// rows in order, with their originating packets for rendering.
+pub struct FlowsRun {
+    pub table: FlowTable
+    pub updates: Vec<FlowUpdate>
+    pub update_packets: Vec<Packet>
+}
+
+/// Replay packets through a default-timeout flow table, keeping the table and
+/// the per-packet updates for text/JSON output and metrics exports.
+pub fn flows_run(move packets: Vec<Packet>) -> FlowsRun {
     let table: FlowTable = FlowTable.with_default_timeouts()
-    let out = ""
-    let any_update = false
+    let updates: Vec<FlowUpdate> = []
+    let update_packets: Vec<Packet> = []
     let count: u64 = packets.len()
     for i in 0..count {
-        let packet: Packet = packets[i]
-        let maybe: Option<FlowUpdate> = table.process_packet(packet)
+        let maybe: Option<FlowUpdate> = table.process_packet(packets[i])
         if maybe is .Some(update) {
-            out.push(format_flow_update_text(update, packets[i]))
-            out.push("\n")
-            any_update = true
+            updates.push(move update)
+            update_packets.push(packets[i].clone())
         }
     }
-    if any_update {
+    FlowsRun {
+        table: table,
+        updates: updates,
+        update_packets: update_packets,
+    }
+}
+
+/// Full text report for a flow-table replay (update lines, summary, flows).
+pub fn render_flows_text(run: FlowsRun) -> str {
+    let out = ""
+    let update_count: u64 = run.updates.len()
+    for i in 0..update_count {
+        out.push(format_flow_update_text(run.updates[i], run.update_packets[i]))
         out.push("\n")
     }
-    let summary: FlowSummary = table.summary()
+    if update_count > 0u64 {
+        out.push("\n")
+    }
+    let summary: FlowSummary = run.table.summary()
     out.push("Packets: ")
     out.push_u64(summary.packets)
     out.push(" tracked, ")
@@ -352,17 +374,21 @@ pub fn run_flows_text(move packets: Vec<Packet>) -> str {
     out.push(", closed ")
     out.push_u64(summary.active_closed)
     out.push("\n")
-    let flow_count: u64 = table.all_flows.len()
+    let flow_count: u64 = run.table.all_flows.len()
     if flow_count > 0u64 {
         out.push("\n")
         out.push("Flows:\n")
         for i in 0..flow_count {
-            let entry: FlowEntry = table.all_flows[i]
+            let entry: FlowEntry = run.table.all_flows[i]
             out.push(format_flow_entry_text(entry))
             out.push("\n")
         }
     }
     out
+}
+
+pub fn run_flows_text(move packets: Vec<Packet>) -> str {
+    render_flows_text(flows_run(move packets))
 }
 
 /// Render a 64-bit hash as the Python reference does: "0x%016x".
@@ -511,23 +537,17 @@ fn push_json_flow_entry(mut out: std.bytes.Bytes, entry: FlowEntry) {
 
 /// Offline flow replay with the `--json` document shape of the Python reference
 /// (`firebreak flows --json`, pretty-printed with two-space indents).
-pub fn run_flows_json(move packets: Vec<Packet>, pcap_path: str) -> str {
-    let table: FlowTable = FlowTable.with_default_timeouts()
+pub fn render_flows_json(run: FlowsRun, pcap_path: str) -> str {
     let updates = std.bytes.Bytes.new()
     let update_count: u64 = 0
-    let count: u64 = packets.len()
-    for i in 0..count {
-        let packet: Packet = packets[i]
-        let maybe: Option<FlowUpdate> = table.process_packet(packet)
-        if maybe is .Some(update) {
-            if update_count > 0u64 {
-                updates.push_str(",\n")
-            }
-            push_json_flow_update(mut updates, update, packets[i])
-            update_count += 1u64
+    for i in 0..run.updates.len() {
+        if update_count > 0u64 {
+            updates.push_str(",\n")
         }
+        push_json_flow_update(mut updates, run.updates[i], run.update_packets[i])
+        update_count += 1u64
     }
-    let summary: FlowSummary = table.summary()
+    let summary: FlowSummary = run.table.summary()
     let out = std.bytes.Bytes.new()
     out.push_str("{\n  \"engine\": \"cpu-flow-table\",\n  \"pcap\": ")
     push_json_string(mut out, pcap_path)
@@ -559,14 +579,14 @@ pub fn run_flows_json(move packets: Vec<Packet>, pcap_path: str) -> str {
         out.push_str(std.text.from_utf8_lossy(std.bytes.Bytes.view_of(updates)))
         out.push_str("\n  ]")
     }
-    let flow_count: u64 = table.all_flows.len()
+    let flow_count: u64 = run.table.all_flows.len()
     out.push_str(",\n  \"flows\": ")
     if flow_count == 0u64 {
         out.push_str("[]")
     } else {
         out.push_str("[\n")
         for i in 0..flow_count {
-            let entry: FlowEntry = table.all_flows[i]
+            let entry: FlowEntry = run.table.all_flows[i]
             push_json_flow_entry(mut out, entry)
             if i + 1u64 < flow_count {
                 out.push_str(",")
@@ -579,8 +599,15 @@ pub fn run_flows_json(move packets: Vec<Packet>, pcap_path: str) -> str {
     std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
 }
 
-fn run_flows(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+pub fn run_flows_json(move packets: Vec<Packet>, pcap_path: str) -> str {
+    render_flows_json(flows_run(move packets), pcap_path)
+}
+
+fn run_flows(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { CliError } {
     let pcap_path: Option<str> = .None
+    let prometheus_path: Option<str> = .None
+    let dashboard_path: Option<str> = .None
+    let otlp_path: Option<str> = .None
     let want_json: bool = false
     let i: u64 = 1u64
     while i < args.len() {
@@ -588,6 +615,42 @@ fn run_flows(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { C
         if arg == "--json" {
             want_json = true
             i += 1u64
+        } else if arg == "--prometheus" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            let prom_value: str = args[i + 1u64]
+            if prom_value.len() > 1u64 && prom_value.byte(0) == '-' {
+                usage()
+                return 2u8
+            }
+            prometheus_path = .Some(prom_value.clone())
+            i += 2u64
+        } else if arg == "--dashboard" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            let dash_value: str = args[i + 1u64]
+            if dash_value.len() > 1u64 && dash_value.byte(0) == '-' {
+                usage()
+                return 2u8
+            }
+            dashboard_path = .Some(dash_value.clone())
+            i += 2u64
+        } else if arg == "--otlp-file" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            let otlp_value: str = args[i + 1u64]
+            if otlp_value.len() > 1u64 && otlp_value.byte(0) == '-' {
+                usage()
+                return 2u8
+            }
+            otlp_path = .Some(otlp_value.clone())
+            i += 2u64
         } else if arg.len() > 1u64 && arg.byte(0) == '-' && arg.byte(1) == '-' {
             usage()
             return 2u8
@@ -612,10 +675,61 @@ fn run_flows(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { C
     let packets: Vec<Packet> = parse_pcap_bytes(data) catch {
         PcapError { msg } => fail CliError { msg: msg, code: 2u8 },
     }
+    let run: FlowsRun = flows_run(move packets)
+    let summary: FlowSummary = run.table.summary()
+    if prometheus_path is .Some(path) {
+        if path.len() > 0u64 {
+            let metrics: str = render_prometheus(
+                flow_table_metrics(summary, FLOW_TABLE_ENGINE),
+            )
+            std.sys.write_text(path, metrics) catch {
+                std.sys.IoError { .. } => fail CliError {
+                    msg: "cannot write metrics file ${path}",
+                    code: 1u8,
+                },
+            }
+        }
+    }
+    if dashboard_path is .Some(path) {
+        if path.len() > 0u64 {
+            let samples: Vec<Metric> = flow_table_metrics(summary, FLOW_TABLE_ENGINE)
+            let now_ns: i64 = std.time.wall_ns()
+            let stamp: std.time.Timestamp = std.time.Timestamp { ns: now_ns }
+            let generated_at: str = std.time.format_civil(
+                std.time.utc(stamp),
+                "%Y-%m-%d %H:%M:%S UTC",
+            )
+            let html: str = render_dashboard(
+                samples,
+                "Firebreak live path",
+                .Some(generated_at),
+            )
+            std.sys.write_text(path, html) catch {
+                std.sys.IoError { .. } => fail CliError {
+                    msg: "cannot write dashboard file ${path}",
+                    code: 1u8,
+                },
+            }
+        }
+    }
+    if otlp_path is .Some(path) {
+        if path.len() > 0u64 {
+            let otlp_samples: Vec<Metric> = flow_table_metrics(summary, FLOW_TABLE_ENGINE)
+            let now_ns: i64 = std.time.wall_ns()
+            let body: str = render_otlp_json(otlp_samples, now_ns.to_u64())
+            body.push("\n")
+            std.sys.write_text(path, body) catch {
+                std.sys.IoError { .. } => fail CliError {
+                    msg: "cannot write OTLP file ${path}",
+                    code: 1u8,
+                },
+            }
+        }
+    }
     let text: str = if want_json {
-        run_flows_json(move packets, pcap_file)
+        render_flows_json(run, pcap_file)
     } else {
-        run_flows_text(move packets)
+        render_flows_text(run)
     }
     std.sys.Stdio.write_out(text) catch {
         std.sys.IoError { .. } => fail CliError {

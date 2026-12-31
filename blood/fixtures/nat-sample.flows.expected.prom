@@ -1,0 +1,27 @@
+# HELP firebreak_flow_packets_total Packets processed by the flow table.
+# TYPE firebreak_flow_packets_total counter
+firebreak_flow_packets_total{engine="cpu-flow-table"} 16
+# HELP firebreak_flow_unparsed_total Packets the flow table could not parse.
+# TYPE firebreak_flow_unparsed_total counter
+firebreak_flow_unparsed_total{engine="cpu-flow-table"} 1
+# HELP firebreak_flow_created_total Flows created by the flow table.
+# TYPE firebreak_flow_created_total counter
+firebreak_flow_created_total{engine="cpu-flow-table"} 16
+# HELP firebreak_flow_expired_total Flows expired by idle timeout.
+# TYPE firebreak_flow_expired_total counter
+firebreak_flow_expired_total{engine="cpu-flow-table"} 14
+# HELP firebreak_flow_closed_total Flows closed by TCP teardown.
+# TYPE firebreak_flow_closed_total counter
+firebreak_flow_closed_total{engine="cpu-flow-table"} 0
+# HELP firebreak_flow_active Flows currently active in the flow table.
+# TYPE firebreak_flow_active gauge
+firebreak_flow_active{engine="cpu-flow-table"} 2
+# HELP firebreak_flow_state_active Active flows in each flow state.
+# TYPE firebreak_flow_state_active gauge
+firebreak_flow_state_active{engine="cpu-flow-table",state="new"} 1
+firebreak_flow_state_active{engine="cpu-flow-table",state="established"} 1
+firebreak_flow_state_active{engine="cpu-flow-table",state="closing"} 0
+firebreak_flow_state_active{engine="cpu-flow-table",state="closed"} 0
+# HELP firebreak_build_info Firebreak build information.
+# TYPE firebreak_build_info gauge
+firebreak_build_info{version="0.1.0"} 1
