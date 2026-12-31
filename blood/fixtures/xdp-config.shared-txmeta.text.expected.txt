@@ -1,0 +1,19 @@
+AF_XDP plan: ifindex 2, queue 1, page size 8192, bind flags shared-umem,sg (0x11)
+UMEM: 512 x 4096-byte chunks = 2097152 bytes (allocation 2097152), addr 0x2000, headroom 64, umem flags tx-metadata (0x4), tx metadata 32, xdp_umem_reg v2 (32 bytes)
+Setsockopt (SOL_XDP 283):
+  1. XDP_UMEM_REG (4): 32 bytes
+  2. XDP_UMEM_FILL_RING (5): 4 bytes
+  3. XDP_UMEM_COMPLETION_RING (6): 4 bytes
+  4. XDP_RX_RING (2): 4 bytes
+  5. XDP_TX_RING (3): 4 bytes
+Getsockopt: XDP_MMAP_OFFSETS (1): 128 bytes
+  rx: producer 0 consumer 128 desc 320 flags 196
+  tx: producer 0 consumer 128 desc 320 flags 196
+  fill: producer 0 consumer 128 desc 320 flags 196
+  completion: producer 0 consumer 128 desc 320 flags 196
+Bind: sockaddr_xdp (16 bytes) family 44, ifindex 2, queue 1, flags 0x11 (shared-umem,sg), shared umem fd 7
+Ring mmaps (reference-v2 offsets):
+  rx: offset 0x0 (pgoff 0x0), 8192 bytes
+  tx: offset 0x80000000 (pgoff 0x40000), 8192 bytes
+  fill: offset 0x100000000 (pgoff 0x80000), 8192 bytes
+  completion: offset 0x180000000 (pgoff 0xc0000), 8192 bytes

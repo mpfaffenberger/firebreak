@@ -1,0 +1,1719 @@
+namespace firebreak
+
+/// Raised when an AF_XDP UAPI codec or socket plan value is invalid,
+/// mirroring `firebreak.xdpabi` ValueError messages.
+pub struct XdpAbiError {
+    pub msg: str
+}
+
+// Linux AF_XDP UAPI constants (include/uapi/linux/if_xdp.h).
+pub const AF_XDP: u64 = 44u64
+pub const PF_XDP: u64 = 44u64
+pub const SOL_XDP: u64 = 283u64
+
+pub const XDP_MMAP_OFFSETS: u32 = 1u32
+pub const XDP_RX_RING: u32 = 2u32
+pub const XDP_TX_RING: u32 = 3u32
+pub const XDP_UMEM_REG: u32 = 4u32
+pub const XDP_UMEM_FILL_RING: u32 = 5u32
+pub const XDP_UMEM_COMPLETION_RING: u32 = 6u32
+pub const XDP_STATISTICS: u32 = 7u32
+pub const XDP_OPTIONS: u32 = 8u32
+
+pub const XDP_SHARED_UMEM: u64 = 1u64
+pub const XDP_COPY: u64 = 2u64
+pub const XDP_ZEROCOPY: u64 = 4u64
+pub const XDP_USE_NEED_WAKEUP: u64 = 8u64
+pub const XDP_USE_SG: u64 = 16u64
+
+pub const XDP_UMEM_UNALIGNED_CHUNK_FLAG: u64 = 1u64
+pub const XDP_UMEM_TX_SW_CSUM: u64 = 2u64
+pub const XDP_UMEM_TX_METADATA_LEN: u64 = 4u64
+
+pub const XDP_RING_NEED_WAKEUP: u64 = 1u64
+pub const XDP_PKT_CONTD: u64 = 1u64
+pub const XDP_TX_METADATA: u64 = 2u64
+
+pub const XDP_OPTIONS_ZEROCOPY: u64 = 1u64
+
+pub const XDP_PGOFF_RX_RING: u64 = 0u64
+pub const XDP_PGOFF_TX_RING: u64 = 0x80000000
+pub const XDP_UMEM_PGOFF_FILL_RING: u64 = 0x100000000
+pub const XDP_UMEM_PGOFF_COMPLETION_RING: u64 = 0x180000000
+
+pub const XDP_UMEM_MIN_CHUNK_SIZE: u64 = 2048u64
+pub const DEFAULT_PAGE_SIZE: u64 = 4096u64
+
+pub const XDP_UMEM_REG_V1_SIZE: u64 = 24u64
+pub const XDP_UMEM_REG_SIZE: u64 = 32u64
+pub const XDP_RING_OFFSET_V1_SIZE: u64 = 24u64
+pub const XDP_RING_OFFSET_SIZE: u64 = 32u64
+pub const XDP_MMAP_OFFSETS_V1_SIZE: u64 = 96u64
+pub const XDP_MMAP_OFFSETS_SIZE: u64 = 128u64
+pub const XDP_SOCKADDR_XDP_SIZE: u64 = 16u64
+pub const XDP_DESC_SIZE: u64 = 16u64
+pub const XDP_UMEM_DESC_SIZE: u64 = 8u64
+pub const XDP_STATISTICS_MIN_SIZE: u64 = 24u64
+pub const XDP_STATISTICS_SIZE: u64 = 48u64
+pub const XDP_OPTIONS_SIZE: u64 = 4u64
+
+// Reference L1-cacheline-padded ring layout (64-byte cache lines).
+pub const REFERENCE_PRODUCER_OFFSET: u64 = 0u64
+pub const REFERENCE_CONSUMER_OFFSET: u64 = 128u64
+pub const REFERENCE_FLAGS_OFFSET: u64 = 196u64
+pub const REFERENCE_DESC_OFFSET: u64 = 320u64
+
+// Flag set selectors for `xdp_parse_flags` / `xdp_format_flags`.
+pub const XA_FLAG_SET_BIND: u64 = 1u64
+pub const XA_FLAG_SET_UMEM: u64 = 2u64
+pub const XA_FLAG_SET_OPTIONS: u64 = 3u64
+
+/// One `struct xdp_ring_offset`: byte offsets inside a ring mapping.
+@derive(Copy, Eq)
+pub struct XdpRingOffset {
+    pub producer: u64
+    pub consumer: u64
+    pub desc: u64
+    pub flags: Option<u64>
+}
+
+/// `struct xdp_mmap_offsets`: ring offsets reported by the kernel.
+@derive(Copy, Eq)
+pub struct XdpMmapOffsets {
+    pub rx: XdpRingOffset
+    pub tx: XdpRingOffset
+    pub fill: XdpRingOffset
+    pub completion: XdpRingOffset
+}
+
+/// One `struct xdp_umem_reg` (v2 layout; v1 drops flags/metadata).
+@derive(Copy, Eq)
+pub struct XdpUmemReg {
+    pub addr: u64
+    pub length: u64
+    pub chunk_size: u64
+    pub headroom: u64
+    pub flags: u64
+    pub tx_metadata_len: u64
+}
+
+/// One `struct sockaddr_xdp` (family is always `AF_XDP`).
+@derive(Copy, Eq)
+pub struct SockaddrXdp {
+    pub ifindex: u64
+    pub queue_id: u64
+    pub flags: u64
+    pub shared_umem_fd: u64
+}
+
+/// One `struct xdp_statistics`: AF_XDP kernel counters.
+@derive(Copy, Eq)
+pub struct XdpStatistics {
+    pub rx_dropped: u64
+    pub rx_invalid_descs: u64
+    pub tx_invalid_descs: u64
+    pub rx_ring_full: u64
+    pub rx_fill_ring_empty_descs: u64
+    pub tx_ring_empty_descs: u64
+}
+
+/// One `struct xdp_options`: AF_XDP socket mode flags.
+@derive(Copy, Eq)
+pub struct XdpOptions {
+    pub flags: u64
+}
+
+/// One `struct xdp_desc` (mirrors `firebreak.xdp.XdpDescriptor`).
+@derive(Copy, Eq)
+pub struct XdpDesc {
+    pub addr: u64
+    pub length: u64
+    pub options: u64
+}
+
+/// One `setsockopt(SOL_XDP, option, payload)` call of a socket setup.
+pub struct XdpSockoptCall {
+    pub option: u32
+    pub name: str
+    pub payload: Vec<u8>
+}
+
+/// One ring `mmap` region: byte offset, pgoff, and page-aligned length.
+pub struct XdpMmapRegion {
+    pub name: str
+    pub offset: u64
+    pub pgoff: u64
+    pub length: u64
+}
+
+/// A validated AF_XDP socket setup plan.
+@derive(Copy)
+pub struct XdpSocketPlan {
+    pub ifindex: u64
+    pub queue_id: u64
+    pub chunk_size: u64
+    pub chunk_count: u64
+    pub rx_ring_size: u64
+    pub tx_ring_size: u64
+    pub headroom: u64
+    pub umem_addr: u64
+    pub bind_flags: u64
+    pub shared_umem_fd: u64
+    pub umem_flags: u64
+    pub tx_metadata_len: u64
+    pub page_size: u64
+}
+
+/// A socket setup document request (`XdpSocketPlan.to_dict` inputs).
+pub struct XdpConfigDoc {
+    pub plan: XdpSocketPlan
+    pub umem_reg_version: u64
+    pub offsets: Option<XdpMmapOffsets>
+    pub offsets_source: Option<str>
+}
+
+struct XaFlagDef {
+    name: str
+    bit: u64
+}
+
+struct XaRange {
+    name: str
+    start: u64
+    end: u64
+}
+
+fn xa_push_u16_le(mut out: Vec<u8>, value: u64) {
+    out.push((value & 255u64).to_u8())
+    out.push(((value >> 8u64) & 255u64).to_u8())
+}
+
+fn xa_push_u32_le(mut out: Vec<u8>, value: u64) {
+    out.push((value & 255u64).to_u8())
+    out.push(((value >> 8u64) & 255u64).to_u8())
+    out.push(((value >> 16u64) & 255u64).to_u8())
+    out.push(((value >> 24u64) & 255u64).to_u8())
+}
+
+fn xa_push_u64_le(mut out: Vec<u8>, value: u64) {
+    xa_push_u32_le(mut out, value & 0xffffffffu64)
+    xa_push_u32_le(mut out, (value >> 32u64) & 0xffffffffu64)
+}
+
+fn xa_read_u16_le(data: [u8], at: u64) -> u64 {
+    data[at].to_u64() | (data[at + 1u64].to_u64() << 8u64)
+}
+
+fn xa_read_u32_le(data: [u8], at: u64) -> u64 {
+    data[at].to_u64()
+        | (data[at + 1u64].to_u64() << 8u64)
+        | (data[at + 2u64].to_u64() << 16u64)
+        | (data[at + 3u64].to_u64() << 24u64)
+}
+
+fn xa_read_u64_le(data: [u8], at: u64) -> u64 {
+    xa_read_u32_le(data, at) | (xa_read_u32_le(data, at + 4u64) << 32u64)
+}
+
+fn xa_ascii_lower(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let c: u8 = text.byte(i)
+        if c >= 65u8 && c <= 90u8 {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.into_str_lossy()
+}
+
+fn xa_push_hex_min(mut s: str, value: u64) {
+    let digits: str = "0123456789abcdef"
+    if value == 0u64 {
+        s.push("0")
+        return
+    }
+    let started: bool = false
+    let k: u64 = 0u64
+    while k < 16u64 {
+        let nibble: u64 = (value >> (60u64 - k * 4u64)) & 15u64
+        if nibble != 0u64 || started {
+            started = true
+            s.push(digits[nibble..nibble + 1u64])
+        }
+        k += 1u64
+    }
+}
+
+pub fn xdp_hex_u64(value: u64) -> str {
+    let s = ""
+    xa_push_hex_min(mut s, value)
+    s
+}
+
+fn xa_bytes_hex(data: [u8]) -> str {
+    let digits: str = "0123456789abcdef"
+    let s = ""
+    for i in 0..data.len() {
+        let c: u64 = data[i].to_u64()
+        let hi: u64 = c >> 4u64
+        let lo: u64 = c & 15u64
+        s.push(digits[hi..hi + 1u64])
+        s.push(digits[lo..lo + 1u64])
+    }
+    s
+}
+
+pub fn xdp_check_uint(name: str, value: u64, bits: u64) -> bool fails { XdpAbiError } {
+    if bits < 64u64 {
+        let limit: u64 = 1u64 << bits
+        if value >= limit {
+            fail XdpAbiError { msg: "${name} must fit in ${bits} bits, got ${value}" }
+        }
+    }
+    true
+}
+
+pub fn xdp_check_power_of_two(name: str, value: u64) -> bool fails { XdpAbiError } {
+    let _: bool = xdp_check_uint(name, value, 32u64)?
+    if value < 1u64 || (value & (value - 1u64)) != 0u64 {
+        fail XdpAbiError { msg: "${name} must be a power of two, got ${value}" }
+    }
+    true
+}
+
+fn xa_flag_defs(set_id: u64) -> Vec<XaFlagDef> {
+    let defs: Vec<XaFlagDef> = []
+    if set_id == XA_FLAG_SET_BIND {
+        defs.push(XaFlagDef { name: "shared-umem", bit: XDP_SHARED_UMEM })
+        defs.push(XaFlagDef { name: "copy", bit: XDP_COPY })
+        defs.push(XaFlagDef { name: "zerocopy", bit: XDP_ZEROCOPY })
+        defs.push(XaFlagDef { name: "need-wakeup", bit: XDP_USE_NEED_WAKEUP })
+        defs.push(XaFlagDef { name: "sg", bit: XDP_USE_SG })
+    } else if set_id == XA_FLAG_SET_UMEM {
+        defs.push(XaFlagDef { name: "unaligned", bit: XDP_UMEM_UNALIGNED_CHUNK_FLAG })
+        defs.push(XaFlagDef { name: "tx-sw-csum", bit: XDP_UMEM_TX_SW_CSUM })
+        defs.push(XaFlagDef { name: "tx-metadata", bit: XDP_UMEM_TX_METADATA_LEN })
+    } else if set_id == XA_FLAG_SET_OPTIONS {
+        defs.push(XaFlagDef { name: "zerocopy", bit: XDP_OPTIONS_ZEROCOPY })
+    }
+    defs
+}
+
+fn xa_join_comma(names: Vec<str>) -> str {
+    let out = ""
+    for i in 0..names.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push(names[i])
+    }
+    out
+}
+
+fn xa_join_names(names: Vec<str>) -> str {
+    let out = ""
+    for i in 0..names.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push(names[i])
+    }
+    out
+}
+
+pub fn xdp_format_flags(bits: u64, set_id: u64) -> Vec<str> {
+    let names: Vec<str> = []
+    let defs: Vec<XaFlagDef> = xa_flag_defs(set_id)
+    for i in 0..defs.len() {
+        if (bits & defs[i].bit) != 0u64 {
+            names.push(defs[i].name.clone())
+        }
+    }
+    names
+}
+
+fn xa_known_flags(set_id: u64) -> u64 {
+    let known: u64 = 0u64
+    let defs: Vec<XaFlagDef> = xa_flag_defs(set_id)
+    for i in 0..defs.len() {
+        known = known | defs[i].bit
+    }
+    known
+}
+
+pub fn xdp_unknown_flags(bits: u64, set_id: u64) -> u64 {
+    bits & (0xffffffffffffffffu64 ^ xa_known_flags(set_id))
+}
+
+pub fn xdp_bind_unknown_flags(bits: u64) -> u64 {
+    xdp_unknown_flags(bits, XA_FLAG_SET_BIND)
+}
+
+pub fn xdp_umem_unknown_flags(bits: u64) -> u64 {
+    xdp_unknown_flags(bits, XA_FLAG_SET_UMEM)
+}
+
+fn xa_flag_bit(set_id: u64, token: str) -> Option<u64> {
+    let defs: Vec<XaFlagDef> = xa_flag_defs(set_id)
+    for i in 0..defs.len() {
+        if defs[i].name == token {
+            return .Some(defs[i].bit)
+        }
+    }
+    .None
+}
+
+fn xa_sorted_flag_names(set_id: u64) -> str {
+    let names: Vec<str> = []
+    let defs: Vec<XaFlagDef> = xa_flag_defs(set_id)
+    for i in 0..defs.len() {
+        names.push(defs[i].name.clone())
+    }
+    let j: u64 = 1u64
+    while j < names.len() {
+        let k: u64 = j
+        while k > 0u64 && std.text.cmp(names[k - 1u64], names[k]) is .Greater {
+            names.swap(k - 1u64, k)
+            k -= 1u64
+        }
+        j += 1u64
+    }
+    xa_join_names(names)
+}
+
+pub fn xdp_parse_flags(value: str, set_id: u64, label: str) -> u64 fails { XdpAbiError } {
+    let text: str = xa_ascii_lower(std.text.trim(value))
+    if text.len() == 0u64 || text == "none" {
+        return 0u64
+    }
+    let normalized = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let c: u8 = text.byte(i)
+        if c == 43u8 || c == 32u8 {
+            normalized.push_byte(44u8)
+        } else {
+            normalized.push_byte(c)
+        }
+    }
+    let tokens: Vec<str> = std.text.split(normalized.into_str_lossy(), ",")
+    let bits: u64 = 0u64
+    for i in 0..tokens.len() {
+        let token: str = std.text.trim(tokens[i].clone())
+        if token.len() > 0u64 {
+            match xa_flag_bit(set_id, token) {
+                .Some(bit) => bits = bits | bit,
+                .None => {
+                    let valid: str = xa_sorted_flag_names(set_id)
+                    fail XdpAbiError { msg: "unknown ${label} flag '${token}'; expected none or: ${valid}" }
+                },
+            }
+        }
+    }
+    bits
+}
+
+pub fn xdp_parse_bind_flags(value: str) -> u64 fails { XdpAbiError } {
+    xdp_parse_flags(value, XA_FLAG_SET_BIND, "bind")?
+}
+
+pub fn xdp_parse_umem_flags(value: str) -> u64 fails { XdpAbiError } {
+    xdp_parse_flags(value, XA_FLAG_SET_UMEM, "umem")?
+}
+
+fn xa_ring_has_flags(ring: XdpRingOffset) -> bool {
+    if ring.flags is .Some(v) {
+        let _: u64 = v
+        return true
+    }
+    false
+}
+
+pub fn xdp_new_ring_offset(
+    producer: u64,
+    consumer: u64,
+    desc: u64,
+    flags: Option<u64>,
+) -> XdpRingOffset fails { XdpAbiError } {
+    let _: bool = xdp_check_uint("xdp_ring_offset.producer", producer, 64u64)?
+    let _: bool = xdp_check_uint("xdp_ring_offset.consumer", consumer, 64u64)?
+    let _: bool = xdp_check_uint("xdp_ring_offset.desc", desc, 64u64)?
+    let ranges: Vec<XaRange> = []
+    ranges.push(XaRange { name: "producer", start: producer, end: producer + 4u64 })
+    ranges.push(XaRange { name: "consumer", start: consumer, end: consumer + 4u64 })
+    match flags {
+        .Some(f) => {
+            let _: bool = xdp_check_uint("xdp_ring_offset.flags", f, 64u64)?
+            ranges.push(XaRange { name: "flags", start: f, end: f + 4u64 })
+        },
+        .None => {},
+    }
+    let i: u64 = 1u64
+    while i < ranges.len() {
+        let j: u64 = i
+        while j > 0u64 && ranges[j - 1u64].start > ranges[j].start {
+            ranges.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    let counter_end: u64 = 0u64
+    for i in 0..ranges.len() {
+        let end: u64 = ranges[i].end
+        if end > counter_end {
+            counter_end = end
+        }
+    }
+    for i in 1..ranges.len() {
+        if ranges[i].start < ranges[i - 1u64].end {
+            fail XdpAbiError { msg: "xdp_ring_offset fields overlap: ${ranges[i - 1u64].name} at ${ranges[i - 1u64].start} and ${ranges[i].name} at ${ranges[i].start}" }
+        }
+    }
+    if desc < counter_end {
+        fail XdpAbiError { msg: "xdp_ring_offset desc offset ${desc} must follow the counter/flag fields (end ${counter_end})" }
+    }
+    XdpRingOffset { producer: producer, consumer: consumer, desc: desc, flags: flags }
+}
+
+pub fn xdp_new_mmap_offsets(
+    rx: XdpRingOffset,
+    tx: XdpRingOffset,
+    fill: XdpRingOffset,
+    completion: XdpRingOffset,
+) -> XdpMmapOffsets fails { XdpAbiError } {
+    let with_flags: u64 = 0u64
+    if xa_ring_has_flags(rx) {
+        with_flags += 1u64
+    }
+    if xa_ring_has_flags(tx) {
+        with_flags += 1u64
+    }
+    if xa_ring_has_flags(fill) {
+        with_flags += 1u64
+    }
+    if xa_ring_has_flags(completion) {
+        with_flags += 1u64
+    }
+    if with_flags > 0u64 && with_flags < 4u64 {
+        fail XdpAbiError { msg: "xdp_mmap_offsets must be all v1 (no flags offsets) or all v2 (with flags offsets)" }
+    }
+    XdpMmapOffsets { rx: rx, tx: tx, fill: fill, completion: completion }
+}
+
+pub fn xdp_mmap_offsets_version(offsets: XdpMmapOffsets) -> u64 {
+    if xa_ring_has_flags(offsets.rx) {
+        2u64
+    } else {
+        1u64
+    }
+}
+
+pub fn xdp_reference_mmap_offsets(version: u64) -> XdpMmapOffsets fails { XdpAbiError } {
+    let flags: Option<u64> = .None
+    if version == 2u64 {
+        flags = .Some(REFERENCE_FLAGS_OFFSET)
+    } else if version != 1u64 {
+        fail XdpAbiError { msg: "unsupported xdp_mmap_offsets version ${version}" }
+    }
+    let ring: XdpRingOffset = xdp_new_ring_offset(
+        REFERENCE_PRODUCER_OFFSET,
+        REFERENCE_CONSUMER_OFFSET,
+        REFERENCE_DESC_OFFSET,
+        flags,
+    )?
+    XdpMmapOffsets { rx: ring, tx: ring, fill: ring, completion: ring }
+}
+
+pub fn xdp_umem_reg(
+    addr: u64,
+    length: u64,
+    chunk_size: u64,
+    headroom: u64,
+    flags: u64,
+    tx_metadata_len: u64,
+) -> XdpUmemReg fails { XdpAbiError } {
+    let _: bool = xdp_check_uint("umem_reg.addr", addr, 64u64)?
+    let _: bool = xdp_check_uint("umem_reg.length", length, 64u64)?
+    let _: bool = xdp_check_uint("umem_reg.chunk_size", chunk_size, 32u64)?
+    let _: bool = xdp_check_uint("umem_reg.headroom", headroom, 32u64)?
+    let _: bool = xdp_check_uint("umem_reg.flags", flags, 32u64)?
+    let _: bool = xdp_check_uint(
+        "umem_reg.tx_metadata_len",
+        tx_metadata_len,
+        32u64,
+    )?
+    XdpUmemReg {
+        addr: addr,
+        length: length,
+        chunk_size: chunk_size,
+        headroom: headroom,
+        flags: flags,
+        tx_metadata_len: tx_metadata_len,
+    }
+}
+
+fn xa_check_umem_reg(reg: XdpUmemReg) -> XdpUmemReg fails { XdpAbiError } {
+    xdp_umem_reg(
+        reg.addr,
+        reg.length,
+        reg.chunk_size,
+        reg.headroom,
+        reg.flags,
+        reg.tx_metadata_len,
+    )?
+}
+
+pub fn xdp_pack_umem_reg(reg: XdpUmemReg, version: u64) -> Vec<u8> fails { XdpAbiError } {
+    let r: XdpUmemReg = xa_check_umem_reg(reg)?
+    if version == 1u64 {
+        if r.flags != 0u64 || r.tx_metadata_len != 0u64 {
+            fail XdpAbiError { msg: "xdp_umem_reg v1 has no flags or tx_metadata_len fields" }
+        }
+        let out: Vec<u8> = []
+        xa_push_u64_le(mut out, r.addr)
+        xa_push_u64_le(mut out, r.length)
+        xa_push_u32_le(mut out, r.chunk_size)
+        xa_push_u32_le(mut out, r.headroom)
+        return out
+    }
+    if version == 2u64 {
+        let out: Vec<u8> = []
+        xa_push_u64_le(mut out, r.addr)
+        xa_push_u64_le(mut out, r.length)
+        xa_push_u32_le(mut out, r.chunk_size)
+        xa_push_u32_le(mut out, r.headroom)
+        xa_push_u32_le(mut out, r.flags)
+        xa_push_u32_le(mut out, r.tx_metadata_len)
+        return out
+    }
+    fail XdpAbiError { msg: "unsupported xdp_umem_reg version ${version}" }
+}
+
+pub fn xdp_unpack_umem_reg(data: [u8]) -> XdpUmemReg fails { XdpAbiError } {
+    let n: u64 = data.len()
+    if n < XDP_UMEM_REG_V1_SIZE {
+        fail XdpAbiError { msg: "xdp_umem_reg needs at least ${XDP_UMEM_REG_V1_SIZE} bytes, got ${n}" }
+    }
+    let addr: u64 = xa_read_u64_le(data, 0u64)
+    let length: u64 = xa_read_u64_le(data, 8u64)
+    let chunk_size: u64 = xa_read_u32_le(data, 16u64)
+    let headroom: u64 = xa_read_u32_le(data, 20u64)
+    let flags: u64 = 0u64
+    let tx_metadata_len: u64 = 0u64
+    if n >= XDP_UMEM_REG_SIZE {
+        flags = xa_read_u32_le(data, 24u64)
+        tx_metadata_len = xa_read_u32_le(data, 28u64)
+    }
+    xdp_umem_reg(addr, length, chunk_size, headroom, flags, tx_metadata_len)?
+}
+
+pub fn xdp_pack_sockaddr_xdp(addr: SockaddrXdp) -> Vec<u8> fails { XdpAbiError } {
+    let _: bool = xdp_check_uint("sockaddr_xdp.ifindex", addr.ifindex, 32u64)?
+    let _: bool = xdp_check_uint("sockaddr_xdp.queue_id", addr.queue_id, 32u64)?
+    let _: bool = xdp_check_uint("sockaddr_xdp.flags", addr.flags, 16u64)?
+    let _: bool = xdp_check_uint(
+        "sockaddr_xdp.shared_umem_fd",
+        addr.shared_umem_fd,
+        32u64,
+    )?
+    let out: Vec<u8> = []
+    xa_push_u16_le(mut out, AF_XDP)
+    xa_push_u16_le(mut out, addr.flags)
+    xa_push_u32_le(mut out, addr.ifindex)
+    xa_push_u32_le(mut out, addr.queue_id)
+    xa_push_u32_le(mut out, addr.shared_umem_fd)
+    out
+}
+
+pub fn xdp_unpack_sockaddr_xdp(data: [u8]) -> SockaddrXdp fails { XdpAbiError } {
+    let n: u64 = data.len()
+    if n < XDP_SOCKADDR_XDP_SIZE {
+        fail XdpAbiError { msg: "sockaddr_xdp needs at least ${XDP_SOCKADDR_XDP_SIZE} bytes, got ${n}" }
+    }
+    let family: u64 = xa_read_u16_le(data, 0u64)
+    if family != AF_XDP {
+        fail XdpAbiError { msg: "sockaddr_xdp family must be AF_XDP (${AF_XDP}), got ${family}" }
+    }
+    let flags: u64 = xa_read_u16_le(data, 2u64)
+    let ifindex: u64 = xa_read_u32_le(data, 4u64)
+    let queue_id: u64 = xa_read_u32_le(data, 8u64)
+    let shared_umem_fd: u64 = xa_read_u32_le(data, 12u64)
+    SockaddrXdp {
+        ifindex: ifindex,
+        queue_id: queue_id,
+        flags: flags,
+        shared_umem_fd: shared_umem_fd,
+    }
+}
+
+pub fn xdp_pack_xdp_desc(desc: XdpDesc) -> Vec<u8> fails { XdpAbiError } {
+    let _: bool = xdp_check_uint("xdp_desc.addr", desc.addr, 64u64)?
+    let _: bool = xdp_check_uint("xdp_desc.length", desc.length, 32u64)?
+    let _: bool = xdp_check_uint("xdp_desc.options", desc.options, 32u64)?
+    let out: Vec<u8> = []
+    xa_push_u64_le(mut out, desc.addr)
+    xa_push_u32_le(mut out, desc.length)
+    xa_push_u32_le(mut out, desc.options)
+    out
+}
+
+pub fn xdp_unpack_xdp_desc(data: [u8], offset: u64) -> XdpDesc fails { XdpAbiError } {
+    let n: u64 = data.len()
+    let avail: u64 = if offset <= n { n - offset } else { 0u64 }
+    if offset > n || n - offset < XDP_DESC_SIZE {
+        fail XdpAbiError { msg: "xdp_desc needs ${XDP_DESC_SIZE} bytes at offset ${offset}, got ${avail}" }
+    }
+    let addr: u64 = xa_read_u64_le(data, offset)
+    let length: u64 = xa_read_u32_le(data, offset + 8u64)
+    let options: u64 = xa_read_u32_le(data, offset + 12u64)
+    XdpDesc { addr: addr, length: length, options: options }
+}
+
+pub fn xdp_page_align(value: u64, page_size: u64) -> u64 fails { XdpAbiError } {
+    let _: bool = xdp_check_uint("value", value, 64u64)?
+    let _: bool = xdp_check_power_of_two("page_size", page_size)?
+    let q: u64 = value / page_size
+    if value % page_size == 0u64 {
+        return q * page_size
+    }
+    (q + 1u64) * page_size
+}
+
+pub fn xdp_pack_ring_offset(
+    offset: XdpRingOffset,
+    include_flags: bool,
+) -> Vec<u8> fails { XdpAbiError } {
+    let r: XdpRingOffset = xdp_new_ring_offset(
+        offset.producer,
+        offset.consumer,
+        offset.desc,
+        offset.flags,
+    )?
+    let out: Vec<u8> = []
+    xa_push_u64_le(mut out, r.producer)
+    xa_push_u64_le(mut out, r.consumer)
+    xa_push_u64_le(mut out, r.desc)
+    if include_flags {
+        if r.flags is .Some(flags) {
+            xa_push_u64_le(mut out, flags)
+        } else {
+            fail XdpAbiError { msg: "xdp_ring_offset flags are required for a v2 layout" }
+        }
+    }
+    out
+}
+
+fn xa_extend_bytes(mut out: Vec<u8>, part: Vec<u8>) {
+    for i in 0..part.len() {
+        out.push(part[i])
+    }
+}
+
+pub fn xdp_pack_mmap_offsets(
+    offsets: XdpMmapOffsets,
+    version: Option<u64>,
+) -> Vec<u8> fails { XdpAbiError } {
+    let chosen: u64 = xdp_mmap_offsets_version(offsets)
+    if version is .Some(v) {
+        chosen = v
+    }
+    let out: Vec<u8> = []
+    if chosen == 1u64 {
+        xa_extend_bytes(mut out, xdp_pack_ring_offset(offsets.rx, false)?)
+        xa_extend_bytes(mut out, xdp_pack_ring_offset(offsets.tx, false)?)
+        xa_extend_bytes(mut out, xdp_pack_ring_offset(offsets.fill, false)?)
+        xa_extend_bytes(mut out, xdp_pack_ring_offset(offsets.completion, false)?)
+        return out
+    }
+    if chosen == 2u64 {
+        if xdp_mmap_offsets_version(offsets) != 2u64 {
+            fail XdpAbiError { msg: "v2 xdp_mmap_offsets requires per-ring flags offsets" }
+        }
+        xa_extend_bytes(mut out, xdp_pack_ring_offset(offsets.rx, true)?)
+        xa_extend_bytes(mut out, xdp_pack_ring_offset(offsets.tx, true)?)
+        xa_extend_bytes(mut out, xdp_pack_ring_offset(offsets.fill, true)?)
+        xa_extend_bytes(mut out, xdp_pack_ring_offset(offsets.completion, true)?)
+        return out
+    }
+    fail XdpAbiError { msg: "unsupported xdp_mmap_offsets version ${chosen}" }
+}
+
+fn xa_unpack_ring_offset_at(
+    data: [u8],
+    at: u64,
+    include_flags: bool,
+) -> XdpRingOffset fails { XdpAbiError } {
+    let producer: u64 = xa_read_u64_le(data, at)
+    let consumer: u64 = xa_read_u64_le(data, at + 8u64)
+    let desc: u64 = xa_read_u64_le(data, at + 16u64)
+    let flags: Option<u64> = .None
+    if include_flags {
+        flags = .Some(xa_read_u64_le(data, at + 24u64))
+    }
+    xdp_new_ring_offset(producer, consumer, desc, flags)?
+}
+
+pub fn xdp_unpack_mmap_offsets(data: [u8]) -> XdpMmapOffsets fails { XdpAbiError } {
+    let n: u64 = data.len()
+    if n < XDP_MMAP_OFFSETS_V1_SIZE {
+        fail XdpAbiError { msg: "xdp_mmap_offsets needs at least ${XDP_MMAP_OFFSETS_V1_SIZE} bytes, got ${n}" }
+    }
+    if n < XDP_MMAP_OFFSETS_SIZE {
+        let rx: XdpRingOffset = xa_unpack_ring_offset_at(data, 0u64, false)?
+        let tx: XdpRingOffset = xa_unpack_ring_offset_at(data, 24u64, false)?
+        let fill: XdpRingOffset = xa_unpack_ring_offset_at(data, 48u64, false)?
+        let completion: XdpRingOffset = xa_unpack_ring_offset_at(data, 72u64, false)?
+        return xdp_new_mmap_offsets(rx, tx, fill, completion)?
+    }
+    let rx: XdpRingOffset = xa_unpack_ring_offset_at(data, 0u64, true)?
+    let tx: XdpRingOffset = xa_unpack_ring_offset_at(data, 32u64, true)?
+    let fill: XdpRingOffset = xa_unpack_ring_offset_at(data, 64u64, true)?
+    let completion: XdpRingOffset = xa_unpack_ring_offset_at(data, 96u64, true)?
+    xdp_new_mmap_offsets(rx, tx, fill, completion)?
+}
+
+pub fn xdp_new_statistics(
+    rx_dropped: u64,
+    rx_invalid_descs: u64,
+    tx_invalid_descs: u64,
+    rx_ring_full: u64,
+    rx_fill_ring_empty_descs: u64,
+    tx_ring_empty_descs: u64,
+) -> XdpStatistics fails { XdpAbiError } {
+    let _: bool = xdp_check_uint("xdp_statistics.rx_dropped", rx_dropped, 64u64)?
+    let _: bool = xdp_check_uint("xdp_statistics.rx_invalid_descs", rx_invalid_descs, 64u64)?
+    let _: bool = xdp_check_uint("xdp_statistics.tx_invalid_descs", tx_invalid_descs, 64u64)?
+    let _: bool = xdp_check_uint("xdp_statistics.rx_ring_full", rx_ring_full, 64u64)?
+    let _: bool = xdp_check_uint(
+        "xdp_statistics.rx_fill_ring_empty_descs",
+        rx_fill_ring_empty_descs,
+        64u64,
+    )?
+    let _: bool = xdp_check_uint(
+        "xdp_statistics.tx_ring_empty_descs",
+        tx_ring_empty_descs,
+        64u64,
+    )?
+    XdpStatistics {
+        rx_dropped: rx_dropped,
+        rx_invalid_descs: rx_invalid_descs,
+        tx_invalid_descs: tx_invalid_descs,
+        rx_ring_full: rx_ring_full,
+        rx_fill_ring_empty_descs: rx_fill_ring_empty_descs,
+        tx_ring_empty_descs: tx_ring_empty_descs,
+    }
+}
+
+pub fn xdp_pack_statistics(stats: XdpStatistics) -> Vec<u8> fails { XdpAbiError } {
+    let s: XdpStatistics = xdp_new_statistics(
+        stats.rx_dropped,
+        stats.rx_invalid_descs,
+        stats.tx_invalid_descs,
+        stats.rx_ring_full,
+        stats.rx_fill_ring_empty_descs,
+        stats.tx_ring_empty_descs,
+    )?
+    let out: Vec<u8> = []
+    xa_push_u64_le(mut out, s.rx_dropped)
+    xa_push_u64_le(mut out, s.rx_invalid_descs)
+    xa_push_u64_le(mut out, s.tx_invalid_descs)
+    xa_push_u64_le(mut out, s.rx_ring_full)
+    xa_push_u64_le(mut out, s.rx_fill_ring_empty_descs)
+    xa_push_u64_le(mut out, s.tx_ring_empty_descs)
+    out
+}
+
+fn xa_counter_or_zero(data: [u8], at: u64, n: u64) -> u64 {
+    if at + 8u64 <= n {
+        return xa_read_u64_le(data, at)
+    }
+    0u64
+}
+
+pub fn xdp_unpack_statistics(data: [u8]) -> XdpStatistics fails { XdpAbiError } {
+    let n: u64 = data.len()
+    if n < XDP_STATISTICS_MIN_SIZE {
+        fail XdpAbiError { msg: "xdp_statistics needs at least ${XDP_STATISTICS_MIN_SIZE} bytes, got ${n}" }
+    }
+    XdpStatistics {
+        rx_dropped: xa_counter_or_zero(data, 0u64, n),
+        rx_invalid_descs: xa_counter_or_zero(data, 8u64, n),
+        tx_invalid_descs: xa_counter_or_zero(data, 16u64, n),
+        rx_ring_full: xa_counter_or_zero(data, 24u64, n),
+        rx_fill_ring_empty_descs: xa_counter_or_zero(data, 32u64, n),
+        tx_ring_empty_descs: xa_counter_or_zero(data, 40u64, n),
+    }
+}
+
+pub fn xdp_new_options(flags: u64) -> XdpOptions fails { XdpAbiError } {
+    let _: bool = xdp_check_uint("xdp_options.flags", flags, 32u64)?
+    XdpOptions { flags: flags }
+}
+
+pub fn xdp_options_zerocopy(options: XdpOptions) -> bool {
+    (options.flags & XDP_OPTIONS_ZEROCOPY) != 0u64
+}
+
+pub fn xdp_pack_options(options: XdpOptions) -> Vec<u8> fails { XdpAbiError } {
+    let o: XdpOptions = xdp_new_options(options.flags)?
+    let out: Vec<u8> = []
+    xa_push_u32_le(mut out, o.flags)
+    out
+}
+
+pub fn xdp_unpack_options(data: [u8]) -> XdpOptions fails { XdpAbiError } {
+    let n: u64 = data.len()
+    if n < XDP_OPTIONS_SIZE {
+        fail XdpAbiError { msg: "xdp_options needs at least ${XDP_OPTIONS_SIZE} bytes, got ${n}" }
+    }
+    xdp_new_options(xa_read_u32_le(data, 0u64))?
+}
+
+pub fn xdp_option_name(option: u32) -> str {
+    if option == XDP_MMAP_OFFSETS {
+        return "XDP_MMAP_OFFSETS"
+    }
+    if option == XDP_RX_RING {
+        return "XDP_RX_RING"
+    }
+    if option == XDP_TX_RING {
+        return "XDP_TX_RING"
+    }
+    if option == XDP_UMEM_REG {
+        return "XDP_UMEM_REG"
+    }
+    if option == XDP_UMEM_FILL_RING {
+        return "XDP_UMEM_FILL_RING"
+    }
+    if option == XDP_UMEM_COMPLETION_RING {
+        return "XDP_UMEM_COMPLETION_RING"
+    }
+    if option == XDP_STATISTICS {
+        return "XDP_STATISTICS"
+    }
+    if option == XDP_OPTIONS {
+        return "XDP_OPTIONS"
+    }
+    "UNKNOWN"
+}
+
+pub fn xdp_socket_plan(
+    ifindex: u64,
+    queue_id: u64,
+    chunk_size: u64,
+    chunk_count: u64,
+    rx_ring_size: u64,
+    tx_ring_size: u64,
+    headroom: u64,
+    umem_addr: u64,
+    bind_flags: u64,
+    shared_umem_fd: u64,
+    umem_flags: u64,
+    tx_metadata_len: u64,
+    page_size: u64,
+) -> XdpSocketPlan fails { XdpAbiError } {
+    let _: bool = xdp_check_uint("ifindex", ifindex, 32u64)?
+    if ifindex < 1u64 {
+        fail XdpAbiError { msg: "ifindex must be at least 1, got ${ifindex}" }
+    }
+    let _: bool = xdp_check_uint("queue_id", queue_id, 32u64)?
+    let _: bool = xdp_check_power_of_two("page_size", page_size)?
+    let _: bool = xdp_check_power_of_two("chunk_size", chunk_size)?
+    if chunk_size < XDP_UMEM_MIN_CHUNK_SIZE {
+        fail XdpAbiError { msg: "chunk_size must be at least ${XDP_UMEM_MIN_CHUNK_SIZE}, got ${chunk_size}" }
+    }
+    if chunk_size > page_size {
+        fail XdpAbiError { msg: "chunk_size must not exceed the ${page_size}-byte page size, got ${chunk_size}" }
+    }
+    let _: bool = xdp_check_uint("chunk_count", chunk_count, 32u64)?
+    if chunk_count < 1u64 {
+        fail XdpAbiError { msg: "chunk_count must be at least 1, got ${chunk_count}" }
+    }
+    let umem_length: u64 = chunk_size * chunk_count
+    let _: bool = xdp_check_uint("umem length", umem_length, 64u64)?
+    let _: bool = xdp_check_uint("headroom", headroom, 32u64)?
+    if headroom >= chunk_size {
+        fail XdpAbiError { msg: "headroom must be smaller than chunk_size (${chunk_size}), got ${headroom}" }
+    }
+    let _: bool = xdp_check_uint("umem_addr", umem_addr, 64u64)?
+    if umem_addr % page_size != 0u64 {
+        fail XdpAbiError { msg: "umem_addr must be ${page_size}-byte page aligned, got ${umem_addr}" }
+    }
+    let _: bool = xdp_check_power_of_two("rx_ring_size", rx_ring_size)?
+    let _: bool = xdp_check_power_of_two("tx_ring_size", tx_ring_size)?
+    let _: bool = xdp_check_uint("bind_flags", bind_flags, 16u64)?
+    let unknown_bind: u64 = xdp_bind_unknown_flags(bind_flags)
+    if unknown_bind != 0u64 {
+        fail XdpAbiError { msg: "unknown bind_flags bits 0x${xdp_hex_u64(unknown_bind)}" }
+    }
+    if (bind_flags & XDP_COPY) != 0u64 && (bind_flags & XDP_ZEROCOPY) != 0u64 {
+        fail XdpAbiError { msg: "bind_flags cannot set both XDP_COPY and XDP_ZEROCOPY" }
+    }
+    let _: bool = xdp_check_uint("shared_umem_fd", shared_umem_fd, 32u64)?
+    if (bind_flags & XDP_SHARED_UMEM) != 0u64 {
+        if shared_umem_fd < 1u64 {
+            fail XdpAbiError { msg: "XDP_SHARED_UMEM requires a positive shared_umem_fd" }
+        }
+    } else if shared_umem_fd != 0u64 {
+        fail XdpAbiError { msg: "shared_umem_fd requires XDP_SHARED_UMEM in bind_flags" }
+    }
+    let _: bool = xdp_check_uint("umem_flags", umem_flags, 32u64)?
+    let unknown_umem: u64 = xdp_umem_unknown_flags(umem_flags)
+    if unknown_umem != 0u64 {
+        fail XdpAbiError { msg: "unknown umem_flags bits 0x${xdp_hex_u64(unknown_umem)}" }
+    }
+    let _: bool = xdp_check_uint("tx_metadata_len", tx_metadata_len, 32u64)?
+    if (umem_flags & XDP_UMEM_TX_METADATA_LEN) != 0u64 {
+        if tx_metadata_len < 16u64 || tx_metadata_len >= 256u64 || tx_metadata_len % 8u64 != 0u64 {
+            fail XdpAbiError { msg: "tx_metadata_len with XDP_UMEM_TX_METADATA_LEN must be 16..248 and a multiple of 8" }
+        }
+    } else if tx_metadata_len != 0u64 {
+        fail XdpAbiError { msg: "tx_metadata_len requires XDP_UMEM_TX_METADATA_LEN in umem_flags" }
+    }
+    XdpSocketPlan {
+        ifindex: ifindex,
+        queue_id: queue_id,
+        chunk_size: chunk_size,
+        chunk_count: chunk_count,
+        rx_ring_size: rx_ring_size,
+        tx_ring_size: tx_ring_size,
+        headroom: headroom,
+        umem_addr: umem_addr,
+        bind_flags: bind_flags,
+        shared_umem_fd: shared_umem_fd,
+        umem_flags: umem_flags,
+        tx_metadata_len: tx_metadata_len,
+        page_size: page_size,
+    }
+}
+
+pub fn xdp_socket_plan_default() -> XdpSocketPlan fails { XdpAbiError } {
+    xdp_socket_plan(
+        1u64,
+        0u64,
+        2048u64,
+        256u64,
+        64u64,
+        64u64,
+        0u64,
+        0u64,
+        XDP_COPY,
+        0u64,
+        0u64,
+        0u64,
+        DEFAULT_PAGE_SIZE,
+    )?
+}
+
+pub fn xdp_plan_umem_length(plan: XdpSocketPlan) -> u64 {
+    plan.chunk_size * plan.chunk_count
+}
+
+pub fn xdp_plan_umem_allocation_length(plan: XdpSocketPlan) -> u64 {
+    let length: u64 = plan.chunk_size * plan.chunk_count
+    let q: u64 = length / plan.page_size
+    if length % plan.page_size == 0u64 {
+        return q * plan.page_size
+    }
+    (q + 1u64) * plan.page_size
+}
+
+pub fn xdp_plan_bind_flag_names(plan: XdpSocketPlan) -> Vec<str> {
+    xdp_format_flags(plan.bind_flags, XA_FLAG_SET_BIND)
+}
+
+pub fn xdp_plan_umem_flag_names(plan: XdpSocketPlan) -> Vec<str> {
+    xdp_format_flags(plan.umem_flags, XA_FLAG_SET_UMEM)
+}
+
+pub fn xdp_plan_umem_reg(plan: XdpSocketPlan) -> XdpUmemReg {
+    XdpUmemReg {
+        addr: plan.umem_addr,
+        length: plan.chunk_size * plan.chunk_count,
+        chunk_size: plan.chunk_size,
+        headroom: plan.headroom,
+        flags: plan.umem_flags,
+        tx_metadata_len: plan.tx_metadata_len,
+    }
+}
+
+pub fn xdp_plan_umem_reg_bytes(
+    plan: XdpSocketPlan,
+    version: u64,
+) -> Vec<u8> fails { XdpAbiError } {
+    xdp_pack_umem_reg(xdp_plan_umem_reg(plan), version)?
+}
+
+pub fn xdp_plan_setsockopt_calls(
+    plan: XdpSocketPlan,
+    umem_reg_version: u64,
+) -> Vec<XdpSockoptCall> fails { XdpAbiError } {
+    if umem_reg_version != 1u64 && umem_reg_version != 2u64 {
+        fail XdpAbiError { msg: "unsupported xdp_umem_reg version ${umem_reg_version}" }
+    }
+    let reg_bytes: Vec<u8> = xdp_pack_umem_reg(xdp_plan_umem_reg(plan), umem_reg_version)?
+    let calls: Vec<XdpSockoptCall> = []
+    calls.push(XdpSockoptCall {
+        option: XDP_UMEM_REG,
+        name: xdp_option_name(XDP_UMEM_REG),
+        payload: reg_bytes,
+    })
+    let fill_payload: Vec<u8> = []
+    xa_push_u32_le(mut fill_payload, plan.rx_ring_size)
+    calls.push(XdpSockoptCall {
+        option: XDP_UMEM_FILL_RING,
+        name: xdp_option_name(XDP_UMEM_FILL_RING),
+        payload: fill_payload,
+    })
+    let comp_payload: Vec<u8> = []
+    xa_push_u32_le(mut comp_payload, plan.tx_ring_size)
+    calls.push(XdpSockoptCall {
+        option: XDP_UMEM_COMPLETION_RING,
+        name: xdp_option_name(XDP_UMEM_COMPLETION_RING),
+        payload: comp_payload,
+    })
+    let rx_payload: Vec<u8> = []
+    xa_push_u32_le(mut rx_payload, plan.rx_ring_size)
+    calls.push(XdpSockoptCall {
+        option: XDP_RX_RING,
+        name: xdp_option_name(XDP_RX_RING),
+        payload: rx_payload,
+    })
+    let tx_payload: Vec<u8> = []
+    xa_push_u32_le(mut tx_payload, plan.tx_ring_size)
+    calls.push(XdpSockoptCall {
+        option: XDP_TX_RING,
+        name: xdp_option_name(XDP_TX_RING),
+        payload: tx_payload,
+    })
+    calls
+}
+
+pub fn xdp_plan_bind_address(plan: XdpSocketPlan) -> SockaddrXdp {
+    SockaddrXdp {
+        ifindex: plan.ifindex,
+        queue_id: plan.queue_id,
+        flags: plan.bind_flags,
+        shared_umem_fd: plan.shared_umem_fd,
+    }
+}
+
+pub fn xdp_plan_bind_bytes(plan: XdpSocketPlan) -> Vec<u8> fails { XdpAbiError } {
+    xdp_pack_sockaddr_xdp(xdp_plan_bind_address(plan))?
+}
+
+fn xa_plan_region(
+    name: str,
+    byte_offset: u64,
+    ring: XdpRingOffset,
+    entries: u64,
+    entry_size: u64,
+    page_size: u64,
+) -> XdpMmapRegion fails { XdpAbiError } {
+    if byte_offset % page_size != 0u64 {
+        fail XdpAbiError { msg: "${name} ring mmap offset 0x${xdp_hex_u64(byte_offset)} is not ${page_size}-byte page aligned" }
+    }
+    let length: u64 = xdp_page_align(ring.desc + entries * entry_size, page_size)?
+    XdpMmapRegion {
+        name: name.clone(),
+        offset: byte_offset,
+        pgoff: byte_offset / page_size,
+        length: length,
+    }
+}
+
+pub fn xdp_plan_mmap_regions(
+    plan: XdpSocketPlan,
+    offsets: XdpMmapOffsets,
+) -> Vec<XdpMmapRegion> fails { XdpAbiError } {
+    let regions: Vec<XdpMmapRegion> = []
+    regions.push(xa_plan_region(
+        "rx",
+        XDP_PGOFF_RX_RING,
+        offsets.rx,
+        plan.rx_ring_size,
+        XDP_DESC_SIZE,
+        plan.page_size,
+    )?)
+    regions.push(xa_plan_region(
+        "tx",
+        XDP_PGOFF_TX_RING,
+        offsets.tx,
+        plan.tx_ring_size,
+        XDP_DESC_SIZE,
+        plan.page_size,
+    )?)
+    regions.push(xa_plan_region(
+        "fill",
+        XDP_UMEM_PGOFF_FILL_RING,
+        offsets.fill,
+        plan.rx_ring_size,
+        XDP_UMEM_DESC_SIZE,
+        plan.page_size,
+    )?)
+    regions.push(xa_plan_region(
+        "completion",
+        XDP_UMEM_PGOFF_COMPLETION_RING,
+        offsets.completion,
+        plan.tx_ring_size,
+        XDP_UMEM_DESC_SIZE,
+        plan.page_size,
+    )?)
+    regions
+}
+
+pub fn xdp_plan_getsockopt_length(
+    offsets: Option<XdpMmapOffsets>,
+) -> u64 {
+    if offsets is .Some(o) {
+        if xdp_mmap_offsets_version(o) == 1u64 {
+            return XDP_MMAP_OFFSETS_V1_SIZE
+        }
+    }
+    XDP_MMAP_OFFSETS_SIZE
+}
+
+pub fn xdp_plan_document(
+    plan: XdpSocketPlan,
+    offsets: Option<XdpMmapOffsets>,
+    umem_reg_version: u64,
+    offsets_source: Option<str>,
+) -> XdpConfigDoc fails { XdpAbiError } {
+    let _: Vec<XdpSockoptCall> = xdp_plan_setsockopt_calls(plan, umem_reg_version)?
+    let _: Vec<u8> = xdp_plan_umem_reg_bytes(plan, umem_reg_version)?
+    let _: Vec<u8> = xdp_plan_bind_bytes(plan)?
+    if offsets is .Some(o) {
+        let _: Vec<XdpMmapRegion> = xdp_plan_mmap_regions(plan, o)?
+    }
+    XdpConfigDoc {
+        plan: plan,
+        umem_reg_version: umem_reg_version,
+        offsets: offsets,
+        offsets_source: offsets_source.clone(),
+    }
+}
+
+fn xa_doc_source_text(doc: XdpConfigDoc) -> str {
+    if doc.offsets_source.clone() is .Some(s) {
+        if s.len() > 0u64 {
+            return s.clone()
+        }
+    }
+    "provided"
+}
+
+fn xa_push_json_string(mut out: std.bytes.Bytes, value: str) {
+    out.push_str("\"")
+    for i in 0..value.len() {
+        let c: u8 = value.byte(i)
+        if c == 34u8 {
+            out.push_str("\\\"")
+        } else if c == 92u8 {
+            out.push_str("\\\\")
+        } else if c == 10u8 {
+            out.push_str("\\n")
+        } else if c == 13u8 {
+            out.push_str("\\r")
+        } else if c == 9u8 {
+            out.push_str("\\t")
+        } else if c < 32u8 {
+            let digits: str = "0123456789abcdef"
+            let cv: u64 = c.to_u64()
+            let hi: u64 = cv >> 4u64
+            let lo: u64 = cv & 15u64
+            out.push_str("\\u00")
+            out.push_str(digits[hi..hi + 1u64])
+            out.push_str(digits[lo..lo + 1u64])
+        } else {
+            out.push_str(value[i..i + 1u64])
+        }
+    }
+    out.push_str("\"")
+}
+
+fn xa_push_json_names(mut out: std.bytes.Bytes, names: Vec<str>, indent: str) {
+    if names.len() == 0u64 {
+        out.push_str("[]")
+        return
+    }
+    out.push_str("[\n")
+    for i in 0..names.len() {
+        out.push_str(indent)
+        out.push_str("  ")
+        xa_push_json_string(mut out, names[i])
+        if i + 1u64 < names.len() {
+            out.push_str(",")
+        }
+        out.push_str("\n")
+    }
+    out.push_str(indent)
+    out.push_str("]")
+}
+
+fn xa_push_ring_offset_json(mut out: std.bytes.Bytes, ring: XdpRingOffset) {
+    out.push_str("{\n      \"producer\": ")
+    out.push_u64(ring.producer)
+    out.push_str(",\n      \"consumer\": ")
+    out.push_u64(ring.consumer)
+    out.push_str(",\n      \"desc\": ")
+    out.push_u64(ring.desc)
+    if ring.flags is .Some(flags) {
+        out.push_str(",\n      \"flags\": ")
+        out.push_u64(flags)
+    }
+    out.push_str("\n    }")
+}
+
+fn xa_source_text(source: Option<str>) -> str {
+    if source is .Some(s) {
+        if s.len() > 0u64 {
+            return s.clone()
+        }
+    }
+    "provided"
+}
+
+pub fn xdp_doc_json(doc: XdpConfigDoc) -> str fails { XdpAbiError } {
+    let p: XdpSocketPlan = doc.plan
+    let ver: u64 = doc.umem_reg_version
+    let offsets: Option<XdpMmapOffsets> = doc.offsets
+    let offsets_source: Option<str> = doc.offsets_source
+    let calls: Vec<XdpSockoptCall> = xdp_plan_setsockopt_calls(p, ver)?
+    let reg_bytes: Vec<u8> = xdp_plan_umem_reg_bytes(p, ver)?
+    let reg_len: u64 = reg_bytes.len()
+    let reg_hex: str = xa_bytes_hex(reg_bytes)
+    let bind_addr: SockaddrXdp = xdp_plan_bind_address(p)
+    let bind_bytes: Vec<u8> = xdp_pack_sockaddr_xdp(bind_addr)?
+    let bind_len: u64 = bind_bytes.len()
+    let bind_hex: str = xa_bytes_hex(bind_bytes)
+    let regions: Vec<XdpMmapRegion> = []
+    if offsets is .Some(o) {
+        regions = xdp_plan_mmap_regions(p, o)?
+    }
+    let umem_names: Vec<str> = xdp_plan_umem_flag_names(p)
+    let bind_names: Vec<str> = xdp_plan_bind_flag_names(p)
+    let get_len: u64 = xdp_plan_getsockopt_length(offsets)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"ifindex\": ")
+    out.push_u64(p.ifindex)
+    out.push_str(",\n  \"queue_id\": ")
+    out.push_u64(p.queue_id)
+    out.push_str(",\n  \"page_size\": ")
+    out.push_u64(p.page_size)
+    out.push_str(",\n  \"umem\": {\n    \"addr\": ")
+    out.push_u64(p.umem_addr)
+    out.push_str(",\n    \"length\": ")
+    out.push_u64(xdp_plan_umem_length(p))
+    out.push_str(",\n    \"allocation_length\": ")
+    out.push_u64(xdp_plan_umem_allocation_length(p))
+    out.push_str(",\n    \"chunk_size\": ")
+    out.push_u64(p.chunk_size)
+    out.push_str(",\n    \"chunk_count\": ")
+    out.push_u64(p.chunk_count)
+    out.push_str(",\n    \"headroom\": ")
+    out.push_u64(p.headroom)
+    out.push_str(",\n    \"flags\": ")
+    out.push_u64(p.umem_flags)
+    out.push_str(",\n    \"flag_names\": ")
+    xa_push_json_names(mut out, umem_names, "    ")
+    out.push_str(",\n    \"tx_metadata_len\": ")
+    out.push_u64(p.tx_metadata_len)
+    out.push_str(",\n    \"reg_version\": ")
+    out.push_u64(ver)
+    out.push_str(",\n    \"reg_size\": ")
+    out.push_u64(reg_len)
+    out.push_str(",\n    \"reg_hex\": ")
+    xa_push_json_string(mut out, reg_hex)
+    out.push_str("\n  },\n  \"rings\": {\n    \"rx_ring_size\": ")
+    out.push_u64(p.rx_ring_size)
+    out.push_str(",\n    \"tx_ring_size\": ")
+    out.push_u64(p.tx_ring_size)
+    out.push_str(",\n    \"fill_ring_size\": ")
+    out.push_u64(p.rx_ring_size)
+    out.push_str(",\n    \"completion_ring_size\": ")
+    out.push_u64(p.tx_ring_size)
+    out.push_str("\n  },\n  \"setsockopt\": ")
+    if calls.len() == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..calls.len() {
+            let cname: str = calls[i].name.clone()
+            let copt: u32 = calls[i].option
+            let payload: Vec<u8> = calls[i].payload.clone()
+            let plen: u64 = payload.len()
+            let phex: str = xa_bytes_hex(payload)
+            out.push_str("    {\n      \"option\": ")
+            out.push_u64(copt.to_u64())
+            out.push_str(",\n      \"name\": ")
+            xa_push_json_string(mut out, cname)
+            out.push_str(",\n      \"length\": ")
+            out.push_u64(plen)
+            out.push_str(",\n      \"payload_hex\": ")
+            xa_push_json_string(mut out, phex)
+            out.push_str("\n    }")
+            if i + 1u64 < calls.len() {
+                out.push_str(",")
+            }
+            out.push_str("\n")
+        }
+        out.push_str("  ]")
+    }
+    out.push_str(",\n  \"getsockopt\": {\n    \"option\": ")
+    out.push_u64(XDP_MMAP_OFFSETS.to_u64())
+    out.push_str(",\n    \"name\": ")
+    xa_push_json_string(mut out, xdp_option_name(XDP_MMAP_OFFSETS))
+    out.push_str(",\n    \"length\": ")
+    out.push_u64(get_len)
+    out.push_str("\n  },\n  \"bind\": {\n    \"family\": ")
+    out.push_u64(AF_XDP)
+    out.push_str(",\n    \"ifindex\": ")
+    out.push_u64(p.ifindex)
+    out.push_str(",\n    \"queue_id\": ")
+    out.push_u64(p.queue_id)
+    out.push_str(",\n    \"flags\": ")
+    out.push_u64(p.bind_flags)
+    out.push_str(",\n    \"flag_names\": ")
+    xa_push_json_names(mut out, bind_names, "    ")
+    out.push_str(",\n    \"shared_umem_fd\": ")
+    out.push_u64(p.shared_umem_fd)
+    out.push_str(",\n    \"length\": ")
+    out.push_u64(bind_len)
+    out.push_str(",\n    \"bytes_hex\": ")
+    xa_push_json_string(mut out, bind_hex)
+    out.push_str("\n  },\n  \"mmap_offsets\": ")
+    if offsets is .Some(o) {
+        out.push_str("{\n    \"version\": ")
+        out.push_u64(xdp_mmap_offsets_version(o))
+        out.push_str(",\n    \"rx\": ")
+        xa_push_ring_offset_json(mut out, o.rx)
+        out.push_str(",\n    \"tx\": ")
+        xa_push_ring_offset_json(mut out, o.tx)
+        out.push_str(",\n    \"fill\": ")
+        xa_push_ring_offset_json(mut out, o.fill)
+        out.push_str(",\n    \"completion\": ")
+        xa_push_ring_offset_json(mut out, o.completion)
+        out.push_str("\n  }")
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\n  \"mmap_offsets_source\": ")
+    if offsets is .Some(o) {
+        xa_push_json_string(mut out, xa_source_text(offsets_source))
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\n  \"mmap_regions\": ")
+    if regions.len() == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..regions.len() {
+            let rname: str = regions[i].name.clone()
+            let roff: u64 = regions[i].offset
+            let rpgoff: u64 = regions[i].pgoff
+            let rlen: u64 = regions[i].length
+            out.push_str("    {\n      \"name\": ")
+            xa_push_json_string(mut out, rname)
+            out.push_str(",\n      \"offset\": ")
+            out.push_u64(roff)
+            out.push_str(",\n      \"pgoff\": ")
+            out.push_u64(rpgoff)
+            out.push_str(",\n      \"length\": ")
+            out.push_u64(rlen)
+            out.push_str("\n    }")
+            if i + 1u64 < regions.len() {
+                out.push_str(",")
+            }
+            out.push_str("\n")
+        }
+        out.push_str("  ]")
+    }
+    out.push_str("\n}\n")
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}
+
+fn xa_ring_line(name: str, ring: XdpRingOffset) -> str {
+    let line: str = "  ${name}: producer ${ring.producer} consumer ${ring.consumer} desc ${ring.desc}"
+    if ring.flags is .Some(flags) {
+        line.push(" flags ")
+        line.push_u64(flags)
+    }
+    line
+}
+
+pub fn xdp_format_config_lines(doc: XdpConfigDoc) -> str fails { XdpAbiError } {
+    let p: XdpSocketPlan = doc.plan
+    let ver: u64 = doc.umem_reg_version
+    let offsets: Option<XdpMmapOffsets> = doc.offsets
+    let offsets_source: Option<str> = doc.offsets_source
+    let calls: Vec<XdpSockoptCall> = xdp_plan_setsockopt_calls(p, ver)?
+    let reg_bytes: Vec<u8> = xdp_plan_umem_reg_bytes(p, ver)?
+    let reg_size: u64 = reg_bytes.len()
+    let bind_addr: SockaddrXdp = xdp_plan_bind_address(p)
+    let bind_bytes: Vec<u8> = xdp_pack_sockaddr_xdp(bind_addr)?
+    let bind_len: u64 = bind_bytes.len()
+    let regions: Vec<XdpMmapRegion> = []
+    if offsets is .Some(o) {
+        regions = xdp_plan_mmap_regions(p, o)?
+    }
+    let get_len: u64 = xdp_plan_getsockopt_length(offsets)
+    let bind_join: str = xa_join_comma(xdp_plan_bind_flag_names(p))
+    let bind_names: str = if bind_join.len() == 0u64 { "none" } else { bind_join }
+    let umem_join: str = xa_join_comma(xdp_plan_umem_flag_names(p))
+    let umem_names: str = if umem_join.len() == 0u64 { "none" } else { umem_join }
+    let umem_len: u64 = xdp_plan_umem_length(p)
+    let alloc_len: u64 = xdp_plan_umem_allocation_length(p)
+    let out: str = ""
+    out.push("AF_XDP plan: ifindex ${p.ifindex}, queue ${p.queue_id}, page size ${p.page_size}, bind flags ${bind_names} (0x${xdp_hex_u64(p.bind_flags)})\n")
+    out.push("UMEM: ${p.chunk_count} x ${p.chunk_size}-byte chunks = ${umem_len} bytes (allocation ${alloc_len}), addr 0x${xdp_hex_u64(p.umem_addr)}, headroom ${p.headroom}, umem flags ${umem_names} (0x${xdp_hex_u64(p.umem_flags)}), tx metadata ${p.tx_metadata_len}, xdp_umem_reg v${ver} (${reg_size} bytes)\n")
+    out.push("Setsockopt (SOL_XDP 283):\n")
+    for i in 0..calls.len() {
+        let cname: str = calls[i].name.clone()
+        let copt: u32 = calls[i].option
+        let clen: u64 = calls[i].payload.len()
+        out.push("  ")
+        out.push_u64(i + 1u64)
+        out.push(". ")
+        out.push(cname)
+        out.push(" (")
+        out.push_u64(copt.to_u64())
+        out.push("): ")
+        out.push_u64(clen)
+        out.push(" bytes\n")
+    }
+    out.push("Getsockopt: XDP_MMAP_OFFSETS (1): ")
+    out.push_u64(get_len)
+    out.push(" bytes\n")
+    if offsets is .Some(o) {
+        out.push(xa_ring_line("rx", o.rx))
+        out.push("\n")
+        out.push(xa_ring_line("tx", o.tx))
+        out.push("\n")
+        out.push(xa_ring_line("fill", o.fill))
+        out.push("\n")
+        out.push(xa_ring_line("completion", o.completion))
+        out.push("\n")
+    }
+    out.push("Bind: sockaddr_xdp (${bind_len} bytes) family ${AF_XDP}, ifindex ${p.ifindex}, queue ${p.queue_id}, flags 0x${xdp_hex_u64(p.bind_flags)} (${bind_names}), shared umem fd ${p.shared_umem_fd}\n")
+    if regions.len() > 0u64 {
+        let source: str = xa_source_text(offsets_source)
+        out.push("Ring mmaps (${source} offsets):\n")
+        for i in 0..regions.len() {
+            let rname: str = regions[i].name.clone()
+            let roff: u64 = regions[i].offset
+            let rpgoff: u64 = regions[i].pgoff
+            let rlen: u64 = regions[i].length
+            out.push("  ${rname}: offset 0x${xdp_hex_u64(roff)} (pgoff 0x${xdp_hex_u64(rpgoff)}), ${rlen} bytes\n")
+        }
+    }
+    out
+}
+
+fn xa_parse_uint(text: str, positive: bool) -> Option<u64> {
+    if text.len() == 0u64 {
+        return .None
+    }
+    let digits: str = text
+    if text.byte(0u64) == 43u8 {
+        digits = text[1u64..text.len()]
+    }
+    if digits.len() == 0u64 {
+        return .None
+    }
+    for i in 0..digits.len() {
+        if !std.text.is_ascii_digit(digits.byte(i)) {
+            return .None
+        }
+    }
+    let value: u64 = std.text.parse_u64(digits) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if positive && value < 1u64 {
+        return .None
+    }
+    .Some(value)
+}
+
+fn xa_parse_or_fail(flag: str, value: str, positive: bool) -> u64 fails { CliError } {
+    let parsed: Option<u64> = xa_parse_uint(value, positive)
+    if parsed is .Some(v) {
+        return v
+    }
+    let kind: str = if positive { "positive" } else { "non-negative" }
+    fail CliError {
+        msg: "argument ${flag}: expected a ${kind} integer, got '${value}'",
+        code: 2u8,
+    }
+}
+
+fn xa_normalize_args(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..args.len() {
+        let a: str = args[i].clone()
+        if i > 0u64 && a.len() > 2u64 && a.byte(0u64) == 45u8 && a.byte(1u64) == 45u8 {
+            let pos: u64 = 0u64
+            let found: bool = false
+            for k in 0..a.len() {
+                if !found && a.byte(k) == 61u8 {
+                    pos = k
+                    found = true
+                }
+            }
+            if found {
+                out.push(a[0u64..pos].clone())
+                out.push(a[pos + 1u64..a.len()].clone())
+            } else {
+                out.push(a.clone())
+            }
+        } else {
+            out.push(a.clone())
+        }
+    }
+    out
+}
+
+fn xa_is_uint_option(flag: str) -> bool {
+    flag == "--ifindex"
+        || flag == "--queue"
+        || flag == "--chunk-size"
+        || flag == "--chunks"
+        || flag == "--headroom"
+        || flag == "--rx-ring-size"
+        || flag == "--tx-ring-size"
+        || flag == "--umem-addr"
+        || flag == "--page-size"
+        || flag == "--shared-umem-fd"
+        || flag == "--tx-metadata-len"
+        || flag == "--umem-reg-version"
+}
+
+pub fn run_xdp_config(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { CliError } {
+    let nargs: Vec<str> = xa_normalize_args(args)
+    let ifindex: u64 = 1u64
+    let queue_id: u64 = 0u64
+    let chunk_size: u64 = 2048u64
+    let chunk_count: u64 = 256u64
+    let rx_ring_size: u64 = 64u64
+    let tx_ring_size: u64 = 64u64
+    let headroom: u64 = 0u64
+    let umem_addr: u64 = 0u64
+    let bind_flags: u64 = XDP_COPY
+    let shared_umem_fd: u64 = 0u64
+    let umem_flags: u64 = 0u64
+    let tx_metadata_len: u64 = 0u64
+    let page_size: u64 = DEFAULT_PAGE_SIZE
+    let umem_reg_version: u64 = 2u64
+    let want_json: bool = false
+    let i: u64 = 1u64
+    while i < nargs.len() {
+        let arg: str = nargs[i]
+        if arg == "--json" {
+            want_json = true
+            i += 1u64
+        } else if xa_is_uint_option(arg) {
+            if i + 1u64 >= nargs.len() {
+                fail CliError { msg: "argument ${arg}: expected one argument", code: 2u8 }
+            }
+            let value: str = nargs[i + 1u64]
+            if arg == "--ifindex" {
+                ifindex = xa_parse_or_fail(arg, value, true)?
+            } else if arg == "--queue" {
+                queue_id = xa_parse_or_fail(arg, value, false)?
+            } else if arg == "--chunk-size" {
+                chunk_size = xa_parse_or_fail(arg, value, true)?
+            } else if arg == "--chunks" {
+                chunk_count = xa_parse_or_fail(arg, value, true)?
+            } else if arg == "--headroom" {
+                headroom = xa_parse_or_fail(arg, value, false)?
+            } else if arg == "--rx-ring-size" {
+                rx_ring_size = xa_parse_or_fail(arg, value, true)?
+            } else if arg == "--tx-ring-size" {
+                tx_ring_size = xa_parse_or_fail(arg, value, true)?
+            } else if arg == "--umem-addr" {
+                umem_addr = xa_parse_or_fail(arg, value, false)?
+            } else if arg == "--page-size" {
+                page_size = xa_parse_or_fail(arg, value, true)?
+            } else if arg == "--shared-umem-fd" {
+                shared_umem_fd = xa_parse_or_fail(arg, value, false)?
+            } else if arg == "--tx-metadata-len" {
+                tx_metadata_len = xa_parse_or_fail(arg, value, false)?
+            } else if arg == "--umem-reg-version" {
+                let version: u64 = xa_parse_or_fail(arg, value, true)?
+                if version != 1u64 && version != 2u64 {
+                    fail CliError {
+                        msg: "argument --umem-reg-version: invalid choice: ${version} (choose from 1, 2)",
+                        code: 2u8,
+                    }
+                }
+                umem_reg_version = version
+            }
+            i += 2u64
+        } else if arg == "--bind-flags" {
+            if i + 1u64 >= nargs.len() {
+                fail CliError { msg: "argument ${arg}: expected one argument", code: 2u8 }
+            }
+            bind_flags = xdp_parse_bind_flags(nargs[i + 1u64]) catch {
+                XdpAbiError { msg } => fail CliError { msg: msg, code: 2u8 },
+            }
+            i += 2u64
+        } else if arg == "--umem-flags" {
+            if i + 1u64 >= nargs.len() {
+                fail CliError { msg: "argument ${arg}: expected one argument", code: 2u8 }
+            }
+            umem_flags = xdp_parse_umem_flags(nargs[i + 1u64]) catch {
+                XdpAbiError { msg } => fail CliError { msg: msg, code: 2u8 },
+            }
+            i += 2u64
+        } else {
+            usage()
+            return 2u8
+        }
+    }
+    let plan: XdpSocketPlan = xdp_socket_plan(
+        ifindex,
+        queue_id,
+        chunk_size,
+        chunk_count,
+        rx_ring_size,
+        tx_ring_size,
+        headroom,
+        umem_addr,
+        bind_flags,
+        shared_umem_fd,
+        umem_flags,
+        tx_metadata_len,
+        page_size,
+    ) catch {
+        XdpAbiError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    let offsets: XdpMmapOffsets = xdp_reference_mmap_offsets(2u64) catch {
+        XdpAbiError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    let doc: XdpConfigDoc = xdp_plan_document(
+        plan,
+        .Some(offsets),
+        umem_reg_version,
+        .Some("reference-v2"),
+    ) catch {
+        XdpAbiError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    let text: str = if want_json {
+        xdp_doc_json(doc) catch {
+            XdpAbiError { msg } => fail CliError { msg: msg, code: 2u8 },
+        }
+    } else {
+        xdp_format_config_lines(doc) catch {
+            XdpAbiError { msg } => fail CliError { msg: msg, code: 2u8 },
+        }
+    }
+    std.sys.Stdio.write_out(text) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "failed to write output",
+            code: 1u8,
+        },
+    }
+    0u8
+}

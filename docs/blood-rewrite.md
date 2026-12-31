@@ -874,11 +874,59 @@ Known scope differences for the `bpf-plan` slice:
   tokens and OS file-read failures differ in wording from Python while
   exit codes, stdout parity and checked message fragments match
 
+## Phase 4f — AF_XDP UAPI codecs and `xdp-config` socket setup plan (done)
+
+Ported `firebreak.xdpabi`'s UAPI ABI layer and the `firebreak xdp-config` CLI to
+`blood/xdpabi.blood` and `blood/xdpabi_tests.blood`:
+
+- constants for `if_xdp.h` (options, bind/UMEM/ring flags, mmap pgoffs, struct
+  sizes and the reference 64-byte-cacheline ring layout)
+- little-endian struct codecs with Python's validation messages:
+  `xdp_umem_reg` v1 (24 bytes) / v2 (32 bytes, full round trip, short-buffer v1
+  decode, trailing-byte tolerance), `xdp_ring_offset` v1/v2,
+  `xdp_mmap_offsets` v1 (96 bytes) / v2 (128 bytes), `sockaddr_xdp` (16 bytes,
+  `AF_XDP` family check), `xdp_desc` (16 bytes at a byte offset),
+  `xdp_statistics` (48 bytes, 24..40-byte kernel compatibility) and
+  `xdp_options` (4 bytes), plus `page_align` and the flag parse/format helpers
+  (`shared-umem`, `copy`, `zerocopy`, `need-wakeup`, `sg`, `unaligned`,
+  `tx-sw-csum`, `tx-metadata`)
+- `XdpSocketPlan` field validation (ifindex, queue, page/chunk size, chunk
+  count, headroom, page-aligned UMEM address, ring sizes, bind/UMEM flag
+  combinations, shared UMEM fd, TX metadata length), the ordered `setsockopt`
+  call plan (`XDP_UMEM_REG`, `XDP_UMEM_FILL_RING`, `XDP_UMEM_COMPLETION_RING`,
+  `XDP_RX_RING`, `XDP_TX_RING`), `getsockopt` length (96 for v1 offsets, 128
+  otherwise), the `sockaddr_xdp` bind bytes, `reference_mmap_offsets(1|2)` and
+  the four page-aligned ring `mmap` regions
+- `firebreak xdp-config [...]` in `blood/main.blood` / `blood/xdpabi.blood`
+  matching `python -m firebreak xdp-config` text and two-space pretty `--json`
+  output byte-for-byte (LF-normalized) for the default plan, a shared-UMEM +
+  `tx-metadata` plan and a v1 `xdp_umem_reg` plan, with `--flag=value` forms
+  and exit code 2 / empty stdout on validation and usage errors
+
+Parity verification:
+
+- `blood/parity/make_xdp_config_fixtures.py` generates
+  `blood/fixtures/xdp-config.{default,shared-txmeta,v1}.{text,json}` from the
+  Python reference; `tests/test_blood_port.py` checks the Blood binary against
+  the fixtures and `python -m firebreak xdp-config`, plus `--flag=value` forms
+  and 20 error cases (exit 2, empty stdout, matching reason text)
+- `blood/xdpabi_tests.blood` mirrors `tests/test_xdpabi.py` codec/plan cases in
+  memory (round trips, validation messages, flag parsing/formatting, plan call
+  bytes, `mmap` regions, JSON and text document shape)
+- `blood check`, `blood test`, `blood lint` and `blood build firebreak.main` pass
+
+Known scope differences for this slice:
+
+- `XdpRingBuffer` (the kernel-layout ring view) is not ported yet; it is a
+  follow-up with the remaining `xdp-*` / `bpf-*` / `dpdk-*` CLI slices
+- usage/error wording differs from Python's argparse preamble while exit codes,
+  empty stdout and the reason text match
+
 ## Next Blood slices
 
 1. `scan --engine gpu`, `--serve` / `--otlp-endpoint` exporter modes and the GPU stream path
 2. Live-path telemetry exports (`live-apply --prometheus`/`--dashboard`/`--otlp-file`/`--serve`), `ingest` ingress ring and threaded pipeline
 3. Executor models and the GPU batch path (`live-apply --engine gpu`, `gpu-parse`, `gpu-classify`, `gpu-bench`, `bench`)
-4. Remaining CPU planner CLIs (`dpdk-init`, `dpdk-reta`, `dpdk-stats`, `xdp-config`, ...)
+4. Remaining CPU planner CLIs (`dpdk-init`, `dpdk-reta`, `dpdk-stats`, `xdp-program`, `xdp-verify`, `xdp-exec`, ...) and the AF_XDP ring buffer view (`XdpRingBuffer`)
 
 Until parity is reached the Python tests and benchmarks remain the source of truth for the README.

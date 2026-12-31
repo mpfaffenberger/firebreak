@@ -347,6 +347,9 @@ follow-ups.
       `BPF_LINK_CREATE`, flag parse/render helpers, `BpfXdpLoadPlan` text
       and `--json` output) with Python differential fixtures and in-memory
       Blood tests.
+- [x] AF_XDP UAPI codecs (`firebreak.xdpabi`) and the `firebreak xdp-config`
+      socket setup plan in `blood/xdpabi.blood` with Python-oracle parity
+      fixtures and in-memory Blood tests.
 - [ ] Live-path telemetry exports (`--prometheus`/`--dashboard`/`--otlp-file`/
       `--serve`), `ingest` ingress ring, executor models and the GPU batch path.
 

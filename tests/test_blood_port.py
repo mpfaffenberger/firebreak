@@ -3647,3 +3647,135 @@ def test_blood_cli_dpdk_rss_random_key_matches_python_shape(blood_exe):
     assert normalized_docs[2] == normalized_docs[3]
     assert normalized_docs[0] == normalized_docs[2]
 
+
+XDP_CONFIG_CASES = [
+    ("xdp-config.default", []),
+    (
+        "xdp-config.shared-txmeta",
+        [
+            "--ifindex",
+            "2",
+            "--queue",
+            "1",
+            "--chunk-size",
+            "4096",
+            "--chunks",
+            "512",
+            "--rx-ring-size",
+            "256",
+            "--tx-ring-size",
+            "64",
+            "--headroom",
+            "64",
+            "--umem-addr",
+            "8192",
+            "--page-size",
+            "8192",
+            "--bind-flags",
+            "shared-umem,sg",
+            "--shared-umem-fd",
+            "7",
+            "--umem-flags",
+            "tx-metadata",
+            "--tx-metadata-len",
+            "32",
+        ],
+    ),
+    ("xdp-config.v1", ["--ifindex", "3", "--umem-reg-version", "1"]),
+]
+
+
+@pytest.mark.parametrize("json_output", [False, True], ids=["text", "json"])
+@pytest.mark.parametrize(
+    "name,case_args", XDP_CONFIG_CASES, ids=[case[0] for case in XDP_CONFIG_CASES]
+)
+def test_blood_cli_xdp_config_matches_python_reference(
+    name, case_args, json_output, blood_exe
+):
+    args = ["xdp-config"] + case_args + (["--json"] if json_output else [])
+    suffix = "json.expected.json" if json_output else "text.expected.txt"
+    golden = _normalize_newlines(
+        (FIXTURES / f"{name}.{suffix}").read_text(encoding="utf-8")
+    )
+    result = subprocess.run([str(blood_exe)] + args, cwd=ROOT, capture_output=True)
+    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+    assert _normalize_newlines(result.stdout.decode("utf-8")) == golden
+    reference = subprocess.run(
+        [sys.executable, "-m", "firebreak"] + args, cwd=ROOT, capture_output=True
+    )
+    assert reference.returncode == 0
+    assert _normalize_newlines(result.stdout.decode("utf-8")) == (
+        _normalize_newlines(reference.stdout.decode("utf-8"))
+    )
+
+
+def test_blood_cli_xdp_config_equals_form_matches_python(blood_exe):
+    args = [
+        "xdp-config",
+        "--ifindex=4",
+        "--queue=2",
+        "--chunk-size=4096",
+        "--chunks=8",
+        "--bind-flags=copy,need-wakeup",
+        "--umem-flags=none",
+        "--json",
+    ]
+    blood_result = subprocess.run(
+        [str(blood_exe)] + args, cwd=ROOT, capture_output=True
+    )
+    assert blood_result.returncode == 0, blood_result.stderr.decode(
+        "utf-8", errors="replace"
+    )
+    reference = subprocess.run(
+        [sys.executable, "-m", "firebreak"] + args, cwd=ROOT, capture_output=True
+    )
+    assert reference.returncode == 0
+    assert _normalize_newlines(blood_result.stdout.decode("utf-8")) == (
+        _normalize_newlines(reference.stdout.decode("utf-8"))
+    )
+
+
+def test_blood_cli_xdp_config_errors_match_python(blood_exe):
+    cases = [
+        ["--ifindex", "0"],
+        ["--ifindex", "4294967296"],
+        ["--queue", "-1"],
+        ["--chunk-size", "1024"],
+        ["--chunk-size", "3000"],
+        ["--page-size", "1024"],
+        ["--chunks", "0"],
+        ["--headroom", "2048"],
+        ["--umem-addr", "1"],
+        ["--rx-ring-size", "48"],
+        ["--bind-flags", "copy,zerocopy"],
+        ["--bind-flags", "bogus"],
+        ["--bind-flags", "shared-umem"],
+        ["--shared-umem-fd", "7"],
+        ["--umem-flags", "bogus"],
+        ["--umem-flags", "tx-metadata"],
+        ["--tx-metadata-len", "32"],
+        ["--umem-reg-version", "3"],
+        ["--ifindex"],
+        ["--bogus"],
+    ]
+    for case in cases:
+        args = ["xdp-config"] + case
+        blood_result = subprocess.run(
+            [str(blood_exe)] + args, cwd=ROOT, capture_output=True
+        )
+        reference = subprocess.run(
+            [sys.executable, "-m", "firebreak"] + args, cwd=ROOT, capture_output=True
+        )
+        assert blood_result.returncode == reference.returncode == 2, case
+        assert blood_result.stdout == reference.stdout == b"", case
+        assert blood_result.stderr != b"", case
+        ref_lines = (
+            reference.stderr.decode("utf-8", errors="replace").strip().splitlines()
+        )
+        reason = ref_lines[-1].split("error: ", 1)[-1]
+        if reason.startswith("argument "):
+            reason = reason.split(": ", 1)[1]
+        if "unrecognized arguments" not in reason:
+            assert reason in blood_result.stderr.decode(
+                "utf-8", errors="replace"
+            ), (case, reason)
