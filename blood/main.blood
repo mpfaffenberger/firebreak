@@ -256,7 +256,7 @@ fn sort_reload_specs(mut specs: Vec<ReloadSpec>) {
 
 fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(
-        "usage: firebreak pcap --rules RULES.yaml [--json] [--reload INDEX=FILE]... PCAPFILE\n       firebreak flows [--json] PCAPFILE"
+        "usage: firebreak pcap --rules RULES.yaml [--json] [--reload INDEX=FILE]... PCAPFILE\n       firebreak flows [--json] PCAPFILE\n       firebreak nat --nat NAT.yaml [--json] PCAPFILE"
     )
 }
 
@@ -634,6 +634,9 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CliErro
     if args[0] == "flows" {
         return run_flows(args)?
     }
+    if args[0] == "nat" {
+        return run_nat(args)?
+    }
     if args[0] != "pcap" {
         usage()
         return 2u8
@@ -755,6 +758,84 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CliErro
         run_json(move ruleset, move packets)
     } else {
         run_text(move ruleset, move packets)
+    }
+    std.sys.Stdio.write_out(text) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "cannot write output",
+            code: 1u8,
+        },
+    }
+    0u8
+}
+
+fn run_nat(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let nat_path: Option<str> = .None
+    let pcap_path: Option<str> = .None
+    let want_json: bool = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--nat" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            nat_path = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if arg == "--json" {
+            want_json = true
+            i += 1u64
+        } else if arg.len() > 1u64 && arg.byte(0) == '-' && arg.byte(1) == '-' {
+            usage()
+            return 2u8
+        } else if pcap_path is .None {
+            pcap_path = .Some(arg.clone())
+            i += 1u64
+        } else {
+            usage()
+            return 2u8
+        }
+    }
+
+    let .Some(nat_file) = nat_path else {
+        usage()
+        return 2u8
+    }
+    let .Some(pcap_file) = pcap_path else {
+        usage()
+        return 2u8
+    }
+
+    let nat_text: str = std.sys.Fs.read_text(nat_file) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "cannot read NAT rules file ${nat_file}",
+            code: 1u8,
+        },
+        std.Malformed { .. } => fail CliError {
+            msg: "NAT rules file ${nat_file} is not valid UTF-8",
+            code: 1u8,
+        },
+    }
+
+    let nat_rules: NatRuleSet = parse_nat_rules_text(nat_text, nat_file) catch {
+        NatError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+
+    let data: Vec<u8> = std.sys.Fs.read(pcap_file) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "cannot read pcap file ${pcap_file}",
+            code: 1u8,
+        },
+    }
+
+    let packets: Vec<Packet> = parse_pcap_bytes(data) catch {
+        PcapError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+
+    let text: str = if want_json {
+        run_nat_json(move nat_rules, move packets, pcap_file, nat_file)
+    } else {
+        run_nat_text(move nat_rules, move packets)
     }
     std.sys.Stdio.write_out(text) catch {
         std.sys.IoError { .. } => fail CliError {

@@ -1,0 +1,19 @@
+version: 1
+rules:
+  - name: egress-pool
+    action: snat
+    src: 10.0.0.0/24
+    protocol: tcp
+    ports: 40000-40002
+    to: 203.0.113.5
+  - name: dns-udp
+    action: snat
+    src: 10.0.0.0/24
+    protocol: udp
+    dst_port: 53
+    to: 203.0.113.5
+  - name: ping
+    action: snat
+    src: 10.0.0.0/24
+    protocol: icmp
+    to: 203.0.113.5

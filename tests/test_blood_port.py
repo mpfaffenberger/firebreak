@@ -358,3 +358,93 @@ def test_blood_cli_flows_bad_pcap_matches_python_exit_code(tmp_path, blood_exe):
         assert result.returncode == 2
         assert result.stdout == b""
         assert result.stderr.strip() != b""
+
+
+NAT_CASES = [
+    ("nat-snat", "nat-sample"),
+    ("nat-dnat", "nat-sample"),
+    ("nat-snat", "sample-us"),
+]
+
+
+def _nat_expected(rules_name: str, pcap_name: str, json_output: bool) -> str:
+    suffix = "json" if json_output else "txt"
+    path = FIXTURES / f"{rules_name}.{pcap_name}.expected.{suffix}"
+    return _normalize_newlines(path.read_text(encoding="utf-8"))
+
+
+def _nat_args(rules_name: str, pcap_name: str, json_output: bool) -> list[str]:
+    args = [
+        "nat",
+        "--nat",
+        f"blood/fixtures/{rules_name}.yaml",
+    ]
+    if json_output:
+        args.append("--json")
+    args.append(f"blood/fixtures/{pcap_name}.pcap")
+    return args
+
+
+@pytest.mark.parametrize("json_output", [False, True], ids=["text", "json"])
+@pytest.mark.parametrize(("rules_name", "pcap_name"), NAT_CASES)
+def test_nat_fixture_matches_python_reference(rules_name, pcap_name, json_output):
+    result = subprocess.run(
+        [sys.executable, "-m", "firebreak"] + _nat_args(rules_name, pcap_name, json_output),
+        cwd=ROOT,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+    assert _normalize_newlines(result.stdout.decode("utf-8")) == _nat_expected(
+        rules_name, pcap_name, json_output
+    )
+
+
+@pytest.mark.parametrize("json_output", [False, True], ids=["text", "json"])
+@pytest.mark.parametrize(("rules_name", "pcap_name"), NAT_CASES)
+def test_blood_cli_nat_matches_python_reference(
+    rules_name, pcap_name, json_output, blood_exe
+):
+    result = subprocess.run(
+        [str(blood_exe)] + _nat_args(rules_name, pcap_name, json_output),
+        cwd=ROOT,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+    assert _normalize_newlines(result.stdout.decode("utf-8")) == _nat_expected(
+        rules_name, pcap_name, json_output
+    )
+
+
+def test_blood_nat_cli_errors_match_python_reference(tmp_path, blood_exe):
+    ok_nat = tmp_path / "ok.yaml"
+    ok_nat.write_text("rules: []\n", encoding="utf-8")
+    bad_nat = tmp_path / "bad.yaml"
+    bad_nat.write_text("rules:\n  - name: a\n    action: snat\n", encoding="utf-8")
+    bad_pcap = tmp_path / "bad.pcap"
+    bad_pcap.write_bytes(b"not a pcap")
+    pcap = str(FIXTURES / "nat-sample.pcap")
+    cases = [
+        (["nat", "--nat", str(bad_nat), pcap], 2, "missing required key 'to'"),
+        (["nat", "--nat", str(tmp_path / "missing.yaml"), pcap], 1, "cannot read NAT rules file"),
+        (["nat", "--nat", str(ok_nat), str(tmp_path / "missing.pcap")], 1, "cannot read pcap file"),
+        (["nat", "--nat", str(ok_nat), str(bad_pcap)], 2, "error:"),
+        (["nat", pcap], 2, "usage:"),
+    ]
+    for args, expected_code, fragment in cases:
+        blood_result = subprocess.run(
+            [str(blood_exe)] + args, cwd=ROOT, capture_output=True
+        )
+        assert blood_result.returncode == expected_code, args
+        assert blood_result.stdout == b"", args
+        assert fragment in blood_result.stderr.decode("utf-8", errors="replace"), (
+            args,
+            blood_result.stderr,
+        )
+        reference = subprocess.run(
+            [sys.executable, "-m", "firebreak"] + args, cwd=ROOT, capture_output=True
+        )
+        assert reference.returncode == expected_code, args
+        assert fragment in reference.stderr.decode("utf-8", errors="replace"), (
+            args,
+            reference.stderr,
+        )

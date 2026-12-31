@@ -1,0 +1,1295 @@
+/// CPU reference NAT stage: source and destination translation, ported to Blood.
+///
+/// Mirrors `firebreak/nat.py`: an ordered first-match SNAT/DNAT rule set parsed
+/// from the YAML NAT rule format, and a stateful mapping table that translates
+/// forward traffic, de-translates return traffic, allocates SNAT pool ports and
+/// expires idle mappings lazily from packet timestamps.
+namespace firebreak
+
+@derive(Copy, Eq, Hash)
+pub enum NatAction {
+    Snat,
+    Dnat,
+}
+
+pub fn NatAction.text(action: NatAction) -> str {
+    match action {
+        .Snat => "snat",
+        .Dnat => "dnat",
+    }
+}
+
+pub fn parse_nat_action(text: str) -> Option<NatAction> {
+    if text == "snat" {
+        .Some(NatAction.Snat)
+    } else if text == "dnat" {
+        .Some(NatAction.Dnat)
+    } else {
+        .None
+    }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum NatStatus {
+    Translated,
+    Passthrough,
+    Exhausted,
+}
+
+pub fn NatStatus.text(status: NatStatus) -> str {
+    match status {
+        .Translated => "translated",
+        .Passthrough => "passthrough",
+        .Exhausted => "exhausted",
+    }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum MappingState {
+    Active,
+    Expired,
+}
+
+pub fn MappingState.text(state: MappingState) -> str {
+    match state {
+        .Active => "active",
+        .Expired => "expired",
+    }
+}
+
+pub struct NatError {
+    pub msg: str,
+}
+
+/// Idle timeouts in seconds for active NAT mappings, by protocol.
+@derive(Copy)
+pub struct NatTimeouts {
+    pub tcp: f64,
+    pub udp: f64,
+    pub icmp: f64,
+    pub other: f64,
+}
+
+pub fn NatTimeouts.default() -> NatTimeouts {
+    NatTimeouts {
+        tcp: 300.0,
+        udp: 30.0,
+        icmp: 30.0,
+        other: 30.0,
+    }
+}
+
+pub fn NatTimeouts.timeout_for(timeouts: NatTimeouts, protocol: Option<u8>) -> f64 {
+    if protocol is .Some(p) {
+        if p == PROTOCOL_TCP {
+            return timeouts.tcp
+        }
+        if p == PROTOCOL_UDP {
+            return timeouts.udp
+        }
+        if p == PROTOCOL_ICMP {
+            return timeouts.icmp
+        }
+    }
+    timeouts.other
+}
+
+/// One ordered first-match NAT rule.
+///
+/// `snat` rules rewrite the source endpoint to `to` plus either the original
+/// source port or a port allocated from `ports`; `dnat` rules rewrite the
+/// destination endpoint to `to` plus either the original destination port or
+/// the fixed `port`.
+pub struct NatRule {
+    pub name: str,
+    pub action: NatAction,
+    pub to: u32,
+    pub src: Option<Cidr>,
+    pub dst: Option<Cidr>,
+    pub protocol: Option<u8>,
+    pub src_port: Option<PortRange>,
+    pub dst_port: Option<PortRange>,
+    pub port: Option<u16>,
+    pub ports: Option<PortRange>,
+}
+
+/// Return true when every predicate on this rule matches the packet.
+pub fn nat_rule_matches(rule: NatRule, packet: Packet) -> bool {
+    if !packet.parsed {
+        return false
+    }
+    if rule.src is .Some(cidr) && !cidr_matches(cidr, packet.src_ip) {
+        return false
+    }
+    if rule.dst is .Some(cidr) && !cidr_matches(cidr, packet.dst_ip) {
+        return false
+    }
+    if rule.protocol is .Some(proto) && packet.protocol != proto {
+        return false
+    }
+    if rule.src_port is .Some(range) && !port_range_matches(range, packet.src_port) {
+        return false
+    }
+    if rule.dst_port is .Some(range) && !port_range_matches(range, packet.dst_port) {
+        return false
+    }
+    true
+}
+
+pub struct NatRuleSet {
+    pub version: u64,
+    pub rules: Vec<NatRule>,
+}
+
+/// Directional 5-tuple used as a NAT table lookup key.
+@derive(Copy, Eq, Hash)
+pub struct NatKey {
+    pub protocol: Option<u8>,
+    pub src: Endpoint,
+    pub dst: Endpoint,
+}
+
+pub fn NatKey.from_packet(packet: Packet) -> NatKey {
+    NatKey {
+        protocol: .Some(packet.protocol),
+        src: Endpoint { ip: packet.src_ip, port: packet.src_port },
+        dst: Endpoint { ip: packet.dst_ip, port: packet.dst_port },
+    }
+}
+
+pub fn NatKey.text(key: NatKey) -> str {
+    let proto = flow_protocol_name(key.protocol)
+    let src = key.src.text()
+    let dst = key.dst.text()
+    "${proto} ${src} -> ${dst}"
+}
+
+/// One active or expired translation between original and NATed endpoints.
+pub struct NatMapping {
+    pub rule: str,
+    pub rule_index: u64,
+    pub action: NatAction,
+    pub protocol: Option<u8>,
+    pub original_src: Endpoint,
+    pub original_dst: Endpoint,
+    pub translated_src: Endpoint,
+    pub translated_dst: Endpoint,
+    pub first_seen: f64,
+    pub last_seen: f64,
+    pub state: MappingState,
+    pub packets: u64,
+    pub forward_packets: u64,
+    pub reverse_packets: u64,
+    pub bytes: u64,
+}
+
+pub fn NatMapping.forward_key(mapping: NatMapping) -> NatKey {
+    NatKey {
+        protocol: mapping.protocol,
+        src: mapping.original_src,
+        dst: mapping.original_dst,
+    }
+}
+
+/// Return traffic arrives from the translated destination back to the
+/// translated source.
+pub fn NatMapping.reverse_key(mapping: NatMapping) -> NatKey {
+    NatKey {
+        protocol: mapping.protocol,
+        src: mapping.translated_dst,
+        dst: mapping.translated_src,
+    }
+}
+
+/// Result of running one packet through the NAT stage.
+pub struct NatOutcome {
+    pub packet: Packet,
+    pub translated_packet: Packet,
+    pub changed: bool,
+    pub status: NatStatus,
+    pub direction: Option<Direction>,
+    pub rule: Option<str>,
+    pub mapping_index: Option<u64>,
+}
+
+/// Stateful CPU reference NAT stage.
+///
+/// Packets are processed in one pass: unparsed packets pass through untouched;
+/// idle mappings expire using the packet timestamp as the clock; a packet
+/// matching an existing mapping's reverse key is translated back; a packet
+/// matching an existing mapping's forward key is translated with the recorded
+/// translation; otherwise the first matching rule creates a mapping, or the
+/// packet is left unchanged with status `exhausted` when no port is free.
+pub struct NatTable {
+    pub ruleset: NatRuleSet,
+    pub timeouts: NatTimeouts,
+    pub mappings: std.OrderedMap<NatKey, u64>,
+    pub reverse_index: std.OrderedMap<NatKey, u64>,
+    pub all_mappings: Vec<NatMapping>,
+    pub packets: u64,
+    pub unparsed: u64,
+    pub translated: u64,
+    pub forward_translations: u64,
+    pub reverse_translations: u64,
+    pub passthrough: u64,
+    pub exhausted: u64,
+    pub mappings_created: u64,
+    pub mappings_expired: u64,
+    pub rule_translations: Vec<u64>,
+}
+
+pub fn NatTable.new(move ruleset: NatRuleSet, move timeouts: NatTimeouts) -> NatTable {
+    let counters: Vec<u64> = Vec.new()
+    for _ in 0..ruleset.rules.len() {
+        counters.push(0u64)
+    }
+    NatTable {
+        ruleset: ruleset,
+        timeouts: timeouts,
+        mappings: std.OrderedMap.new(),
+        reverse_index: std.OrderedMap.new(),
+        all_mappings: Vec.new(),
+        packets: 0u64,
+        unparsed: 0u64,
+        translated: 0u64,
+        forward_translations: 0u64,
+        reverse_translations: 0u64,
+        passthrough: 0u64,
+        exhausted: 0u64,
+        mappings_created: 0u64,
+        mappings_expired: 0u64,
+        rule_translations: counters,
+    }
+}
+
+pub fn NatTable.with_default_timeouts(move ruleset: NatRuleSet) -> NatTable {
+    NatTable.new(ruleset, NatTimeouts.default())
+}
+
+/// Packet timestamp in seconds, matching Python `Packet.timestamp`.
+pub fn nat_packet_timestamp(packet: Packet) -> f64 {
+    packet.ts_sec.to_f64() + (packet.ts_frac.to_f64() / packet.ts_resolution.to_f64())
+}
+
+/// Translate one packet and account for it in the mapping table.
+pub fn NatTable.process(mut table: NatTable, packet: Packet) -> NatOutcome {
+    table.packets += 1u64
+    if !packet.parsed {
+        table.unparsed += 1u64
+        table.passthrough += 1u64
+        return NatOutcome {
+            packet: packet.clone(),
+            translated_packet: packet.clone(),
+            changed: false,
+            status: NatStatus.Passthrough,
+            direction: .None,
+            rule: .None,
+            mapping_index: .None,
+        }
+    }
+    let now: f64 = nat_packet_timestamp(packet)
+    table.expire(now)
+    let key: NatKey = NatKey.from_packet(packet)
+    let reverse_idx: Option<u64> = table.reverse_index.get_cloned(key)
+    if reverse_idx is .Some(idx) {
+        return table.translate_reverse(packet, idx, now)
+    }
+    let forward_idx: Option<u64> = table.mappings.get_cloned(key)
+    if forward_idx is .Some(idx) {
+        return table.translate_forward(packet, idx, now)
+    }
+    let matched: Option<u64> = table.match_packet(packet)
+    if matched is .Some(rule_index) {
+        let created: Option<u64> = table.create_mapping(packet, rule_index, now)
+        if created is .Some(mapping_index) {
+            return table.translate_forward(packet, mapping_index, now)
+        }
+        table.exhausted += 1u64
+        let rule_name: str = table.ruleset.rules[rule_index].name.clone()
+        return NatOutcome {
+            packet: packet.clone(),
+            translated_packet: packet.clone(),
+            changed: false,
+            status: NatStatus.Exhausted,
+            direction: .Some(Direction.Forward),
+            rule: .Some(rule_name),
+            mapping_index: .None,
+        }
+    }
+    table.passthrough += 1u64
+    NatOutcome {
+        packet: packet.clone(),
+        translated_packet: packet.clone(),
+        changed: false,
+        status: NatStatus.Passthrough,
+        direction: .None,
+        rule: .None,
+        mapping_index: .None,
+    }
+}
+
+/// Expire and return active mappings idle longer than their timeout.
+pub fn NatTable.expire(mut table: NatTable, now: f64) -> Vec<NatMapping> {
+    let expired: Vec<NatMapping> = Vec.new()
+    let keys: Vec<NatKey> = table.mappings.keys()
+    for key in keys {
+        let idx: u64 = table.mappings.get(key) ?? 0u64
+        let mapping: NatMapping = table.all_mappings[idx].clone()
+        let timeout: f64 = table.timeouts.timeout_for(mapping.protocol)
+        if now - mapping.last_seen > timeout {
+            let reverse_key: NatKey = mapping.reverse_key()
+            let updated: NatMapping = NatMapping {
+                state: MappingState.Expired,
+                ..mapping
+            }
+            table.all_mappings.items.set(idx, updated.clone())
+            table.mappings.remove(key)
+            table.reverse_index.remove(reverse_key)
+            table.mappings_expired += 1u64
+            expired.push(updated)
+        }
+    }
+    expired
+}
+
+fn NatTable.match_packet(table: NatTable, packet: Packet) -> Option<u64> {
+    for i in 0..table.ruleset.rules.len() {
+        if nat_rule_matches(table.ruleset.rules[i], packet) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn nat_rewrite(move packet: Packet, src: Endpoint, dst: Endpoint) -> Packet {
+    if packet.src_ip == src.ip
+        && packet.src_port == src.port
+        && packet.dst_ip == dst.ip
+        && packet.dst_port == dst.port {
+        return packet
+    }
+    let out: Packet = packet
+    out.src_ip = src.ip
+    out.src_port = src.port
+    out.dst_ip = dst.ip
+    out.dst_port = dst.port
+    out
+}
+
+fn nat_endpoint_differs(packet: Packet, src: Endpoint, dst: Endpoint) -> bool {
+    if packet.src_ip != src.ip {
+        return true
+    }
+    if packet.src_port != src.port {
+        return true
+    }
+    if packet.dst_ip != dst.ip {
+        return true
+    }
+    packet.dst_port != dst.port
+}
+
+fn nat_account(
+    move mapping: NatMapping,
+    packet: Packet,
+    direction: Direction,
+    now: f64,
+) -> NatMapping {
+    let last_seen: f64 = if now > mapping.last_seen {
+        now
+    } else {
+        mapping.last_seen
+    }
+    if direction == Direction.Reverse {
+        NatMapping {
+            last_seen: last_seen,
+            packets: mapping.packets + 1u64,
+            reverse_packets: mapping.reverse_packets + 1u64,
+            bytes: mapping.bytes + packet.orig_len,
+            ..mapping
+        }
+    } else {
+        NatMapping {
+            last_seen: last_seen,
+            packets: mapping.packets + 1u64,
+            forward_packets: mapping.forward_packets + 1u64,
+            bytes: mapping.bytes + packet.orig_len,
+            ..mapping
+        }
+    }
+}
+
+fn NatTable.translate_forward(
+    mut table: NatTable,
+    packet: Packet,
+    mapping_index: u64,
+    now: f64,
+) -> NatOutcome {
+    let mapping: NatMapping = table.all_mappings[mapping_index].clone()
+    let changed: bool = nat_endpoint_differs(packet, mapping.translated_src, mapping.translated_dst)
+    let translated: Packet = nat_rewrite(packet.clone(), mapping.translated_src, mapping.translated_dst)
+    let updated: NatMapping = nat_account(mapping, packet, Direction.Forward, now)
+    let rule_name: str = updated.rule.clone()
+    let rule_index: u64 = updated.rule_index
+    table.all_mappings.items.set(mapping_index, updated)
+    table.translated += 1u64
+    table.forward_translations += 1u64
+    table.rule_translations[rule_index] += 1u64
+    NatOutcome {
+        packet: packet.clone(),
+        translated_packet: translated,
+        changed: changed,
+        status: NatStatus.Translated,
+        direction: .Some(Direction.Forward),
+        rule: .Some(rule_name),
+        mapping_index: .Some(mapping_index),
+    }
+}
+
+fn NatTable.translate_reverse(
+    mut table: NatTable,
+    packet: Packet,
+    mapping_index: u64,
+    now: f64,
+) -> NatOutcome {
+    let mapping: NatMapping = table.all_mappings[mapping_index].clone()
+    let changed: bool = nat_endpoint_differs(packet, mapping.original_dst, mapping.original_src)
+    let translated: Packet = nat_rewrite(packet.clone(), mapping.original_dst, mapping.original_src)
+    let updated: NatMapping = nat_account(mapping, packet, Direction.Reverse, now)
+    let rule_name: str = updated.rule.clone()
+    table.all_mappings.items.set(mapping_index, updated)
+    table.translated += 1u64
+    table.reverse_translations += 1u64
+    NatOutcome {
+        packet: packet.clone(),
+        translated_packet: translated,
+        changed: changed,
+        status: NatStatus.Translated,
+        direction: .Some(Direction.Reverse),
+        rule: .Some(rule_name),
+        mapping_index: .Some(mapping_index),
+    }
+}
+
+fn nat_port_free(
+    table: NatTable,
+    protocol: Option<u8>,
+    original_dst: Endpoint,
+    to: u32,
+    port: u16,
+) -> bool {
+    let reverse_key: NatKey = NatKey {
+        protocol: protocol,
+        src: original_dst,
+        dst: Endpoint { ip: to, port: .Some(port) },
+    }
+    !table.reverse_index.contains(reverse_key)
+}
+
+fn NatTable.allocate_port(
+    table: NatTable,
+    packet: Packet,
+    rule: NatRule,
+    original_dst: Endpoint,
+) -> Option<u16> {
+    let .Some(pool) = rule.ports else {
+        return Option.None
+    }
+    let protocol: Option<u8> = .Some(packet.protocol)
+    let source_port: Option<u16> = packet.src_port
+    if source_port is .Some(sp) {
+        if sp >= pool.start
+            && sp <= pool.end
+            && nat_port_free(table, protocol, original_dst, rule.to, sp) {
+            return Option.Some(sp)
+        }
+    }
+    let port: u64 = pool.start.to_u64()
+    let end: u64 = pool.end.to_u64()
+    while port <= end {
+        let candidate: u16 = port.to_u16()
+        let is_source: bool = false
+        if source_port is .Some(sp) {
+            if sp == candidate {
+                is_source = true
+            }
+        }
+        if !is_source && nat_port_free(table, protocol, original_dst, rule.to, candidate) {
+            return Option.Some(candidate)
+        }
+        port += 1u64
+    }
+    Option.None
+}
+
+fn NatTable.create_mapping(
+    mut table: NatTable,
+    packet: Packet,
+    rule_index: u64,
+    now: f64,
+) -> Option<u64> {
+    let rule: NatRule = table.ruleset.rules[rule_index].clone()
+    let original_src: Endpoint = Endpoint { ip: packet.src_ip, port: packet.src_port }
+    let original_dst: Endpoint = Endpoint { ip: packet.dst_ip, port: packet.dst_port }
+    let translated_src: Endpoint = original_src
+    let translated_dst: Endpoint = original_dst
+    if rule.action == NatAction.Snat {
+        if rule.ports is .Some(_pool) {
+            if table.allocate_port(packet, rule, original_dst) is .Some(port) {
+                translated_src = Endpoint { ip: rule.to, port: .Some(port) }
+            } else {
+                return Option.None
+            }
+        } else {
+            translated_src = Endpoint { ip: rule.to, port: packet.src_port }
+        }
+        translated_dst = original_dst
+    } else {
+        if rule.port is .Some(fixed_port) {
+            translated_dst = Endpoint { ip: rule.to, port: .Some(fixed_port) }
+        } else {
+            translated_dst = Endpoint { ip: rule.to, port: packet.dst_port }
+        }
+        translated_src = original_src
+    }
+    let mapping: NatMapping = NatMapping {
+        rule: rule.name.clone(),
+        rule_index: rule_index,
+        action: rule.action,
+        protocol: .Some(packet.protocol),
+        original_src: original_src,
+        original_dst: original_dst,
+        translated_src: translated_src,
+        translated_dst: translated_dst,
+        first_seen: now,
+        last_seen: now,
+        state: MappingState.Active,
+        packets: 0u64,
+        forward_packets: 0u64,
+        reverse_packets: 0u64,
+        bytes: 0u64,
+    }
+    let forward_key: NatKey = mapping.forward_key()
+    let reverse_key: NatKey = mapping.reverse_key()
+    if table.reverse_index.contains(reverse_key) {
+        return Option.None
+    }
+    let idx: u64 = table.all_mappings.len()
+    table.all_mappings.push(mapping)
+    table.mappings.insert(forward_key, idx)
+    table.reverse_index.insert(reverse_key, idx)
+    table.mappings_created += 1u64
+    Option.Some(idx)
+}
+
+pub struct NatRuleSummary {
+    pub name: str,
+    pub action: NatAction,
+    pub translations: u64,
+}
+
+pub struct NatSummary {
+    pub packets: u64,
+    pub unparsed: u64,
+    pub translated: u64,
+    pub forward: u64,
+    pub reverse: u64,
+    pub passthrough: u64,
+    pub exhausted: u64,
+    pub mappings_created: u64,
+    pub mappings_active: u64,
+    pub mappings_expired: u64,
+    pub rules: Vec<NatRuleSummary>,
+}
+
+pub fn NatTable.summary(table: NatTable) -> NatSummary {
+    let rules: Vec<NatRuleSummary> = Vec.new()
+    for i in 0..table.ruleset.rules.len() {
+        rules.push(NatRuleSummary {
+            name: table.ruleset.rules[i].name.clone(),
+            action: table.ruleset.rules[i].action,
+            translations: table.rule_translations[i],
+        })
+    }
+    NatSummary {
+        packets: table.packets,
+        unparsed: table.unparsed,
+        translated: table.translated,
+        forward: table.forward_translations,
+        reverse: table.reverse_translations,
+        passthrough: table.passthrough,
+        exhausted: table.exhausted,
+        mappings_created: table.mappings_created,
+        mappings_active: table.mappings.len(),
+        mappings_expired: table.mappings_expired,
+        rules: rules,
+    }
+}
+
+fn nat_port_range(
+    doc: yaml.Doc,
+    id: yaml.NodeId,
+    field: str,
+    where_text: str,
+) -> PortRange fails { NatError } {
+    let text_opt: Option<str> = scalar_text(doc, id)
+    let .Some(text) = text_opt else {
+        fail NatError {
+            msg: "${where_text}: ${field} must be an integer port or 'LOW-HIGH' range",
+        }
+    }
+    let trimmed: str = text.trim()
+    let parts: Vec<str> = std.text.split(trimmed, "-")
+    if parts.len() == 2u64 {
+        let lo_opt: Option<u64> = parse_dec_u64(parts[0].trim())
+        let hi_opt: Option<u64> = parse_dec_u64(parts[1].trim())
+        if lo_opt is .Some(lo) {
+            if hi_opt is .Some(hi) {
+                if lo <= 65535u64 && hi <= 65535u64 && lo > hi {
+                    fail NatError {
+                        msg: "${where_text}: ${field} range '${text}' has low port greater than high port",
+                    }
+                }
+            }
+        }
+    }
+    let .Some(parsed) = parse_port_range(text) else {
+        fail NatError {
+            msg: "${where_text}: ${field} must be an integer port or 'LOW-HIGH' range, got '${text}'",
+        }
+    }
+    parsed
+}
+
+fn nat_single_port(
+    doc: yaml.Doc,
+    id: yaml.NodeId,
+    field: str,
+    where_text: str,
+) -> u16 fails { NatError } {
+    let text_opt: Option<str> = scalar_text(doc, id)
+    let .Some(text) = text_opt else {
+        fail NatError { msg: "${where_text}: ${field} must be a port number" }
+    }
+    let trimmed: str = text.trim()
+    let n_opt: Option<u64> = parse_dec_u64(trimmed)
+    let .Some(n) = n_opt else {
+        fail NatError {
+            msg: "${where_text}: ${field} must be a port number 0-65535, got '${text}'",
+        }
+    }
+    if n > 65535u64 {
+        fail NatError {
+            msg: "${where_text}: ${field} port ${n} is out of range 0-65535",
+        }
+    }
+    n.to_u16()
+}
+
+fn nat_protocol_is_transport(protocol: Option<u8>) -> bool {
+    if protocol is .Some(proto) {
+        if proto == PROTOCOL_TCP || proto == PROTOCOL_UDP {
+            return true
+        }
+    }
+    false
+}
+
+fn parse_nat_rule(
+    doc: yaml.Doc,
+    rule_id: yaml.NodeId,
+    index: u64,
+    source: str,
+) -> NatRule fails { NatError } {
+    if doc.is_null(rule_id) {
+        fail NatError { msg: "${source}: rules[${index}] must be a mapping" }
+    }
+    match doc.kind(rule_id) {
+        .Map => { },
+        _ => fail NatError { msg: "${source}: rules[${index}] must be a mapping" },
+    }
+    let rpairs: u64 = doc.pair_count(rule_id)
+    for k in 0..rpairs {
+        let kid_opt: Option<yaml.NodeId> = doc.at(rule_id, k * 2u64)
+        if kid_opt is .Some(kid) {
+            let key: str = doc.as_str(kid) ?? ""
+            if key != "name"
+                && key != "action"
+                && key != "src"
+                && key != "dst"
+                && key != "protocol"
+                && key != "src_port"
+                && key != "dst_port"
+                && key != "to"
+                && key != "port"
+                && key != "ports" {
+                fail NatError {
+                    msg: "${source}: rules[${index}] has unknown key(s): ${key}",
+                }
+            }
+        }
+    }
+    let name_opt: Option<yaml.NodeId> = doc.get(rule_id, "name")
+    let name_ok: Option<str> = .None
+    if name_opt is .Some(name_id) {
+        name_ok = scalar_string(doc, name_id)
+    }
+    let .Some(raw_name) = name_ok else {
+        fail NatError {
+            msg: "${source}: rules[${index}] must have a non-empty string 'name'",
+        }
+    }
+    let name: str = raw_name.trim()
+    if name.is_empty() {
+        fail NatError {
+            msg: "${source}: rules[${index}] must have a non-empty string 'name'",
+        }
+    }
+    let where_text: str = "${source}: rule '${name}'"
+
+    let action_opt: Option<yaml.NodeId> = doc.get(rule_id, "action")
+    let action_text_opt: Option<str> = .None
+    if action_opt is .Some(action_id) {
+        action_text_opt = scalar_string(doc, action_id)
+    }
+    let .Some(action_text) = action_text_opt else {
+        fail NatError {
+            msg: "${where_text}: 'action' must be one of snat, dnat, got null",
+        }
+    }
+    let .Some(action) = parse_nat_action(action_text) else {
+        fail NatError {
+            msg: "${where_text}: 'action' must be one of snat, dnat, got '${action_text}'",
+        }
+    }
+
+    let to_opt: Option<yaml.NodeId> = doc.get(rule_id, "to")
+    let .Some(to_id) = to_opt else {
+        fail NatError { msg: "${where_text}: missing required key 'to'" }
+    }
+    let to_str_opt: Option<str> = scalar_string(doc, to_id)
+    let .Some(to_text) = to_str_opt else {
+        fail NatError { msg: "${where_text}: to must be an IPv4 address string" }
+    }
+    let .Some(to_addr) = parse_ipv4_addr(to_text.trim()) else {
+        fail NatError {
+            msg: "${where_text}: invalid to IPv4 address '${to_text}'",
+        }
+    }
+
+    let src: Option<Cidr> = .None
+    let src_opt: Option<yaml.NodeId> = doc.get(rule_id, "src")
+    if src_opt is .Some(src_id) {
+        let src_str_opt: Option<str> = scalar_string(doc, src_id)
+        let .Some(src_text) = src_str_opt else {
+            fail NatError {
+                msg: "${where_text}: src must be an IPv4 address or CIDR string",
+            }
+        }
+        let .Some(cidr) = parse_cidr(src_text) else {
+            fail NatError { msg: "${where_text}: invalid src CIDR '${src_text}'" }
+        }
+        src = .Some(cidr)
+    }
+
+    let dst: Option<Cidr> = .None
+    let dst_opt: Option<yaml.NodeId> = doc.get(rule_id, "dst")
+    if dst_opt is .Some(dst_id) {
+        let dst_str_opt: Option<str> = scalar_string(doc, dst_id)
+        let .Some(dst_text) = dst_str_opt else {
+            fail NatError {
+                msg: "${where_text}: dst must be an IPv4 address or CIDR string",
+            }
+        }
+        let .Some(cidr) = parse_cidr(dst_text) else {
+            fail NatError { msg: "${where_text}: invalid dst CIDR '${dst_text}'" }
+        }
+        dst = .Some(cidr)
+    }
+
+    let protocol: Option<u8> = .None
+    let proto_opt: Option<yaml.NodeId> = doc.get(rule_id, "protocol")
+    if proto_opt is .Some(proto_id) {
+        let proto_text_opt: Option<str> = scalar_text(doc, proto_id)
+        let .Some(proto_text) = proto_text_opt else {
+            fail NatError {
+                msg: "${where_text}: protocol must be a name (tcp, udp, icmp, any) or number 0-255",
+            }
+        }
+        let .Some(proto_parsed) = parse_protocol(proto_text) else {
+            fail NatError {
+                msg: "${where_text}: protocol must be a name (tcp, udp, icmp, any) or number 0-255, got '${proto_text}'",
+            }
+        }
+        protocol = proto_parsed
+    }
+
+    let src_port: Option<PortRange> = .None
+    let sp_opt: Option<yaml.NodeId> = doc.get(rule_id, "src_port")
+    if sp_opt is .Some(sp_id) {
+        src_port = .Some(nat_port_range(doc, sp_id, "src_port", where_text)?)
+    }
+
+    let dst_port: Option<PortRange> = .None
+    let dp_opt: Option<yaml.NodeId> = doc.get(rule_id, "dst_port")
+    if dp_opt is .Some(dp_id) {
+        dst_port = .Some(nat_port_range(doc, dp_id, "dst_port", where_text)?)
+    }
+
+    let port: Option<u16> = .None
+    let ports: Option<PortRange> = .None
+    let port_opt: Option<yaml.NodeId> = doc.get(rule_id, "port")
+    if port_opt is .Some(port_id) {
+        if action != NatAction.Dnat {
+            fail NatError { msg: "${where_text}: 'port' is only valid on dnat rules" }
+        }
+        port = .Some(nat_single_port(doc, port_id, "port", where_text)?)
+        if !nat_protocol_is_transport(protocol) {
+            fail NatError {
+                msg: "${where_text}: 'port' requires 'protocol' tcp or udp",
+            }
+        }
+    }
+    let ports_opt: Option<yaml.NodeId> = doc.get(rule_id, "ports")
+    if ports_opt is .Some(ports_id) {
+        if action != NatAction.Snat {
+            fail NatError { msg: "${where_text}: 'ports' is only valid on snat rules" }
+        }
+        ports = .Some(nat_port_range(doc, ports_id, "ports", where_text)?)
+        if !nat_protocol_is_transport(protocol) {
+            fail NatError {
+                msg: "${where_text}: 'ports' requires 'protocol' tcp or udp",
+            }
+        }
+    }
+
+    NatRule {
+        name: name,
+        action: action,
+        to: to_addr,
+        src: src,
+        dst: dst,
+        protocol: protocol,
+        src_port: src_port,
+        dst_port: dst_port,
+        port: port,
+        ports: ports,
+    }
+}
+
+/// Parse and validate a YAML NAT rules document.
+pub fn parse_nat_rules_text(text: str, source: str) -> NatRuleSet fails { NatError } {
+    let doc: yaml.Doc = yaml.parse(text) catch {
+        yaml.Error { msg, .. } => fail NatError { msg: "${source}: invalid YAML: ${msg}" },
+    }
+    let root_opt: Option<yaml.NodeId> = doc.root_id()
+    let .Some(root) = root_opt else {
+        fail NatError { msg: "${source}: top level must be a mapping" }
+    }
+    if doc.is_null(root) {
+        fail NatError { msg: "${source}: top level must be a mapping" }
+    }
+    match doc.kind(root) {
+        .Map => { },
+        _ => fail NatError { msg: "${source}: top level must be a mapping" },
+    }
+    let pairs: u64 = doc.pair_count(root)
+    for i in 0..pairs {
+        let kid_opt: Option<yaml.NodeId> = doc.at(root, i * 2u64)
+        if kid_opt is .Some(kid) {
+            let key: str = doc.as_str(kid) ?? ""
+            if key != "version" && key != "rules" {
+                fail NatError {
+                    msg: "${source}: unknown top-level key(s): ${key}",
+                }
+            }
+        }
+    }
+    let ver_opt: Option<yaml.NodeId> = doc.get(root, "version")
+    if ver_opt is .Some(ver_id) {
+        match doc.as_u64(ver_id) {
+            .Some(v) => {
+                if v != 1u64 {
+                    fail NatError {
+                        msg: "${source}: unsupported NAT format version ${v} (expected 1)",
+                    }
+                }
+            },
+            .None => fail NatError {
+                msg: "${source}: unsupported NAT format version (expected 1)",
+            },
+        }
+    }
+    let rules: Vec<NatRule> = Vec.new()
+    let names: Vec<str> = Vec.new()
+    let rules_opt: Option<yaml.NodeId> = doc.get(root, "rules")
+    if rules_opt is .Some(rules_id) {
+        if !doc.is_null(rules_id) {
+            match doc.kind(rules_id) {
+                .Seq => { },
+                _ => fail NatError { msg: "${source}: 'rules' must be a list" },
+            }
+            let count: u64 = doc.child_count(rules_id)
+            for ri in 0..count {
+                let item_opt: Option<yaml.NodeId> = doc.at(rules_id, ri)
+                let .Some(rule_id) = item_opt else {
+                    continue
+                }
+                let rule: NatRule = parse_nat_rule(doc, rule_id, ri, source)?
+                for ni in 0..names.len() {
+                    if names[ni] == rule.name {
+                        fail NatError {
+                            msg: "${source}: duplicate rule name '${rule.name}'",
+                        }
+                    }
+                }
+                names.push(rule.name.clone())
+                rules.push(rule)
+            }
+        }
+    }
+    NatRuleSet { version: 1u64, rules: rules }
+}
+
+/// One NAT outcome line, matching `firebreak nat` text output.
+pub fn format_nat_outcome_text(outcome: NatOutcome) -> str {
+    let packet: Packet = outcome.packet.clone()
+    let s: str = ""
+    s.push_u64(packet.index)
+    s.push(" ")
+    s.push(timestamp_text(packet))
+    s.push(" ")
+    if packet.parsed {
+        s.push(protocol_name(packet.protocol))
+        s.push(" ")
+        s.push(endpoint_text(packet.src_ip, packet.src_port))
+        s.push(" -> ")
+        s.push(endpoint_text(packet.dst_ip, packet.dst_port))
+    } else {
+        s.push("unparsed - -> -")
+    }
+    if outcome.status == NatStatus.Exhausted {
+        s.push(" exhausted ")
+        if outcome.rule is .Some(rule_name) {
+            s.push(rule_name)
+        }
+        return s
+    }
+    if !outcome.changed {
+        s.push(" ")
+        s.push(outcome.status.text())
+        return s
+    }
+    let translated: Packet = outcome.translated_packet.clone()
+    s.push(" => ")
+    if translated.parsed {
+        s.push(endpoint_text(translated.src_ip, translated.src_port))
+        s.push(" -> ")
+        s.push(endpoint_text(translated.dst_ip, translated.dst_port))
+    } else {
+        s.push("- -> -")
+    }
+    s.push(" ")
+    if outcome.direction is .Some(direction) {
+        s.push(direction.text())
+    }
+    s.push(" ")
+    if outcome.rule is .Some(rule_name) {
+        s.push(rule_name)
+    }
+    s
+}
+
+/// One NAT mapping line, matching `firebreak nat` text output.
+pub fn format_nat_mapping_text(mapping: NatMapping) -> str {
+    let s: str = ""
+    s.push(flow_protocol_name(mapping.protocol))
+    s.push(" ")
+    s.push(mapping.original_src.text())
+    s.push(" -> ")
+    s.push(mapping.original_dst.text())
+    s.push(" => ")
+    s.push(mapping.translated_src.text())
+    s.push(" -> ")
+    s.push(mapping.translated_dst.text())
+    s.push(" action=")
+    s.push(mapping.action.text())
+    s.push(" rule=")
+    s.push(mapping.rule)
+    s.push(" state=")
+    s.push(mapping.state.text())
+    s.push(" packets=")
+    s.push_u64(mapping.packets)
+    s.push(" (")
+    s.push_u64(mapping.forward_packets)
+    s.push("/")
+    s.push_u64(mapping.reverse_packets)
+    s.push(") bytes=")
+    s.push_u64(mapping.bytes)
+    s
+}
+
+/// Full text report for a NAT replay (outcome lines, counters, mappings).
+pub fn run_nat_text(move nat_rules: NatRuleSet, move packets: Vec<Packet>) -> str {
+    let table: NatTable = NatTable.with_default_timeouts(nat_rules)
+    let out: str = ""
+    let count: u64 = packets.len()
+    for i in 0..count {
+        let packet: Packet = packets[i]
+        let outcome: NatOutcome = table.process(packet)
+        out.push(format_nat_outcome_text(outcome))
+        out.push("\n")
+    }
+    if count > 0u64 {
+        out.push("\n")
+    }
+    let summary: NatSummary = table.summary()
+    out.push("Packets: ")
+    out.push_u64(summary.packets)
+    out.push(" (")
+    out.push_u64(summary.translated)
+    out.push(" translated [")
+    out.push_u64(summary.forward)
+    out.push(" forward, ")
+    out.push_u64(summary.reverse)
+    out.push(" reverse], ")
+    out.push_u64(summary.passthrough)
+    out.push(" passthrough, ")
+    out.push_u64(summary.exhausted)
+    out.push(" exhausted)\n")
+    out.push("Mappings: ")
+    out.push_u64(summary.mappings_created)
+    out.push(" created, ")
+    out.push_u64(summary.mappings_active)
+    out.push(" active, ")
+    out.push_u64(summary.mappings_expired)
+    out.push(" expired\n")
+    let rule_count: u64 = summary.rules.len()
+    for i in 0..rule_count {
+        out.push("Rule ")
+        out.push(summary.rules[i].name)
+        out.push(" (")
+        out.push(summary.rules[i].action.text())
+        out.push("): ")
+        out.push_u64(summary.rules[i].translations)
+        out.push(" translations\n")
+    }
+    let mapping_count: u64 = table.all_mappings.len()
+    if mapping_count > 0u64 {
+        out.push("\n")
+        out.push("Mappings:\n")
+        for i in 0..mapping_count {
+            out.push(format_nat_mapping_text(table.all_mappings[i]))
+            out.push("\n")
+        }
+    }
+    out
+}
+
+fn push_json_nat_endpoint(mut out: std.bytes.Bytes, endpoint: Endpoint) {
+    out.push_str("{\n        \"ip\": ")
+    push_json_string(mut out, ipv4_text(endpoint.ip))
+    out.push_str(",\n        \"port\": ")
+    push_json_port(mut out, endpoint.port)
+    out.push_str("\n      }")
+}
+
+fn push_json_nat_outcome(mut out: std.bytes.Bytes, outcome: NatOutcome) {
+    let packet: Packet = outcome.packet.clone()
+    out.push_str("    {\n      \"index\": ")
+    out.push_u64(packet.index)
+    out.push_str(",\n      \"timestamp\": ")
+    push_json_string(mut out, timestamp_text(packet))
+    out.push_str(",\n      \"parsed\": ")
+    if packet.parsed {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+    out.push_str(",\n      \"protocol\": ")
+    if packet.parsed {
+        push_json_string(mut out, protocol_name(packet.protocol))
+    } else {
+        push_json_string(mut out, "unparsed")
+    }
+    out.push_str(",\n      \"src\": ")
+    if packet.parsed {
+        push_json_string(mut out, ipv4_text(packet.src_ip))
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\n      \"src_port\": ")
+    push_json_port(mut out, packet.src_port)
+    out.push_str(",\n      \"dst\": ")
+    if packet.parsed {
+        push_json_string(mut out, ipv4_text(packet.dst_ip))
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\n      \"dst_port\": ")
+    push_json_port(mut out, packet.dst_port)
+    out.push_str(",\n      \"status\": ")
+    push_json_string(mut out, outcome.status.text())
+    out.push_str(",\n      \"direction\": ")
+    if outcome.direction is .Some(direction) {
+        push_json_string(mut out, direction.text())
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\n      \"rule\": ")
+    if outcome.rule is .Some(rule_name) {
+        push_json_string(mut out, rule_name)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\n      \"changed\": ")
+    if outcome.changed {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+    let translated: Packet = outcome.translated_packet.clone()
+    out.push_str(",\n      \"new_src\": ")
+    if translated.parsed {
+        push_json_string(mut out, ipv4_text(translated.src_ip))
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\n      \"new_src_port\": ")
+    push_json_port(mut out, translated.src_port)
+    out.push_str(",\n      \"new_dst\": ")
+    if translated.parsed {
+        push_json_string(mut out, ipv4_text(translated.dst_ip))
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\n      \"new_dst_port\": ")
+    push_json_port(mut out, translated.dst_port)
+    out.push_str("\n    }")
+}
+
+fn push_json_nat_mapping(mut out: std.bytes.Bytes, mapping: NatMapping) {
+    out.push_str("    {\n      \"rule\": ")
+    push_json_string(mut out, mapping.rule)
+    out.push_str(",\n      \"action\": ")
+    push_json_string(mut out, mapping.action.text())
+    out.push_str(",\n      \"protocol\": ")
+    push_json_string(mut out, flow_protocol_name(mapping.protocol))
+    out.push_str(",\n      \"original_src\": ")
+    push_json_nat_endpoint(mut out, mapping.original_src)
+    out.push_str(",\n      \"original_dst\": ")
+    push_json_nat_endpoint(mut out, mapping.original_dst)
+    out.push_str(",\n      \"translated_src\": ")
+    push_json_nat_endpoint(mut out, mapping.translated_src)
+    out.push_str(",\n      \"translated_dst\": ")
+    push_json_nat_endpoint(mut out, mapping.translated_dst)
+    out.push_str(",\n      \"state\": ")
+    push_json_string(mut out, mapping.state.text())
+    out.push_str(",\n      \"packets\": ")
+    out.push_u64(mapping.packets)
+    out.push_str(",\n      \"forward_packets\": ")
+    out.push_u64(mapping.forward_packets)
+    out.push_str(",\n      \"reverse_packets\": ")
+    out.push_u64(mapping.reverse_packets)
+    out.push_str(",\n      \"bytes\": ")
+    out.push_u64(mapping.bytes)
+    out.push_str(",\n      \"first_seen\": ")
+    push_json_f64(mut out, mapping.first_seen)
+    out.push_str(",\n      \"last_seen\": ")
+    push_json_f64(mut out, mapping.last_seen)
+    out.push_str("\n    }")
+}
+
+/// Offline NAT replay JSON document matching `firebreak nat --json`
+/// (pretty-printed with two-space indents).
+pub fn run_nat_json(
+    move nat_rules: NatRuleSet,
+    move packets: Vec<Packet>,
+    pcap_path: str,
+    nat_path: str,
+) -> str {
+    let table: NatTable = NatTable.with_default_timeouts(nat_rules)
+    let outcomes: Vec<NatOutcome> = Vec.new()
+    let count: u64 = packets.len()
+    for i in 0..count {
+        let packet: Packet = packets[i]
+        outcomes.push(table.process(packet))
+    }
+    let summary: NatSummary = table.summary()
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"engine\": \"cpu-nat\",\n  \"pcap\": ")
+    push_json_string(mut out, pcap_path)
+    out.push_str(",\n  \"nat\": ")
+    push_json_string(mut out, nat_path)
+    out.push_str(",\n  \"packets\": ")
+    out.push_u64(summary.packets)
+    out.push_str(",\n  \"translated\": ")
+    out.push_u64(summary.translated)
+    out.push_str(",\n  \"forward\": ")
+    out.push_u64(summary.forward)
+    out.push_str(",\n  \"reverse\": ")
+    out.push_u64(summary.reverse)
+    out.push_str(",\n  \"passthrough\": ")
+    out.push_u64(summary.passthrough)
+    out.push_str(",\n  \"exhausted\": ")
+    out.push_u64(summary.exhausted)
+    out.push_str(",\n  \"mappings_created\": ")
+    out.push_u64(summary.mappings_created)
+    out.push_str(",\n  \"mappings_active\": ")
+    out.push_u64(summary.mappings_active)
+    out.push_str(",\n  \"mappings_expired\": ")
+    out.push_u64(summary.mappings_expired)
+    out.push_str(",\n  \"rules\": ")
+    let rule_count: u64 = summary.rules.len()
+    if rule_count == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..rule_count {
+            out.push_str("    {\n      \"name\": ")
+            push_json_string(mut out, summary.rules[i].name)
+            out.push_str(",\n      \"action\": ")
+            push_json_string(mut out, summary.rules[i].action.text())
+            out.push_str(",\n      \"translations\": ")
+            out.push_u64(summary.rules[i].translations)
+            out.push_str("\n    }")
+            if i + 1u64 < rule_count {
+                out.push_str(",")
+            }
+            out.push_str("\n")
+        }
+        out.push_str("  ]")
+    }
+    out.push_str(",\n  \"outcomes\": ")
+    let outcome_count: u64 = outcomes.len()
+    if outcome_count == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..outcome_count {
+            push_json_nat_outcome(mut out, outcomes[i])
+            if i + 1u64 < outcome_count {
+                out.push_str(",")
+            }
+            out.push_str("\n")
+        }
+        out.push_str("  ]")
+    }
+    out.push_str(",\n  \"mappings\": ")
+    let mapping_count: u64 = table.all_mappings.len()
+    if mapping_count == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..mapping_count {
+            push_json_nat_mapping(mut out, table.all_mappings[i])
+            if i + 1u64 < mapping_count {
+                out.push_str(",")
+            }
+            out.push_str("\n")
+        }
+        out.push_str("  ]")
+    }
+    out.push_str("\n}\n")
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}

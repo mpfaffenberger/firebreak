@@ -1,0 +1,15 @@
+version: 1
+rules:
+  - name: web-forward
+    action: dnat
+    dst: 203.0.113.5
+    protocol: tcp
+    dst_port: 443
+    to: 10.0.0.10
+    port: 8443
+  - name: dns-forward
+    action: dnat
+    dst: 203.0.113.5
+    protocol: udp
+    src: 192.0.2.0/24
+    to: 10.0.0.53
