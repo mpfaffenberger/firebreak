@@ -1,0 +1,983 @@
+namespace firebreak
+
+/// Raised when a signature file cannot be parsed or fails validation.
+pub struct SignatureError {
+    pub message: str,
+}
+
+pub const KIND_CONTENT: str = "content"
+pub const KIND_HEX: str = "hex"
+pub const KIND_REGEX: str = "regex"
+pub const DEFAULT_SEVERITY: str = "medium"
+
+@derive(Copy, Eq)
+pub enum PatternKind {
+    Content,
+    Hex,
+    Regex,
+}
+
+priv fn kind_name(kind: PatternKind) -> str {
+    match kind {
+        .Content => "content",
+        .Hex => "hex",
+        .Regex => "regex",
+    }
+}
+
+/// Optional packet-header predicates shared with rule-format semantics.
+@derive(Copy, Eq)
+pub struct HeaderPredicate {
+    pub src: Option<Cidr>,
+    pub dst: Option<Cidr>,
+    pub protocol: Option<u8>,
+    pub src_port: Option<PortRange>,
+    pub dst_port: Option<PortRange>,
+    pub tcp_flags: Option<u8>,
+}
+
+/// Parsed-packet fields needed by the signature scanner. This keeps the
+/// scanner independent of the in-flight core pcap/rules Blood packages; a
+/// thin adapter from `firebreak.packet.Packet` can follow once those land.
+pub struct SignaturePacket {
+    pub parsed: bool,
+    pub src_ip: u32,
+    pub dst_ip: u32,
+    pub protocol: Option<u8>,
+    pub src_port: Option<u16>,
+    pub dst_port: Option<u16>,
+    pub tcp_flags: Option<u8>,
+    pub payload: Vec<u8>,
+}
+
+/// One payload signature with optional packet header predicates.
+pub struct Signature {
+    pub name: str,
+    pub kind: PatternKind,
+    pub pattern_text: str,
+    pub predicate: HeaderPredicate,
+    pub literal: Vec<u8>,
+    pub nocase: bool,
+    pub regex: Option<regex.Matcher>,
+    pub severity: str,
+    pub description: str,
+}
+
+pub struct SignatureSet {
+    pub signatures: Vec<Signature>,
+    pub version: u64,
+}
+
+/// Earliest non-empty match span inside one packet payload.
+@derive(Copy, Eq)
+pub struct MatchSpan {
+    pub offset: u64,
+    pub length: u64,
+}
+
+/// Earliest match of one signature inside one packet payload.
+pub struct SignatureMatch {
+    pub signature: str,
+    pub kind: str,
+    pub offset: u64,
+    pub length: u64,
+}
+
+pub struct SignatureStat {
+    pub name: str,
+    pub kind: str,
+    pub pattern: str,
+    pub severity: str,
+    pub description: str,
+    pub matches: u64,
+}
+
+pub struct ScannerSummary {
+    pub packets: u64,
+    pub unparsed: u64,
+    pub packets_with_matches: u64,
+    pub total_matches: u64,
+    pub signatures: Vec<SignatureStat>,
+}
+
+pub struct SignatureScanner {
+    pub signatures: Vec<Signature>,
+    pub packets: u64,
+    pub unparsed: u64,
+    pub packets_with_matches: u64,
+    pub total_matches: u64,
+    pub signature_hits: Vec<u64>,
+}
+
+/// Return true when every predicate on this signature matches the packet.
+priv fn header_matches(pred: HeaderPredicate, pkt: SignaturePacket) -> bool {
+    if !pkt.parsed {
+        return false
+    }
+    if pred.src is .Some(c) {
+        if !cidr_matches(c, pkt.src_ip) {
+            return false
+        }
+    }
+    if pred.dst is .Some(c) {
+        if !cidr_matches(c, pkt.dst_ip) {
+            return false
+        }
+    }
+    if pred.protocol is .Some(want) {
+        if pkt.protocol is .Some(actual) {
+            if actual != want {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    if pred.src_port is .Some(r) {
+        if !port_range_matches(r, pkt.src_port) {
+            return false
+        }
+    }
+    if pred.dst_port is .Some(r) {
+        if !port_range_matches(r, pkt.dst_port) {
+            return false
+        }
+    }
+    if pred.tcp_flags is .Some(mask) {
+        if pkt.protocol is .Some(proto) {
+            if proto != 6u8 {
+                return false
+            }
+        } else {
+            return false
+        }
+        if pkt.tcp_flags is .Some(flags) {
+            if (flags & mask) != mask {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        return b + 32u8
+    }
+    b
+}
+
+/// Literal byte search. When `nocase` is set, both sides are lowercased with
+/// ASCII-only case folding, matching Python bytes.lower().
+priv fn find_literal(payload: [u8], needle: [u8], nocase: bool) -> Option<MatchSpan> {
+    let n: u64 = needle.len()
+    if n == 0u64 || n > payload.len() {
+        return .None
+    }
+    if !nocase {
+        let idx = std.bytes.find(payload, 0u64, payload.len(), needle)
+        if idx < payload.len() {
+            return .Some(MatchSpan { offset: idx, length: n })
+        }
+        return .None
+    }
+    let last: u64 = payload.len() - n
+    for i in 0..(last + 1u64) {
+        let ok: bool = true
+        let j: u64 = 0u64
+        while j < n && ok {
+            if ascii_lower_byte(payload[i + j]) != ascii_lower_byte(needle[j]) {
+                ok = false
+            } else {
+                j = j + 1u64
+            }
+        }
+        if ok {
+            return .Some(MatchSpan { offset: i, length: n })
+        }
+    }
+    .None
+}
+
+/// Regex search reporting the earliest non-empty match, mirroring Python's
+/// loop that advances past zero-length matches.
+priv fn find_regex(m: regex.Matcher, payload: [u8]) -> Option<MatchSpan> {
+    let position: u64 = 0u64
+    while position <= payload.len() {
+        if m.find_bytes_at(payload, position) is .Some(span) {
+            if span.hi > span.lo {
+                return .Some(MatchSpan { offset: span.lo, length: span.hi - span.lo })
+            }
+            position = span.lo + 1u64
+        } else {
+            return .None
+        }
+    }
+    .None
+}
+
+/// Return the earliest non-empty match of one signature in a payload.
+priv fn signature_find(sig: Signature, payload: [u8]) -> Option<MatchSpan> {
+    if payload.len() == 0u64 {
+        return .None
+    }
+    match sig.kind {
+        .Content => find_literal(payload, sig.literal, sig.nocase),
+        .Hex => find_literal(payload, sig.literal, false),
+        .Regex => match sig.regex {
+            .Some(m) => find_regex(m, payload),
+            .None => .None,
+        },
+    }
+}
+
+priv fn new_scanner(set: SignatureSet) -> SignatureScanner {
+    let sigs: Vec<Signature> = set.signatures.clone()
+    let hits: Vec<u64> = []
+    for _ in 0..sigs.len() {
+        hits.push(0u64)
+    }
+    SignatureScanner {
+        signatures: sigs,
+        packets: 0u64,
+        unparsed: 0u64,
+        packets_with_matches: 0u64,
+        total_matches: 0u64,
+        signature_hits: hits,
+    }
+}
+
+/// Scan one packet and return its matches in signature file order.
+priv fn scan_packet(mut s: SignatureScanner, pkt: SignaturePacket) -> Vec<SignatureMatch> {
+    s.packets += 1u64
+    let matches: Vec<SignatureMatch> = []
+    if !pkt.parsed {
+        s.unparsed += 1u64
+        return matches
+    }
+    let payload: [u8] = pkt.payload.view_of()
+    if payload.len() == 0u64 {
+        return matches
+    }
+    for i in 0..s.signatures.len() {
+        if header_matches(s.signatures[i].predicate, pkt) {
+            if signature_find(s.signatures[i], payload) is .Some(span) {
+                s.signature_hits[i] += 1u64
+                matches.push(SignatureMatch {
+                    signature: s.signatures[i].name.clone(),
+                    kind: kind_name(s.signatures[i].kind),
+                    offset: span.offset,
+                    length: span.length,
+                })
+            }
+        }
+    }
+    if matches.len() > 0u64 {
+        s.packets_with_matches += 1u64
+        s.total_matches += matches.len()
+    }
+    matches
+}
+
+/// Scan an ordered batch of packets, returning every match in packet and
+/// signature file order.
+priv fn scan_packets(mut s: SignatureScanner, packets: Vec<SignaturePacket>) -> Vec<SignatureMatch> {
+    let all: Vec<SignatureMatch> = []
+    for i in 0..packets.len() {
+        let ms = scan_packet(mut s, packets[i])
+        for j in 0..ms.len() {
+            all.push(ms[j].clone())
+        }
+    }
+    all
+}
+
+priv fn summary(s: SignatureScanner) -> ScannerSummary {
+    let stats: Vec<SignatureStat> = []
+    for i in 0..s.signatures.len() {
+        stats.push(SignatureStat {
+            name: s.signatures[i].name.clone(),
+            kind: kind_name(s.signatures[i].kind),
+            pattern: s.signatures[i].pattern_text.clone(),
+            severity: s.signatures[i].severity.clone(),
+            description: s.signatures[i].description.clone(),
+            matches: s.signature_hits[i],
+        })
+    }
+    ScannerSummary {
+        packets: s.packets,
+        unparsed: s.unparsed,
+        packets_with_matches: s.packets_with_matches,
+        total_matches: s.total_matches,
+        signatures: stats,
+    }
+}
+
+priv fn deref(doc: yaml.Doc, id: yaml.NodeId) -> yaml.NodeId {
+    doc.resolve(id) ?? id
+}
+
+/// Return the scalar text only when the YAML node is a string, mirroring
+/// PyYAML typing: plain null/bool/int/float scalars are not strings, while
+/// quoted scalars always are.
+priv fn yaml_str(doc: yaml.Doc, id: yaml.NodeId) -> Option<str> {
+    let nid = deref(doc, id)
+    if doc.kind(nid) != .Scalar {
+        return .None
+    }
+    if doc.scalar_style(nid) == .Plain {
+        if doc.is_null(nid) {
+            return .None
+        }
+        if doc.as_bool(nid) is .Some(_) {
+            return .None
+        }
+        if doc.as_i64(nid) is .Some(_) {
+            return .None
+        }
+        if doc.as_f64(nid) is .Some(_) {
+            return .None
+        }
+    }
+    doc.as_str(nid)
+}
+
+priv fn yaml_bool(doc: yaml.Doc, id: yaml.NodeId) -> Option<bool> {
+    let nid = deref(doc, id)
+    if doc.kind(nid) != .Scalar {
+        return .None
+    }
+    if doc.scalar_style(nid) != .Plain {
+        return .None
+    }
+    doc.as_bool(nid)
+}
+
+priv fn yaml_u64(doc: yaml.Doc, id: yaml.NodeId) -> Option<u64> {
+    let nid = deref(doc, id)
+    if doc.kind(nid) != .Scalar {
+        return .None
+    }
+    if doc.is_null(nid) {
+        return .None
+    }
+    if yaml_bool(doc, nid) is .Some(_) {
+        return .None
+    }
+    doc.as_u64(nid)
+}
+
+priv fn value_repr(doc: yaml.Doc, id: yaml.NodeId) -> str {
+    let nid = deref(doc, id)
+    let kind = doc.kind(nid)
+    if kind == .Scalar {
+        if doc.scalar_style(nid) == .Plain && doc.is_null(nid) {
+            return "None"
+        }
+        let s = doc.as_str(nid) ?? ""
+        return "'$s'"
+    }
+    if kind == .Seq {
+        return "[...]"
+    }
+    "{...}"
+}
+
+priv fn digits_only(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(std.text.byte(s, i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    if !digits_only(s) {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+priv fn join_comma(items: Vec<str>) -> str {
+    let out: str = ""
+    for i in 0..items.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push(items[i].clone())
+    }
+    out
+}
+
+priv fn key_allowed(key: str, allowed: Vec<str>) -> bool {
+    for i in 0..allowed.len() {
+        if key == allowed[i] {
+            return true
+        }
+    }
+    false
+}
+
+/// Collect map keys outside `allowed` in document order.
+priv fn unknown_keys(doc: yaml.Doc, map_id: yaml.NodeId, allowed: Vec<str>) -> Vec<str> {
+    let unknown: Vec<str> = []
+    for i in 0..doc.pair_count(map_id) {
+        if doc.at(map_id, i * 2u64) is .Some(kid) {
+            let key = doc.as_str(kid) ?? ""
+            if !key_allowed(key, allowed) {
+                unknown.push(key.clone())
+            }
+        }
+    }
+    unknown
+}
+
+priv fn sig_parse_cidr(doc: yaml.Doc, id: yaml.NodeId, field: str, where: str) -> Cidr fails { SignatureError } {
+    let value = match yaml_str(doc, id) {
+        .Some(s) => s,
+        .None => {
+            let shown = value_repr(doc, id)
+            fail SignatureError { message: "${where}: $field must be an IPv4 address or CIDR string, got $shown" }
+        }
+    }
+    let text: str = value.trim()
+    if text.contains(":") {
+        fail SignatureError { message: "${where}: $field must be IPv4, got '$text'" }
+    }
+    match parse_cidr(text) {
+        .Some(cidr) => cidr,
+        .None => fail SignatureError { message: "${where}: invalid $field CIDR '$text'" },
+    }
+}
+
+priv fn sig_parse_port_range(doc: yaml.Doc, id: yaml.NodeId, field: str, where: str) -> PortRange fails { SignatureError } {
+    let nid = deref(doc, id)
+    if doc.kind(nid) != .Scalar || doc.is_null(nid) {
+        let shown = value_repr(doc, id)
+        fail SignatureError { message: "${where}: $field must be an integer port or 'LOW-HIGH' range, got $shown" }
+    }
+    if yaml_u64(doc, id) is .Some(n) {
+        if n > 65535u64 {
+            fail SignatureError { message: "${where}: $field port $n is out of range 0-65535" }
+        }
+        let p: u16 = n.to_u16()
+        return PortRange { start: p, end: p }
+    }
+    if yaml_str(doc, id) is .Some(raw) {
+        let text: str = raw.trim()
+        if digits_only(text) {
+            let n = parse_u64_opt(text) ?? 70000u64
+            if n > 65535u64 {
+                fail SignatureError { message: "${where}: $field port $n is out of range 0-65535" }
+            }
+            let p: u16 = n.to_u16()
+            return PortRange { start: p, end: p }
+        }
+        let parts = text.split("-")
+        if parts.len() == 2u64 {
+            let lo_text: str = parts[0].trim()
+            let hi_text: str = parts[1].trim()
+            if digits_only(lo_text) && digits_only(hi_text) {
+                let lo = parse_u64_opt(lo_text) ?? 70000u64
+                let hi = parse_u64_opt(hi_text) ?? 70000u64
+                if lo > 65535u64 {
+                    fail SignatureError { message: "${where}: $field port $lo is out of range 0-65535" }
+                }
+                if hi > 65535u64 {
+                    fail SignatureError { message: "${where}: $field port $hi is out of range 0-65535" }
+                }
+                if lo > hi {
+                    fail SignatureError { message: "${where}: $field range '$text' has low port greater than high port" }
+                }
+                return PortRange { start: lo.to_u16(), end: hi.to_u16() }
+            }
+        }
+    }
+    let shown = value_repr(doc, id)
+    fail SignatureError { message: "${where}: $field must be an integer port or 'LOW-HIGH' range, got $shown" }
+}
+
+priv fn sig_parse_protocol(doc: yaml.Doc, id: yaml.NodeId, where: str) -> Option<u8> fails { SignatureError } {
+    let nid = deref(doc, id)
+    if doc.kind(nid) != .Scalar || doc.is_null(nid) {
+        let shown = value_repr(doc, id)
+        fail SignatureError { message: "${where}: protocol must be a name (tcp, udp, icmp, any) or number 0-255, got $shown" }
+    }
+    if yaml_u64(doc, id) is .Some(n) {
+        if n > 255u64 {
+            fail SignatureError { message: "${where}: protocol number $n is out of range 0-255" }
+        }
+        return .Some(n.to_u8())
+    }
+    if yaml_str(doc, id) is .Some(raw) {
+        match parse_protocol(raw) {
+            .Some(proto) => return proto,
+            .None => {},
+        }
+    }
+    let shown = value_repr(doc, id)
+    fail SignatureError { message: "${where}: protocol must be a name (tcp, udp, icmp, any) or number 0-255, got $shown" }
+}
+
+priv fn sig_flag_bit(token: str) -> Option<u8> {
+    if token == "fin" || token == "f" { return .Some(0x01u8) }
+    if token == "syn" || token == "s" { return .Some(0x02u8) }
+    if token == "rst" || token == "r" { return .Some(0x04u8) }
+    if token == "psh" || token == "p" { return .Some(0x08u8) }
+    if token == "ack" || token == "a" { return .Some(0x10u8) }
+    if token == "urg" || token == "u" { return .Some(0x20u8) }
+    if token == "ece" || token == "e" { return .Some(0x40u8) }
+    if token == "cwr" || token == "c" { return .Some(0x80u8) }
+    .None
+}
+
+priv fn flags_from_tokens(tokens: Vec<str>, where: str) -> u8 fails { SignatureError } {
+    let mask: u8 = 0u8
+    for i in 0..tokens.len() {
+        let token: str = tokens[i].trim().lower()
+        match sig_flag_bit(token) {
+            .Some(bit) => { mask = mask | bit; },
+            .None => fail SignatureError { message: "${where}: unknown TCP flag '$token' (valid flags: a, ack, c, cwr, e, ece, f, fin, p, psh, r, rst, s, syn, u, urg)" },
+        }
+    }
+    mask
+}
+
+priv fn split_flag_string(raw: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    for a in raw.split("+") {
+        for b in a.split(",") {
+            for c in b.split("|") {
+                for item in c.split_whitespace() {
+                    let tok: str = item.trim().lower()
+                    if !tok.is_empty() {
+                        tokens.push(tok)
+                    }
+                }
+            }
+        }
+    }
+    tokens
+}
+
+priv fn parse_tcp_flags(doc: yaml.Doc, id: yaml.NodeId, where: str) -> u8 fails { SignatureError } {
+    let nid = deref(doc, id)
+    if doc.kind(nid) == .Seq {
+        let tokens: Vec<str> = []
+        for i in 0..doc.child_count(nid) {
+            if doc.at(nid, i) is .Some(item) {
+                match yaml_str(doc, item) {
+                    .Some(raw) => {
+                        let tok: str = raw.trim().lower()
+                        if !tok.is_empty() {
+                            tokens.push(tok)
+                        }
+                    },
+                    .None => fail SignatureError { message: "${where}: tcp_flags list entries must be strings" },
+                }
+            }
+        }
+        if tokens.len() == 0u64 {
+            fail SignatureError { message: "${where}: tcp_flags must name at least one TCP flag" }
+        }
+        return flags_from_tokens(tokens, where)?
+    }
+    if doc.kind(nid) == .Scalar {
+        match yaml_str(doc, id) {
+            .Some(raw) => {
+                let tokens = split_flag_string(raw)
+                if tokens.len() == 0u64 {
+                    fail SignatureError { message: "${where}: tcp_flags must name at least one TCP flag" }
+                }
+                return flags_from_tokens(tokens, where)?
+            },
+            .None => {
+                let shown = value_repr(doc, id)
+                fail SignatureError { message: "${where}: tcp_flags must be a string or list of TCP flag names, got $shown" }
+            },
+        }
+    }
+    let shown = value_repr(doc, id)
+    fail SignatureError { message: "${where}: tcp_flags must be a string or list of TCP flag names, got $shown" }
+}
+
+priv fn hex_digit(c: u8) -> Option<u8> {
+    if c >= 48u8 && c <= 57u8 { return .Some(c - 48u8) }
+    if c >= 97u8 && c <= 102u8 { return .Some(c - 97u8 + 10u8) }
+    if c >= 65u8 && c <= 70u8 { return .Some(c - 65u8 + 10u8) }
+    .None
+}
+
+priv fn join_compact(value: str) -> str {
+    let compact: str = ""
+    for part in value.split_whitespace() {
+        compact.push(part)
+    }
+    compact
+}
+
+priv fn decode_hex(compact: str, original: str, where: str) -> Vec<u8> fails { SignatureError } {
+    let out: Vec<u8> = []
+    let n: u64 = compact.len()
+    let i: u64 = 0u64
+    while i < n {
+        let hi = match hex_digit(std.text.byte(compact, i)) {
+            .Some(h) => h,
+            .None => fail SignatureError { message: "${where}: invalid 'hex' pattern '$original'" },
+        }
+        let lo = match hex_digit(std.text.byte(compact, i + 1u64)) {
+            .Some(l) => l,
+            .None => fail SignatureError { message: "${where}: invalid 'hex' pattern '$original'" },
+        }
+        out.push(hi * 16u8 + lo)
+        i = i + 2u64
+    }
+    out
+}
+
+priv fn parse_signature(doc: yaml.Doc, item: yaml.NodeId, index: u64, source: str) -> Signature fails { SignatureError } {
+    let nid = deref(doc, item)
+    if doc.is_null(nid) || doc.kind(nid) != .Map {
+        fail SignatureError { message: "${source}: signatures[${index}] must be a mapping" }
+    }
+
+    let allowed: Vec<str> = [
+        "name", "content", "hex", "regex", "nocase", "src", "dst", "protocol",
+        "src_port", "dst_port", "tcp_flags", "severity", "description",
+    ]
+    let unknown = unknown_keys(doc, nid, allowed)
+    if unknown.len() > 0u64 {
+        fail SignatureError {
+            message: "${source}: signatures[${index}] has unknown key(s): ${join_comma(unknown)}"
+        }
+    }
+
+    let name_id = match doc.get(nid, "name") {
+        .Some(x) => x,
+        .None => fail SignatureError {
+            message: "${source}: signatures[${index}] must have a non-empty string 'name'"
+        },
+    }
+    let raw_name = match yaml_str(doc, name_id) {
+        .Some(s) => s,
+        .None => fail SignatureError {
+            message: "${source}: signatures[${index}] must have a non-empty string 'name'"
+        },
+    }
+    let name: str = raw_name.trim()
+    if name.is_empty() {
+        fail SignatureError {
+            message: "${source}: signatures[${index}] must have a non-empty string 'name'"
+        }
+    }
+    let where: str = "${source}: signature '$name'"
+
+    let content_opt = doc.get(nid, "content")
+    let hex_opt = doc.get(nid, "hex")
+    let regex_node_opt = doc.get(nid, "regex")
+    let present: Vec<str> = []
+    match content_opt {
+        .Some(_) => present.push("content"),
+        .None => {},
+    }
+    match hex_opt {
+        .Some(_) => present.push("hex"),
+        .None => {},
+    }
+    match regex_node_opt {
+        .Some(_) => present.push("regex"),
+        .None => {},
+    }
+    if present.len() == 0u64 {
+        fail SignatureError { message: "${where}: must define one of 'content', 'hex', or 'regex'" }
+    }
+    if present.len() > 1u64 {
+        fail SignatureError {
+            message: "${where}: defines multiple patterns: ${join_comma(present)}"
+        }
+    }
+    let kind: PatternKind = if present[0] == "content" {
+        .Content
+    } else if present[0] == "hex" {
+        .Hex
+    } else {
+        .Regex
+    }
+
+    let nocase: bool = false
+    match doc.get(nid, "nocase") {
+        .Some(nc_id) => {
+            match yaml_bool(doc, nc_id) {
+                .Some(b) => { nocase = b; },
+                .None => {
+                    let shown = value_repr(doc, nc_id)
+                    fail SignatureError {
+                        message: "${where}: 'nocase' must be a boolean, got $shown"
+                    }
+                },
+            }
+        },
+        .None => {},
+    }
+    if nocase && kind == .Hex {
+        fail SignatureError { message: "${where}: 'nocase' cannot be combined with 'hex'" }
+    }
+
+    let literal: Vec<u8> = []
+    let pattern_text: str = ""
+    let regex_compiled: Option<regex.Matcher> = .None
+    match kind {
+        .Content => {
+            let cid = match content_opt {
+                .Some(x) => x,
+                .None => fail SignatureError { message: "${where}: must define one of 'content', 'hex', or 'regex'" },
+            }
+            let raw = match yaml_str(doc, cid) {
+                .Some(s) => s,
+                .None => {
+                    let shown = value_repr(doc, cid)
+                    fail SignatureError { message: "${where}: 'content' must be a string, got $shown" }
+                },
+            }
+            let data: Vec<u8> = std.bytes.of_str(raw)
+            if data.len() == 0u64 {
+                fail SignatureError { message: "${where}: 'content' must not be empty" }
+            }
+            literal = data
+            pattern_text = raw.clone()
+        },
+        .Hex => {
+            let hid = match hex_opt {
+                .Some(x) => x,
+                .None => fail SignatureError { message: "${where}: must define one of 'content', 'hex', or 'regex'" },
+            }
+            let raw = match yaml_str(doc, hid) {
+                .Some(s) => s,
+                .None => {
+                    let shown = value_repr(doc, hid)
+                    fail SignatureError { message: "${where}: 'hex' must be a string of hex bytes, got $shown" }
+                },
+            }
+            let compact: str = join_compact(raw)
+            if compact.is_empty() {
+                fail SignatureError { message: "${where}: 'hex' must not be empty" }
+            }
+            if compact.len() % 2u64 != 0u64 {
+                fail SignatureError {
+                    message: "${where}: 'hex' must contain whole bytes (an even number of hex digits)"
+                }
+            }
+            literal = decode_hex(compact, raw, where)?
+            pattern_text = raw.clone()
+        },
+        .Regex => {
+            let rid = match regex_node_opt {
+                .Some(x) => x,
+                .None => fail SignatureError { message: "${where}: must define one of 'content', 'hex', or 'regex'" },
+            }
+            let raw = match yaml_str(doc, rid) {
+                .Some(s) => s,
+                .None => {
+                    let shown = value_repr(doc, rid)
+                    fail SignatureError { message: "${where}: 'regex' must be a string, got $shown" }
+                },
+            }
+            if raw.is_empty() {
+                fail SignatureError { message: "${where}: 'regex' must not be empty" }
+            }
+            let effective: str = if nocase {
+                let pref: str = "(?i)"
+                pref.push(raw)
+                pref
+            } else {
+                raw.clone()
+            }
+            let compiled = try {
+                regex.Matcher.compile(effective, regex.CompileOptions { unicode: false })?
+            } catch {
+                regex.Refused { why, .. } => fail SignatureError {
+                    message: "${where}: invalid 'regex' '$raw': $why"
+                },
+            }
+            regex_compiled = .Some(compiled)
+            pattern_text = raw.clone()
+        },
+    }
+
+    let severity: str = DEFAULT_SEVERITY.clone()
+    match doc.get(nid, "severity") {
+        .Some(sev_id) => {
+            let raw_sev = match yaml_str(doc, sev_id) {
+                .Some(s) => s,
+                .None => {
+                    let shown = value_repr(doc, sev_id)
+                    fail SignatureError {
+                        message: "${where}: 'severity' must be one of info, low, medium, high, critical, got $shown"
+                    }
+                },
+            }
+            if raw_sev == "info" || raw_sev == "low" || raw_sev == "medium"
+                || raw_sev == "high" || raw_sev == "critical" {
+                severity = raw_sev.clone()
+            } else {
+                fail SignatureError {
+                    message: "${where}: 'severity' must be one of info, low, medium, high, critical, got '$raw_sev'"
+                }
+            }
+        },
+        .None => {},
+    }
+
+    let description: str = ""
+    match doc.get(nid, "description") {
+        .Some(desc_id) => {
+            match yaml_str(doc, desc_id) {
+                .Some(s) => { description = s.clone(); },
+                .None => {
+                    let shown = value_repr(doc, desc_id)
+                    fail SignatureError {
+                        message: "${where}: 'description' must be a string, got $shown"
+                    }
+                },
+            }
+        },
+        .None => {},
+    }
+
+    let src: Option<Cidr> = .None
+    match doc.get(nid, "src") {
+        .Some(pid) => { src = .Some(sig_parse_cidr(doc, pid, "src", where)?); },
+        .None => {},
+    }
+    let dst: Option<Cidr> = .None
+    match doc.get(nid, "dst") {
+        .Some(pid) => { dst = .Some(sig_parse_cidr(doc, pid, "dst", where)?); },
+        .None => {},
+    }
+    let protocol: Option<u8> = .None
+    match doc.get(nid, "protocol") {
+        .Some(pid) => { protocol = sig_parse_protocol(doc, pid, where)?; },
+        .None => {},
+    }
+    let src_port: Option<PortRange> = .None
+    match doc.get(nid, "src_port") {
+        .Some(pid) => { src_port = .Some(sig_parse_port_range(doc, pid, "src_port", where)?); },
+        .None => {},
+    }
+    let dst_port: Option<PortRange> = .None
+    match doc.get(nid, "dst_port") {
+        .Some(pid) => { dst_port = .Some(sig_parse_port_range(doc, pid, "dst_port", where)?); },
+        .None => {},
+    }
+    let tcp_flags: Option<u8> = .None
+    match doc.get(nid, "tcp_flags") {
+        .Some(pid) => { tcp_flags = .Some(parse_tcp_flags(doc, pid, where)?); },
+        .None => {},
+    }
+
+    Signature {
+        name: name.clone(),
+        kind: kind,
+        pattern_text: pattern_text,
+        predicate: HeaderPredicate {
+            src: src,
+            dst: dst,
+            protocol: protocol,
+            src_port: src_port,
+            dst_port: dst_port,
+            tcp_flags: tcp_flags,
+        },
+        literal: literal,
+        nocase: nocase,
+        regex: regex_compiled,
+        severity: severity,
+        description: description,
+    }
+}
+
+/// Parse and validate a YAML signature document (docs/signatures.md).
+priv fn parse_signatures_text(text: str, source: str) -> SignatureSet fails { SignatureError } {
+    let doc: yaml.Doc = try {
+        yaml.parse(text)?
+    } catch {
+        yaml.Error { msg, .. } => fail SignatureError {
+            message: "${source}: invalid YAML: ${msg}"
+        },
+    }
+
+    let root_opt = doc.root_id()
+    let .Some(root) = root_opt else {
+        fail SignatureError { message: "${source}: top level must be a mapping" }
+    }
+    if doc.is_null(root) || doc.kind(root) != .Map {
+        fail SignatureError { message: "${source}: top level must be a mapping" }
+    }
+
+    let top_allowed: Vec<str> = ["version", "signatures"]
+    let top_unknown = unknown_keys(doc, root, top_allowed)
+    if top_unknown.len() > 0u64 {
+        fail SignatureError {
+            message: "${source}: unknown top-level key(s): ${join_comma(top_unknown)}"
+        }
+    }
+
+    match doc.get(root, "version") {
+        .Some(vid) => {
+            let ok = match yaml_u64(doc, vid) {
+                .Some(v) => v == 1u64,
+                .None => false,
+            }
+            if !ok {
+                let shown = value_repr(doc, vid)
+                fail SignatureError {
+                    message: "${source}: unsupported signature format version $shown (expected 1)"
+                }
+            }
+        },
+        .None => {},
+    }
+
+    let signatures: Vec<Signature> = []
+    let names: Vec<str> = []
+    match doc.get(root, "signatures") {
+        .Some(sid) => {
+            let list_id = deref(doc, sid)
+            if !doc.is_null(list_id) {
+                if doc.kind(list_id) != .Seq {
+                    fail SignatureError { message: "${source}: 'signatures' must be a list" }
+                }
+                for index in 0..doc.child_count(list_id) {
+                    let item_opt = doc.at(list_id, index)
+                    let .Some(item) = item_opt else {
+                        fail SignatureError {
+                            message: "${source}: signatures[${index}] must be a mapping"
+                        }
+                    }
+                    let sig = parse_signature(doc, item, index, source)?
+                    for k in 0..names.len() {
+                        if names[k] == sig.name {
+                            fail SignatureError {
+                                message: "${source}: duplicate signature name '${sig.name}'"
+                            }
+                        }
+                    }
+                    names.push(sig.name.clone())
+                    signatures.push(sig)
+                }
+            }
+        },
+        .None => {},
+    }
+
+    SignatureSet { signatures: signatures, version: 1u64 }
+}

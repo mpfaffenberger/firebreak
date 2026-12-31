@@ -47,10 +47,42 @@ Parity verification:
 - `fixtures/sample-us.pcap` and `fixtures/sample-ns-be.pcap` produce byte-identical `flows` text output from the Blood binary and `python -m firebreak flows` (`fixtures/*.flows.expected.txt`, checked by `tests/test_blood_port.py`)
 - `blood check`, `blood test` and `blood lint` pass cleanly, and `blood build firebreak.main` builds the CLI
 
+## Phase 3 — CPU payload signature scanner (done)
+
+- `signatures.blood` — signature YAML model, parsing and validation matching
+  `firebreak.signatures` and `docs/signatures.md` (`version: 1`, `name`,
+  `content`/`hex`/`regex`, `nocase`, `severity`, `description`,
+  `src`/`dst`/`protocol`/`src_port`/`dst_port`/`tcp_flags`, duplicate/unknown
+  checks), plus CPU matching: literal byte search, hex byte search, byte-mode
+  regex search with `nocase`, earliest non-empty match behavior (including
+  Python's zero-length regex match skipping), header predicate matching with
+  rule-format semantics, and scanner counters/summary (`SignatureScanner`
+  equivalent)
+- the scanner reuses the core rule-format CIDR/port types and matchers
+  (`rules.blood`, `classifier.blood`) but takes a standalone `SignaturePacket`
+  input struct because the core pcap `Packet` does not carry payload bytes yet;
+  adding payload capture to `Packet` and wiring the `scan` CLI/alert output and
+  stream-level scanning are follow-ups
+- `tests/test_signatures.py` scenarios are mirrored in `signatures_tests.blood`;
+  `blood/parity/check_signatures_parity.py` runs the Python reference
+  parser/scanner over curated and generated signature docs + packets and writes
+  `signatures_parity_tests.blood` with exact expected match spans/order and
+  summary counters
+
+Parity verification:
+
+- `blood check`, `blood test` and `blood lint` pass cleanly (`0 lint findings`),
+  and `blood build firebreak.main` builds the CLI with the signatures module in
+  the package
+- known scope note: YAML parsing uses Blood's YAML 1.2 package (as in Phase 0),
+  and regex matching uses Blood's byte-mode regex package with ASCII `(?i)`
+  folding for `nocase`
+
 ## Next Blood slices
 
 1. `pcap --json` and `flows --json` output, and `--reload` reload/rollback semantics
-2. Payload capture and signature scanner parity (`firebreak.signatures`, `firebreak.scanner`)
+2. Payload capture, wiring the signature scanner to the core `Packet`/pcap/CLI and
+   alert output, and stream-level scanning (`firebreak.scanner`)
 3. NAT and stream helpers on top of the flow table
 4. Live-path/executor models and the GPU batch path (`gpu-parse`, `gpu-classify`, `bench`)
 

@@ -279,7 +279,11 @@ follow-ups.
 - [x] `firebreak pcap` text CLI output and Python differential fixtures
       (`blood/fixtures/`, `tests/test_blood_port.py`).
 - [ ] `pcap --json` output and `--reload` parity.
-- [ ] Payload capture and signature scanner parity.
+- [x] Phase 3: CPU payload signature scanner in `blood/signatures.blood`
+      (YAML model/parser/validation, literal `content`/`hex` and byte-regex
+      matching, header predicates, scanner counters/summary) with Python-oracle
+      parity tests.
+- [ ] Payload capture and signature-scanner CLI/alert wiring, stream scanning.
 - [x] Phase 1: flow hash, flow table / TCP conntrack, idle-timeout expiry and
       `firebreak flows` text CLI in `blood/`.
 - [ ] NAT.
