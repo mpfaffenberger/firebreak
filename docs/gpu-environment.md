@@ -162,3 +162,11 @@ error exits) and `tests/test_gpu_benchsuite_export.py` 1 passed (`gpu-bench
 --json` on the RTX 3090 feeding a `gpu-classifier` check through `bench-suite
 --prometheus/--otlp-file`, with the check's candidate packets/s matching the
 GPU sweep) and the full suite 634 passed.
+
+The multi-queue DPDK telemetry export (`dpdk_queue_model_metrics`,
+`firebreak dpdk-mq-replay --prometheus/--dashboard/--otlp-file`) is verified
+on the RTX 3090 through `tests/test_gpu_pipeline_export.py`. Verified on
+2026-12-30: `tests/test_gpu_pipeline_export.py` 4 passed (GPU/CPU export
+parity for the `firebreak_dpdk_mq_*` family with GPU engine labels and one
+`firebreak_build_info`), `tests/test_telemetry_pipeline.py` 15 passed, and
+the full suite 723 passed.

@@ -11,6 +11,7 @@ np = pytest.importorskip("numpy")
 
 from firebreak.cli import main  # noqa: E402
 from firebreak.gpu import gpu_available  # noqa: E402
+from firebreak.telemetry import DPDK_QUEUE_METRIC_SPECS  # noqa: E402
 from tests import pcapgen  # noqa: E402
 
 GPU_REASON = "CUDA GPU or Numba CUDA toolchain unavailable"
@@ -232,5 +233,60 @@ def test_gpu_dpdk_replay_exports(tmp_path, capsys):
     )
     assert "firebreak_dpdk_pool_size" in _otlp_metric_names(otlp)
     assert "firebreak_dpdk_enforced_passed_total" in dash.read_text(
+        encoding="utf-8"
+    )
+
+
+@requires_gpu
+def test_gpu_dpdk_mq_replay_exports(tmp_path, capsys):
+    rules, pcap_path = _cli_fixtures(tmp_path)
+
+    def builder(engine, prom, dash, otlp):
+        argv = [
+            "dpdk-mq-replay",
+            "--rules",
+            str(rules),
+            "--engine",
+            engine,
+            "--batch-size",
+            "2",
+            "--json",
+            "--prometheus",
+            str(prom),
+        ]
+        if dash:
+            argv += ["--dashboard", str(dash)]
+        if otlp:
+            argv += ["--otlp-file", str(otlp)]
+        return argv + [str(pcap_path)]
+
+    cpu_doc, gpu_doc, gpu_name, prom, dash, otlp = _run_pair(
+        builder, tmp_path, capsys
+    )
+    assert gpu_doc["dpdk_mq_frames_received"] == 5
+    mq_keys = [key for key in cpu_doc if key.startswith("dpdk_mq")]
+    assert len(mq_keys) == len(DPDK_QUEUE_METRIC_SPECS)
+    for key in mq_keys:
+        assert gpu_doc[key] == cpu_doc[key], key
+    assert gpu_doc["queues"] == cpu_doc["queues"]
+    text = prom.read_text(encoding="utf-8")
+    assert (
+        'firebreak_dpdk_mq_frames_received_total{engine="gpu-live"} 5'
+        in text
+    )
+    assert (
+        'firebreak_dpdk_mq_rss_steered_total{engine="gpu-live"} 4'
+        in text
+    )
+    assert (
+        f'firebreak_live_gpu_info{{engine="gpu-live",gpu="{gpu_name}"}} 1'
+        in text
+    )
+    assert text.count("# HELP firebreak_build_info ") == 1
+    names = _otlp_metric_names(otlp)
+    assert "firebreak_dpdk_mq_mbuf_size" in names
+    assert "firebreak_dpdk_mq_tx_full_drops_total" in names
+    assert "firebreak_dpdk_mq_rss_fallbacks_total" in names
+    assert "firebreak_dpdk_mq_rss_steered_total" in dash.read_text(
         encoding="utf-8"
     )

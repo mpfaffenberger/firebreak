@@ -1170,6 +1170,90 @@ DPDK_METRIC_SPECS: tuple[tuple[str, str, str, str], ...] = (
      "Enforced decisions with the mark flag set."),
 )
 
+DPDK_QUEUE_METRIC_SPECS: tuple[tuple[str, str, str, str], ...] = (
+    ("dpdk_mq_mbuf_size", "firebreak_dpdk_mq_mbuf_size", GAUGE,
+     "Mbuf data size in bytes."),
+    ("dpdk_mq_pool_size", "firebreak_dpdk_mq_pool_size", GAUGE,
+     "Shared mbuf pool size."),
+    ("dpdk_mq_rx_queues", "firebreak_dpdk_mq_rx_queues", GAUGE,
+     "RX queues on the multi-queue port."),
+    ("dpdk_mq_tx_queues", "firebreak_dpdk_mq_tx_queues", GAUGE,
+     "TX queues on the multi-queue port."),
+    ("dpdk_mq_rx_desc_size", "firebreak_dpdk_mq_rx_desc_size", GAUGE,
+     "RX descriptor ring size per queue."),
+    ("dpdk_mq_tx_desc_size", "firebreak_dpdk_mq_tx_desc_size", GAUGE,
+     "TX descriptor ring size per queue."),
+    ("dpdk_mq_reta_size", "firebreak_dpdk_mq_reta_size", GAUGE,
+     "RSS redirection table (RETA) entries."),
+    ("dpdk_mq_rss_steered", "firebreak_dpdk_mq_rss_steered_total", COUNTER,
+     "Frames steered to an RX queue by RSS."),
+    ("dpdk_mq_rss_fallbacks", "firebreak_dpdk_mq_rss_fallbacks_total", COUNTER,
+     "Non-IPv4 or unparsed frames falling back to RX queue 0."),
+    ("dpdk_mq_peer_offered", "firebreak_dpdk_mq_peer_offered_total", COUNTER,
+     "Frames offered to the simulated multi-queue peer."),
+    ("dpdk_mq_peer_delivered", "firebreak_dpdk_mq_peer_delivered_total",
+     COUNTER, "Frames delivered into per-queue RX rings."),
+    ("dpdk_mq_peer_pending", "firebreak_dpdk_mq_peer_pending", GAUGE,
+     "Frames the peer still holds."),
+    ("dpdk_mq_peer_tx_consumed", "firebreak_dpdk_mq_peer_tx_consumed_total",
+     COUNTER, "TX descriptors consumed by the peer."),
+    ("dpdk_mq_peer_tx_bytes", "firebreak_dpdk_mq_peer_tx_bytes_total",
+     COUNTER, "Bytes transmitted through the multi-queue TX port."),
+    ("dpdk_mq_peer_rx_missed", "firebreak_dpdk_mq_peer_rx_missed_total",
+     COUNTER, "RX delivery stalls caused by full RX rings."),
+    ("dpdk_mq_peer_rx_nombuf", "firebreak_dpdk_mq_peer_rx_nombuf_total",
+     COUNTER, "RX delivery stalls caused by an empty shared mbuf pool."),
+    ("dpdk_mq_frames_received", "firebreak_dpdk_mq_frames_received_total",
+     COUNTER, "Frames received from the multi-queue RX bursts."),
+    ("dpdk_mq_frames_in_flight", "firebreak_dpdk_mq_frames_in_flight", GAUGE,
+     "Frames classified but not yet enforced."),
+    ("dpdk_mq_synthetic_metadata",
+     "firebreak_dpdk_mq_synthetic_metadata_total", COUNTER,
+     "Frames given synthetic metadata because no RX metadata matched."),
+    ("dpdk_mq_mbufs_in_use", "firebreak_dpdk_mq_mbufs_in_use", GAUGE,
+     "Mbufs currently in use."),
+    ("dpdk_mq_mbufs_free", "firebreak_dpdk_mq_mbufs_free", GAUGE,
+     "Mbufs currently free."),
+    ("dpdk_mq_mbufs_allocated", "firebreak_dpdk_mq_mbufs_allocated_total",
+     COUNTER, "Mbufs allocated from the shared pool."),
+    ("dpdk_mq_mbufs_freed", "firebreak_dpdk_mq_mbufs_freed_total", COUNTER,
+     "Mbufs freed back to the shared pool."),
+    ("dpdk_mq_mbuf_alloc_failures",
+     "firebreak_dpdk_mq_mbuf_alloc_failures_total", COUNTER,
+     "Mbuf allocation failures."),
+    ("dpdk_mq_rx_refilled", "firebreak_dpdk_mq_rx_refilled_total", COUNTER,
+     "RX descriptors refilled from the shared mbuf pool."),
+    ("dpdk_mq_rx_consumed", "firebreak_dpdk_mq_rx_consumed_total", COUNTER,
+     "RX descriptors consumed from the burst port."),
+    ("dpdk_mq_tx_enqueued", "firebreak_dpdk_mq_tx_enqueued_total", COUNTER,
+     "TX descriptors enqueued across all TX queues."),
+    ("dpdk_mq_tx_dequeued", "firebreak_dpdk_mq_tx_dequeued_total", COUNTER,
+     "TX descriptors dequeued across all TX queues."),
+    ("dpdk_mq_tx_short_bursts", "firebreak_dpdk_mq_tx_short_bursts_total",
+     COUNTER, "Partial TX bursts accepted by TX rings."),
+    ("dpdk_mq_tx_full_events", "firebreak_dpdk_mq_tx_full_events_total",
+     COUNTER, "TX enqueue attempts that found the mapped ring full."),
+    ("dpdk_mq_refill_shortfalls", "firebreak_dpdk_mq_refill_shortfalls_total",
+     COUNTER, "RX refills limited by free mbufs."),
+    ("dpdk_mq_rx_burst_packets", "firebreak_dpdk_mq_rx_burst_packets_total",
+     COUNTER, "Packets returned by RX bursts."),
+    ("dpdk_mq_tx_burst_packets", "firebreak_dpdk_mq_tx_burst_packets_total",
+     COUNTER, "Packets accepted by TX bursts."),
+    ("dpdk_mq_enforced_passed", "firebreak_dpdk_mq_enforced_passed_total",
+     COUNTER, "Passed frames queued on their queue-affine TX queue."),
+    ("dpdk_mq_enforced_dropped", "firebreak_dpdk_mq_enforced_dropped_total",
+     COUNTER, "Dropped frames whose mbuf was freed."),
+    ("dpdk_mq_tx_full_drops", "firebreak_dpdk_mq_tx_full_drops_total", COUNTER,
+     "Fail-closed drops caused by a full queue-affine TX ring."),
+    ("dpdk_mq_unmatched_decisions",
+     "firebreak_dpdk_mq_unmatched_decisions_total", COUNTER,
+     "Decisions with no in-flight frame to enforce."),
+    ("dpdk_mq_logged", "firebreak_dpdk_mq_logged_total", COUNTER,
+     "Enforced decisions with the log flag set."),
+    ("dpdk_mq_marked", "firebreak_dpdk_mq_marked_total", COUNTER,
+     "Enforced decisions with the mark flag set."),
+)
+
 
 def ingest_metrics(
     summary: Mapping[str, Any],
@@ -1282,6 +1366,31 @@ def dpdk_model_metrics(
     _require_summary_keys("DPDK", summary, keys)
     labels = (("engine", engine),)
     samples = _summary_samples(summary, DPDK_METRIC_SPECS, labels, "DPDK")
+    if include_build_info:
+        samples.append(_build_info_sample(version))
+    return samples
+
+
+def dpdk_queue_model_metrics(
+    summary: Mapping[str, Any],
+    *,
+    engine: str = DEFAULT_DPDK_ENGINE,
+    version: str | None = None,
+    include_build_info: bool = True,
+) -> list[Metric]:
+    """Build exporter metrics from a ``dpdk_queue_metrics()`` mapping.
+
+    Shared-pool/queue configuration gauges plus the RSS, source, simulated
+    multi-queue peer, and queue-affine fail-closed verdict sink counters all
+    carry an ``engine`` label. Pass ``include_build_info=False`` when
+    combining families into one scrape.
+    """
+    keys = tuple(spec[0] for spec in DPDK_QUEUE_METRIC_SPECS)
+    _require_summary_keys("DPDK multi-queue", summary, keys)
+    labels = (("engine", engine),)
+    samples = _summary_samples(
+        summary, DPDK_QUEUE_METRIC_SPECS, labels, "DPDK multi-queue"
+    )
     if include_build_info:
         samples.append(_build_info_sample(version))
     return samples
