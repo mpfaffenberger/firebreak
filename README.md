@@ -66,7 +66,8 @@ chunk ownership, a simulated peer, and a fail-closed verdict sink,
 differentially tested with the CPU reference and the RTX 3090 GPU
 engine. The DPDK mbuf-pool and RX/TX burst-port reference model
 (`firebreak.dpdk`, `firebreak dpdk-replay`) models DPDK descriptor rings,
-mbuf ownership, partial TX bursts, and a fail-closed verdict sink, also
+mbuf ownership, multi-segment mbuf chains for jumbo frames
+(`--mbuf-segments`), partial TX bursts, and a fail-closed verdict sink, also
 differentially tested with the CPU reference and the RTX 3090 GPU engine.
 The DPDK multi-queue RSS port model (`firebreak.dpdkqueue`,
 `firebreak dpdk-mq-replay`) adds multiple RX/TX rings sharing one mbuf
@@ -159,6 +160,7 @@ python -m firebreak xdp-apply --rules path\to\rules.yaml path\to\trace.pcap
 python -m firebreak xdp-apply --engine gpu --rules path\to\rules.yaml --map-slots 256 path\to\trace.pcap
 python -m firebreak ingest --rules path\to\rules.yaml --serve 127.0.0.1:9105 --serve-seconds 5 path\to\trace.pcap
 python -m firebreak dpdk-replay --rules path\to\rules.yaml --mbuf-size 2048 path\to\trace.pcap
+python -m firebreak dpdk-replay --rules path\to\rules.yaml --mbuf-size 2048 --mbuf-segments 4 path\to\trace.pcap
 python -m firebreak rulepack list --packs examples\rulepacks
 python -m firebreak rulepack show web-baseline --packs examples\rulepacks
 python -m firebreak rulepack validate --packs examples\rulepacks

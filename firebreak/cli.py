@@ -776,6 +776,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="DPDK mbuf payload size in bytes (default: 2048)",
     )
     dpdk_parser.add_argument(
+        "--mbuf-segments",
+        type=_positive_int,
+        default=1,
+        metavar="N",
+        help=(
+            "maximum mbuf segments chained per frame for jumbo frames "
+            "(default: 1)"
+        ),
+    )
+    dpdk_parser.add_argument(
         "--pool-size",
         type=_positive_int,
         default=256,
@@ -1446,7 +1456,7 @@ def format_verdict_map_line(metrics: dict[str, Any]) -> str:
 
 
 def format_dpdk_line(metrics: dict[str, Any]) -> str:
-    return (
+    line = (
         f"DPDK: {metrics['dpdk_frames_received']} received, "
         f"{metrics['dpdk_enforced_passed']} transmitted, "
         f"{metrics['dpdk_enforced_dropped']} dropped, "
@@ -1454,6 +1464,9 @@ def format_dpdk_line(metrics: dict[str, Any]) -> str:
         f"{metrics['dpdk_mbufs_in_use']} of {metrics['dpdk_pool_size']} "
         f"x {metrics['dpdk_mbuf_size']}-byte mbufs in use"
     )
+    if metrics.get("dpdk_segmented_frames"):
+        line += f", {metrics['dpdk_segmented_frames']} segmented"
+    return line
 
 
 def format_benchmark_text(result: BenchmarkResult) -> str:
@@ -2869,6 +2882,7 @@ def _run_dpdk_replay(args: argparse.Namespace) -> int:
             pool_size=args.pool_size,
             rx_desc_size=args.rx_desc_size,
             tx_desc_size=args.tx_desc_size,
+            max_segments=args.mbuf_segments,
         )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
