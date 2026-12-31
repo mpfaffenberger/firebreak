@@ -27,6 +27,7 @@ from firebreak.xdpaction import (
     VERDICT_FLAG_LOG,
     VERDICT_FLAG_MARK,
     VerdictMapSink,
+    VerdictShimPath,
     XdpAction,
     XdpActionResult,
     XdpActionShim,
@@ -34,6 +35,7 @@ from firebreak.xdpaction import (
     XdpVerdictMap,
     entry_from_decision,
     run_xdp_actions,
+    verdict_shim_metrics,
     xdp_action_metrics,
 )
 from tests import pcapgen
@@ -803,3 +805,86 @@ def test_xdp_apply_cli_gpu_unavailable(tmp_path, capsys, monkeypatch):
     captured = capsys.readouterr()
     assert rc == 2
     assert "error:" in captured.err
+
+
+def test_verdict_shim_path_publishes_and_applies_one_decision():
+    path = VerdictShimPath(slots=4, generation=2)
+    result = path.apply(_decision(3, "pass", "allow-web"))
+    assert result.passed
+    assert result.reason == REASON_PASS
+    assert path.verdict_map.get(3).generation == 2
+    assert path.verdict_map.get(3).frame == 3
+    stats = path.stats()
+    assert stats["map_slots"] == 4
+    assert stats["published"] == 1
+    assert stats["map_overwrites"] == 0
+    assert stats["fail_closed_drops"] == 0
+    metrics = verdict_shim_metrics("xdp", path)
+    assert metrics["xdp_verdict_map_slots"] == 4
+    assert metrics["xdp_verdict_published"] == 1
+    assert metrics["xdp_verdict_fail_closed_drops"] == 0
+    disabled = verdict_shim_metrics("dpdk", None)
+    assert set(disabled.values()) == {0}
+    assert disabled["dpdk_verdict_map_slots"] == 0
+
+
+def test_verdict_shim_path_slot_reuse_is_safe_and_counts_overwrites():
+    path = VerdictShimPath(slots=1)
+    first = path.apply(_decision(0, "pass", "allow-web"))
+    second = path.apply(_decision(1, "drop", None))
+    assert first.passed
+    assert second.dropped
+    assert second.reason == REASON_DROP
+    stats = path.stats()
+    assert stats["published"] == 2
+    assert stats["map_overwrites"] == 1
+    assert stats["fail_closed_drops"] == 0
+    assert path.verdict_map.get(0).frame == 1
+
+
+def test_verdict_shim_path_fail_closed_reasons_and_validation():
+    publish_map = XdpVerdictMap(4)
+    shim_map = XdpVerdictMap(4)
+    path = VerdictShimPath(
+        verdict_map=publish_map, shim=XdpActionShim(shim_map)
+    )
+    result = path.apply(_decision(0, "pass", "allow-web"))
+    assert result.dropped
+    assert result.reason == REASON_MISSING_VERDICT
+    assert path.stats()["missing_verdicts"] == 1
+    assert path.stats()["fail_closed_drops"] == 1
+    assert publish_map.get(0).action == int(XdpAction.PASS)
+
+    shim_map.put(
+        XdpVerdictEntry(action=int(XdpAction.PASS), frame=0, generation=9)
+    )
+    stale = path.apply(_decision(0, "pass", "allow-web"))
+    assert stale.dropped
+    assert stale.reason == REASON_STALE_VERDICT
+
+    shim_map.put(
+        XdpVerdictEntry(action=int(XdpAction.PASS), frame=4, generation=0)
+    )
+    mismatched = path.apply(_decision(0, "pass", "allow-web"))
+    assert mismatched.dropped
+    assert mismatched.reason == REASON_MISMATCHED_VERDICT
+
+    shim_map.put(
+        XdpVerdictEntry(action=int(XdpAction.TX), frame=0, generation=0)
+    )
+    invalid = path.apply(_decision(0, "pass", "allow-web"))
+    assert invalid.dropped
+    assert invalid.reason == REASON_INVALID_ACTION
+
+    stats = path.stats()
+    assert stats["stale_verdicts"] == 1
+    assert stats["mismatched_verdicts"] == 1
+    assert stats["invalid_actions"] == 1
+    assert stats["fail_closed_drops"] == 4
+
+    with pytest.raises(ValueError):
+        VerdictShimPath(slots=0)
+    with pytest.raises(ValueError):
+        VerdictShimPath(generation=-1)
+    with pytest.raises(ValueError):
+        VerdictShimPath(verdict_map=shim_map, slots=4)

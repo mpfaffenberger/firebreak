@@ -24,7 +24,9 @@ the DPDK side in platform-independent Python:
 - ``DpdkVerdictSink`` implements ``firebreak.ingest.VerdictSink``: ``pass``
   bursts the mbuf onto TX (draining queued TX and retrying once when the TX
   ring is full), ``drop`` frees the mbuf, and a still-full TX ring fails closed
-  by freeing the mbuf and counting ``tx_full_drops``.
+  by freeing the mbuf and counting ``tx_full_drops``. An optional
+  ``xdpaction.VerdictShimPath`` routes each decision through the modelled XDP
+  verdict map and action shim before enforcement.
 
 Real DPDK ports need EAL, hugepages, a bound NIC and a Linux host, so the
 adapter layer stays modelled here; the mbuf ownership and burst rules are the
@@ -40,6 +42,7 @@ from typing import Any, Iterable, Sequence
 from .ingest import IngestLoop
 from .livepath import LiveDecision
 from .pcap import RawFrame
+from .xdpaction import VerdictShimPath, verdict_shim_metrics
 
 DEFAULT_MBUF_SIZE = 2048
 DEFAULT_POOL_SIZE = 256
@@ -820,11 +823,26 @@ class DpdkVerdictSink:
     the TX ring is full, queued TX descriptors are drained (which frees their
     mbufs) and the burst is retried once. If it still cannot be enqueued, the
     sink fails closed: the mbuf is freed and counted in ``tx_full_drops``.
-    A ``drop`` decision frees the mbuf immediately.
+    A ``drop`` decision frees the mbuf immediately (the whole chain for a
+    multi-segment frame).
+
+    With a ``verdict_path`` (``xdpaction.VerdictShimPath``) each matched
+    decision is first published into an XDP verdict map and applied through
+    the kernel-side action shim, and enforcement follows the shim's
+    ``XDP_PASS``/``XDP_DROP`` result instead of the raw decision. A shim
+    fail-closed result (missing, mismatched, or stale entry, or an action
+    other than ``XDP_PASS``/``XDP_DROP``) drops the frame with the log flag
+    and is counted in the ``dpdk_verdict_*`` metrics; unmatched decisions are
+    counted without being published.
     """
 
-    def __init__(self, source: DpdkSource) -> None:
+    def __init__(
+        self,
+        source: DpdkSource,
+        verdict_path: VerdictShimPath | None = None,
+    ) -> None:
         self.source = source
+        self.verdict_path = verdict_path
         self.transmitted = 0
         self.dropped_freed = 0
         self.tx_full_drops = 0
@@ -839,7 +857,15 @@ class DpdkVerdictSink:
             return
         mbuf, length = entry
         port = self.source.port
-        if decision.passed:
+        passed = decision.passed
+        log = decision.log
+        mark = decision.mark
+        if self.verdict_path is not None:
+            result = self.verdict_path.apply(decision)
+            passed = result.passed
+            log = result.log
+            mark = result.mark
+        if passed:
             descriptor = DpdkDescriptor(mbuf, length)
             accepted = port.tx_burst([descriptor])
             if accepted == 0:
@@ -853,13 +879,13 @@ class DpdkVerdictSink:
         else:
             self.dropped_freed += 1
             port.pool.free_chain(mbuf)
-        if decision.log:
+        if log:
             self.logged += 1
-        if decision.mark:
+        if mark:
             self.marked += 1
 
     def metrics(self) -> dict[str, int]:
-        return {
+        metrics = {
             "dpdk_enforced_passed": self.transmitted,
             "dpdk_enforced_dropped": self.dropped_freed,
             "dpdk_tx_full_drops": self.tx_full_drops,
@@ -867,6 +893,8 @@ class DpdkVerdictSink:
             "dpdk_logged": self.logged,
             "dpdk_marked": self.marked,
         }
+        metrics.update(verdict_shim_metrics("dpdk", self.verdict_path))
+        return metrics
 
 
 def dpdk_metrics(

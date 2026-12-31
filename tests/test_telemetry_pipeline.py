@@ -52,6 +52,7 @@ from firebreak.xdp import (
     pump_xdp,
     xdp_metrics,
 )
+from firebreak.xdpaction import VerdictShimPath
 from tests import pcapgen
 
 RULES = """
@@ -657,3 +658,96 @@ def test_cli_ingest_dashboard_and_otlp_errors(tmp_path, capsys):
         captured = capsys.readouterr()
         assert captured.out == ""
         assert message in captured.err
+
+
+def test_xdp_and_dpdk_verdict_shim_metrics_exported():
+    ruleset = parse_rules_text(RULES)
+    frames = _frames()
+    socket = XdpSocket(
+        chunk_size=256, chunk_count=8, rx_ring_size=4, tx_ring_size=4
+    )
+    peer = XdpPeer(socket, frames)
+    source = XdpSource(socket, peer)
+    sink = XdpVerdictSink(source, verdict_path=VerdictShimPath(slots=16))
+    path = LivePath(CpuBatchClassifier(ruleset))
+    loop = IngestLoop(source, path, batch_size=2, sink=sink)
+    pump_xdp(loop, source)
+    grouped = _by_name(
+        xdp_model_metrics(
+            xdp_metrics(socket, peer, source, sink), engine="cpu-live"
+        )
+    )
+    assert grouped["firebreak_xdp_verdict_map_slots"][0].value == 16
+    assert grouped["firebreak_xdp_verdict_published_total"][0].value == 5
+    assert (
+        grouped["firebreak_xdp_verdict_fail_closed_drops_total"][0].value
+        == 0
+    )
+
+    port = DpdkPort()
+    peer = DpdkPeer(port, frames)
+    source = DpdkSource(port, peer)
+    sink = DpdkVerdictSink(source, verdict_path=VerdictShimPath(slots=16))
+    path = LivePath(CpuBatchClassifier(ruleset))
+    loop = IngestLoop(source, path, batch_size=2, sink=sink)
+    pump_dpdk(loop, source)
+    grouped = _by_name(
+        dpdk_model_metrics(
+            dpdk_metrics(port, peer, source, sink), engine="cpu-live"
+        )
+    )
+    assert grouped["firebreak_dpdk_verdict_map_slots"][0].value == 16
+    assert grouped["firebreak_dpdk_verdict_published_total"][0].value == 5
+    assert (
+        grouped["firebreak_dpdk_verdict_fail_closed_drops_total"][0].value
+        == 0
+    )
+
+
+def test_cli_xdp_and_dpdk_replay_export_verdict_shim(tmp_path, capsys):
+    rules, pcap_path = _cli_fixtures(tmp_path)
+    xdp_prom = tmp_path / "xdp-shim.prom"
+    rc = main(
+        [
+            "xdp-replay",
+            "--rules",
+            str(rules),
+            "--batch-size",
+            "2",
+            "--verdict-map-slots",
+            "4",
+            "--prometheus",
+            str(xdp_prom),
+            str(pcap_path),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.err == ""
+    assert "Verdict shim: 4 slots, 5 published" in captured.out
+    text = xdp_prom.read_text(encoding="utf-8")
+    assert 'firebreak_xdp_verdict_map_slots{engine="cpu-live"} 4' in text
+    assert 'firebreak_xdp_verdict_published_total{engine="cpu-live"} 5' in text
+
+    dpdk_prom = tmp_path / "dpdk-shim.prom"
+    rc = main(
+        [
+            "dpdk-replay",
+            "--rules",
+            str(rules),
+            "--batch-size",
+            "2",
+            "--verdict-map-slots",
+            "4",
+            "--prometheus",
+            str(dpdk_prom),
+            str(pcap_path),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.err == ""
+    assert "Verdict shim: 4 slots, 5 published" in captured.out
+    text = dpdk_prom.read_text(encoding="utf-8")
+    assert 'firebreak_dpdk_verdict_map_slots{engine="cpu-live"} 4' in text
+    assert 'firebreak_dpdk_verdict_published_total{engine="cpu-live"} 5' in text

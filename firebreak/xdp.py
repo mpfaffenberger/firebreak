@@ -24,7 +24,9 @@ adapter has to manage, in platform-independent Python:
   back to UMEM, and chunk ownership is tracked per in-flight frame.
 - ``XdpVerdictSink`` implements ``firebreak.ingest.VerdictSink``: ``pass``
   queues the frame on the TX ring for reinjection, ``drop`` frees its chunk,
-  and a full TX ring fails closed (the chunk is freed and counted).
+  and a full TX ring fails closed (the chunk is freed and counted). An
+  optional ``xdpaction.VerdictShimPath`` routes each decision through the
+  modelled XDP verdict map and action shim before enforcement.
 
 Real AF_XDP sockets need a Linux host with a compatible NIC/driver and UMEM
 registration, so the socket layer stays modelled here; the ring index math and
@@ -41,6 +43,7 @@ from typing import Any, Iterable, Sequence
 from .ingest import IngestLoop
 from .livepath import LiveDecision
 from .pcap import RawFrame
+from .xdpaction import VerdictShimPath, verdict_shim_metrics
 
 DEFAULT_CHUNK_SIZE = 2048
 DEFAULT_CHUNK_COUNT = 256
@@ -678,10 +681,24 @@ class XdpVerdictSink:
     If the TX ring is still full, the frame cannot be enforced, so the sink
     fails closed: the chunk is freed and the event is counted in
     ``tx_full_drops``.
+
+    With a ``verdict_path`` (``xdpaction.VerdictShimPath``) each matched
+    decision is first published into an XDP verdict map and applied through
+    the kernel-side action shim, and enforcement follows the shim's
+    ``XDP_PASS``/``XDP_DROP`` result instead of the raw decision. A shim
+    fail-closed result (missing, mismatched, or stale entry, or an action
+    other than ``XDP_PASS``/``XDP_DROP``) drops the frame with the log flag
+    and is counted in the ``xdp_verdict_*`` metrics; unmatched decisions are
+    counted without being published.
     """
 
-    def __init__(self, source: XdpSource) -> None:
+    def __init__(
+        self,
+        source: XdpSource,
+        verdict_path: VerdictShimPath | None = None,
+    ) -> None:
         self.source = source
+        self.verdict_path = verdict_path
         self.transmitted = 0
         self.dropped_freed = 0
         self.tx_full_drops = 0
@@ -696,7 +713,15 @@ class XdpVerdictSink:
             return
         addr, length = entry
         socket = self.source.socket
-        if decision.passed:
+        passed = decision.passed
+        log = decision.log
+        mark = decision.mark
+        if self.verdict_path is not None:
+            result = self.verdict_path.apply(decision)
+            passed = result.passed
+            log = result.log
+            mark = result.mark
+        if passed:
             sent = socket.transmit(addr, length)
             if not sent:
                 drain_tx(socket, self.source.peer)
@@ -709,13 +734,13 @@ class XdpVerdictSink:
         else:
             self.dropped_freed += 1
             socket.umem.free(addr)
-        if decision.log:
+        if log:
             self.logged += 1
-        if decision.mark:
+        if mark:
             self.marked += 1
 
     def metrics(self) -> dict[str, int]:
-        return {
+        metrics = {
             "xdp_enforced_passed": self.transmitted,
             "xdp_enforced_dropped": self.dropped_freed,
             "xdp_tx_full_drops": self.tx_full_drops,
@@ -723,6 +748,8 @@ class XdpVerdictSink:
             "xdp_logged": self.logged,
             "xdp_marked": self.marked,
         }
+        metrics.update(verdict_shim_metrics("xdp", self.verdict_path))
+        return metrics
 
 
 def xdp_metrics(

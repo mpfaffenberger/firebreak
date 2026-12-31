@@ -34,6 +34,13 @@ from firebreak.livepath import (
 )
 from firebreak.pcap import RawFrame
 from firebreak.rules import parse_rules_text
+from firebreak.xdpaction import (
+    VerdictShimPath,
+    XdpAction,
+    XdpActionShim,
+    XdpVerdictEntry,
+    XdpVerdictMap,
+)
 from tests import pcapgen
 
 RULES = """
@@ -1140,3 +1147,297 @@ def test_dpdk_cli_mbuf_segments(tmp_path, capsys):
                 str(pcap_path),
             ]
         )
+
+
+def _dpdk_pipeline_verdict_metrics(frames, *, verdict_path=None):
+    ruleset = parse_rules_text(RULES)
+    port = DpdkPort(
+        mbuf_size=256, pool_size=8, rx_desc_size=4, tx_desc_size=4
+    )
+    peer = DpdkPeer(port, frames, capture_tx=True)
+    source = DpdkSource(port, peer)
+    sink = DpdkVerdictSink(source, verdict_path=verdict_path)
+    path = LivePath(CpuBatchClassifier(ruleset), max_inflight_batches=2)
+    loop = IngestLoop(
+        source, path, ring_capacity=8, batch_size=3, sink=sink
+    )
+    decisions = pump_dpdk(loop, source)
+    return (
+        decisions,
+        dpdk_metrics(port, peer, source, sink),
+        peer,
+        sink,
+        port,
+    )
+
+
+def test_sink_verdict_path_matches_direct_enforcement():
+    frames = _frames(count=1)
+    direct = _dpdk_pipeline_verdict_metrics(frames)
+    shimmed = _dpdk_pipeline_verdict_metrics(
+        frames, verdict_path=VerdictShimPath(slots=64)
+    )
+    assert [d.to_dict() for d in shimmed[0]] == [
+        d.to_dict() for d in direct[0]
+    ]
+    assert shimmed[2].captured_tx == direct[2].captured_tx
+    direct_metrics, shim_metrics = direct[1], shimmed[1]
+    for key in (
+        "dpdk_enforced_passed",
+        "dpdk_enforced_dropped",
+        "dpdk_tx_full_drops",
+        "dpdk_unmatched_decisions",
+        "dpdk_logged",
+        "dpdk_marked",
+        "dpdk_mbufs_in_use",
+        "dpdk_peer_tx_consumed",
+    ):
+        assert shim_metrics[key] == direct_metrics[key], key
+    assert direct_metrics["dpdk_verdict_map_slots"] == 0
+    assert direct_metrics["dpdk_verdict_published"] == 0
+    assert shim_metrics["dpdk_verdict_map_slots"] == 64
+    assert shim_metrics["dpdk_verdict_published"] == 5
+    assert shim_metrics["dpdk_verdict_map_overwrites"] == 0
+    assert shim_metrics["dpdk_verdict_invalid_decisions"] == 0
+    assert shim_metrics["dpdk_verdict_fail_closed_drops"] == 0
+    assert shimmed[3].verdict_path.stats()["published"] == 5
+    assert shimmed[4].pool.in_use == 0
+    assert shimmed[4].pool.allocated == shimmed[4].pool.freed
+
+
+def test_sink_verdict_path_small_map_overwrites_are_harmless():
+    frames = _frames(count=1)
+    direct = _dpdk_pipeline_verdict_metrics(frames)
+    shimmed = _dpdk_pipeline_verdict_metrics(
+        frames, verdict_path=VerdictShimPath(slots=2)
+    )
+    metrics = shimmed[1]
+    assert shimmed[2].captured_tx == direct[2].captured_tx
+    assert metrics["dpdk_enforced_passed"] == direct[1]["dpdk_enforced_passed"]
+    assert metrics["dpdk_enforced_dropped"] == direct[1]["dpdk_enforced_dropped"]
+    assert metrics["dpdk_verdict_map_slots"] == 2
+    assert metrics["dpdk_verdict_published"] == 5
+    assert metrics["dpdk_verdict_map_overwrites"] == 3
+    assert metrics["dpdk_verdict_mismatched_verdicts"] == 0
+    assert metrics["dpdk_verdict_fail_closed_drops"] == 0
+    assert shimmed[4].pool.in_use == 0
+
+
+@pytest.mark.parametrize(
+    "entry,expected_key",
+    [
+        (None, "dpdk_verdict_missing_verdicts"),
+        (
+            XdpVerdictEntry(action=int(XdpAction.PASS), frame=0, generation=9),
+            "dpdk_verdict_stale_verdicts",
+        ),
+        (
+            XdpVerdictEntry(action=int(XdpAction.PASS), frame=4, generation=0),
+            "dpdk_verdict_mismatched_verdicts",
+        ),
+        (
+            XdpVerdictEntry(action=int(XdpAction.TX), frame=0, generation=0),
+            "dpdk_verdict_invalid_actions",
+        ),
+    ],
+)
+def test_sink_verdict_path_fails_closed_on_shim_result(entry, expected_key):
+    port = DpdkPort(
+        mbuf_size=256, pool_size=2, rx_desc_size=2, tx_desc_size=2
+    )
+    frames = _frames(count=1)[:1]
+    peer = DpdkPeer(port, frames, capture_tx=True)
+    source = DpdkSource(port, peer)
+    assert len(source.receive(2)) == 1
+    assert port.pool.in_use == 1
+    publish_map = XdpVerdictMap(4)
+    shim_map = XdpVerdictMap(4)
+    if entry is not None:
+        shim_map.put(entry)
+    path = VerdictShimPath(
+        verdict_map=publish_map, shim=XdpActionShim(shim_map)
+    )
+    sink = DpdkVerdictSink(source, verdict_path=path)
+    sink.emit(_decision(0, "pass", "allow-web"))
+    metrics = sink.metrics()
+    assert sink.transmitted == 0
+    assert sink.dropped_freed == 1
+    assert sink.logged == 1
+    assert sink.marked == 0
+    assert metrics["dpdk_verdict_fail_closed_drops"] == 1
+    assert metrics[expected_key] == 1
+    assert metrics["dpdk_verdict_published"] == 1
+    assert source.in_flight == 0
+    assert port.pool.in_use == 0
+    assert peer.captured_tx == []
+
+
+def test_sink_verdict_path_invalid_decision_is_published_fail_closed():
+    port = DpdkPort(
+        mbuf_size=256, pool_size=2, rx_desc_size=2, tx_desc_size=2
+    )
+    frames = _frames(count=1)[:1]
+    peer = DpdkPeer(port, frames, capture_tx=True)
+    source = DpdkSource(port, peer)
+    assert len(source.receive(2)) == 1
+    sink = DpdkVerdictSink(source, verdict_path=VerdictShimPath(slots=4))
+    sink.emit(_decision(0, "allow", None))
+    metrics = sink.metrics()
+    assert sink.transmitted == 0
+    assert sink.dropped_freed == 1
+    assert sink.logged == 1
+    assert sink.marked == 0
+    assert metrics["dpdk_verdict_invalid_decisions"] == 1
+    assert metrics["dpdk_verdict_published"] == 1
+    assert metrics["dpdk_verdict_fail_closed_drops"] == 0
+    assert source.in_flight == 0
+    assert port.pool.in_use == 0
+
+
+def test_sink_verdict_path_chain_frees_on_fail_closed():
+    port = DpdkPort(
+        mbuf_size=16,
+        pool_size=4,
+        rx_desc_size=1,
+        tx_desc_size=1,
+        max_segments=3,
+    )
+    peer = DpdkPeer(port, [_raw_frame(b"F" * 40, 0)])
+    source = DpdkSource(port, peer)
+    assert len(source.receive(4)) == 1
+    assert port.pool.in_use == 3
+    path = VerdictShimPath(
+        verdict_map=XdpVerdictMap(4),
+        shim=XdpActionShim(XdpVerdictMap(4)),
+    )
+    sink = DpdkVerdictSink(source, verdict_path=path)
+    sink.emit(_decision(0, "pass", "allow-web"))
+    assert sink.transmitted == 0
+    assert sink.dropped_freed == 1
+    assert sink.metrics()["dpdk_verdict_missing_verdicts"] == 1
+    assert port.pool.in_use == 0
+    assert port.pool.allocated == port.pool.freed
+
+
+def test_sink_verdict_path_unmatched_decision_not_published():
+    port = DpdkPort(
+        mbuf_size=256, pool_size=1, rx_desc_size=1, tx_desc_size=1
+    )
+    peer = DpdkPeer(port)
+    source = DpdkSource(port, peer)
+    sink = DpdkVerdictSink(source, verdict_path=VerdictShimPath(slots=8))
+    sink.emit(_decision(7, "drop", None))
+    metrics = sink.metrics()
+    assert sink.unmatched_decisions == 1
+    assert metrics["dpdk_verdict_map_slots"] == 8
+    assert metrics["dpdk_verdict_published"] == 0
+    assert sink.verdict_path.shim.applied == 0
+
+
+def test_dpdk_cli_verdict_map_slots(tmp_path, capsys):
+    rules_path, pcap_path = _write_cli_fixtures(tmp_path)
+    common = [
+        "--rules",
+        str(rules_path),
+        "--batch-size",
+        "2",
+        "--ring-capacity",
+        "4",
+        "--mbuf-size",
+        "256",
+        "--pool-size",
+        "8",
+        "--rx-desc-size",
+        "4",
+        "--tx-desc-size",
+        "4",
+    ]
+    rc = main(["dpdk-replay", *common, str(pcap_path)])
+    assert rc == 0
+    plain = capsys.readouterr().out
+    assert "Verdict shim:" not in plain
+
+    rc = main(
+        [
+            "dpdk-replay",
+            *common,
+            "--verdict-map-slots",
+            "2",
+            str(pcap_path),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.err == ""
+    lines = captured.out.splitlines()
+    assert any(
+        line.startswith(
+            "DPDK: 5 received, 3 transmitted, 2 dropped, 0 tx-full drops, "
+            "0 of 8 x 256-byte mbufs in use"
+        )
+        for line in lines
+    )
+    shim_line = lines[-1]
+    assert shim_line.startswith(
+        "Verdict shim: 2 slots, 5 published, 3 overwrites, 0 invalid "
+        "decisions, 0 fail-closed drops"
+    )
+    assert "(0 missing, 0 stale, 0 mismatched, 0 invalid actions)" in shim_line
+
+
+def test_dpdk_cli_verdict_map_slots_json_matches_ingest_cli(
+    tmp_path, capsys
+):
+    rules_path, pcap_path = _write_cli_fixtures(tmp_path)
+    common = [
+        "--rules",
+        str(rules_path),
+        "--batch-size",
+        "2",
+        "--ring-capacity",
+        "3",
+        "--json",
+    ]
+    rc = main(
+        [
+            "dpdk-replay",
+            *common,
+            "--verdict-map-slots",
+            "64",
+            str(pcap_path),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.err == ""
+    dpdk_doc = json.loads(captured.out)
+    assert dpdk_doc["dpdk_enforced_passed"] == 3
+    assert dpdk_doc["dpdk_enforced_dropped"] == 2
+    assert dpdk_doc["dpdk_verdict_map_slots"] == 64
+    assert dpdk_doc["dpdk_verdict_published"] == 5
+    assert dpdk_doc["dpdk_verdict_map_overwrites"] == 0
+    assert dpdk_doc["dpdk_verdict_invalid_decisions"] == 0
+    assert dpdk_doc["dpdk_verdict_fail_closed_drops"] == 0
+    assert dpdk_doc["dpdk_verdict_missing_verdicts"] == 0
+    assert dpdk_doc["dpdk_mbufs_in_use"] == 0
+
+    rc = main(["ingest", *common, str(pcap_path)])
+    ingest_doc = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert dpdk_doc["decisions"] == ingest_doc["decisions"]
+
+
+def test_dpdk_cli_verdict_map_slots_validation(tmp_path, capsys):
+    rules_path, pcap_path = _write_cli_fixtures(tmp_path)
+    with pytest.raises(SystemExit):
+        main(
+            [
+                "dpdk-replay",
+                "--rules",
+                str(rules_path),
+                "--verdict-map-slots",
+                "0",
+                str(pcap_path),
+            ]
+        )
+    assert "error:" in capsys.readouterr().err

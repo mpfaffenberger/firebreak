@@ -32,6 +32,13 @@ from firebreak.xdp import (
     pump_xdp,
     xdp_metrics,
 )
+from firebreak.xdpaction import (
+    VerdictShimPath,
+    XdpAction,
+    XdpActionShim,
+    XdpVerdictEntry,
+    XdpVerdictMap,
+)
 from tests import pcapgen
 
 RULES = """
@@ -736,3 +743,264 @@ def test_xdp_cli_errors(tmp_path, capsys):
                 str(pcap_path),
             ]
         )
+
+
+def _pipeline_verdict_metrics(frames, *, verdict_path=None):
+    ruleset = parse_rules_text(RULES)
+    socket = XdpSocket(
+        chunk_size=256, chunk_count=8, rx_ring_size=4, tx_ring_size=4
+    )
+    peer = XdpPeer(socket, frames, capture_tx=True)
+    source = XdpSource(socket, peer)
+    sink = XdpVerdictSink(source, verdict_path=verdict_path)
+    path = LivePath(CpuBatchClassifier(ruleset), max_inflight_batches=2)
+    loop = IngestLoop(
+        source, path, ring_capacity=8, batch_size=3, sink=sink
+    )
+    decisions = pump_xdp(loop, source)
+    return (
+        decisions,
+        xdp_metrics(socket, peer, source, sink),
+        peer,
+        sink,
+        socket,
+    )
+
+
+def test_sink_verdict_path_matches_direct_enforcement():
+    frames = _frames()
+    direct = _pipeline_verdict_metrics(frames)
+    shimmed = _pipeline_verdict_metrics(
+        frames, verdict_path=VerdictShimPath(slots=64)
+    )
+    assert [d.to_dict() for d in shimmed[0]] == [
+        d.to_dict() for d in direct[0]
+    ]
+    assert shimmed[2].captured_tx == direct[2].captured_tx
+    direct_metrics, shim_metrics = direct[1], shimmed[1]
+    for key in (
+        "xdp_enforced_passed",
+        "xdp_enforced_dropped",
+        "xdp_tx_full_drops",
+        "xdp_unmatched_decisions",
+        "xdp_logged",
+        "xdp_marked",
+        "xdp_umem_chunks_in_use",
+        "xdp_completions_recycled",
+    ):
+        assert shim_metrics[key] == direct_metrics[key], key
+    assert direct_metrics["xdp_verdict_map_slots"] == 0
+    assert direct_metrics["xdp_verdict_published"] == 0
+    assert shim_metrics["xdp_verdict_map_slots"] == 64
+    assert shim_metrics["xdp_verdict_published"] == 5
+    assert shim_metrics["xdp_verdict_map_overwrites"] == 0
+    assert shim_metrics["xdp_verdict_invalid_decisions"] == 0
+    assert shim_metrics["xdp_verdict_fail_closed_drops"] == 0
+    assert shimmed[3].verdict_path.stats()["published"] == 5
+    assert shimmed[4].umem.in_use == shimmed[4].fill.available
+
+
+def test_sink_verdict_path_small_map_overwrites_are_harmless():
+    frames = _frames()
+    direct = _pipeline_verdict_metrics(frames)
+    shimmed = _pipeline_verdict_metrics(
+        frames, verdict_path=VerdictShimPath(slots=2)
+    )
+    metrics = shimmed[1]
+    assert shimmed[2].captured_tx == direct[2].captured_tx
+    assert metrics["xdp_enforced_passed"] == direct[1]["xdp_enforced_passed"]
+    assert metrics["xdp_enforced_dropped"] == direct[1]["xdp_enforced_dropped"]
+    assert metrics["xdp_verdict_map_slots"] == 2
+    assert metrics["xdp_verdict_published"] == 5
+    assert metrics["xdp_verdict_map_overwrites"] == 3
+    assert metrics["xdp_verdict_mismatched_verdicts"] == 0
+    assert metrics["xdp_verdict_fail_closed_drops"] == 0
+
+
+@pytest.mark.parametrize(
+    "entry,expected_key",
+    [
+        (None, "xdp_verdict_missing_verdicts"),
+        (
+            XdpVerdictEntry(action=int(XdpAction.PASS), frame=0, generation=9),
+            "xdp_verdict_stale_verdicts",
+        ),
+        (
+            XdpVerdictEntry(action=int(XdpAction.PASS), frame=4, generation=0),
+            "xdp_verdict_mismatched_verdicts",
+        ),
+        (
+            XdpVerdictEntry(action=int(XdpAction.TX), frame=0, generation=0),
+            "xdp_verdict_invalid_actions",
+        ),
+    ],
+)
+def test_sink_verdict_path_fails_closed_on_shim_result(entry, expected_key):
+    socket = XdpSocket(
+        chunk_size=256, chunk_count=2, rx_ring_size=2, tx_ring_size=2
+    )
+    peer = XdpPeer(socket, _frames(count=1)[:1], capture_tx=True)
+    source = XdpSource(socket, peer)
+    assert len(source.receive(1)) == 1
+    publish_map = XdpVerdictMap(4)
+    shim_map = XdpVerdictMap(4)
+    if entry is not None:
+        shim_map.put(entry)
+    path = VerdictShimPath(
+        verdict_map=publish_map, shim=XdpActionShim(shim_map)
+    )
+    sink = XdpVerdictSink(source, verdict_path=path)
+    sink.emit(_decision(0, "pass", "allow-web"))
+    metrics = sink.metrics()
+    assert sink.transmitted == 0
+    assert sink.dropped_freed == 1
+    assert sink.logged == 1
+    assert sink.marked == 0
+    assert metrics["xdp_verdict_fail_closed_drops"] == 1
+    assert metrics[expected_key] == 1
+    assert metrics["xdp_verdict_published"] == 1
+    assert source.in_flight == 0
+    assert socket.umem.in_use == socket.fill.available
+    assert peer.captured_tx == []
+
+
+def test_sink_verdict_path_invalid_decision_is_published_fail_closed():
+    socket = XdpSocket(
+        chunk_size=256, chunk_count=2, rx_ring_size=2, tx_ring_size=2
+    )
+    peer = XdpPeer(socket, _frames(count=1)[:1], capture_tx=True)
+    source = XdpSource(socket, peer)
+    assert len(source.receive(1)) == 1
+    sink = XdpVerdictSink(source, verdict_path=VerdictShimPath(slots=4))
+    sink.emit(_decision(0, "allow", None))
+    metrics = sink.metrics()
+    assert sink.transmitted == 0
+    assert sink.dropped_freed == 1
+    assert sink.logged == 1
+    assert sink.marked == 0
+    assert metrics["xdp_verdict_invalid_decisions"] == 1
+    assert metrics["xdp_verdict_published"] == 1
+    assert metrics["xdp_verdict_fail_closed_drops"] == 0
+    assert source.in_flight == 0
+    assert socket.umem.in_use == socket.fill.available
+
+
+def test_sink_verdict_path_unmatched_decision_not_published():
+    socket = XdpSocket(
+        chunk_size=64, chunk_count=1, rx_ring_size=1, tx_ring_size=1
+    )
+    peer = XdpPeer(socket)
+    source = XdpSource(socket, peer)
+    sink = XdpVerdictSink(source, verdict_path=VerdictShimPath(slots=8))
+    sink.emit(_decision(7, "drop", None))
+    metrics = sink.metrics()
+    assert sink.unmatched_decisions == 1
+    assert metrics["xdp_verdict_map_slots"] == 8
+    assert metrics["xdp_verdict_published"] == 0
+    assert sink.verdict_path.shim.applied == 0
+
+
+def test_xdp_cli_verdict_map_slots(tmp_path, capsys):
+    rules_path, pcap_path = _write_cli_fixtures(tmp_path)
+    common = [
+        "--rules",
+        str(rules_path),
+        "--batch-size",
+        "2",
+        "--ring-capacity",
+        "4",
+        "--chunk-size",
+        "256",
+        "--chunks",
+        "8",
+        "--rx-ring-size",
+        "4",
+        "--tx-ring-size",
+        "4",
+    ]
+    rc = main(["xdp-replay", *common, str(pcap_path)])
+    assert rc == 0
+    plain = capsys.readouterr().out
+    assert "Verdict shim:" not in plain
+
+    rc = main(
+        [
+            "xdp-replay",
+            *common,
+            "--verdict-map-slots",
+            "2",
+            str(pcap_path),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.err == ""
+    lines = captured.out.splitlines()
+    assert any(
+        line.startswith(
+            "XDP: 5 received, 3 transmitted, 2 dropped, 0 tx-full drops, "
+            "3 completions recycled"
+        )
+        for line in lines
+    )
+    shim_line = lines[-1]
+    assert shim_line.startswith(
+        "Verdict shim: 2 slots, 5 published, 3 overwrites, 0 invalid "
+        "decisions, 0 fail-closed drops"
+    )
+    assert "(0 missing, 0 stale, 0 mismatched, 0 invalid actions)" in shim_line
+
+
+def test_xdp_cli_verdict_map_slots_json_matches_ingest_cli(tmp_path, capsys):
+    rules_path, pcap_path = _write_cli_fixtures(tmp_path)
+    common = [
+        "--rules",
+        str(rules_path),
+        "--batch-size",
+        "2",
+        "--ring-capacity",
+        "3",
+        "--json",
+    ]
+    rc = main(
+        [
+            "xdp-replay",
+            *common,
+            "--verdict-map-slots",
+            "64",
+            str(pcap_path),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.err == ""
+    xdp_doc = json.loads(captured.out)
+    assert xdp_doc["xdp_enforced_passed"] == 3
+    assert xdp_doc["xdp_enforced_dropped"] == 2
+    assert xdp_doc["xdp_verdict_map_slots"] == 64
+    assert xdp_doc["xdp_verdict_published"] == 5
+    assert xdp_doc["xdp_verdict_map_overwrites"] == 0
+    assert xdp_doc["xdp_verdict_invalid_decisions"] == 0
+    assert xdp_doc["xdp_verdict_fail_closed_drops"] == 0
+    assert xdp_doc["xdp_verdict_missing_verdicts"] == 0
+
+    rc = main(["ingest", *common, str(pcap_path)])
+    ingest_doc = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert xdp_doc["decisions"] == ingest_doc["decisions"]
+
+
+def test_xdp_cli_verdict_map_slots_validation(tmp_path, capsys):
+    rules_path, pcap_path = _write_cli_fixtures(tmp_path)
+    with pytest.raises(SystemExit):
+        main(
+            [
+                "xdp-replay",
+                "--rules",
+                str(rules_path),
+                "--verdict-map-slots",
+                "0",
+                str(pcap_path),
+            ]
+        )
+    assert "error:" in capsys.readouterr().err

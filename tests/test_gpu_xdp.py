@@ -28,6 +28,7 @@ from firebreak.xdp import (  # noqa: E402
     pump_xdp,
     xdp_metrics,
 )
+from firebreak.xdpaction import VerdictShimPath  # noqa: E402
 from tests import pcapgen  # noqa: E402
 
 GPU_REASON = "CUDA GPU or Numba CUDA toolchain unavailable"
@@ -101,13 +102,13 @@ def _write_fixtures(tmp_path: Path):
     return rules_path, pcap_path
 
 
-def _run_xdp(classifier, frames):
+def _run_xdp(classifier, frames, *, verdict_path=None):
     socket = XdpSocket(
         chunk_size=256, chunk_count=8, rx_ring_size=4, tx_ring_size=4
     )
     peer = XdpPeer(socket, frames, capture_tx=True)
     source = XdpSource(socket, peer)
-    sink = XdpVerdictSink(source)
+    sink = XdpVerdictSink(source, verdict_path=verdict_path)
     path = LivePath(classifier, max_inflight_batches=2)
     loop = IngestLoop(
         source, path, ring_capacity=8, batch_size=3, sink=sink
@@ -268,3 +269,103 @@ def test_xdp_cli_gpu_unavailable(tmp_path, capsys, monkeypatch):
     captured = capsys.readouterr()
     assert rc == 2
     assert "error:" in captured.err
+
+
+@requires_gpu
+def test_gpu_xdp_verdict_path_matches_cpu():
+    ruleset = parse_rules_text(RULES)
+    frames = _frames(count=2)
+    cpu = _run_xdp(
+        CpuBatchClassifier(ruleset),
+        frames,
+        verdict_path=VerdictShimPath(slots=8),
+    )
+    gpu = _run_xdp(
+        GpuBatchClassifier(ruleset),
+        frames,
+        verdict_path=VerdictShimPath(slots=8),
+    )
+    assert _decisions_without_generation(gpu[0]) == _decisions_without_generation(
+        cpu[0]
+    )
+    assert gpu[4].captured_tx == cpu[4].captured_tx
+    for key in (
+        "xdp_frames_received",
+        "xdp_enforced_passed",
+        "xdp_enforced_dropped",
+        "xdp_tx_full_drops",
+        "xdp_unmatched_decisions",
+        "xdp_frames_in_flight",
+        "xdp_umem_chunks_in_use",
+        "xdp_logged",
+        "xdp_marked",
+        "xdp_verdict_map_slots",
+        "xdp_verdict_published",
+        "xdp_verdict_map_overwrites",
+        "xdp_verdict_invalid_decisions",
+        "xdp_verdict_fail_closed_drops",
+        "xdp_verdict_missing_verdicts",
+        "xdp_verdict_stale_verdicts",
+        "xdp_verdict_mismatched_verdicts",
+        "xdp_verdict_invalid_actions",
+    ):
+        assert gpu[3][key] == cpu[3][key], key
+    assert gpu[3]["xdp_verdict_map_slots"] == 8
+    assert gpu[3]["xdp_verdict_published"] == 10
+    assert gpu[3]["xdp_verdict_map_overwrites"] == 2
+    assert gpu[3]["xdp_verdict_fail_closed_drops"] == 0
+    assert gpu[3]["xdp_frames_in_flight"] == 0
+
+
+@requires_gpu
+def test_gpu_xdp_cli_verdict_map_slots_matches_cpu(tmp_path, capsys):
+    rules_path, pcap_path = _write_fixtures(tmp_path)
+    common = [
+        "--rules",
+        str(rules_path),
+        "--batch-size",
+        "2",
+        "--ring-capacity",
+        "3",
+        "--chunk-size",
+        "256",
+        "--chunks",
+        "8",
+        "--rx-ring-size",
+        "4",
+        "--tx-ring-size",
+        "4",
+        "--verdict-map-slots",
+        "2",
+        "--json",
+        str(pcap_path),
+    ]
+    rc = main(["xdp-replay", *common])
+    cpu_doc = json.loads(capsys.readouterr().out)
+    assert rc == 0
+
+    rc = main(["xdp-replay", "--engine", "gpu", *common])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.err == ""
+    gpu_doc = json.loads(captured.out)
+    assert gpu_doc["engine"] == "gpu-live"
+    assert gpu_doc["gpu"] and "RTX 3090" in gpu_doc["gpu"]
+    for doc in (cpu_doc, gpu_doc):
+        for decision in doc["decisions"]:
+            decision.pop("generation", None)
+    assert gpu_doc["decisions"] == cpu_doc["decisions"]
+    for key in (
+        "xdp_enforced_passed",
+        "xdp_enforced_dropped",
+        "xdp_tx_full_drops",
+        "xdp_verdict_map_slots",
+        "xdp_verdict_published",
+        "xdp_verdict_map_overwrites",
+        "xdp_verdict_fail_closed_drops",
+    ):
+        assert gpu_doc[key] == cpu_doc[key], key
+    assert gpu_doc["xdp_verdict_map_slots"] == 2
+    assert gpu_doc["xdp_verdict_published"] == 5
+    assert gpu_doc["xdp_verdict_map_overwrites"] == 3
+    assert gpu_doc["xdp_verdict_fail_closed_drops"] == 0
