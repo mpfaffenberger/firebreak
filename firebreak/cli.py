@@ -90,6 +90,7 @@ from .telemetry import (
     OtlpHttpExporter,
     bench_suite_metrics,
     dpdk_model_metrics,
+    dpdk_queue_model_metrics,
     flow_table_metrics,
     ingest_metrics as build_ingest_metrics,
     live_path_metrics,
@@ -915,6 +916,7 @@ def build_parser() -> argparse.ArgumentParser:
             "and live metrics"
         ),
     )
+    _add_stage_export_arguments(dpdk_mq_parser)
     dpdk_mq_parser.add_argument(
         "pcap", metavar="PCAP", help="classic pcap file to replay"
     )
@@ -3051,6 +3053,21 @@ def _run_dpdk_mq_replay(args: argparse.Namespace) -> int:
     live_metrics = path.metrics()
     mq_doc = dpdk_queue_metrics(port, peer, source, sink)
     queues_doc = queue_metrics(port, peer, source)
+
+    if args.prometheus or args.dashboard or args.otlp_file:
+        samples = live_path_metrics(live_metrics, engine=engine, gpu=gpu_name)
+        samples.extend(
+            build_ingest_metrics(
+                ingest_metrics, engine=engine, include_build_info=False
+            )
+        )
+        samples.extend(
+            dpdk_queue_model_metrics(
+                mq_doc, engine=engine, include_build_info=False
+            )
+        )
+        if not _write_stage_exports(samples, args):
+            return 1
 
     if args.json:
         document = {
