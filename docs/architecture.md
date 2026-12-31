@@ -76,8 +76,8 @@ Firebreak is an experimental GPU-accelerated packet classifier and intrusion-det
   enforcement; see [xdp-actions.md](xdp-actions.md).
 - **Phase 4 multi-queue model:** `firebreak.dpdkqueue` extends that model
   to multiple RX/TX queues sharing one pool, Toeplitz RSS/RETA steering,
-  per-queue stalls, queue-affine fail-closed TX, and
-  `firebreak dpdk-mq-replay`; see
+  per-queue stalls, queue-affine fail-closed TX, and `firebreak
+  dpdk-mq-replay` (telemetry exports and `--serve`); see
   [dpdk-multiqueue.md](dpdk-multiqueue.md).
 
 ### Live verdict application
@@ -124,9 +124,9 @@ Firebreak is an experimental GPU-accelerated packet classifier and intrusion-det
   --prometheus/--dashboard/--otlp-file` treating the suite, check, and
   benchmark-engine labels as first-class exporter series (decision 27); see
   [telemetry.md](telemetry.md) and [bench-suite.md](bench-suite.md). The
-  pipeline commands `ingest`, `xdp-replay`, `xdp-apply`, and `dpdk-replay`
-  serve their combined samples over HTTP with `--serve [HOST:]PORT` /
-  `--serve-seconds N` (decision 32).
+  pipeline commands `ingest`, `xdp-replay`, `xdp-apply`, `dpdk-replay`, and
+  `dpdk-mq-replay` serve their combined samples over HTTP with
+  `--serve [HOST:]PORT` / `--serve-seconds N` (decision 32).
 
 ### IDS path
 
@@ -625,16 +625,19 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     drain/retry then fail-closed free, frees drops, and closes unmatched
     decisions. `pump_dpdk_queues` drains the live path until exhausted and
     drains TX so the pool returns all-free. `firebreak dpdk-mq-replay` exposes
-    `--rx-queues`, `--tx-queues`, `--rx-desc-size`, `--tx-desc-size` and
-    text/JSON output with `dpdk_mq_*` metrics and per-queue stats, tested on
-    the CPU reference and differentially on the RTX 3090
-    (`tests/test_dpdkqueue.py`, `tests/test_gpu_dpdkqueue.py`). Exact semantics
-    are in [dpdk-multiqueue.md](dpdk-multiqueue.md).
+    `--rx-queues`, `--tx-queues`, `--rx-desc-size`, `--tx-desc-size`, and
+    text/JSON output with `dpdk_mq_*` metrics and per-queue stats, plus
+    `--prometheus`/`--dashboard`/`--otlp-file` exports and `--serve`
+    HTTP metrics; tested on the CPU reference and differentially on the
+    RTX 3090 (`tests/test_dpdkqueue.py`, `tests/test_gpu_dpdkqueue.py`,
+    `tests/test_pipeline_serve.py`, `tests/test_gpu_pipeline_serve.py`).
+    Exact semantics are in [dpdk-multiqueue.md](dpdk-multiqueue.md).
 32. **Phase 4 pipeline HTTP metrics endpoint (`--serve` on `ingest`,
-    `xdp-replay`, `xdp-apply`, `dpdk-replay`).** The four pipeline commands
-    accept `--serve [HOST:]PORT` and `--serve-seconds N` and serve the same
-    combined metric samples their `--prometheus`/`--dashboard`/`--otlp-file`
-    exports write through the existing `MetricsHttpServer`: `/metrics`
+    `xdp-replay`, `xdp-apply`, `dpdk-replay`, `dpdk-mq-replay`).** The five
+    pipeline commands accept `--serve [HOST:]PORT` and `--serve-seconds N`
+    and serve the same combined metric samples their
+    `--prometheus`/`--dashboard`/`--otlp-file` exports write through the
+    existing `MetricsHttpServer`: `/metrics`
     (Prometheus text identical to the `--prometheus` file), the HTML
     dashboard at `/` and `/dashboard`, and `ok` at `/healthz`, all labeled
     with the classifier `engine` (`cpu-live`/`gpu-live`) and carrying

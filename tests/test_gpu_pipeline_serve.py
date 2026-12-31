@@ -38,13 +38,14 @@ rules:
     protocol: icmp
 """
 
-COMMANDS = ("ingest", "xdp-replay", "xdp-apply", "dpdk-replay")
+COMMANDS = ("ingest", "xdp-replay", "xdp-apply", "dpdk-replay", "dpdk-mq-replay")
 
 GPU_MARKERS = {
     "ingest": "firebreak_ingest_ring_capacity",
     "xdp-replay": "firebreak_xdp_chunk_size",
     "xdp-apply": "firebreak_xdp_action_map_slots",
     "dpdk-replay": "firebreak_dpdk_mbuf_size",
+    "dpdk-mq-replay": "firebreak_dpdk_mq_mbuf_size",
 }
 
 
@@ -183,5 +184,42 @@ def test_gpu_ingest_serve_keeps_json_stdout_clean(tmp_path, capsys):
     assert results == [0]
     document = json.loads(captured.out)
     assert document["engine"] == "gpu-live"
+    assert "RTX 3090" in document["gpu"]
+    assert "metrics scrape endpoint:" in captured.err
+
+
+@requires_gpu
+def test_gpu_dpdk_mq_serve_keeps_json_stdout_clean(tmp_path, capsys):
+    rules, pcap = _write_fixtures(tmp_path)
+    port = _free_port()
+    results: list[int] = []
+    argv = [
+        "dpdk-mq-replay",
+        "--rules",
+        str(rules),
+        "--engine",
+        "gpu",
+        "--batch-size",
+        "2",
+        "--json",
+        "--serve",
+        f"127.0.0.1:{port}",
+        "--serve-seconds",
+        "1",
+        str(pcap),
+    ]
+    thread = threading.Thread(target=lambda: results.append(main(argv)))
+    thread.start()
+    status, _, body = _wait_for_http(port)
+    assert status == 200
+    assert b'firebreak_live_packets_total{engine="gpu-live"} 5' in body
+    assert b"firebreak_dpdk_mq_frames_received_total" in body
+    thread.join(timeout=20)
+    assert not thread.is_alive()
+    captured = capsys.readouterr()
+    assert results == [0]
+    document = json.loads(captured.out)
+    assert document["engine"] == "gpu-live"
+    assert document["dpdk_mq_frames_received"] == 5
     assert "RTX 3090" in document["gpu"]
     assert "metrics scrape endpoint:" in captured.err

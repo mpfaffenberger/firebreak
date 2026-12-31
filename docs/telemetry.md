@@ -25,8 +25,9 @@ external assets (`--dashboard FILE`);
   (`ingest_metrics`, `xdp_model_metrics`, `dpdk_model_metrics`,
   `dpdk_queue_model_metrics`), exported by `firebreak ingest`, `firebreak
   xdp-replay`, `firebreak dpdk-replay`, and `firebreak dpdk-mq-replay`,
-  and served over HTTP from the first three pipeline commands with
-  `--serve [HOST:]PORT`.
+  and served over HTTP from `firebreak ingest`, `firebreak xdp-replay`,
+  `firebreak xdp-apply`, `firebreak dpdk-replay`, and `firebreak
+  dpdk-mq-replay` with `--serve [HOST:]PORT`.
 
 All exports are generated from the same metric samples, so the numbers in the
 dashboard, the scraped file, and the HTTP endpoint always agree.
@@ -359,7 +360,7 @@ mapping (the multi-queue DPDK RSS port model: shared mbuf pool, RSS
 steering, queue-affine TX). Every sample carries the `engine` label; the
 command `firebreak dpdk-mq-replay` exports this family with the
 live-path and ingest families (`--prometheus`, `--dashboard`,
-`--otlp-file`; files only, no `--serve` yet).
+`--otlp-file`, and `--serve`).
 
 | Summary key | Prometheus metric | Type |
 | --- | --- | --- |
@@ -455,23 +456,24 @@ firebreak ingest --rules FILE [--pipeline serial|threaded] [--json] [--prometheu
 firebreak xdp-replay --rules FILE [--verdict-map-slots N] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT [--serve-seconds N]] PCAP
 firebreak xdp-apply --rules FILE [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT [--serve-seconds N]] PCAP
 firebreak dpdk-replay --rules FILE [--verdict-map-slots N] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT [--serve-seconds N]] PCAP
-firebreak dpdk-mq-replay --rules FILE [--rx-queues N] [--tx-queues N] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAP
+firebreak dpdk-mq-replay --rules FILE [--rx-queues N] [--tx-queues N] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT [--serve-seconds N]] PCAP
 ```
 
 A pipeline export combines the live-path families (so
 `firebreak_live_gpu_info` and one `firebreak_build_info` are included when
 relevant) with the ingest families, plus the XDP, XDP action shim, DPDK,
 or DPDK multi-queue families for the model commands, all labeled with the
-classifier `engine` (`cpu-live` or `gpu-live`). `firebreak dpdk-mq-replay`
-exports files only and does not take `--serve`.
+classifier `engine` (`cpu-live` or `gpu-live`).
 
 ### Pipeline HTTP scrape endpoint
 
-`firebreak ingest`, `firebreak xdp-replay`, `firebreak xdp-apply`, and
-`firebreak dpdk-replay` also accept `--serve [HOST:]PORT` and
-`--serve-seconds N` and serve the same combined samples over HTTP with the
-`MetricsHttpServer` routes: `/metrics` (Prometheus text), `/` and
-`/dashboard` (HTML dashboard), and `/healthz` (`ok`). The served bytes at
+`firebreak ingest`, `firebreak xdp-replay`, `firebreak xdp-apply`,
+`firebreak dpdk-replay`, and `firebreak dpdk-mq-replay` also accept
+`--serve [HOST:]PORT` and `--serve-seconds N` and serve the same combined
+samples (including the model family for the model commands, such as
+`firebreak_dpdk_mq_*`) over HTTP with the `MetricsHttpServer` routes:
+`/metrics` (Prometheus text), `/` and `/dashboard` (HTML dashboard), and
+`/healthz` (`ok`). The served bytes at
 `/metrics` match the `--prometheus FILE` export for the same run, and the
 flags combine freely with the file exports and with `--json` or text output.
 

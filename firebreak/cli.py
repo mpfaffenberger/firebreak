@@ -948,6 +948,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     _add_stage_export_arguments(dpdk_mq_parser)
+    _add_serve_arguments(dpdk_mq_parser)
     dpdk_mq_parser.add_argument(
         "pcap", metavar="PCAP", help="classic pcap file to replay"
     )
@@ -3030,6 +3031,8 @@ def _run_dpdk_replay(args: argparse.Namespace) -> int:
 
 
 def _run_dpdk_mq_replay(args: argparse.Namespace) -> int:
+    if _serve_seconds_requires_serve(args):
+        return 2
     try:
         ruleset = load_rules_file(args.rules)
     except RuleError as exc:
@@ -3117,7 +3120,13 @@ def _run_dpdk_mq_replay(args: argparse.Namespace) -> int:
     mq_doc = dpdk_queue_metrics(port, peer, source, sink)
     queues_doc = queue_metrics(port, peer, source)
 
-    if args.prometheus or args.dashboard or args.otlp_file:
+    samples: list[Any] = []
+    if (
+        args.prometheus
+        or args.dashboard
+        or args.otlp_file
+        or args.serve is not None
+    ):
         samples = live_path_metrics(live_metrics, engine=engine, gpu=gpu_name)
         samples.extend(
             build_ingest_metrics(
@@ -3131,6 +3140,9 @@ def _run_dpdk_mq_replay(args: argparse.Namespace) -> int:
         )
         if not _write_stage_exports(samples, args):
             return 1
+    server, serving = _start_metrics_server(args, samples)
+    if not serving:
+        return 1
 
     if args.json:
         document = {
@@ -3147,16 +3159,17 @@ def _run_dpdk_mq_replay(args: argparse.Namespace) -> int:
         }
         json.dump(document, sys.stdout, indent=2)
         sys.stdout.write("\n")
-        return 0
-
-    for decision in decisions:
-        print(format_live_decision_text(decision))
-    if decisions:
-        print()
-    for line in format_live_metrics_lines(live_metrics, gpu_name):
-        print(line)
-    print(format_ingest_ring_line(ingest_metrics))
-    print(format_dpdk_mq_line(mq_doc))
+    else:
+        for decision in decisions:
+            print(format_live_decision_text(decision))
+        if decisions:
+            print()
+        for line in format_live_metrics_lines(live_metrics, gpu_name):
+            print(line)
+        print(format_ingest_ring_line(ingest_metrics))
+        print(format_dpdk_mq_line(mq_doc))
+    sys.stdout.flush()
+    _wait_on_metrics_server(server, args)
     return 0
 
 

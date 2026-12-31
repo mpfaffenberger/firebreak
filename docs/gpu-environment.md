@@ -170,3 +170,12 @@ on the RTX 3090 through `tests/test_gpu_pipeline_export.py`. Verified on
 parity for the `firebreak_dpdk_mq_*` family with GPU engine labels and one
 `firebreak_build_info`), `tests/test_telemetry_pipeline.py` 15 passed, and
 the full suite 723 passed.
+
+The multi-queue DPDK HTTP scrape endpoint (`firebreak dpdk-mq-replay
+--serve`) is verified on the RTX 3090 through
+`tests/test_gpu_pipeline_serve.py`. Verified on 2026-12-30:
+`tests/test_gpu_pipeline_serve.py` 7 passed (GPU markers including
+`firebreak_dpdk_mq_mbuf_size`, `gpu-live` labels, `firebreak_live_gpu_info`,
+and clean `--json` stdout for `dpdk-mq-replay`), `tests/test_pipeline_serve.py`
+25 passed on the CPU reference, `tests/test_gpu_dpdkqueue.py` 4 passed, the
+full suite 773 passed, and flake8 clean.

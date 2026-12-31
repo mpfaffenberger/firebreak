@@ -90,9 +90,10 @@ mismatched, stale, or non-pass/drop entries; see
 shim can also be opt-in wired into the AF_XDP and DPDK sinks as a
 kernel-shim path (`VerdictShimPath`, `xdp-replay`/`dpdk-replay
 --verdict-map-slots N`). `ingest`, `xdp-replay`,
-`xdp-apply`, and `dpdk-replay` can serve their combined metric families
-over HTTP with `--serve [HOST:]PORT` / `--serve-seconds N` (the same
-`/metrics`, `/`, and `/healthz` routes as `live-apply --serve`).
+`xdp-apply`, `dpdk-replay`, and `dpdk-mq-replay` can serve their combined
+metric families over HTTP with `--serve [HOST:]PORT` /
+`--serve-seconds N` (the same `/metrics`, `/`, and `/healthz` routes as
+`live-apply --serve`).
 Real AF_XDP/DPDK socket adapters and real eBPF/XDP program integration remain
 open. See [docs/live-path.md](docs/live-path.md),
 [docs/ingest.md](docs/ingest.md), [docs/xdp.md](docs/xdp.md),
@@ -129,7 +130,7 @@ ingress ring, threaded pipeline, AF_XDP, DPDK, DPDK multi-queue, and
 XDP action shim counters through `firebreak ingest`, `firebreak
 xdp-replay`, `firebreak xdp-apply`, `firebreak dpdk-replay`, and
 `firebreak dpdk-mq-replay` (`--prometheus`/`--dashboard`/
-`--otlp-file`), combining them with the live-path samples. Environment and packaging checks
+`--otlp-file`/`--serve`), combining them with the live-path samples. Environment and packaging checks
 (`firebreak.setupcheck`, `firebreak doctor`) plus the RTX 3090 setup and
 packaging guide round out Phase 5. See [docs/setup.md](docs/setup.md).
 
@@ -167,6 +168,7 @@ python -m firebreak dpdk-replay --rules path\to\rules.yaml --mbuf-size 2048 path
 python -m firebreak dpdk-replay --rules path\to\rules.yaml --mbuf-size 2048 --mbuf-segments 4 path\to\trace.pcap
 python -m firebreak xdp-replay --rules path\to\rules.yaml --verdict-map-slots 64 path\to\trace.pcap
 python -m firebreak dpdk-replay --rules path\to\rules.yaml --verdict-map-slots 64 path\to\trace.pcap
+python -m firebreak dpdk-mq-replay --rules path\to\rules.yaml --serve 127.0.0.1:9105 --serve-seconds 5 path\to\trace.pcap
 python -m firebreak rulepack list --packs examples\rulepacks
 python -m firebreak rulepack show web-baseline --packs examples\rulepacks
 python -m firebreak rulepack validate --packs examples\rulepacks
