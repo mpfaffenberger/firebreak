@@ -115,7 +115,9 @@ paths, and closed-session guards. See `tests/test_xdpio.py`.
 
 ## Out of scope
 
-The full AF_XDP packet pump loop, wiring the session to
-`XdpSource`/`XdpVerdictSink`, multi-queue sockets, real AF_XDP syscalls
-against a live kernel from the Windows host (there is none), and the eBPF
-instruction model/interpreter (#80).
+The AF_XDP ring packet pump loop lives in `firebreak.xdppump` (see
+[xdp-pump.md](xdp-pump.md)); wiring the session and pump to
+`XdpSource`/`XdpVerdictSink` in a live Linux adapter loop, multi-queue
+sockets, real AF_XDP syscalls against a live kernel from the Windows host
+(there is none), and the eBPF instruction model/interpreter (#80) remain
+out of scope.

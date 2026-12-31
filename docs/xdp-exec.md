@@ -145,8 +145,9 @@ records.
 ## Out of scope
 
 The `poll()`/`sendto()` wakeup and readiness I/O layer lives in
-`firebreak.xdpio` (see [xdp-io.md](xdp-io.md)); the full packet pump loop,
-attaching the session to `XdpRingBuffer`/`XdpSource`/`XdpVerdictSink`,
+`firebreak.xdpio` (see [xdp-io.md](xdp-io.md)) and the ring packet pump
+loop lives in `firebreak.xdppump` (see [xdp-pump.md](xdp-pump.md)); a live
+Linux adapter loop attaching them to `XdpSource`/`XdpVerdictSink`,
 multi-queue AF_XDP, real AF_XDP syscalls against a live kernel from the
 Windows host (there is none), and the eBPF instruction model/interpreter
 (#80) remain out of scope.
