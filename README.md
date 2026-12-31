@@ -85,7 +85,10 @@ userspace decisions are published into a fixed-size verdict map tagged with
 frame identity and policy generation, and the kernel-side shim applies
 `XDP_PASS`/`XDP_DROP` while failing closed (log, never mark) on missing,
 mismatched, stale, or non-pass/drop entries; see
-[docs/xdp-actions.md](docs/xdp-actions.md).
+[docs/xdp-actions.md](docs/xdp-actions.md). `ingest`, `xdp-replay`,
+`xdp-apply`, and `dpdk-replay` can serve their combined metric families
+over HTTP with `--serve [HOST:]PORT` / `--serve-seconds N` (the same
+`/metrics`, `/`, and `/healthz` routes as `live-apply --serve`).
 Real AF_XDP/DPDK socket adapters and real eBPF/XDP program integration remain
 open. See [docs/live-path.md](docs/live-path.md),
 [docs/ingest.md](docs/ingest.md), [docs/xdp.md](docs/xdp.md),
@@ -154,6 +157,7 @@ python -m firebreak ingest --rules path\to\rules.yaml --pipeline threaded path\t
 python -m firebreak xdp-replay --rules path\to\rules.yaml --chunk-size 2048 path\to\trace.pcap
 python -m firebreak xdp-apply --rules path\to\rules.yaml path\to\trace.pcap
 python -m firebreak xdp-apply --engine gpu --rules path\to\rules.yaml --map-slots 256 path\to\trace.pcap
+python -m firebreak ingest --rules path\to\rules.yaml --serve 127.0.0.1:9105 --serve-seconds 5 path\to\trace.pcap
 python -m firebreak dpdk-replay --rules path\to\rules.yaml --mbuf-size 2048 path\to\trace.pcap
 python -m firebreak rulepack list --packs examples\rulepacks
 python -m firebreak rulepack show web-baseline --packs examples\rulepacks

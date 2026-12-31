@@ -97,7 +97,7 @@ backpressure counters described in [live-path.md](live-path.md).
 ```
 firebreak ingest --rules RULES.yaml [--engine cpu|gpu] [--batch-size N]
     [--ring-capacity N] [--max-inflight N] [--quarantine-after N]
-    [--threads N] [--json] PCAP
+    [--threads N] [--json] [--serve [HOST:]PORT [--serve-seconds N]] PCAP
 ```
 
 Defaults: `--engine cpu`, `--batch-size 256`, `--ring-capacity 1024`,
@@ -115,6 +115,10 @@ With `--json`, a single JSON document is printed with `engine`, `gpu`, `pcap`,
 `decisions`. With `--engine gpu`, a `GPU: <device>` line is printed and the
 JSON `engine` is `gpu-live`; see [gpu-environment.md](gpu-environment.md) for
 the RTX 3090 verification.
+
+The pipeline metric samples can also be served over HTTP with `--serve [HOST:]PORT`
+(and `--serve-seconds N`), using the same `/metrics`, `/`, and `/healthz` routes as
+`live-apply --serve`; see [telemetry.md](telemetry.md).
 
 Exit codes: `0` success, `1` file I/O error, `2` invalid rules, invalid pcap,
 GPU unavailable, or usage error.

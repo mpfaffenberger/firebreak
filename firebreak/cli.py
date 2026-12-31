@@ -493,23 +493,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="NAME=VALUE",
         help="extra HTTP header for --otlp-endpoint (repeatable)",
     )
-    live_apply_parser.add_argument(
-        "--serve",
-        type=_serve_endpoint,
-        default=None,
-        metavar="[HOST:]PORT",
-        help=(
-            "after replay, serve metrics over HTTP at /metrics and / "
-            "(default host 127.0.0.1, port 0 picks a free port)"
-        ),
-    )
-    live_apply_parser.add_argument(
-        "--serve-seconds",
-        type=_positive_int,
-        default=None,
-        metavar="N",
-        help="stop the --serve HTTP endpoint after N seconds",
-    )
+    _add_serve_arguments(live_apply_parser)
     live_apply_parser.add_argument(
         "pcap", metavar="PCAP", help="classic pcap file to replay"
     )
@@ -577,6 +561,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="emit one JSON document with decisions, ring and live metrics",
     )
     _add_stage_export_arguments(ingest_parser)
+    _add_serve_arguments(ingest_parser)
     ingest_parser.add_argument(
         "pcap", metavar="PCAP", help="classic pcap file to replay"
     )
@@ -666,6 +651,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="emit one JSON document with decisions, xdp, ring, and live metrics",
     )
     _add_stage_export_arguments(xdp_parser)
+    _add_serve_arguments(xdp_parser)
     xdp_parser.add_argument(
         "pcap", metavar="PCAP", help="classic pcap file to replay"
     )
@@ -733,6 +719,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     _add_stage_export_arguments(xdp_apply_parser)
+    _add_serve_arguments(xdp_apply_parser)
     xdp_apply_parser.add_argument(
         "pcap", metavar="PCAP", help="classic pcap file to replay"
     )
@@ -822,6 +809,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="emit one JSON document with decisions, dpdk, ring, and live metrics",
     )
     _add_stage_export_arguments(dpdk_parser)
+    _add_serve_arguments(dpdk_parser)
     dpdk_parser.add_argument(
         "pcap", metavar="PCAP", help="classic pcap file to replay"
     )
@@ -1847,6 +1835,71 @@ def _write_stage_exports(samples: list[Any], args: argparse.Namespace) -> bool:
     return True
 
 
+def _add_serve_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--serve",
+        type=_serve_endpoint,
+        default=None,
+        metavar="[HOST:]PORT",
+        help=(
+            "after replay, serve metrics over HTTP at /metrics and / "
+            "(default host 127.0.0.1, port 0 picks a free port)"
+        ),
+    )
+    parser.add_argument(
+        "--serve-seconds",
+        type=_positive_int,
+        default=None,
+        metavar="N",
+        help="stop the --serve HTTP endpoint after N seconds",
+    )
+
+
+def _serve_seconds_requires_serve(args: argparse.Namespace) -> bool:
+    if args.serve_seconds is not None and args.serve is None:
+        print("error: --serve-seconds requires --serve", file=sys.stderr)
+        return True
+    return False
+
+
+def _start_metrics_server(
+    args: argparse.Namespace, samples: list[Any]
+) -> tuple[MetricsHttpServer | None, bool]:
+    # Start --serve with the run's metric snapshot; print its URL to stderr.
+    if args.serve is None:
+        return None, True
+    serve_host, serve_port = args.serve
+    try:
+        server = MetricsHttpServer(
+            samples, host=serve_host, port=serve_port
+        ).start()
+    except (OSError, ValueError) as exc:
+        print(
+            f"error: cannot serve metrics on {serve_host}:{serve_port}: {exc}",
+            file=sys.stderr,
+        )
+        return None, False
+    print(f"metrics scrape endpoint: {server.metrics_url}", file=sys.stderr)
+    sys.stderr.flush()
+    return server, True
+
+
+def _wait_on_metrics_server(
+    server: MetricsHttpServer | None, args: argparse.Namespace
+) -> None:
+    if server is None:
+        return
+    try:
+        if args.serve_seconds is None:
+            server.serve_forever()
+        else:
+            time.sleep(args.serve_seconds)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.stop()
+
+
 def _run_flows(args: argparse.Namespace) -> int:
     try:
         packets = list(iter_pcap_file(args.pcap))
@@ -2208,8 +2261,7 @@ def _run_stream_scan(args: argparse.Namespace) -> int:
 
 
 def _run_live_apply(args: argparse.Namespace) -> int:
-    if args.serve_seconds is not None and args.serve is None:
-        print("error: --serve-seconds requires --serve", file=sys.stderr)
+    if _serve_seconds_requires_serve(args):
         return 2
     if args.otlp_header and args.otlp_endpoint is None:
         print("error: --otlp-header requires --otlp-endpoint", file=sys.stderr)
@@ -2354,24 +2406,9 @@ def _run_live_apply(args: argparse.Namespace) -> int:
         )
         sys.stderr.flush()
 
-    server: MetricsHttpServer | None = None
-    if args.serve is not None:
-        serve_host, serve_port = args.serve
-        try:
-            server = MetricsHttpServer(
-                export_metrics, host=serve_host, port=serve_port
-            ).start()
-        except (OSError, ValueError) as exc:
-            print(
-                f"error: cannot serve metrics on {serve_host}:{serve_port}: {exc}",
-                file=sys.stderr,
-            )
-            return 1
-        print(
-            f"metrics scrape endpoint: {server.metrics_url}",
-            file=sys.stderr,
-        )
-        sys.stderr.flush()
+    server, serving = _start_metrics_server(args, export_metrics)
+    if not serving:
+        return 1
 
     if args.json:
         document = {
@@ -2401,20 +2438,13 @@ def _run_live_apply(args: argparse.Namespace) -> int:
             print(line)
     sys.stdout.flush()
 
-    if server is not None:
-        try:
-            if args.serve_seconds is None:
-                server.serve_forever()
-            else:
-                time.sleep(args.serve_seconds)
-        except KeyboardInterrupt:
-            pass
-        finally:
-            server.stop()
+    _wait_on_metrics_server(server, args)
     return 0
 
 
 def _run_ingest(args: argparse.Namespace) -> int:
+    if _serve_seconds_requires_serve(args):
+        return 2
     try:
         ruleset = load_rules_file(args.rules)
     except RuleError as exc:
@@ -2481,7 +2511,13 @@ def _run_ingest(args: argparse.Namespace) -> int:
     ingest_metrics = loop.metrics()
     live_metrics = path.metrics()
 
-    if args.prometheus or args.dashboard or args.otlp_file:
+    samples: list[Any] = []
+    if (
+        args.prometheus
+        or args.dashboard
+        or args.otlp_file
+        or args.serve is not None
+    ):
         samples = live_path_metrics(live_metrics, engine=engine, gpu=gpu_name)
         samples.extend(
             build_ingest_metrics(
@@ -2490,6 +2526,9 @@ def _run_ingest(args: argparse.Namespace) -> int:
         )
         if not _write_stage_exports(samples, args):
             return 1
+    server, serving = _start_metrics_server(args, samples)
+    if not serving:
+        return 1
 
     if args.json:
         document = {
@@ -2505,21 +2544,24 @@ def _run_ingest(args: argparse.Namespace) -> int:
         }
         json.dump(document, sys.stdout, indent=2)
         sys.stdout.write("\n")
-        return 0
-
-    for decision in decisions:
-        print(format_live_decision_text(decision))
-    if decisions:
-        print()
-    for line in format_live_metrics_lines(live_metrics, gpu_name):
-        print(line)
-    print(format_ingest_ring_line(ingest_metrics))
-    if ingest_metrics.get("threaded"):
-        print(format_threaded_line(ingest_metrics))
+    else:
+        for decision in decisions:
+            print(format_live_decision_text(decision))
+        if decisions:
+            print()
+        for line in format_live_metrics_lines(live_metrics, gpu_name):
+            print(line)
+        print(format_ingest_ring_line(ingest_metrics))
+        if ingest_metrics.get("threaded"):
+            print(format_threaded_line(ingest_metrics))
+    sys.stdout.flush()
+    _wait_on_metrics_server(server, args)
     return 0
 
 
 def _run_xdp_replay(args: argparse.Namespace) -> int:
+    if _serve_seconds_requires_serve(args):
+        return 2
     try:
         ruleset = load_rules_file(args.rules)
     except RuleError as exc:
@@ -2601,7 +2643,13 @@ def _run_xdp_replay(args: argparse.Namespace) -> int:
     live_metrics = path.metrics()
     xdp_doc = xdp_metrics(socket, peer, source, sink)
 
-    if args.prometheus or args.dashboard or args.otlp_file:
+    samples: list[Any] = []
+    if (
+        args.prometheus
+        or args.dashboard
+        or args.otlp_file
+        or args.serve is not None
+    ):
         samples = live_path_metrics(live_metrics, engine=engine, gpu=gpu_name)
         samples.extend(
             build_ingest_metrics(
@@ -2615,6 +2663,9 @@ def _run_xdp_replay(args: argparse.Namespace) -> int:
         )
         if not _write_stage_exports(samples, args):
             return 1
+    server, serving = _start_metrics_server(args, samples)
+    if not serving:
+        return 1
 
     if args.json:
         document = {
@@ -2630,20 +2681,23 @@ def _run_xdp_replay(args: argparse.Namespace) -> int:
         }
         json.dump(document, sys.stdout, indent=2)
         sys.stdout.write("\n")
-        return 0
-
-    for decision in decisions:
-        print(format_live_decision_text(decision))
-    if decisions:
-        print()
-    for line in format_live_metrics_lines(live_metrics, gpu_name):
-        print(line)
-    print(format_ingest_ring_line(ingest_metrics))
-    print(format_xdp_line(xdp_doc))
+    else:
+        for decision in decisions:
+            print(format_live_decision_text(decision))
+        if decisions:
+            print()
+        for line in format_live_metrics_lines(live_metrics, gpu_name):
+            print(line)
+        print(format_ingest_ring_line(ingest_metrics))
+        print(format_xdp_line(xdp_doc))
+    sys.stdout.flush()
+    _wait_on_metrics_server(server, args)
     return 0
 
 
 def _run_xdp_apply(args: argparse.Namespace) -> int:
+    if _serve_seconds_requires_serve(args):
+        return 2
     try:
         ruleset = load_rules_file(args.rules)
     except RuleError as exc:
@@ -2712,7 +2766,13 @@ def _run_xdp_apply(args: argparse.Namespace) -> int:
     live_metrics = path.metrics()
     action_doc = xdp_action_metrics(verdict_map, sink, shim)
 
-    if args.prometheus or args.dashboard or args.otlp_file:
+    samples: list[Any] = []
+    if (
+        args.prometheus
+        or args.dashboard
+        or args.otlp_file
+        or args.serve is not None
+    ):
         samples = live_path_metrics(live_metrics, engine=engine, gpu=gpu_name)
         samples.extend(
             xdp_action_model_metrics(
@@ -2721,6 +2781,9 @@ def _run_xdp_apply(args: argparse.Namespace) -> int:
         )
         if not _write_stage_exports(samples, args):
             return 1
+    server, serving = _start_metrics_server(args, samples)
+    if not serving:
+        return 1
 
     if args.json:
         document = {
@@ -2735,17 +2798,18 @@ def _run_xdp_apply(args: argparse.Namespace) -> int:
         }
         json.dump(document, sys.stdout, indent=2)
         sys.stdout.write("\n")
-        return 0
-
-    for result in results:
-        print(format_xdp_action_text(result))
-    if results:
-        print()
-    for line in format_live_metrics_lines(live_metrics, gpu_name):
-        print(line)
-    print(format_xdp_action_summary(action_doc))
-    print(format_xdp_fail_closed_line(action_doc))
-    print(format_verdict_map_line(action_doc))
+    else:
+        for result in results:
+            print(format_xdp_action_text(result))
+        if results:
+            print()
+        for line in format_live_metrics_lines(live_metrics, gpu_name):
+            print(line)
+        print(format_xdp_action_summary(action_doc))
+        print(format_xdp_fail_closed_line(action_doc))
+        print(format_verdict_map_line(action_doc))
+    sys.stdout.flush()
+    _wait_on_metrics_server(server, args)
     return 0
 
 
@@ -2765,6 +2829,8 @@ def format_dpdk_mq_line(metrics: dict[str, Any]) -> str:
 
 
 def _run_dpdk_replay(args: argparse.Namespace) -> int:
+    if _serve_seconds_requires_serve(args):
+        return 2
     try:
         ruleset = load_rules_file(args.rules)
     except RuleError as exc:
@@ -2846,7 +2912,13 @@ def _run_dpdk_replay(args: argparse.Namespace) -> int:
     live_metrics = path.metrics()
     dpdk_doc = dpdk_metrics(port, peer, source, sink)
 
-    if args.prometheus or args.dashboard or args.otlp_file:
+    samples: list[Any] = []
+    if (
+        args.prometheus
+        or args.dashboard
+        or args.otlp_file
+        or args.serve is not None
+    ):
         samples = live_path_metrics(live_metrics, engine=engine, gpu=gpu_name)
         samples.extend(
             build_ingest_metrics(
@@ -2860,6 +2932,9 @@ def _run_dpdk_replay(args: argparse.Namespace) -> int:
         )
         if not _write_stage_exports(samples, args):
             return 1
+    server, serving = _start_metrics_server(args, samples)
+    if not serving:
+        return 1
 
     if args.json:
         document = {
@@ -2875,16 +2950,17 @@ def _run_dpdk_replay(args: argparse.Namespace) -> int:
         }
         json.dump(document, sys.stdout, indent=2)
         sys.stdout.write("\n")
-        return 0
-
-    for decision in decisions:
-        print(format_live_decision_text(decision))
-    if decisions:
-        print()
-    for line in format_live_metrics_lines(live_metrics, gpu_name):
-        print(line)
-    print(format_ingest_ring_line(ingest_metrics))
-    print(format_dpdk_line(dpdk_doc))
+    else:
+        for decision in decisions:
+            print(format_live_decision_text(decision))
+        if decisions:
+            print()
+        for line in format_live_metrics_lines(live_metrics, gpu_name):
+            print(line)
+        print(format_ingest_ring_line(ingest_metrics))
+        print(format_dpdk_line(dpdk_doc))
+    sys.stdout.flush()
+    _wait_on_metrics_server(server, args)
     return 0
 
 

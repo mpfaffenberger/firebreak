@@ -120,7 +120,8 @@ mbufs are free: `dpdk_mbufs_in_use == 0`, RX and TX rings are empty, and
 firebreak dpdk-replay --rules RULES.yaml [--engine cpu|gpu] [--batch-size N]
     [--ring-capacity N] [--max-inflight N] [--quarantine-after N]
     [--mbuf-size N] [--pool-size N]
-    [--rx-desc-size N] [--tx-desc-size N] [--threads N] [--json] PCAP
+    [--rx-desc-size N] [--tx-desc-size N] [--threads N] [--json]
+    [--serve [HOST:]PORT [--serve-seconds N]] PCAP
 ```
 
 Defaults: `--engine cpu`, `--batch-size 256`, `--ring-capacity 1024`,
@@ -141,6 +142,10 @@ With `--json`, one document is printed with `engine`, `gpu`, `pcap`, `rules`,
 metric, and `decisions` (the CPU and GPU engines share the same decision
 schema, with `generation` only on GPU decisions). With `--engine gpu`, a
 `GPU: <device>` line is printed and the JSON `engine` is `gpu-live`.
+
+The pipeline metric samples can also be served over HTTP with `--serve [HOST:]PORT`
+(and `--serve-seconds N`), using the same `/metrics`, `/`, and `/healthz` routes as
+`live-apply --serve`; see [telemetry.md](telemetry.md).
 
 Exit codes: `0` success, `1` file I/O error, `2` invalid rules, invalid pcap,
 invalid ring/pool/mbuf settings, a frame larger than the mbuf, GPU

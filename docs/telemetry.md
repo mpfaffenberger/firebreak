@@ -23,7 +23,8 @@ external assets (`--dashboard FILE`);
 - **pipeline metric families** for the bounded ingress ring, threaded
   pipeline, AF_XDP model, and DPDK model (`ingest_metrics`,
   `xdp_model_metrics`, `dpdk_model_metrics`), exported by `firebreak
-  ingest`, `firebreak xdp-replay`, and `firebreak dpdk-replay`.
+  ingest`, `firebreak xdp-replay`, and `firebreak dpdk-replay`, and served
+  over HTTP from those pipeline commands with `--serve [HOST:]PORT`.
 
 All exports are generated from the same metric samples, so the numbers in the
 dashboard, the scraped file, and the HTTP endpoint always agree.
@@ -377,10 +378,10 @@ firebreak bench-suite --suite FILE [--json] [--prometheus FILE] [--dashboard FIL
 `firebreak dpdk-replay` accept the same export flags:
 
 ```
-firebreak ingest --rules FILE [--pipeline serial|threaded] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAP
-firebreak xdp-replay --rules FILE [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAP
-firebreak xdp-apply --rules FILE [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAP
-firebreak dpdk-replay --rules FILE [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAP
+firebreak ingest --rules FILE [--pipeline serial|threaded] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT [--serve-seconds N]] PCAP
+firebreak xdp-replay --rules FILE [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT [--serve-seconds N]] PCAP
+firebreak xdp-apply --rules FILE [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT [--serve-seconds N]] PCAP
+firebreak dpdk-replay --rules FILE [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT [--serve-seconds N]] PCAP
 ```
 
 A pipeline export combines the live-path families (so
@@ -388,6 +389,32 @@ A pipeline export combines the live-path families (so
 relevant) with the ingest families, plus the XDP, XDP action shim, or DPDK
 families for the model commands, all labeled with the classifier `engine`
 (`cpu-live` or `gpu-live`).
+
+### Pipeline HTTP scrape endpoint
+
+`firebreak ingest`, `firebreak xdp-replay`, `firebreak xdp-apply`, and
+`firebreak dpdk-replay` also accept `--serve [HOST:]PORT` and
+`--serve-seconds N` and serve the same combined samples over HTTP with the
+`MetricsHttpServer` routes: `/metrics` (Prometheus text), `/` and
+`/dashboard` (HTML dashboard), and `/healthz` (`ok`). The served bytes at
+`/metrics` match the `--prometheus FILE` export for the same run, and the
+flags combine freely with the file exports and with `--json` or text output.
+
+- After replay, the command starts the endpoint and prints
+  `metrics scrape endpoint: http://HOST:PORT/metrics` to stderr before the
+  normal stdout output, so `--json` stdout stays one JSON document.
+- Without `--serve-seconds` the command blocks until Ctrl+C; with
+  `--serve-seconds N` it serves for N seconds and exits `0`.
+- `--serve-seconds` without `--serve` prints
+  `error: --serve-seconds requires --serve` to stderr and exits `2`.
+- A bind failure prints `error: cannot serve metrics on HOST:PORT: ...` to
+  stderr, prints nothing to stdout, and exits `1`.
+
+Example:
+
+```
+firebreak ingest --rules rules.yaml --serve 127.0.0.1:9105 --serve-seconds 5 trace.pcap
+```
 
 `firebreak bench-suite` writes the `bench_suite_metrics` samples for the
 gate result with the same flags. A failed suite still writes its exports
@@ -646,10 +673,9 @@ server.stop()
 
 ## Follow-ups
 
-- A background exporter process that scrapes a running pipeline without a
-  replay run, and per-stage HTTP endpoints.
+- A background exporter process that scrapes a pipeline while it is still
+  running (the replay commands serve their final snapshot with `--serve`),
+  and per-stage HTTP endpoints for `flows`, `nat`, `scan`, and
+  `stream-scan`.
 - StatsD shipping and multi-run time-series history.
 - Grafana dashboard JSON built on the metric names above.
-- A `/metrics` endpoint for the ingestion pipelines (the file exports on
-  `ingest`, `xdp-replay`, `xdp-apply`, and `dpdk-replay` are already
-  available).

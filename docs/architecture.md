@@ -119,7 +119,10 @@ Firebreak is an experimental GPU-accelerated packet classifier and intrusion-det
   `bench_suite_metrics` and `firebreak bench-suite
   --prometheus/--dashboard/--otlp-file` treating the suite, check, and
   benchmark-engine labels as first-class exporter series (decision 27); see
-  [telemetry.md](telemetry.md) and [bench-suite.md](bench-suite.md).
+  [telemetry.md](telemetry.md) and [bench-suite.md](bench-suite.md). The
+  pipeline commands `ingest`, `xdp-replay`, `xdp-apply`, and `dpdk-replay`
+  serve their combined samples over HTTP with `--serve [HOST:]PORT` /
+  `--serve-seconds N` (decision 32).
 
 ### IDS path
 
@@ -622,3 +625,18 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     the CPU reference and differentially on the RTX 3090
     (`tests/test_dpdkqueue.py`, `tests/test_gpu_dpdkqueue.py`). Exact semantics
     are in [dpdk-multiqueue.md](dpdk-multiqueue.md).
+32. **Phase 4 pipeline HTTP metrics endpoint (`--serve` on `ingest`,
+    `xdp-replay`, `xdp-apply`, `dpdk-replay`).** The four pipeline commands
+    accept `--serve [HOST:]PORT` and `--serve-seconds N` and serve the same
+    combined metric samples their `--prometheus`/`--dashboard`/`--otlp-file`
+    exports write through the existing `MetricsHttpServer`: `/metrics`
+    (Prometheus text identical to the `--prometheus` file), the HTML
+    dashboard at `/` and `/dashboard`, and `ok` at `/healthz`, all labeled
+    with the classifier `engine` (`cpu-live`/`gpu-live`) and carrying
+    `firebreak_live_gpu_info` on the GPU engine. The endpoint URL is printed
+    to stderr before stdout output so `--json` stays one JSON document; a
+    bind failure exits `1` with `error: cannot serve metrics on ...` and no
+    stdout, and `--serve-seconds` without `--serve` exits `2`. Tested in
+    `tests/test_pipeline_serve.py` on the CPU reference and
+    `tests/test_gpu_pipeline_serve.py` on the RTX 3090. See
+    [telemetry.md](telemetry.md).

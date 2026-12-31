@@ -136,14 +136,17 @@ Consequences:
 firebreak xdp-apply --rules RULES.yaml [--engine cpu|gpu] [--batch-size N]
     [--map-slots N] [--max-inflight N] [--quarantine-after N] [--threads N]
     [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE]
-    [--otlp-endpoint URL] [--otlp-header NAME=VALUE]... PCAP
+    [--otlp-endpoint URL] [--otlp-header NAME=VALUE]...
+    [--serve [HOST:]PORT [--serve-seconds N]] PCAP
 ```
 
 `--rules`, `--engine`, `--batch-size`, `--max-inflight`,
 `--quarantine-after`, and `--threads` behave exactly as in
 `firebreak live-apply`. `--map-slots` sets the verdict map size (default
-256; keep it at least `--batch-size`). Exit codes match the other pipeline
-commands: `0` success, `1` unreadable input or metric file, `2` rules, pcap,
+256; keep it at least `--batch-size`). `--serve [HOST:]PORT` and
+`--serve-seconds N` serve the combined live-path and XDP action metric
+samples over HTTP; see [telemetry.md](telemetry.md). Exit codes match the
+other pipeline commands: `0` success, `1` unreadable input or metric file, `2` rules, pcap,
 argument, or GPU unavailability errors.
 
 Text output prints one line per applied action
