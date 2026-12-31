@@ -145,7 +145,10 @@ policy generation and log/mark flags, the loaded instruction bytes are
 evaluated over the live map, and the resulting `XDP_PASS`/`XDP_DROP`
 action drives TX or chunk release, failing closed on stale generations,
 invalid decisions, and a closed map with the same `adapter_verdict_*`
-metrics as the Python shim path; see
+metrics as the Python shim path; `ReloadableProgramVerdictPath` and
+`firebreak xdp-adapter --verdict-program --reload` load and verify a fresh
+program and verdict map for each new policy generation, close the previous
+session, and aggregate counters across generations; see
 [docs/xdp-program-path.md](docs/xdp-program-path.md).
 The Linux AF_XDP socket setup executor
 (`firebreak.xdpexec`, `firebreak xdp-exec`) runs that socket plan: it allocates
@@ -395,7 +398,8 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
   program's map and enforcing via its loaded bytecode, the reusable
   simulated `bpf()` kernel (`firebreak.bpfsim.SimulatedBpfKernel`),
   `firebreak xdp-adapter --verdict-program`, fail-closed stale-generation
-  behavior, and CPU/RTX 3090 tests.
+  behavior, `ReloadableProgramVerdictPath` / `--reload` per-generation
+  program reloads, and CPU/RTX 3090 tests.
 - [DPDK model](docs/dpdk.md) — Phase 4 DPDK mbuf pool, RX/TX burst
   descriptor rings, partial bursts, fail-closed verdict sink, and
   `firebreak dpdk-replay`.

@@ -34,7 +34,7 @@ from firebreak.xdpload import (  # noqa: E402
 )
 from tests import pcapgen  # noqa: E402
 from tests.test_xdpadapter import make_adapter, sample_payloads  # noqa: E402
-from tests.test_xdppump import RULES  # noqa: E402
+from tests.test_xdppump import RELOAD_RULES, RULES  # noqa: E402
 
 GPU_REASON = "CUDA GPU or Numba CUDA toolchain unavailable"
 requires_gpu = pytest.mark.skipif(
@@ -253,3 +253,120 @@ def test_gpu_xdp_adapter_cli_verdict_program_matches_cpu(tmp_path, capsys):
         line.endswith("5 published, 0 fail-closed, closed yes")
         for line in lines
     )
+
+
+@requires_gpu
+def test_gpu_xdp_adapter_cli_verdict_program_reload_matches_cpu(
+    tmp_path, capsys
+):
+    device = gpu_device_name()
+    assert device
+    assert "RTX 3090" in device
+    rules_path = tmp_path / "rules.yaml"
+    rules_path.write_text(RULES, encoding="utf-8")
+    reload_path = tmp_path / "reload.yaml"
+    reload_path.write_text(RELOAD_RULES, encoding="utf-8")
+    payloads = sample_payloads()
+    pcap_path = tmp_path / "sample.pcap"
+    pcap_path.write_bytes(
+        pcapgen.pcap(
+            [
+                (1700000000, index + 1, payload)
+                for index, payload in enumerate(payloads)
+            ]
+        )
+    )
+    common = [
+        "--rules",
+        str(rules_path),
+        "--batch-size",
+        "2",
+        "--chunks",
+        "8",
+        "--rx-ring-size",
+        "4",
+        "--tx-ring-size",
+        "4",
+        "--reload",
+        f"2={reload_path}",
+        "--verdict-program",
+        "--verdict-map-slots",
+        "64",
+        "--json",
+        str(pcap_path),
+    ]
+    rc = main(["xdp-adapter", "--engine", "cpu", *common])
+    captured = capsys.readouterr()
+    assert rc == 0
+    cpu_doc = json.loads(captured.out)
+    rc = main(["xdp-adapter", "--engine", "gpu", *common])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.err == ""
+    gpu_doc = json.loads(captured.out)
+    assert gpu_doc["engine"] == "gpu-live"
+    assert gpu_doc["gpu"] == device
+    assert gpu_doc["decisions"] == cpu_doc["decisions"]
+    assert [d["generation"] for d in gpu_doc["decisions"]] == [
+        1,
+        1,
+        2,
+        2,
+        2,
+    ]
+    assert [d["action"] for d in gpu_doc["decisions"]] == [
+        "pass",
+        "drop",
+        "pass",
+        "pass",
+        "drop",
+    ]
+    for key in (
+        "packets",
+        "passed",
+        "dropped",
+        "logged",
+        "marked",
+        "unparsed_frames",
+        "fault_batches",
+    ):
+        assert gpu_doc[key] == cpu_doc[key], key
+    assert gpu_doc["sink"] == cpu_doc["sink"]
+    assert gpu_doc["sink"]["adapter_transmitted"] == 3
+    assert gpu_doc["sink"]["adapter_dropped_freed"] == 2
+    assert gpu_doc["sink"]["adapter_verdict_published"] == 5
+    assert gpu_doc["sink"]["adapter_verdict_fail_closed_drops"] == 0
+    assert gpu_doc["sink"]["adapter_verdict_stale_verdicts"] == 0
+    gpu_program = gpu_doc["verdict_program"]
+    cpu_program = cpu_doc["verdict_program"]
+    # The "load" block contains per-process instruction buffer addresses.
+    gpu_stable = {
+        key: value
+        for key, value in gpu_program.items()
+        if key != "load"
+    }
+    cpu_stable = {
+        key: value
+        for key, value in cpu_program.items()
+        if key != "load"
+    }
+    assert gpu_stable == cpu_stable
+    assert gpu_program["generation"] == 2
+    assert gpu_program["reloads"] == 1
+    assert gpu_program["load_failures"] == 0
+    assert gpu_program["closed"] is True
+    assert [entry["generation"] for entry in gpu_program["generations"]] == [
+        1,
+        2,
+    ]
+    assert [entry["closed"] for entry in gpu_program["generations"]] == [
+        True,
+        True,
+    ]
+    bpf = gpu_program["bpf_kernel"]
+    assert bpf["maps"] == 2
+    assert bpf["programs"] == 2
+    assert bpf["links"] == 2
+    assert bpf["closed_fds"] == 6
+    assert bpf["open_fds"] == 0
+    assert bpf["calls"] == 16

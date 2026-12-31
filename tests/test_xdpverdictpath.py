@@ -7,6 +7,7 @@ import json
 import pytest
 
 from firebreak.bpfabi import DEFAULT_XDP_MAP_SLOTS
+from firebreak.bpfexec import BpfExecError
 from firebreak.bpfsim import SimulatedBpfKernel
 from firebreak.cli import main
 from firebreak.livepath import (
@@ -24,10 +25,13 @@ from firebreak.xdpaction import (
     verdict_shim_metrics,
 )
 from firebreak.xdpadapter import XdpPumpSink, run_xdp_adapter
+from firebreak.xdpprogram import unpack_verdict_value
 from firebreak.xdpload import (
     REASON_PROGRAM_ERROR,
     ProgramVerdictPath,
+    ReloadableProgramVerdictPath,
     load_xdp_program,
+    program_session_loader,
 )
 from tests.test_xdpadapter import make_adapter
 from tests.test_xdpsim import _write_cli_fixtures
@@ -338,7 +342,13 @@ def test_adapter_program_path_stale_generation_after_reload():
 def test_adapter_rejects_unknown_verdict_path():
     source, sink, _pump, _kernel, _session = make_adapter(sample_payloads())
     assert isinstance(sink, XdpPumpSink)
-    with pytest.raises(ValueError, match="VerdictShimPath or ProgramVerdictPath"):
+    with pytest.raises(
+        ValueError,
+        match=(
+            "VerdictShimPath, ProgramVerdictPath, or "
+            "ReloadableProgramVerdictPath"
+        ),
+    ):
         XdpPumpSink(source, verdict_path=object())
 
 
@@ -467,8 +477,490 @@ def test_cli_xdp_adapter_verdict_program_default_slots(tmp_path, capsys):
     assert document["verdict_program"]["closed"] is True
 
 
-def test_cli_xdp_adapter_verdict_program_rejects_reload(tmp_path, capsys):
+def make_reloadable_path(map_slots=16, generation=1):
+    kernel = SimulatedBpfKernel()
+    loader = program_session_loader(
+        ifindex=1,
+        map_slots=map_slots,
+        syscall=kernel,
+        close_fd=kernel.close_fd,
+    )
+    path = ReloadableProgramVerdictPath(loader, generation=generation)
+    return path, kernel
+
+
+def test_reloadable_program_path_switches_generations():
+    path, kernel = make_reloadable_path(map_slots=16, generation=1)
+    first = path.session
+    assert path.generation == 1
+    assert path.reloads == 0
+    assert path.applied == 0
+
+    result = path.apply(decision(0, "pass"), generation=1)
+    assert result.passed is True
+    assert result.reason == REASON_PASS
+    assert first.lookup(0).generation == 1
+
+    result = path.apply(
+        decision(1, "drop", log=True), generation=2
+    )
+    assert result.passed is False
+    assert result.action is XdpAction.DROP
+    assert result.log is True
+    assert result.reason == REASON_DROP
+    assert path.reloads == 1
+    assert path.generation == 2
+    assert path.session is not first
+    assert first.closed is True
+    assert path.session.generation == 2
+    assert path.session.map_fd == 103
+    assert path.session.prog_fd == 104
+    assert path.session.link_fd == 105
+    assert path.session.lookup(1).generation == 2
+    first_entries = [
+        unpack_verdict_value(raw)
+        for raw in kernel.map_values(first.map_fd).values()
+    ]
+    assert [(entry.frame, entry.generation) for entry in first_entries] == [
+        (0, 1)
+    ]
+
+    result = path.apply(
+        decision(2, "pass", mark=True), generation=3
+    )
+    assert result.passed is True and result.mark is True
+    assert path.reloads == 2
+    assert path.generation == 3
+    assert path.session.lookup(2).generation == 3
+
+    assert kernel.stats()["open_fds"] == 3
+    assert kernel.stats()["maps"] == 3
+    assert kernel.stats()["programs"] == 3
+    assert path.published == 3
+    assert path.passed == 2
+    assert path.verdict_drops == 1
+    assert path.fail_closed_drops == 0
+    shim = VerdictShimPath(slots=16)
+    assert set(path.stats()) == set(shim.stats())
+    assert path.stats() == {
+        "map_slots": 16,
+        "map_overwrites": 0,
+        "published": 3,
+        "invalid_decisions": 0,
+        "fail_closed_drops": 0,
+        "missing_verdicts": 0,
+        "stale_verdicts": 0,
+        "mismatched_verdicts": 0,
+        "invalid_actions": 0,
+    }
+    document = path.to_dict()
+    assert document["generation"] == 3
+    assert document["reloads"] == 2
+    assert document["load_failures"] == 0
+    assert document["closed_sessions"] == 2
+    assert [entry["generation"] for entry in document["generations"]] == [
+        1,
+        2,
+        3,
+    ]
+    assert [entry["active"] for entry in document["generations"]] == [
+        False,
+        False,
+        True,
+    ]
+    assert [entry["closed"] for entry in document["generations"]] == [
+        True,
+        True,
+        False,
+    ]
+    last = path.session
+    assert path.close() == [last.link_fd, last.prog_fd, last.map_fd]
+    assert path.closed is True
+    assert path.close() == []
+    assert kernel.stats()["open_fds"] == 0
+
+    result = path.apply(decision(3, "pass"), generation=3)
+    assert result.passed is False
+    assert result.action is XdpAction.DROP
+    assert result.log is True
+    assert result.reason == REASON_PROGRAM_ERROR
+    assert path.fail_closed_drops == 1
+    assert path.applied == 4
+
+
+def test_reloadable_program_path_fails_closed_on_load_failure():
+    kernel = SimulatedBpfKernel()
+    base_loader = program_session_loader(
+        ifindex=1,
+        map_slots=16,
+        syscall=kernel,
+        close_fd=kernel.close_fd,
+    )
+    attempts = []
+
+    def loader(generation):
+        attempts.append(generation)
+        if generation == 2:
+            raise BpfExecError("simulated generation 2 load failure")
+        return base_loader(generation)
+
+    path = ReloadableProgramVerdictPath(loader, generation=1)
+    assert path.apply(decision(0, "pass"), generation=1).passed is True
+    first = path.session
+
+    result = path.apply(decision(1, "pass"), generation=2)
+    assert result.passed is False
+    assert result.action is XdpAction.DROP
+    assert result.log is True
+    assert result.reason == REASON_PROGRAM_ERROR
+    assert path.load_failures == 1
+    assert path.last_load_error == "simulated generation 2 load failure"
+    assert path.reloads == 0
+    assert path.generation == 1
+    assert path.session is first
+    assert first.closed is False
+    assert attempts == [1, 2]
+
+    result = path.apply(decision(2, "drop"), generation=2)
+    assert result.passed is False
+    assert result.reason == REASON_PROGRAM_ERROR
+    assert path.load_failures == 1
+    assert attempts == [1, 2]
+
+    result = path.apply(decision(3, "pass"), generation=3)
+    assert result.passed is True
+    assert path.reloads == 1
+    assert path.generation == 3
+    assert first.closed is True
+    assert attempts == [1, 2, 3]
+    assert path.fail_closed_drops == 2
+    assert path.applied == 4
+    assert path.published == 2
+    assert path.stats()["fail_closed_drops"] == 2
+    path.close()
+    assert kernel.stats()["open_fds"] == 0
+
+
+def test_reloadable_program_path_validates_loader_and_arguments():
+    with pytest.raises(ValueError, match="callable"):
+        ReloadableProgramVerdictPath("not-a-loader", generation=1)
+    with pytest.raises(ValueError):
+        ReloadableProgramVerdictPath(lambda gen: None, generation=-1)
+    with pytest.raises(ValueError):
+        ReloadableProgramVerdictPath(lambda gen: None, generation=True)
+
+    def failing(generation):
+        raise BpfExecError("initial load failed")
+
+    with pytest.raises(BpfExecError, match="initial load failed"):
+        ReloadableProgramVerdictPath(failing, generation=1)
+
+    kernel = SimulatedBpfKernel()
+    base = program_session_loader(
+        ifindex=1,
+        map_slots=16,
+        syscall=kernel,
+        close_fd=kernel.close_fd,
+    )
+    path = ReloadableProgramVerdictPath(base, generation=1)
+
+    def wrong_generation(generation):
+        return base(generation + 1)
+
+    path.loader = wrong_generation
+    result = path.apply(decision(0, "pass"), generation=2)
+    assert result.reason == REASON_PROGRAM_ERROR
+    assert path.load_failures == 1
+    assert "expected 2" in (path.last_load_error or "")
+    assert kernel.stats()["open_fds"] == 3
+
+    def wrong_slots(generation):
+        return program_session_loader(
+            ifindex=1,
+            map_slots=8,
+            syscall=kernel,
+            close_fd=kernel.close_fd,
+        )(generation)
+
+    path.loader = wrong_slots
+    result = path.apply(decision(1, "pass"), generation=4)
+    assert result.reason == REASON_PROGRAM_ERROR
+    assert path.load_failures == 2
+    assert "expected 16" in (path.last_load_error or "")
+    assert kernel.stats()["open_fds"] == 3
+
+    path.loader = lambda generation: object()
+    result = path.apply(decision(2, "pass"), generation=5)
+    assert result.reason == REASON_PROGRAM_ERROR
+    assert path.load_failures == 3
+    assert "XdpProgramSession" in (path.last_load_error or "")
+
+    def wrong_ifindex(generation):
+        return program_session_loader(
+            ifindex=2,
+            map_slots=16,
+            syscall=kernel,
+            close_fd=kernel.close_fd,
+        )(generation)
+
+    path.loader = wrong_ifindex
+    result = path.apply(decision(3, "pass"), generation=6)
+    assert result.reason == REASON_PROGRAM_ERROR
+    assert path.load_failures == 4
+    assert "ifindex" in (path.last_load_error or "")
+    assert kernel.stats()["open_fds"] == 3
+
+    with pytest.raises(ValueError):
+        path.apply("not-a-decision")
+    with pytest.raises(ValueError):
+        path.apply(decision(0, "pass"), generation=-1)
+    with pytest.raises(ValueError):
+        path.apply(decision(0, "pass"), generation=True)
+    path.close()
+    assert kernel.stats()["open_fds"] == 0
+
+
+def test_reloadable_program_path_close_failure_is_reported():
+    path, kernel = make_reloadable_path(map_slots=16, generation=1)
+    session = path.session
+    original_close = session.close
+
+    def fail_close():
+        raise BpfExecError("close boom")
+
+    session.close = fail_close
+    with pytest.raises(BpfExecError, match="close boom"):
+        path.close()
+    assert path.closed is True
+    assert path.close_failures == 1
+    assert kernel.stats()["open_fds"] == 3
+    session.close = original_close
+    assert path.close() == [102, 101, 100]
+    assert kernel.stats()["open_fds"] == 0
+
+
+def test_adapter_reloadable_program_path_follows_policy_reload():
+    payloads = sample_payloads()
+    ruleset = parse_rules_text(RULES)
+    reload_rules = parse_rules_text(RELOAD_RULES)
+
+    base_source, base_sink, _base_pump, base_kernel, base_session = (
+        make_adapter(payloads)
+    )
+    base_path = LivePath(CpuBatchClassifier(ruleset), max_inflight_batches=2)
+    baseline = run_xdp_adapter(
+        base_source,
+        base_sink,
+        base_path,
+        batch_size=2,
+        max_polls=50,
+        reloads=[(2, reload_rules, "reload.yaml")],
+    )
+
+    kernel = SimulatedBpfKernel()
+    loader = program_session_loader(
+        ifindex=1,
+        map_slots=64,
+        syscall=kernel,
+        close_fd=kernel.close_fd,
+    )
+    program_path = ReloadableProgramVerdictPath(loader, generation=1)
+    source, sink, pump, xdp_kernel, xdp_session = make_adapter(
+        payloads, verdict_path=program_path
+    )
+    path = LivePath(CpuBatchClassifier(ruleset), max_inflight_batches=2)
+    decisions = run_xdp_adapter(
+        source,
+        sink,
+        path,
+        batch_size=2,
+        max_polls=50,
+        reloads=[(2, reload_rules, "reload.yaml")],
+    )
+    assert [d.to_dict() for d in decisions] == [
+        d.to_dict() for d in baseline
+    ]
+    assert [d.generation for d in decisions] == [1, 1, 2, 2, 2]
+    assert [d.action for d in decisions] == [
+        "pass",
+        "drop",
+        "pass",
+        "pass",
+        "drop",
+    ]
+    assert xdp_kernel.captured_tx == base_kernel.captured_tx
+    assert xdp_kernel.captured_tx == [
+        payloads[0],
+        payloads[2],
+        payloads[3],
+    ]
+    assert program_path.reloads == 1
+    assert program_path.generation == 2
+    assert program_path.load_failures == 0
+    assert len(program_path.sessions) == 2
+    old_session, new_session = program_path.sessions
+    assert old_session.generation == 1
+    assert old_session.closed is True
+    assert new_session.generation == 2
+    assert new_session.closed is False
+    old_entries = [
+        unpack_verdict_value(raw)
+        for raw in kernel.map_values(old_session.map_fd).values()
+    ]
+    assert sorted(
+        (entry.frame, entry.generation) for entry in old_entries
+    ) == [(0, 1), (1, 1)]
+    for index in (2, 3, 4):
+        entry = new_session.lookup(index)
+        assert entry is not None
+        assert entry.generation == 2
+    assert program_path.stats() == {
+        "map_slots": 64,
+        "map_overwrites": 0,
+        "published": 5,
+        "invalid_decisions": 0,
+        "fail_closed_drops": 0,
+        "missing_verdicts": 0,
+        "stale_verdicts": 0,
+        "mismatched_verdicts": 0,
+        "invalid_actions": 0,
+    }
+    metrics = sink.metrics()
+    assert metrics["adapter_transmitted"] == 3
+    assert metrics["adapter_dropped_freed"] == 2
+    assert metrics["adapter_verdict_published"] == 5
+    assert metrics["adapter_verdict_fail_closed_drops"] == 0
+    assert metrics["adapter_verdict_stale_verdicts"] == 0
+    assert source.stats()["in_flight"] == 0
+    assert pump.free_chunks == 4
+    program_path.close()
+    assert kernel.stats()["open_fds"] == 0
+    xdp_session.close()
+    base_session.close()
+
+
+def test_cli_xdp_adapter_verdict_program_reload(tmp_path, capsys):
     rules_path, pcap_path = _write_cli_fixtures(tmp_path)
+    reload_path = tmp_path / "reload.yaml"
+    reload_path.write_text(RELOAD_RULES, encoding="utf-8")
+    common = [
+        "--rules",
+        str(rules_path),
+        "--batch-size",
+        "2",
+        "--chunk-size",
+        "2048",
+        "--chunks",
+        "8",
+        "--rx-ring-size",
+        "4",
+        "--tx-ring-size",
+        "4",
+        "--reload",
+        f"2={reload_path}",
+    ]
+    rc = main(["xdp-adapter", *common, "--json", str(pcap_path)])
+    captured = capsys.readouterr()
+    assert rc == 0
+    plain = json.loads(captured.out)
+
+    rc = main(
+        [
+            "xdp-adapter",
+            *common,
+            "--verdict-program",
+            "--verdict-map-slots",
+            "64",
+            "--json",
+            str(pcap_path),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.err == ""
+    document = json.loads(captured.out)
+    assert document["decisions"] == plain["decisions"]
+    assert [d["generation"] for d in document["decisions"]] == [
+        1,
+        1,
+        2,
+        2,
+        2,
+    ]
+    assert [d["action"] for d in document["decisions"]] == [
+        "pass",
+        "drop",
+        "pass",
+        "pass",
+        "drop",
+    ]
+    sink = document["sink"]
+    assert sink["adapter_transmitted"] == plain["sink"][
+        "adapter_transmitted"
+    ] == 3
+    assert sink["adapter_dropped_freed"] == plain["sink"][
+        "adapter_dropped_freed"
+    ] == 2
+    assert sink["adapter_verdict_map_slots"] == 64
+    assert sink["adapter_verdict_published"] == 5
+    assert sink["adapter_verdict_fail_closed_drops"] == 0
+    assert sink["adapter_verdict_stale_verdicts"] == 0
+    program = document["verdict_program"]
+    assert program["generation"] == 2
+    assert program["reloads"] == 1
+    assert program["load_failures"] == 0
+    assert program["closed"] is True
+    assert program["closed_sessions"] == 2
+    assert [entry["generation"] for entry in program["generations"]] == [
+        1,
+        2,
+    ]
+    assert [entry["closed"] for entry in program["generations"]] == [
+        True,
+        True,
+    ]
+    assert [entry["active"] for entry in program["generations"]] == [
+        False,
+        True,
+    ]
+    assert [entry["map_fd"] for entry in program["generations"]] == [
+        100,
+        103,
+    ]
+    assert program["program"]["generation"] == 2
+    assert program["program"]["map_slots"] == 64
+    bpf = program["bpf_kernel"]
+    assert bpf["maps"] == 2
+    assert bpf["programs"] == 2
+    assert bpf["links"] == 2
+    assert bpf["closed_fds"] == 6
+    assert bpf["open_fds"] == 0
+    assert bpf["failed_calls"] == 0
+    assert bpf["calls"] == 2 * 3 + 5 + 5
+
+    rc = main(
+        [
+            "xdp-adapter",
+            *common,
+            "--verdict-program",
+            "--verdict-map-slots",
+            "64",
+            str(pcap_path),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.err == ""
+    lines = captured.out.splitlines()
+    program_line = next(
+        line for line in lines if line.startswith("Verdict program:")
+    )
+    assert program_line.startswith(
+        "Verdict program: 64 slots (slot mask 0x3f), generation 2, "
+    )
+    assert "5 published, 0 fail-closed, closed yes" in program_line
+    assert program_line.endswith("1 program reload(s), 0 load failure(s)")
+
     rc = main(
         [
             "xdp-adapter",
@@ -476,13 +968,10 @@ def test_cli_xdp_adapter_verdict_program_rejects_reload(tmp_path, capsys):
             str(rules_path),
             "--verdict-program",
             "--reload",
-            f"2={rules_path}",
+            f"9={reload_path}",
             str(pcap_path),
         ]
     )
     captured = capsys.readouterr()
     assert rc == 2
-    assert captured.out == ""
-    assert "--verdict-program cannot be combined with --reload" in (
-        captured.err
-    )
+    assert "reload index 9 is out of range" in captured.err

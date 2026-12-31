@@ -176,10 +176,10 @@ from .xdpexec import (
     execute_xdp_socket,
 )
 from .xdpload import (
-    ProgramVerdictPath,
-    XdpProgramSession,
+    ReloadableProgramVerdictPath,
     describe_xdp_program_load,
     load_xdp_program,
+    program_session_loader,
 )
 from .xdpprogram import (
     build_verdict_program,
@@ -1150,7 +1150,8 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "route decisions through the loaded eBPF verdict program "
             "over a simulated bpf() kernel (uses --verdict-map-slots "
-            "for the map size, default: 256)"
+            "for the map size, default: 256; reloads the program per "
+            "policy generation with --reload)"
         ),
     )
     xdp_adapter_parser.add_argument(
@@ -4481,13 +4482,6 @@ def _run_xdp_replay(args: argparse.Namespace) -> int:
 def _run_xdp_adapter(args: argparse.Namespace) -> int:
     if _serve_seconds_requires_serve(args):
         return 2
-    if args.verdict_program and args.reload:
-        print(
-            "error: --verdict-program cannot be combined with --reload "
-            "(a loaded verdict program pins one policy generation)",
-            file=sys.stderr,
-        )
-        return 2
     try:
         ruleset = load_rules_file(args.rules)
     except RuleError as exc:
@@ -4586,7 +4580,7 @@ def _run_xdp_adapter(args: argparse.Namespace) -> int:
     sink: XdpPumpSink | None = None
     path: LivePath | None = None
     bpf_kernel: SimulatedBpfKernel | None = None
-    program_session: XdpProgramSession | None = None
+    program_verdict: ReloadableProgramVerdictPath | None = None
     try:
         pump = XdpRingPump(session)
         source = XdpPumpSource(pump, idle_polls=args.idle_polls)
@@ -4597,17 +4591,19 @@ def _run_xdp_adapter(args: argparse.Namespace) -> int:
         )
         if args.verdict_program:
             bpf_kernel = SimulatedBpfKernel()
-            program_session = load_xdp_program(
+            loader = program_session_loader(
                 ifindex=1,
                 map_slots=(
                     args.verdict_map_slots or DEFAULT_XDP_MAP_SLOTS
                 ),
-                generation=path.policy_generation,
                 verify=True,
                 syscall=bpf_kernel,
                 close_fd=bpf_kernel.close_fd,
             )
-            verdict_path = ProgramVerdictPath(program_session)
+            program_verdict = ReloadableProgramVerdictPath(
+                loader, generation=path.policy_generation
+            )
+            verdict_path = program_verdict
         elif args.verdict_map_slots is not None:
             verdict_path = VerdictShimPath(slots=args.verdict_map_slots)
         else:
@@ -4634,9 +4630,9 @@ def _run_xdp_adapter(args: argparse.Namespace) -> int:
     except XdpExecError as exc:
         close_error = exc
     program_close_error: BpfExecError | None = None
-    if program_session is not None:
+    if program_verdict is not None:
         try:
-            program_session.close()
+            program_verdict.close()
         except BpfExecError as exc:
             program_close_error = exc
     if runtime_error is not None:
@@ -4657,10 +4653,10 @@ def _run_xdp_adapter(args: argparse.Namespace) -> int:
     kernel_stats = kernel.to_dict()
     live_metrics = path.metrics()
     program_document: dict[str, Any] | None = None
-    if program_session is not None:
+    if program_verdict is not None:
         assert bpf_kernel is not None
         program_document = {
-            **program_session.to_dict(),
+            **program_verdict.to_dict(),
             "bpf_kernel": bpf_kernel.to_dict(),
         }
 
@@ -4757,6 +4753,14 @@ def _run_xdp_adapter(args: argparse.Namespace) -> int:
                 f"{sink_metrics['adapter_verdict_fail_closed_drops']} "
                 f"fail-closed, closed "
                 f"{'yes' if program_document['closed'] else 'no'}"
+                + (
+                    f", {program_document['reloads']} program "
+                    f"reload(s), {program_document['load_failures']} "
+                    "load failure(s)"
+                    if program_document.get("reloads")
+                    or program_document.get("load_failures")
+                    else ""
+                )
             )
         elif sink_metrics["adapter_verdict_map_slots"]:
             print(format_verdict_shim_line(sink_metrics, "adapter"))

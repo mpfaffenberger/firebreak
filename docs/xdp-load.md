@@ -150,8 +150,10 @@ map elements through the real key/value buffers.
   rejected as `disallowed_return`.
 
 The offline program-backed adapter verdict path (`ProgramVerdictPath`,
+`ReloadableProgramVerdictPath`, `program_session_loader`,
 `firebreak xdp-adapter --verdict-program`) routes `LivePath` decisions through
-a loaded and verified session's map and bytecode; see
+a loaded and verified session's map and bytecode and reloads the program and
+verdict map per policy generation with `--reload`; see
 [xdp-program-path.md](xdp-program-path.md).
 
 ## Out of scope
