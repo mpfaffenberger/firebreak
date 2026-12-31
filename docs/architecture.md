@@ -771,3 +771,26 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     load and buffers on any host; text or `--json`. Tested in
     `tests/test_bpfexec.py` (28 tests); no GPU code changed, and the RTX
     3090 smoke test was run separately. See [bpf-exec.md](bpf-exec.md).
+
+39. **Phase 4 AF_XDP socket setup executor (`firebreak.xdpexec`,
+    `firebreak xdp-exec`).** Executes the `XdpSocketPlan` from
+    `firebreak.xdpabi` instead of only encoding it: `LinuxXdpSocketSyscall`
+    wraps libc `socket(AF_XDP, SOCK_RAW, 0)`, `setsockopt(SOL_XDP, ...)`,
+    `getsockopt(XDP_MMAP_OFFSETS)`, `mmap`/`munmap`, `bind`, and `close`
+    through ctypes with errno translation into `XdpSyscallError` (Linux
+    errno names resolved on any host) and refuses non-Linux hosts with
+    `XdpPlatformError`. `execute_xdp_socket` allocates a page-aligned UMEM
+    buffer when `plan.umem_addr == 0` and patches its address into the
+    `xdp_umem_reg` payload, issues the five ordered setsockopts, decodes the
+    kernel-reported offsets, maps the RX/TX/FILL/COMPLETION ring regions,
+    and binds `sockaddr_xdp`; any failure unmaps the regions mapped so far
+    and closes the fd. `XdpSocketSession` owns the fd, UMEM buffer, offsets,
+    and mappings with `close()` (every cleanup attempted, reverse-order
+    unmaps) and JSON-friendly `to_dict()`. `describe_xdp_socket` resolves the
+    same sequence without syscalls for `firebreak xdp-exec --dry-run`
+    (options match `xdp-config`, plus `--dry-run`/`--json`). The syscall
+    boundary is injectable, so a simulated kernel exercises pointer/UMEM
+    patching, offsets decode, rollback, cleanup, and the CLI on the Windows
+    RTX 3090 host. Tested in `tests/test_xdpexec.py` (44 tests); no GPU code
+    changed, and the full suite and RTX 3090 GPU tests also pass. See
+    [xdp-exec.md](xdp-exec.md).

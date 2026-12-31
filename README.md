@@ -116,13 +116,20 @@ ordered load syscalls with the verdict-map slot mask; see
 instruction and license buffers, patches their real addresses into the plan,
 chains the map/program/link fds and rolls back on failure, and exposes
 slot-level verdict map updates on the open session; see
-[docs/bpf-exec.md](docs/bpf-exec.md). Real AF_XDP/DPDK socket adapters and real
-eBPF/XDP program integration remain
-open. See [docs/live-path.md](docs/live-path.md),
+[docs/bpf-exec.md](docs/bpf-exec.md). The AF_XDP socket setup executor
+(`firebreak.xdpexec`, `firebreak xdp-exec`) runs the socket setup plan from
+`xdpabi` against an injectable syscall boundary: it allocates and registers
+page-aligned UMEM (patching the real address into `xdp_umem_reg`), issues the
+ordered setsockopts, decodes `XDP_MMAP_OFFSETS`, maps the four ring regions,
+binds, and returns an fd/UMEM/mapping session with rollback and close
+cleanup; see [docs/xdp-exec.md](docs/xdp-exec.md). Real AF_XDP/DPDK socket
+adapters (the AF_XDP packet I/O loop) and real eBPF/XDP program integration
+remain open. See [docs/live-path.md](docs/live-path.md),
 [docs/ingest.md](docs/ingest.md), [docs/xdp.md](docs/xdp.md),
 [docs/xdp-abi.md](docs/xdp-abi.md), [docs/dpdk.md](docs/dpdk.md),
-[docs/xdp-actions.md](docs/xdp-actions.md), and
-[docs/bpf-exec.md](docs/bpf-exec.md).
+[docs/xdp-actions.md](docs/xdp-actions.md),
+[docs/bpf-exec.md](docs/bpf-exec.md), and
+[docs/xdp-exec.md](docs/xdp-exec.md).
 
 Phase 5 has started with rule packs (`firebreak.rulepacks`, `firebreak rulepack`):
 a `pack.yaml` manifest bundles a named rules file with an optional signature file,
@@ -193,6 +200,7 @@ python -m firebreak xdp-apply --engine gpu --rules path\to\rules.yaml --map-slot
 python -m firebreak xdp-config --rx-ring-size 128 --tx-ring-size 32
 python -m firebreak bpf-plan --ifindex 2 --map-slots 256 --value-size 24
 python -m firebreak bpf-exec --program prog.bin --ifindex 2 --dry-run
+python -m firebreak xdp-exec --rx-ring-size 128 --tx-ring-size 32 --dry-run
 python -m firebreak ingest --rules path\to\rules.yaml --serve 127.0.0.1:9105 --serve-seconds 5 path\to\trace.pcap
 python -m firebreak dpdk-replay --rules path\to\rules.yaml --mbuf-size 2048 path\to\trace.pcap
 python -m firebreak dpdk-replay --rules path\to\rules.yaml --mbuf-size 2048 --mbuf-segments 4 path\to\trace.pcap
@@ -252,6 +260,10 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
 - [BPF syscall executor](docs/bpf-exec.md) — Phase 4 Linux `bpf()` load
   executor, fd session with rollback, verdict map slot updates, and
   `firebreak bpf-exec`.
+- [AF_XDP socket executor](docs/xdp-exec.md) — Phase 4 AF_XDP socket setup
+  executor over an injectable syscall boundary: UMEM allocation and address
+  patching, ordered setsockopts, ring mmaps, bind, fd session with rollback
+  and cleanup, and `firebreak xdp-exec`.
 - [DPDK model](docs/dpdk.md) — Phase 4 DPDK mbuf pool, RX/TX burst
   descriptor rings, partial bursts, fail-closed verdict sink, and
   `firebreak dpdk-replay`.

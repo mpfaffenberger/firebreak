@@ -113,9 +113,16 @@ verdict-map slot mask. The Linux `bpf()` syscall executor is implemented in
 [bpf-exec.md](bpf-exec.md)): it allocates the instruction and license
 buffers, patches their real addresses into the plan, chains the map,
 program, and link fds (rolling back opened fds on failure), and exposes
-slot-level verdict map updates on the open session. Attaching either model
-to real AF_XDP/DPDK sockets (the Linux syscall/mmap adapter) and the eBPF
-instruction model/interpreter (#80) remain open.
+slot-level verdict map updates on the open session. The AF_XDP socket setup
+executor is implemented in `firebreak.xdpexec` / `firebreak xdp-exec` (see
+[xdp-exec.md](xdp-exec.md)): it runs the `xdpabi` socket setup plan over an
+injectable syscall boundary (Linux libc/ctypes wrapper, UMEM allocation and
+address patching, ordered setsockopts, kernel offsets decode, ring mmaps,
+bind, session ownership with rollback and close cleanup, and an `--dry-run`
+preview), tested with a simulated kernel on the Windows 3090 host. Attaching
+the socket setup to real AF_XDP/DPDK sockets (the packet I/O loop over
+`poll()`/`sendto()`) and the eBPF instruction model/interpreter (#80) remain
+open.
 
 ## Phase 5 — Ecosystem
 
