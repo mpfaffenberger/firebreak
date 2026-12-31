@@ -19,10 +19,11 @@ live adapter plugs into. This module is the glue between the two:
   the TX ring is full, then failing closed by releasing the chunk), a
   ``drop`` releases it, and unmatched decision indexes are counted and left
   in flight rather than guessed at. With an optional ``verdict_path``
-  (``xdpaction.VerdictShimPath``) each matched decision is first
-  published into the XDP verdict map stamped with its policy generation
-  and applied through the kernel-side action shim, and enforcement
-  follows the shim's ``XDP_PASS``/``XDP_DROP`` result.
+  (``xdpaction.VerdictShimPath`` or ``xdpload.ProgramVerdictPath``) each
+  matched decision is first published into the XDP verdict map stamped
+  with its policy generation and applied either through the kernel-side
+  action shim or through the loaded eBPF verdict program's instructions,
+  and enforcement follows the resulting ``XDP_PASS``/``XDP_DROP`` result.
 - :func:`run_xdp_adapter` drives a :class:`~firebreak.livepath.LivePath`
   over the adapter: pull a batch, honor ``LivePath.submit`` backpressure by
   draining and retrying, drain after each batch so decisions reach the sink
@@ -45,6 +46,7 @@ from .pcap import RawFrame
 from .rules import RuleSet
 from .xdpaction import VerdictShimPath, verdict_shim_metrics
 from .xdpexec import XdpExecError
+from .xdpload import ProgramVerdictPath
 from .xdpio import POLLIN, POLLOUT
 from .xdppump import XdpRingPump
 
@@ -253,27 +255,35 @@ class XdpPumpSink:
     ignored, so an unknown index never transmits or frees memory the pump
     does not own.
 
-    With a ``verdict_path`` (``xdpaction.VerdictShimPath``) each matched
-    decision is first published into an XDP verdict map stamped with the
-    decision's policy generation (``decision.generation``, falling back to
-    the path's configured generation) and applied through the kernel-side
-    action shim, and enforcement follows the shim's
-    ``XDP_PASS``/``XDP_DROP`` result instead of the raw decision. A shim
-    fail-closed result (missing, mismatched, or stale entry, or an action
-    other than ``XDP_PASS``/``XDP_DROP``) drops the frame, releases its
-    UMEM chunk, sets the log flag (never mark), and is counted in the
-    ``adapter_verdict_*`` metrics; unmatched decisions are counted without
-    being published.
+    With a ``verdict_path`` (``xdpaction.VerdictShimPath`` or
+    ``xdpload.ProgramVerdictPath``) each matched decision is first
+    published into an XDP verdict map stamped with the decision's policy
+    generation (``decision.generation``, falling back to the path's
+    configured generation) and applied through the kernel-side action shim
+    or the loaded eBPF verdict program's instructions, and enforcement
+    follows the resulting ``XDP_PASS``/``XDP_DROP`` result instead of the
+    raw decision. A fail-closed result (missing, mismatched, or stale
+    entry, an action other than ``XDP_PASS``/``XDP_DROP``, or a failed
+    program evaluation) drops the frame, releases its UMEM chunk, sets the
+    log flag (never mark), and is counted in the ``adapter_verdict_*``
+    metrics; unmatched decisions are counted without being published.
     """
 
     def __init__(
         self,
         source: XdpPumpSource,
-        verdict_path: VerdictShimPath | None = None,
+        verdict_path: VerdictShimPath | ProgramVerdictPath | None = None,
     ) -> None:
         if not isinstance(source, XdpPumpSource):
             raise ValueError(
                 f"expected XdpPumpSource, got {type(source).__name__}"
+            )
+        if verdict_path is not None and not isinstance(
+            verdict_path, (VerdictShimPath, ProgramVerdictPath)
+        ):
+            raise ValueError(
+                "expected VerdictShimPath or ProgramVerdictPath, got "
+                f"{type(verdict_path).__name__}"
             )
         self.source = source
         self.pump = source.pump

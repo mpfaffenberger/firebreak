@@ -21,6 +21,7 @@ from .benchsuite import (
     suite_result_to_dict,
 )
 from .bpfabi import (
+    DEFAULT_XDP_MAP_SLOTS,
     BpfXdpLoadPlan,
     parse_map_flags,
     parse_prog_flags,
@@ -30,6 +31,7 @@ from .bpfexec import (
     describe_bpf_load,
     execute_bpf_load,
 )
+from .bpfsim import SimulatedBpfKernel
 from .classifier import Classifier, Verdict
 from .dpdk import (
     DpdkPeer,
@@ -174,6 +176,8 @@ from .xdpexec import (
     execute_xdp_socket,
 )
 from .xdpload import (
+    ProgramVerdictPath,
+    XdpProgramSession,
     describe_xdp_program_load,
     load_xdp_program,
 )
@@ -1138,6 +1142,15 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "route decisions through the XDP verdict map and action shim "
             "with N slots (default: disabled)"
+        ),
+    )
+    xdp_adapter_parser.add_argument(
+        "--verdict-program",
+        action="store_true",
+        help=(
+            "route decisions through the loaded eBPF verdict program "
+            "over a simulated bpf() kernel (uses --verdict-map-slots "
+            "for the map size, default: 256)"
         ),
     )
     xdp_adapter_parser.add_argument(
@@ -4468,6 +4481,13 @@ def _run_xdp_replay(args: argparse.Namespace) -> int:
 def _run_xdp_adapter(args: argparse.Namespace) -> int:
     if _serve_seconds_requires_serve(args):
         return 2
+    if args.verdict_program and args.reload:
+        print(
+            "error: --verdict-program cannot be combined with --reload "
+            "(a loaded verdict program pins one policy generation)",
+            file=sys.stderr,
+        )
+        return 2
     try:
         ruleset = load_rules_file(args.rules)
     except RuleError as exc:
@@ -4565,20 +4585,34 @@ def _run_xdp_adapter(args: argparse.Namespace) -> int:
     source: XdpPumpSource | None = None
     sink: XdpPumpSink | None = None
     path: LivePath | None = None
+    bpf_kernel: SimulatedBpfKernel | None = None
+    program_session: XdpProgramSession | None = None
     try:
         pump = XdpRingPump(session)
         source = XdpPumpSource(pump, idle_polls=args.idle_polls)
-        verdict_path = (
-            VerdictShimPath(slots=args.verdict_map_slots)
-            if args.verdict_map_slots is not None
-            else None
-        )
-        sink = XdpPumpSink(source, verdict_path=verdict_path)
         path = LivePath(
             classifier,
             max_inflight_batches=args.max_inflight,
             max_consecutive_faults=args.quarantine_after,
         )
+        if args.verdict_program:
+            bpf_kernel = SimulatedBpfKernel()
+            program_session = load_xdp_program(
+                ifindex=1,
+                map_slots=(
+                    args.verdict_map_slots or DEFAULT_XDP_MAP_SLOTS
+                ),
+                generation=path.policy_generation,
+                verify=True,
+                syscall=bpf_kernel,
+                close_fd=bpf_kernel.close_fd,
+            )
+            verdict_path = ProgramVerdictPath(program_session)
+        elif args.verdict_map_slots is not None:
+            verdict_path = VerdictShimPath(slots=args.verdict_map_slots)
+        else:
+            verdict_path = None
+        sink = XdpPumpSink(source, verdict_path=verdict_path)
         decisions = run_xdp_adapter(
             source,
             sink,
@@ -4587,18 +4621,32 @@ def _run_xdp_adapter(args: argparse.Namespace) -> int:
             max_polls=args.max_polls,
             reloads=reload_rules or None,
         )
-    except (XdpAdapterError, XdpExecError, ValueError) as exc:
+    except (
+        XdpAdapterError,
+        XdpExecError,
+        BpfExecError,
+        ValueError,
+    ) as exc:
         runtime_error = exc
     close_error: XdpExecError | None = None
     try:
         session.close()
     except XdpExecError as exc:
         close_error = exc
+    program_close_error: BpfExecError | None = None
+    if program_session is not None:
+        try:
+            program_session.close()
+        except BpfExecError as exc:
+            program_close_error = exc
     if runtime_error is not None:
         print(f"error: {runtime_error}", file=sys.stderr)
         return 1
     if close_error is not None:
         print(f"error: {close_error}", file=sys.stderr)
+        return 1
+    if program_close_error is not None:
+        print(f"error: {program_close_error}", file=sys.stderr)
         return 1
     assert pump is not None and source is not None
     assert sink is not None and path is not None
@@ -4608,6 +4656,13 @@ def _run_xdp_adapter(args: argparse.Namespace) -> int:
     pump_stats = pump.stats()
     kernel_stats = kernel.to_dict()
     live_metrics = path.metrics()
+    program_document: dict[str, Any] | None = None
+    if program_session is not None:
+        assert bpf_kernel is not None
+        program_document = {
+            **program_session.to_dict(),
+            "bpf_kernel": bpf_kernel.to_dict(),
+        }
 
     samples: list[Any] = []
     if (
@@ -4650,6 +4705,8 @@ def _run_xdp_adapter(args: argparse.Namespace) -> int:
             **live_metrics,
             "decisions": [decision.to_dict() for decision in decisions],
         }
+        if program_document is not None:
+            document["verdict_program"] = program_document
         json.dump(document, sys.stdout, indent=2)
         sys.stdout.write("\n")
     else:
@@ -4687,7 +4744,21 @@ def _run_xdp_adapter(args: argparse.Namespace) -> int:
             f"{kernel_stats['kicks']} kicks, {kernel_stats['polls']} polls, "
             f"closed {'yes' if kernel_stats['closed'] else 'no'}"
         )
-        if sink_metrics["adapter_verdict_map_slots"]:
+        if program_document is not None:
+            program_stats = program_document["program"]
+            print(
+                f"Verdict program: {program_stats['map_slots']} slots "
+                f"(slot mask 0x{program_stats['slot_mask']:x}), "
+                f"generation {program_document['generation']}, "
+                f"map_fd {program_document['map_fd']}, "
+                f"prog_fd {program_document['prog_fd']}, "
+                f"link_fd {program_document['link_fd']}, "
+                f"{sink_metrics['adapter_verdict_published']} published, "
+                f"{sink_metrics['adapter_verdict_fail_closed_drops']} "
+                f"fail-closed, closed "
+                f"{'yes' if program_document['closed'] else 'no'}"
+            )
+        elif sink_metrics["adapter_verdict_map_slots"]:
             print(format_verdict_shim_line(sink_metrics, "adapter"))
     sys.stdout.flush()
     _wait_on_metrics_server(server, args)

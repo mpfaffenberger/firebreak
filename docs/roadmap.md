@@ -183,7 +183,16 @@ subset (register kinds, stack initialization, context/map-value bounds and
 null checks, helper arguments, forward-only jump targets, map fd pinning)
 and proves every reachable exit returns `XDP_DROP` or `XDP_PASS`, with
 `xdp-load --verify` checking the template and map-fd-patched program
-before `BPF_PROG_LOAD`; tested on the RTX 3090. A live Linux socket beyond
+before `BPF_PROG_LOAD`; tested on the RTX 3090. The program-backed verdict
+path (`firebreak.xdpload.ProgramVerdictPath`,
+`firebreak xdp-adapter --verdict-program`) publishes each adapter decision
+into the loaded verdict program's verdict map, evaluates its loaded
+bytecode, and enforces its `XDP_PASS`/`XDP_DROP` result, failing closed on
+stale generations, invalid decisions, and a closed map, using the
+reusable simulated `bpf()` kernel
+`firebreak.bpfsim.SimulatedBpfKernel`; tested on the CPU reference and the
+RTX 3090 (see [xdp-program-path.md](xdp-program-path.md)). A live Linux
+socket beyond
 that offline adapter, a Linux `libdpdk` runtime behind the DPDK executor,
 and running the loader and its verifier against a real Linux kernel remain
 open.

@@ -136,6 +136,17 @@ uninitialized registers, bad stack/context/map-value accesses, invalid
 helper arguments, unchecked null map values, bad jump targets and
 unprovable exit actions, pins the expected map fd, and integrates with
 `xdp-load --verify` before `BPF_PROG_LOAD`.
+The program-backed verdict path (`firebreak.xdpload.ProgramVerdictPath`,
+`firebreak xdp-adapter --verdict-program`) routes AF_XDP pump adapter
+decisions through the loaded eBPF verdict program over the reusable
+simulated `bpf()` kernel (`firebreak.bpfsim.SimulatedBpfKernel`): each
+decision is published into the loaded program's verdict map with its
+policy generation and log/mark flags, the loaded instruction bytes are
+evaluated over the live map, and the resulting `XDP_PASS`/`XDP_DROP`
+action drives TX or chunk release, failing closed on stale generations,
+invalid decisions, and a closed map with the same `adapter_verdict_*`
+metrics as the Python shim path; see
+[docs/xdp-program-path.md](docs/xdp-program-path.md).
 The Linux AF_XDP socket setup executor
 (`firebreak.xdpexec`, `firebreak xdp-exec`) runs that socket plan: it allocates
 a page-aligned UMEM buffer when none is supplied and patches its address into
@@ -202,8 +213,9 @@ verdict program into a real kernel from this host (beyond the injectable
 [docs/dpdk-init.md](docs/dpdk-init.md), [docs/dpdk-exec.md](docs/dpdk-exec.md),
 [docs/xdp-adapter.md](docs/xdp-adapter.md),
 [docs/xdp-program.md](docs/xdp-program.md),
-[docs/xdp-load.md](docs/xdp-load.md), and
-[docs/xdp-verify.md](docs/xdp-verify.md).
+[docs/xdp-load.md](docs/xdp-load.md),
+[docs/xdp-verify.md](docs/xdp-verify.md), and
+[docs/xdp-program-path.md](docs/xdp-program-path.md).
 
 Phase 5 has started with rule packs (`firebreak.rulepacks`, `firebreak rulepack`):
 a `pack.yaml` manifest bundles a named rules file with an optional signature file,
@@ -378,6 +390,12 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
   handling, an optional kernel verdict-shim path, CPU/RTX 3090 tests, the
   simulated kernel, and the `firebreak xdp-adapter` CLI with metric
   exports and `--serve`.
+- [Program-backed verdict path](docs/xdp-program-path.md) — Phase 4
+  `ProgramVerdictPath` publishing adapter decisions into the loaded verdict
+  program's map and enforcing via its loaded bytecode, the reusable
+  simulated `bpf()` kernel (`firebreak.bpfsim.SimulatedBpfKernel`),
+  `firebreak xdp-adapter --verdict-program`, fail-closed stale-generation
+  behavior, and CPU/RTX 3090 tests.
 - [DPDK model](docs/dpdk.md) — Phase 4 DPDK mbuf pool, RX/TX burst
   descriptor rings, partial bursts, fail-closed verdict sink, and
   `firebreak dpdk-replay`.

@@ -114,6 +114,12 @@ the CLI prints `BPF loaded: ...` and the fds, or the session document with
   `--program`, a bad config, or a syscall failure also exits `2`; an
   unreadable `--program` file exits `1`.
 
+A reusable production simulated kernel,
+`firebreak.bpfsim.SimulatedBpfKernel`, implements this same syscall and
+`close_fd` boundary for offline CLI runs (it drives
+`xdp-adapter --verdict-program`; see [xdp-program-path.md](xdp-program-path.md))
+and is what the `tests/test_bpfsim.py` suite covers.
+
 ## Testing on the RTX 3090 host
 
 The syscall boundary is injectable, so the executor is tested on Windows with

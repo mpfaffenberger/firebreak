@@ -124,6 +124,13 @@ Firebreak is an experimental GPU-accelerated packet classifier and intrusion-det
   returns `XdpProgramSession` for verdict publishing, lookup, fail-closed
   clearing, in-process evaluation of the loaded bytecode, and dry-run
   documents; see [xdp-load.md](xdp-load.md).
+- Phase 4 program-backed verdict path:
+  `firebreak.xdpload.ProgramVerdictPath` and
+  `firebreak.bpfsim.SimulatedBpfKernel` publish adapter decisions into
+  the loaded verdict program's map, evaluate its loaded bytecode, and
+  enforce `XDP_PASS`/`XDP_DROP` fail-closed
+  (`firebreak xdp-adapter --verdict-program`); see
+  [xdp-program-path.md](xdp-program-path.md).
 - Phase 4 AF_XDP pump adapter: `firebreak.xdpadapter` wires the pump to
   the ingest contract with `XdpPumpSource` (`FrameSource`: completion
   recycling, FILL top-up, socket poll, RX consumption, per-frame chunk
@@ -136,8 +143,9 @@ Firebreak is an experimental GPU-accelerated packet classifier and intrusion-det
   rule reloads at adapter batch boundaries); see
   [xdp-adapter.md](xdp-adapter.md).
 - A live Linux AF_XDP socket beyond that offline adapter, a real DPDK
-  runtime, and running the verdict program loader against a real Linux
-  kernel remain open.
+  runtime, running the verdict program loader against a real Linux
+  kernel, and reloading/recompiling the loaded verdict program per
+  policy generation remain open.
 
 ### Telemetry
 
@@ -1100,6 +1108,37 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     and `tests/test_gpu_xdpadapter.py` (RTX 3090 `GpuBatchClassifier`
     differential with the shim enabled); full suite green. See
     [xdp-adapter.md](xdp-adapter.md).
+
+53. **Phase 4 program-backed AF_XDP verdict path (`firebreak.xdpload`,
+    `firebreak.bpfsim`, `firebreak xdp-adapter --verdict-program`).**
+    Adds the reusable simulated Linux `bpf()` kernel
+    `SimulatedBpfKernel` (`firebreak.bpfsim`: `syscall`/`close_fd`
+    boundary, `union bpf_attr` decode, fake map/program/link fds, real
+    buffer map element update/lookup/delete, `fail_on` injection,
+    `missing_error`, `map_values`, `stats`/`to_dict`) and
+    `ProgramVerdictPath(session, generation=None)` in `firebreak.xdpload`:
+    each `LiveDecision` is published into the loaded verdict program's
+    map with its policy generation and log/mark flags, the loaded
+    instruction bytes are evaluated, and the returned `XdpActionResult`
+    follows `XDP_PASS`/`XDP_DROP`; stale generations, invalid decisions,
+    and a closed/failed map fail closed to drop+log (never mark), with
+    `VerdictShimPath`-identical `stats()` keys so `adapter_verdict_*`
+    metrics and telemetry stay unchanged. `XdpPumpSink` accepts either
+    verdict path, `LivePath.policy_generation` exposes the active
+    generation, and `firebreak xdp-adapter --verdict-program` loads and
+    verifies the program through `SimulatedBpfKernel` with the path's
+    initial generation, closes the program session, prints a
+    `Verdict program:` line, and adds a `verdict_program` JSON object;
+    combining it with `--reload` exits 2 because a loaded program pins
+    one generation. Tested in `tests/test_bpfsim.py`,
+    `tests/test_xdpverdictpath.py` (program path pass/drop/log/mark,
+    overwrites, stale generation, invalid decisions, closed-map
+    fail-closed, adapter parity, stale reload behavior, CLI text/JSON/
+    default-slots/reload-rejection), and
+    `tests/test_gpu_xdpverdictpath.py` (2 real RTX 3090 tests: GPU
+    decisions through the program path and adapter matching the CPU
+    reference plus GPU-vs-CPU `xdp-adapter --verdict-program` CLI);
+    full suite green. See [xdp-program-path.md](xdp-program-path.md).
 
 50. **Phase 4 simulated AF_XDP kernel and `firebreak xdp-adapter` CLI
     (`firebreak.xdpsim`).** Promotes the simulated AF_XDP kernel boundary to a
