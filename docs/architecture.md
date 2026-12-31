@@ -106,7 +106,8 @@ Firebreak is an experimental GPU-accelerated packet classifier and intrusion-det
 
 - Phase 3 reference: YAML literal/hex/regex signatures over extracted packet payloads (`firebreak.signatures`, `firebreak scan`), signature severity/description metadata, and sequential alert records (`firebreak.alerts`, `firebreak scan --alerts`); see [signatures.md](signatures.md).
 - Stream-level reference: directional TCP stream reassembly by sequence number and stream-level signature scanning (`firebreak.streams`, `firebreak stream-scan`); see [streams.md](streams.md).
-- Later: GPU literal-signature scanning, alert transport/shipping, and flow-level alerts.
+- GPU literal-signature fast path: content/hex signatures scan in `firebreak.gpusignatures` / `firebreak scan --engine gpu`, differentially tested against the CPU reference on the RTX 3090; regex stays CPU-only. See [gpu-signatures.md](gpu-signatures.md).
+- Later: alert transport/shipping and flow-level alerts.
 - Start with header classification; payload matching is added as a separate CPU reference stage before a GPU kernel.
 
 ## Data flow
@@ -540,3 +541,23 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     `firebreak_build_info`. Tested on the CPU reference and the RTX 3090
     (`tests/test_telemetry_pipeline.py`, `tests/test_gpu_pipeline_export.py`).
     Exact semantics are in [telemetry.md](telemetry.md).
+
+29. **Phase 3 GPU literal payload signature scanner (`firebreak.gpusignatures`,
+    `firebreak scan --engine gpu`).** `compile_literal_signatures` compiles a
+    signature set's literal `content`/`hex` signatures into a zero-padded
+    `uint8` pattern matrix, pattern lengths, `nocase` flags, and header
+    predicates in the same 12-column `int64` rule-table layout as the GPU
+    classifier; regex signatures raise `GpuSignatureError` and stay CPU-only.
+    `GpuSignatureScanner` extracts payloads with the CPU reference parser (so
+    `Packet.payload` bytes and IPv4 total-length trimming match exactly),
+    uploads the signature table once, and per batch uploads a padded payload
+    matrix plus parsed packet fields. One CUDA thread per (packet, signature)
+    checks the header predicates and searches for the earliest literal match
+    with ASCII case folding for `nocase`; unparsed or payload-less packets
+    never match, and each signature reports at most its earliest offset.
+    Matches, counters, and `summary()` match `SignatureScanner` exactly in
+    differential tests on the RTX 3090 (`tests/test_gpu_signatures.py`,
+    including a seeded randomized corpus). `firebreak scan --engine gpu`
+    (`--batch-size`, `--threads`) plugs into the existing text/JSON/alerts/
+    telemetry outputs with `engine="gpu-signatures"`; regex signatures exit 2.
+    Exact semantics are in [gpu-signatures.md](gpu-signatures.md).

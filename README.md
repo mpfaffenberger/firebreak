@@ -40,7 +40,10 @@ stream-level signature scanning (`firebreak.streams`, `firebreak stream-scan`)
 stitch directional TCP payloads by sequence number (handling out-of-order
 segments, retransmissions/overlaps, and sequence wrap) and scan the
 reassembled streams, catching signatures that span segment boundaries; see
-[docs/streams.md](docs/streams.md).
+[docs/streams.md](docs/streams.md). Literal `content`/`hex` signatures
+can also run on the GPU (`firebreak.gpusignatures`,
+`firebreak scan --engine gpu`), differentially tested against the CPU
+reference on the RTX 3090; see [docs/gpu-signatures.md](docs/gpu-signatures.md).
 
 Phase 4 has started with the fail-closed live verdict application stage
 (`firebreak.livepath`, `firebreak live-apply`): rule verdicts map to explicit
@@ -120,6 +123,7 @@ python -m firebreak bench --rules path\to\rules.yaml path\to\trace.pcap
 python -m firebreak flows path\to\trace.pcap
 python -m firebreak nat --nat path\to\nat.yaml path\to\trace.pcap
 python -m firebreak scan --signatures path\to\signatures.yaml path\to\trace.pcap
+python -m firebreak scan --signatures path\to\signatures.yaml --engine gpu path\to\trace.pcap
 python -m firebreak scan --signatures path\to\signatures.yaml --alerts path\to\alerts.jsonl path\to\trace.pcap
 python -m firebreak stream-scan --signatures path\to\signatures.yaml path\to\trace.pcap
 python -m firebreak stream-scan --signatures path\to\signatures.yaml --alerts path\to\stream-alerts.jsonl path\to\trace.pcap
@@ -158,6 +162,7 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
 - [NAT](docs/nat.md) — Phase 2 CPU reference SNAT/DNAT stage, mapping table, port allocation, and `firebreak nat`.
 - [Rule reload](docs/rule-reload.md) — Phase 2 double-buffered rule reload, generations, per-generation counters, rollback, and `firebreak pcap --reload`.
 - [Payload signatures](docs/signatures.md) — Phase 3 CPU reference literal/hex/regex payload matcher, payload extraction, severity metadata, alert records, and `firebreak scan`.
+- [GPU signatures](docs/gpu-signatures.md) — Phase 3 GPU literal content/hex signature scanner, `firebreak.gpusignatures`, and `firebreak scan --engine gpu`.
 - [TCP streams](docs/streams.md) — Phase 3 CPU reference directional TCP stream reassembly (out-of-order segments, retransmissions/overlaps, sequence wrap) and stream-level signature scanning with `firebreak stream-scan`.
 - [Rule packs](docs/rule-packs.md) — Phase 5 rule/signature packs, `pack.yaml`
   manifest validation, example packs, and `firebreak rulepack`.

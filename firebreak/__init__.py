@@ -8,8 +8,10 @@ with the CPU reference flow table and connection tracking model in
 ``firebreak.flowtable`` and the ``firebreak flows`` CLI, and the NAT
 stage in ``firebreak.nat`` with the ``firebreak nat`` CLI. Phase 3
 starts with the CPU reference payload signature matcher in
-``firebreak.signatures`` and the ``firebreak scan`` CLI, plus TCP stream
-reassembly and stream-level matching in ``firebreak.streams`` with the
+``firebreak.signatures`` and the ``firebreak scan`` CLI, plus the GPU
+literal-signature scanner in ``firebreak.gpusignatures``
+(``firebreak scan --engine gpu``), TCP stream reassembly and
+stream-level matching in ``firebreak.streams`` with the
 ``firebreak stream-scan`` CLI. Phase 4 live-path verdict
 application and ingress live in ``firebreak.livepath`` and
 ``firebreak.ingest``, with the AF_XDP UMEM and descriptor-ring model
