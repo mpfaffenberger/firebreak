@@ -2647,6 +2647,206 @@ def test_blood_cli_bench_suite_usage_errors_exit_two(args, blood_exe):
         assert result.stdout == b""
 
 
+def _bench_suite_expected_export(kind: str) -> str:
+    suffix = {"prom": "prom", "html": "html", "otlp": "otlp.json"}[kind]
+    path = FIXTURES / f"bench-suite.expected.{suffix}"
+    text = _normalize_newlines(path.read_text(encoding="utf-8"))
+    if kind == "html":
+        return _normalize_scan_dashboard(text)
+    if kind == "otlp":
+        return _normalize_scan_otlp(text)
+    return text
+
+
+def _bench_suite_export_args(suite_name, prom, dashboard, otlp, json_output=False):
+    args = ["--suite", suite_name]
+    if prom is not None:
+        args.extend(["--prometheus", str(prom)])
+    if dashboard is not None:
+        args.extend(["--dashboard", str(dashboard)])
+    if otlp is not None:
+        args.extend(["--otlp-file", str(otlp)])
+    if json_output:
+        args.append("--json")
+    return args
+
+
+@pytest.mark.parametrize("json_output", [False, True], ids=["text", "json"])
+def test_blood_cli_bench_suite_telemetry_exports_match_python_reference(
+    tmp_path, blood_exe, json_output
+):
+    fix = _bench_suite_fixture_dir(tmp_path)
+    outputs = {
+        "blood": {
+            "prom": tmp_path / "blood.prom",
+            "html": tmp_path / "blood.html",
+            "otlp": tmp_path / "blood.otlp.json",
+        },
+        "python": {
+            "prom": tmp_path / "python.prom",
+            "html": tmp_path / "python.html",
+            "otlp": tmp_path / "python.otlp.json",
+        },
+    }
+    results = {}
+    for label, cmd in (
+        ("blood", [str(blood_exe)]),
+        ("python", [sys.executable, "-m", "firebreak"]),
+    ):
+        paths = outputs[label]
+        results[label] = _run_bench_suite(
+            cmd,
+            _bench_suite_export_args(
+                "bench-suite.yaml",
+                paths["prom"],
+                paths["html"],
+                paths["otlp"],
+                json_output=json_output,
+            ),
+            fix,
+        )
+    stdout_name = (
+        "bench-suite.json.expected.json"
+        if json_output
+        else "bench-suite.text.expected.txt"
+    )
+    expected_stdout = _normalize_newlines(
+        (FIXTURES / stdout_name).read_text(encoding="utf-8")
+    )
+    for label in ("blood", "python"):
+        assert results[label].returncode == 1, results[label].stderr.decode(
+            "utf-8", errors="replace"
+        )
+        assert _normalize_newlines(results[label].stdout.decode("utf-8")) == (
+            expected_stdout
+        )
+        paths = outputs[label]
+        prom_text = paths["prom"].read_text(encoding="utf-8")
+        html_text = paths["html"].read_text(encoding="utf-8")
+        otlp_text = paths["otlp"].read_text(encoding="utf-8")
+        assert prom_text.endswith("\n")
+        assert html_text.endswith("</html>\n")
+        assert otlp_text.endswith("}\n")
+        assert "\r\n" not in prom_text
+        assert "\r\n" not in html_text
+        assert "\r\n" not in otlp_text
+        assert _normalize_newlines(prom_text) == _bench_suite_expected_export("prom")
+        assert _normalize_scan_dashboard(html_text) == (
+            _bench_suite_expected_export("html")
+        )
+        assert _normalize_scan_otlp(otlp_text) == _bench_suite_expected_export("otlp")
+
+
+def test_blood_cli_bench_suite_export_errors_match_python(tmp_path, blood_exe):
+    fix = _bench_suite_fixture_dir(tmp_path)
+    missing = str(tmp_path / "missing")
+    cases = [
+        (
+            [
+                "--suite",
+                "bench-suite.yaml",
+                "--prometheus",
+                missing + "/metrics.prom",
+            ],
+            1,
+            "cannot write metrics file",
+        ),
+        (
+            [
+                "--suite",
+                "bench-suite.yaml",
+                "--dashboard",
+                missing + "/dash.html",
+            ],
+            1,
+            "cannot write dashboard file",
+        ),
+        (
+            [
+                "--suite",
+                "bench-suite.yaml",
+                "--otlp-file",
+                missing + "/otlp.json",
+            ],
+            1,
+            "cannot write OTLP file",
+        ),
+        (["--suite", "bench-suite.yaml", "--prometheus"], 2, "usage:"),
+        (
+            ["--suite", "bench-suite.yaml", "--prometheus", "--json"],
+            2,
+            "usage:",
+        ),
+        (["--suite", "bench-suite.yaml", "--dashboard"], 2, "usage:"),
+        (
+            ["--suite", "bench-suite.yaml", "--dashboard", "--json"],
+            2,
+            "usage:",
+        ),
+        (["--suite", "bench-suite.yaml", "--otlp-file"], 2, "usage:"),
+        (
+            ["--suite", "bench-suite.yaml", "--otlp-file", "--json"],
+            2,
+            "usage:",
+        ),
+    ]
+    for args, expected_code, fragment in cases:
+        for cmd in ([str(blood_exe)], [sys.executable, "-m", "firebreak"]):
+            result = _run_bench_suite(cmd, args, fix)
+            assert result.returncode == expected_code, (cmd, args)
+            assert result.stdout == b"", (cmd, args)
+            assert fragment in result.stderr.decode("utf-8", errors="replace"), (
+                cmd,
+                args,
+                result.stderr,
+            )
+
+
+def test_blood_cli_bench_suite_empty_export_paths_are_skipped_like_python(
+    tmp_path, blood_exe
+):
+    fix = _bench_suite_fixture_dir(tmp_path)
+    outputs = []
+    for cmd in ([str(blood_exe)], [sys.executable, "-m", "firebreak"]):
+        result = _run_bench_suite(
+            cmd,
+            [
+                "--suite",
+                "bench-suite.yaml",
+                "--prometheus",
+                "",
+                "--dashboard",
+                "",
+                "--otlp-file",
+                "",
+            ],
+            fix,
+        )
+        assert result.returncode == 1, result.stderr.decode("utf-8", errors="replace")
+        outputs.append(_normalize_newlines(result.stdout.decode("utf-8")))
+    expected = _normalize_newlines(
+        (FIXTURES / "bench-suite.text.expected.txt").read_text(encoding="utf-8")
+    )
+    assert outputs[0] == outputs[1] == expected
+
+
+def test_blood_cli_bench_suite_suite_error_skips_exports(tmp_path, blood_exe):
+    fix = _bench_suite_fixture_dir(tmp_path)
+    for label, cmd in (
+        ("blood", [str(blood_exe)]),
+        ("python", [sys.executable, "-m", "firebreak"]),
+    ):
+        prom = tmp_path / f"{label}.prom"
+        result = _run_bench_suite(
+            cmd,
+            ["--suite", "missing.yaml", "--prometheus", str(prom)],
+            fix,
+        )
+        assert result.returncode == 2
+        assert result.stdout == b""
+        assert not prom.exists()
+
+
 STREAM_EXPORT_PCAPS = STREAM_PCAPS
 
 

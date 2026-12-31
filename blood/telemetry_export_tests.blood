@@ -47,6 +47,7 @@ fn export_test_samples() -> Vec<Metric> {
         help_text: "Events <seen> & \"quoted\"",
         labels: first_labels,
         value: 3u64,
+        float_value: .None,
     })
     metrics.push(Metric {
         name: "demo_scan_ms",
@@ -54,6 +55,7 @@ fn export_test_samples() -> Vec<Metric> {
         help_text: "Elapsed scan time.",
         labels: gauge_labels,
         value: 12u64,
+        float_value: .None,
     })
     metrics.push(Metric {
         name: "demo_events_total",
@@ -61,6 +63,7 @@ fn export_test_samples() -> Vec<Metric> {
         help_text: "Events <seen> & \"quoted\"",
         labels: third_labels,
         value: 5u64,
+        float_value: .None,
     })
     metrics
 }

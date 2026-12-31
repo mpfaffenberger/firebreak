@@ -311,6 +311,9 @@ follow-ups.
       `gpu-classifier` report parsing, sweep selection, threshold and
       counter evaluation, text and `--json` output) with Python differential
       fixtures and in-memory Blood tests.
+- [x] `bench-suite --prometheus` / `--dashboard` / `--otlp-file` telemetry
+      exports and float metric values (`blood/telemetry.blood`, Python-oracle
+      parity fixtures and in-memory Blood tests).
 - [x] `stream-scan --dashboard` / `--otlp-file` telemetry exports
       (`blood/telemetry.blood`, Python-oracle parity fixtures and in-memory
       Blood tests).

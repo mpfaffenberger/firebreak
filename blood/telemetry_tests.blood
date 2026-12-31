@@ -25,6 +25,7 @@ test "render_prometheus groups families in first-seen order" {
         help_text: "Family A.",
         labels: a1_labels,
         value: 3u64,
+        float_value: .None,
     })
     metrics.push(Metric {
         name: "family_b",
@@ -32,6 +33,7 @@ test "render_prometheus groups families in first-seen order" {
         help_text: "Family B.",
         labels: empty_labels,
         value: 7u64,
+        float_value: .None,
     })
     let a2_labels: Vec<MetricLabel> = []
     a2_labels.push(MetricLabel { key: "engine", value: "cpu" })
@@ -42,6 +44,7 @@ test "render_prometheus groups families in first-seen order" {
         help_text: "Family A.",
         labels: a2_labels,
         value: 4u64,
+        float_value: .None,
     })
     let expected: str = r#"# HELP family_a_total Family A.
 # TYPE family_a_total counter

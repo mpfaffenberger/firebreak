@@ -1461,9 +1461,13 @@ pub fn bench_format_suite_text(result: BenchSuiteResult) -> str {
     std.text.join(lines, "\n")
 }
 
-/// `firebreak bench-suite --suite FILE [--json]`.
-pub fn run_bench_suite(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+/// `firebreak bench-suite --suite FILE [--json] [--prometheus FILE]
+/// [--dashboard FILE] [--otlp-file FILE]`.
+pub fn run_bench_suite(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { CliError } {
     let suite_arg: Option<str> = .None
+    let prometheus_path: Option<str> = .None
+    let dashboard_path: Option<str> = .None
+    let otlp_path: Option<str> = .None
     let want_json: bool = false
     let i: u64 = 1u64
     while i < args.len() {
@@ -1484,6 +1488,42 @@ pub fn run_bench_suite(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio }
         } else if arg == "--json" {
             want_json = true
             i += 1u64
+        } else if arg == "--prometheus" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            let prom_value: str = args[i + 1u64]
+            if prom_value.len() > 1u64 && prom_value.byte(0) == '-' {
+                usage()
+                return 2u8
+            }
+            prometheus_path = .Some(prom_value.clone())
+            i += 2u64
+        } else if arg == "--dashboard" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            let dash_value: str = args[i + 1u64]
+            if dash_value.len() > 1u64 && dash_value.byte(0) == '-' {
+                usage()
+                return 2u8
+            }
+            dashboard_path = .Some(dash_value.clone())
+            i += 2u64
+        } else if arg == "--otlp-file" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            let otlp_value: str = args[i + 1u64]
+            if otlp_value.len() > 1u64 && otlp_value.byte(0) == '-' {
+                usage()
+                return 2u8
+            }
+            otlp_path = .Some(otlp_value.clone())
+            i += 2u64
         } else {
             return 2u8
         }
@@ -1517,6 +1557,52 @@ pub fn run_bench_suite(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio }
     for ri in 0..result.results.len() {
         if result.results[ri].failures.len() > 0u64 {
             all_passed = false
+        }
+    }
+    let samples: Vec<Metric> = bench_suite_metrics(result)
+    if prometheus_path is .Some(path) {
+        if path.len() > 0u64 {
+            let metrics: str = render_prometheus(samples)
+            std.sys.write_text(path, metrics) catch {
+                std.sys.IoError { .. } => fail CliError {
+                    msg: "cannot write metrics file ${path}",
+                    code: 1u8,
+                },
+            }
+        }
+    }
+    if dashboard_path is .Some(path) {
+        if path.len() > 0u64 {
+            let now_ns: i64 = std.time.wall_ns()
+            let stamp: std.time.Timestamp = std.time.Timestamp { ns: now_ns }
+            let generated_at: str = std.time.format_civil(
+                std.time.utc(stamp),
+                "%Y-%m-%d %H:%M:%S UTC",
+            )
+            let html: str = render_dashboard(
+                samples,
+                "Firebreak live path",
+                .Some(generated_at),
+            )
+            std.sys.write_text(path, html) catch {
+                std.sys.IoError { .. } => fail CliError {
+                    msg: "cannot write dashboard file ${path}",
+                    code: 1u8,
+                },
+            }
+        }
+    }
+    if otlp_path is .Some(path) {
+        if path.len() > 0u64 {
+            let now_ns: i64 = std.time.wall_ns()
+            let body: str = render_otlp_json(samples, now_ns.to_u64())
+            body.push("\n")
+            std.sys.write_text(path, body) catch {
+                std.sys.IoError { .. } => fail CliError {
+                    msg: "cannot write OTLP file ${path}",
+                    code: 1u8,
+                },
+            }
         }
     }
     let text: str = if want_json {

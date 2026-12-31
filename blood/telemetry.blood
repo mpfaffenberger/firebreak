@@ -20,14 +20,16 @@ pub struct MetricLabel {
     pub value: str
 }
 
-/// One exporter sample, mirroring `firebreak.telemetry.Metric` for integer
-/// counters and gauges.
+/// One exporter sample, mirroring `firebreak.telemetry.Metric`. Integer
+/// counters and gauges set `value`; the bench-suite checks also emit Python
+/// floats, stored in `float_value` (`value` is 0 for those samples).
 pub struct Metric {
     pub name: str
     pub kind: MetricKind
     pub help_text: str
     pub labels: Vec<MetricLabel>
     pub value: u64
+    pub float_value: Option<f64>
 }
 
 /// Builder engine label value for the CPU signature scan stage.
@@ -93,6 +95,54 @@ pub fn format_metric_value(value: u64) -> str {
     let out = std.bytes.Bytes.new()
     out.push_u64(value)
     std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}
+
+/// Format a Python float metric value the way
+/// `firebreak.telemetry.format_metric_value` does: integral floats print as
+/// integers (`240000.0` -> `240000`) and other finite floats use Python's
+/// `repr` (`-0.3`, `0.25`, `1e-05`).
+pub fn format_float_metric_value(value: f64) -> str {
+    let out = std.bytes.Bytes.new()
+    push_float_metric_value(mut out, value)
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}
+
+/// Append a Python float metric value text to `out`.
+fn push_float_metric_value(mut out: std.bytes.Bytes, value: f64) {
+    if std.f64.is_finite(value) && value == std.f64.trunc(value) && std.f64.abs(value) < 9.0e18 {
+        out.push_i64(value.to_i64())
+    } else {
+        push_json_f64(mut out, value)
+    }
+}
+
+/// Format one sample's value: integer samples use `format_metric_value` and
+/// float samples use `format_float_metric_value`.
+pub fn format_sample_value(value: u64, float_value: Option<f64>) -> str {
+    if float_value is .Some(number) {
+        format_float_metric_value(number)
+    } else {
+        format_metric_value(value)
+    }
+}
+
+/// Append one sample's formatted value text to `out`.
+fn push_metric_value(mut out: std.bytes.Bytes, value: u64, float_value: Option<f64>) {
+    if float_value is .Some(number) {
+        push_float_metric_value(mut out, number)
+    } else {
+        out.push_u64(value)
+    }
+}
+
+/// Absolute magnitude of a sample for dashboard scaling, matching Python's
+/// `abs(float(sample.value))`.
+fn metric_magnitude(value: u64, float_value: Option<f64>) -> f64 {
+    if float_value is .Some(number) {
+        std.f64.abs(number)
+    } else {
+        std.u64.to_f64(value)
+    }
 }
 
 /// Escape a label value per the Prometheus exposition format.
@@ -161,6 +211,7 @@ pub fn signature_metrics(
             help_text: specs[i].help_text.clone(),
             labels: engine_label(engine),
             value: spec_values[i],
+            float_value: .None,
         })
     }
     let sig_count: u64 = summary.signatures.len()
@@ -184,6 +235,7 @@ pub fn signature_metrics(
             help_text: SIGNATURE_MATCH_HELP_TEXT.clone(),
             labels: labels,
             value: summary.signatures[i].matches,
+            float_value: .None,
         })
     }
     for level in 0..SEVERITY_COUNT {
@@ -198,6 +250,7 @@ pub fn signature_metrics(
             help_text: SIGNATURE_ALERT_HELP_TEXT.clone(),
             labels: labels,
             value: severity_counts[level],
+            float_value: .None,
         })
     }
     let build_labels: Vec<MetricLabel> = []
@@ -211,6 +264,7 @@ pub fn signature_metrics(
         help_text: BUILD_INFO_HELP.clone(),
         labels: build_labels,
         value: 1u64,
+        float_value: .None,
     })
     samples
 }
@@ -261,7 +315,7 @@ pub fn render_prometheus(metrics: Vec<Metric>) -> str {
                 out.push_str("}")
             }
             out.push_str(" ")
-            out.push_u64(metrics[k].value)
+            push_metric_value(mut out, metrics[k].value, metrics[k].float_value)
             out.push_str("\n")
         }
     }
@@ -397,6 +451,7 @@ pub fn stream_metrics(
             help_text: specs[i].help_text.clone(),
             labels: engine_label(engine),
             value: spec_values[i],
+            float_value: .None,
         })
     }
     let sig_count: u64 = summary.signatures.len()
@@ -420,6 +475,7 @@ pub fn stream_metrics(
             help_text: SIGNATURE_MATCH_HELP_TEXT.clone(),
             labels: labels,
             value: summary.signatures[i].matches,
+            float_value: .None,
         })
     }
     for level in 0..SEVERITY_COUNT {
@@ -434,6 +490,7 @@ pub fn stream_metrics(
             help_text: SIGNATURE_ALERT_HELP_TEXT.clone(),
             labels: labels,
             value: severity_counts[level],
+            float_value: .None,
         })
     }
     let build_labels: Vec<MetricLabel> = []
@@ -447,6 +504,7 @@ pub fn stream_metrics(
         help_text: BUILD_INFO_HELP.clone(),
         labels: build_labels,
         value: 1u64,
+        float_value: .None,
     })
     samples
 }
@@ -536,6 +594,7 @@ pub fn flow_table_metrics(summary: FlowSummary, engine: str) -> Vec<Metric> {
             help_text: specs[i].help_text.clone(),
             labels: engine_label(engine),
             value: spec_values[i],
+            float_value: .None,
         })
     }
     let state_values: Vec<u64> = [
@@ -556,6 +615,7 @@ pub fn flow_table_metrics(summary: FlowSummary, engine: str) -> Vec<Metric> {
             help_text: FLOW_STATE_HELP_TEXT.clone(),
             labels: labels,
             value: state_values[i],
+            float_value: .None,
         })
     }
     let build_labels: Vec<MetricLabel> = []
@@ -569,6 +629,7 @@ pub fn flow_table_metrics(summary: FlowSummary, engine: str) -> Vec<Metric> {
         help_text: BUILD_INFO_HELP.clone(),
         labels: build_labels,
         value: 1u64,
+        float_value: .None,
     })
     samples
 }
@@ -656,6 +717,7 @@ pub fn nat_metrics(summary: NatSummary, engine: str) -> Vec<Metric> {
             help_text: specs[i].help_text.clone(),
             labels: engine_label(engine),
             value: spec_values[i],
+            float_value: .None,
         })
     }
     let rule_count: u64 = summary.rules.len()
@@ -675,6 +737,7 @@ pub fn nat_metrics(summary: NatSummary, engine: str) -> Vec<Metric> {
             help_text: NAT_RULE_HELP_TEXT.clone(),
             labels: labels,
             value: summary.rules[i].translations,
+            float_value: .None,
         })
     }
     let build_labels: Vec<MetricLabel> = []
@@ -688,6 +751,7 @@ pub fn nat_metrics(summary: NatSummary, engine: str) -> Vec<Metric> {
         help_text: BUILD_INFO_HELP.clone(),
         labels: build_labels,
         value: 1u64,
+        float_value: .None,
     })
     samples
 }
@@ -762,7 +826,7 @@ pub fn render_dashboard(
     let max_value: f64 = 0.0
     let count: u64 = metrics.len()
     for i in 0..count {
-        let magnitude: f64 = std.u64.to_f64(metrics[i].value)
+        let magnitude: f64 = metric_magnitude(metrics[i].value, metrics[i].float_value)
         if magnitude > max_value {
             max_value = magnitude
         }
@@ -805,7 +869,7 @@ pub fn render_dashboard(
     )
     parts.push("    <tbody>")
     for i in 0..count {
-        let magnitude: f64 = std.u64.to_f64(metrics[i].value)
+        let magnitude: f64 = metric_magnitude(metrics[i].value, metrics[i].float_value)
         let percent: f64 = if max_value <= 0.0 {
             0.0
         } else {
@@ -837,7 +901,7 @@ pub fn render_dashboard(
         row.push(html_escape(labels_text))
         row.push("</td>\n")
         row.push("        <td class=\"num\">")
-        row.push(html_escape(format_metric_value(metrics[i].value)))
+        row.push(html_escape(format_sample_value(metrics[i].value, metrics[i].float_value)))
         row.push("</td>\n")
         row.push("        <td><div class=\"bar\">")
         row.push("<span style=\"width: ")
@@ -897,7 +961,8 @@ fn push_otlp_attributes(mut out: std.bytes.Bytes, labels: Vec<MetricLabel>) {
 /// (`service.name`, `service.version`), one scope (`firebreak.telemetry`),
 /// one metric per family in first-seen order, counter `sum` points with
 /// cumulative temporality and `isMonotonic` true, gauge points, labels as
-/// data-point attributes, nanosecond string timestamps and `asInt` values.
+/// data-point attributes, nanosecond string timestamps, `asInt` values for
+/// integers and integral floats, and `asDouble` values for other floats.
 pub fn render_otlp_json(metrics: Vec<Metric>, time_unix_nano: u64) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("{\"resourceMetrics\":[{\"resource\":{\"attributes\":[")
@@ -955,9 +1020,21 @@ pub fn render_otlp_json(metrics: Vec<Metric>, time_unix_nano: u64) -> str {
                 out.push_u64(time_unix_nano)
                 out.push_byte(34u8)
             }
-            out.push_str(",\"asInt\":\"")
-            out.push_u64(metrics[k].value)
-            out.push_str("\"}")
+            if metrics[k].float_value is .Some(number) {
+                if std.f64.is_finite(number) && number == std.f64.trunc(number) {
+                    out.push_str(",\"asInt\":\"")
+                    push_float_metric_value(mut out, number)
+                    out.push_str("\"}")
+                } else {
+                    out.push_str(",\"asDouble\":")
+                    push_json_f64(mut out, number)
+                    out.push_byte(125u8)
+                }
+            } else {
+                out.push_str(",\"asInt\":\"")
+                out.push_u64(metrics[k].value)
+                out.push_str("\"}")
+            }
         }
         out.push_byte(93u8)
         if is_counter {
@@ -971,4 +1048,255 @@ pub fn render_otlp_json(metrics: Vec<Metric>, time_unix_nano: u64) -> str {
     }
     out.push_str("]}]}]}")
     std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}
+
+/// Builder engine label value for the `bench-suite` telemetry exports.
+pub const BENCH_SUITE_ENGINE: str = "bench-suite"
+
+pub const BENCH_SUITE_PASSED_NAME: str = "firebreak_bench_suite_passed"
+pub const BENCH_SUITE_PASSED_HELP: str =
+    "Whether every check in the benchmark suite passed (1) or not (0)."
+pub const BENCH_SUITE_CHECKS_NAME: str = "firebreak_bench_suite_checks"
+pub const BENCH_SUITE_CHECKS_HELP: str =
+    "Checks evaluated in the benchmark suite."
+pub const BENCH_SUITE_FAILED_NAME: str = "firebreak_bench_suite_failed"
+pub const BENCH_SUITE_FAILED_HELP: str =
+    "Checks that failed in the benchmark suite."
+pub const BENCH_SUITE_CHECK_PASSED_NAME: str =
+    "firebreak_bench_suite_check_passed"
+pub const BENCH_SUITE_CHECK_PASSED_HELP: str =
+    "Whether the benchmark suite check passed (1) or not (0)."
+pub const BENCH_SUITE_CHECK_FAILURES_NAME: str =
+    "firebreak_bench_suite_check_failures"
+pub const BENCH_SUITE_CHECK_FAILURES_HELP: str =
+    "Failure reasons recorded for the benchmark suite check."
+pub const BENCH_SUITE_CHECK_COUNTERS_MATCH_NAME: str =
+    "firebreak_bench_suite_check_counters_match"
+pub const BENCH_SUITE_CHECK_COUNTERS_MATCH_HELP: str =
+    "Whether the candidate counters match the baseline (1) or not (0)."
+pub const BENCH_SUITE_CHECK_THROUGHPUT_CHANGE_NAME: str =
+    "firebreak_bench_suite_check_throughput_change_fraction"
+pub const BENCH_SUITE_CHECK_THROUGHPUT_CHANGE_HELP: str =
+    "Signed candidate throughput change as a fraction of the baseline (negative means slower)."
+pub const BENCH_SUITE_CHECK_LATENCY_CHANGE_NAME: str =
+    "firebreak_bench_suite_check_latency_change_fraction"
+pub const BENCH_SUITE_CHECK_LATENCY_CHANGE_HELP: str =
+    "Signed candidate mean latency change as a fraction of the baseline (positive means slower)."
+
+fn bench_suite_labels(suite_name: str) -> Vec<MetricLabel> {
+    let labels: Vec<MetricLabel> = []
+    labels.push(MetricLabel {
+        key: "engine",
+        value: BENCH_SUITE_ENGINE.clone(),
+    })
+    labels.push(MetricLabel {
+        key: "suite",
+        value: suite_name.clone(),
+    })
+    labels
+}
+
+fn bench_suite_check_labels(
+    suite_name: str,
+    check_name: str,
+    benchmark_engine: str,
+) -> Vec<MetricLabel> {
+    let labels: Vec<MetricLabel> = bench_suite_labels(suite_name)
+    labels.push(MetricLabel {
+        key: "check",
+        value: check_name.clone(),
+    })
+    labels.push(MetricLabel {
+        key: "benchmark_engine",
+        value: benchmark_engine.clone(),
+    })
+    labels
+}
+
+fn bench_suite_gauge_sample(
+    name: str,
+    help_text: str,
+    move labels: Vec<MetricLabel>,
+    float_value: Option<f64>,
+) -> Metric {
+    Metric {
+        name: name.clone(),
+        kind: .Gauge,
+        help_text: help_text.clone(),
+        labels: labels,
+        value: 0u64,
+        float_value: float_value,
+    }
+}
+
+/// `(metric name, help text)` rows for the per-check baseline/candidate
+/// values, in the same order as
+/// `firebreak.telemetry.BENCH_SUITE_CHECK_VALUE_SPECS`.
+fn bench_suite_check_value_specs() -> Vec<(str, str)> {
+    let specs: Vec<(str, str)> = [
+        (
+            "firebreak_bench_suite_check_baseline_packets_per_second",
+            "Baseline throughput in packets per second for the check.",
+        ),
+        (
+            "firebreak_bench_suite_check_candidate_packets_per_second",
+            "Candidate throughput in packets per second for the check.",
+        ),
+        (
+            "firebreak_bench_suite_check_baseline_mean_total_seconds",
+            "Baseline mean total replay time in seconds for the check.",
+        ),
+        (
+            "firebreak_bench_suite_check_candidate_mean_total_seconds",
+            "Candidate mean total replay time in seconds for the check.",
+        ),
+    ]
+    specs
+}
+
+/// Build the exporter samples for a `BenchSuiteResult`, matching
+/// `firebreak.telemetry.bench_suite_metrics` in sample order: the suite
+/// gauges (`passed`, `checks`, `failed`), then per check the pass flag,
+/// failure count, counter match flag, baseline/candidate packets-per-second
+/// and mean total seconds, the signed throughput and latency change
+/// fractions (omitted when the baseline value was zero), then
+/// `firebreak_build_info`. Suite labels are `engine` (`bench-suite`) and
+/// `suite`; check samples add `check` and `benchmark_engine` (the candidate
+/// report's engine).
+pub fn bench_suite_metrics(result: BenchSuiteResult) -> Vec<Metric> {
+    let samples: Vec<Metric> = []
+    let count: u64 = result.results.len()
+    let failed: u64 = 0u64
+    for i in 0..count {
+        if result.results[i].failures.len() > 0u64 {
+            failed += 1u64
+        }
+    }
+    let suite_name: str = result.suite.name.clone()
+    let passed: u64 = if failed == 0u64 { 1u64 } else { 0u64 }
+    samples.push(Metric {
+        name: BENCH_SUITE_PASSED_NAME.clone(),
+        kind: .Gauge,
+        help_text: BENCH_SUITE_PASSED_HELP.clone(),
+        labels: bench_suite_labels(suite_name),
+        value: passed,
+        float_value: .None,
+    })
+    samples.push(Metric {
+        name: BENCH_SUITE_CHECKS_NAME.clone(),
+        kind: .Gauge,
+        help_text: BENCH_SUITE_CHECKS_HELP.clone(),
+        labels: bench_suite_labels(suite_name),
+        value: count,
+        float_value: .None,
+    })
+    samples.push(Metric {
+        name: BENCH_SUITE_FAILED_NAME.clone(),
+        kind: .Gauge,
+        help_text: BENCH_SUITE_FAILED_HELP.clone(),
+        labels: bench_suite_labels(suite_name),
+        value: failed,
+        float_value: .None,
+    })
+    let specs: Vec<(str, str)> = bench_suite_check_value_specs()
+    for ci in 0..count {
+        let item: BenchCheckResult = result.results[ci]
+        let check_name: str = item.check.name.clone()
+        let benchmark_engine: str = item.candidate.engine.clone()
+        let check_passed: u64 = if item.failures.len() == 0u64 { 1u64 } else { 0u64 }
+        let check_failures: u64 = item.failures.len()
+        let counters_match: u64 = if item.counters_match { 1u64 } else { 0u64 }
+        samples.push(Metric {
+            name: BENCH_SUITE_CHECK_PASSED_NAME.clone(),
+            kind: .Gauge,
+            help_text: BENCH_SUITE_CHECK_PASSED_HELP.clone(),
+            labels: bench_suite_check_labels(
+                suite_name,
+                check_name,
+                benchmark_engine,
+            ),
+            value: check_passed,
+            float_value: .None,
+        })
+        samples.push(Metric {
+            name: BENCH_SUITE_CHECK_FAILURES_NAME.clone(),
+            kind: .Gauge,
+            help_text: BENCH_SUITE_CHECK_FAILURES_HELP.clone(),
+            labels: bench_suite_check_labels(
+                suite_name,
+                check_name,
+                benchmark_engine,
+            ),
+            value: check_failures,
+            float_value: .None,
+        })
+        samples.push(Metric {
+            name: BENCH_SUITE_CHECK_COUNTERS_MATCH_NAME.clone(),
+            kind: .Gauge,
+            help_text: BENCH_SUITE_CHECK_COUNTERS_MATCH_HELP.clone(),
+            labels: bench_suite_check_labels(
+                suite_name,
+                check_name,
+                benchmark_engine,
+            ),
+            value: counters_match,
+            float_value: .None,
+        })
+        let values: Vec<f64> = [
+            item.baseline.packets_per_second,
+            item.candidate.packets_per_second,
+            item.baseline.mean_total_seconds,
+            item.candidate.mean_total_seconds,
+        ]
+        for vi in 0..values.len() {
+            samples.push(bench_suite_gauge_sample(
+                specs[vi].0,
+                specs[vi].1,
+                bench_suite_check_labels(
+                    suite_name,
+                    check_name,
+                    benchmark_engine,
+                ),
+                .Some(values[vi]),
+            ))
+        }
+        if item.throughput_change is .Some(change) {
+            samples.push(bench_suite_gauge_sample(
+                BENCH_SUITE_CHECK_THROUGHPUT_CHANGE_NAME,
+                BENCH_SUITE_CHECK_THROUGHPUT_CHANGE_HELP,
+                bench_suite_check_labels(
+                    suite_name,
+                    check_name,
+                    benchmark_engine,
+                ),
+                .Some(change),
+            ))
+        }
+        if item.latency_change is .Some(change) {
+            samples.push(bench_suite_gauge_sample(
+                BENCH_SUITE_CHECK_LATENCY_CHANGE_NAME,
+                BENCH_SUITE_CHECK_LATENCY_CHANGE_HELP,
+                bench_suite_check_labels(
+                    suite_name,
+                    check_name,
+                    benchmark_engine,
+                ),
+                .Some(change),
+            ))
+        }
+    }
+    let build_labels: Vec<MetricLabel> = []
+    build_labels.push(MetricLabel {
+        key: "version",
+        value: FIREBREAK_VERSION.clone(),
+    })
+    samples.push(Metric {
+        name: BUILD_INFO_NAME.clone(),
+        kind: .Gauge,
+        help_text: BUILD_INFO_HELP.clone(),
+        labels: build_labels,
+        value: 1u64,
+        float_value: .None,
+    })
+    samples
 }

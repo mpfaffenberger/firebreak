@@ -1,0 +1,228 @@
+namespace firebreak
+
+fn bs_telemetry_labels() -> Vec<MetricLabel> {
+    let labels: Vec<MetricLabel> = []
+    labels
+}
+
+fn bs_telemetry_float_sample(name: str, value: f64) -> Metric {
+    Metric {
+        name: name.clone(),
+        kind: .Gauge,
+        help_text: "Float gauge.",
+        labels: bs_telemetry_labels(),
+        value: 0u64,
+        float_value: .Some(value),
+    }
+}
+
+fn bs_telemetry_int_sample(name: str, value: u64) -> Metric {
+    Metric {
+        name: name.clone(),
+        kind: .Gauge,
+        help_text: "Float gauge.",
+        labels: bs_telemetry_labels(),
+        value: value,
+        float_value: .None,
+    }
+}
+
+fn bs_telemetry_report(
+    engine: str,
+    packets_per_second: f64,
+    mean_total_seconds: f64,
+) -> BenchReport {
+    BenchReport {
+        engine: engine.clone(),
+        pcap: .Some("sample.pcap"),
+        rules: .Some("rules.yaml"),
+        packets: 1200u64,
+        rules_count: .Some(3i64),
+        packets_per_second: packets_per_second,
+        mean_total_seconds: mean_total_seconds,
+        counters_json: "{\"packets\": 1200}",
+        batch_size: .None,
+        gpu: .None,
+    }
+}
+
+fn bs_telemetry_suite_result() -> BenchSuiteResult {
+    let thresholds: BenchThresholds = BenchThresholds {
+        max_throughput_regression: 0.1,
+        max_latency_regression: 0.1,
+        min_packets_per_second: 0.0,
+    }
+    let suite_checks: Vec<BenchCheck> = []
+    suite_checks.push(BenchCheck {
+        name: "cpu pass",
+        baseline: "base.json",
+        candidate: "cand.json",
+        thresholds: thresholds,
+        batch_size: .None,
+    })
+    suite_checks.push(BenchCheck {
+        name: "cpu regress",
+        baseline: "base.json",
+        candidate: "slow.json",
+        thresholds: thresholds,
+        batch_size: .None,
+    })
+    let results: Vec<BenchCheckResult> = []
+    let pass_failures: Vec<str> = []
+    results.push(BenchCheckResult {
+        check: BenchCheck {
+            name: "cpu pass",
+            baseline: "base.json",
+            candidate: "cand.json",
+            thresholds: thresholds,
+            batch_size: .None,
+        },
+        baseline: bs_telemetry_report("cpu-reference", 120000.0, 0.00045),
+        candidate: bs_telemetry_report("cpu-reference", 126000.0, 0.00042),
+        counters_match: true,
+        throughput_change: .Some(0.05),
+        latency_change: .None,
+        failures: pass_failures,
+    })
+    let fail_failures: Vec<str> = []
+    fail_failures.push("throughput regression 30.0% exceeds 10.0%")
+    results.push(BenchCheckResult {
+        check: BenchCheck {
+            name: "cpu regress",
+            baseline: "base.json",
+            candidate: "slow.json",
+            thresholds: thresholds,
+            batch_size: .None,
+        },
+        baseline: bs_telemetry_report("cpu-reference", 120000.0, 0.00045),
+        candidate: bs_telemetry_report("cpu-reference", 84000.0, 0.0006),
+        counters_match: true,
+        throughput_change: .Some(-0.3),
+        latency_change: .Some(0.33333333333333326),
+        failures: fail_failures,
+    })
+    BenchSuiteResult {
+        suite: BenchSuite {
+            name: "golden gate",
+            description: "telemetry fixture",
+            path: "golden-gate.yaml",
+            checks: suite_checks,
+        },
+        results: results,
+    }
+}
+
+test "float metric values format like python format_metric_value" {
+    assert format_float_metric_value(0.0) == "0"
+    assert format_float_metric_value(-0.0) == "0"
+    assert format_float_metric_value(240000.0) == "240000"
+    assert format_float_metric_value(52000000.0) == "52000000"
+    assert format_float_metric_value(0.00045) == "0.00045"
+    assert format_float_metric_value(0.05) == "0.05"
+    assert format_float_metric_value(-0.3) == "-0.3"
+    assert format_float_metric_value(0.038461538461538464) == "0.038461538461538464"
+    assert format_float_metric_value(432.3333333333333) == "432.3333333333333"
+    assert format_float_metric_value(-0.038961038961038946) == "-0.038961038961038946"
+    assert format_float_metric_value(-0.05194805194805197) == "-0.05194805194805197"
+    assert format_float_metric_value(1.0e-05) == "1e-05"
+    assert format_float_metric_value(1.5e-05) == "1.5e-05"
+    assert format_float_metric_value(-2.5e-05) == "-2.5e-05"
+    assert format_float_metric_value(1.0e16) == "10000000000000000"
+    assert format_sample_value(0u64, .Some(240000.0)) == "240000"
+    assert format_sample_value(9u64, .None) == "9"
+}
+
+test "float metric values render in prometheus text" {
+    let samples: Vec<Metric> = []
+    samples.push(bs_telemetry_float_sample("float_pps", 240000.0))
+    samples.push(bs_telemetry_float_sample("float_change", -0.3))
+    samples.push(bs_telemetry_int_sample("int_total", 7u64))
+    let text: str = render_prometheus(samples)
+    let expected: str = "# HELP float_pps Float gauge.\n# TYPE float_pps gauge\nfloat_pps 240000\n# HELP float_change Float gauge.\n# TYPE float_change gauge\nfloat_change -0.3\n# HELP int_total Float gauge.\n# TYPE int_total gauge\nint_total 7\n"
+    assert text == expected
+}
+
+test "dashboard scales and formats float metric values" {
+    let samples: Vec<Metric> = []
+    samples.push(bs_telemetry_float_sample("float_change", -0.3))
+    samples.push(bs_telemetry_float_sample("float_pps", 0.6))
+    let html: str = render_dashboard(samples, "Firebreak live path", .None)
+    assert html.contains("<td class=\"num\">-0.3</td>")
+    assert html.contains("<td class=\"num\">0.6</td>")
+    assert html.contains("width: 50.0%")
+    assert html.contains("width: 100.0%")
+}
+
+test "float metric otlp uses asInt for integral values and asDouble for fractions" {
+    let samples: Vec<Metric> = []
+    samples.push(bs_telemetry_int_sample("int_total", 7u64))
+    samples.push(bs_telemetry_float_sample("float_pps", 240000.0))
+    samples.push(bs_telemetry_float_sample("float_change", -0.3))
+    let text: str = render_otlp_json(samples, 1700000000000000000u64)
+    assert text.contains("\"name\":\"int_total\"")
+    assert text.contains("\"asInt\":\"7\"")
+    assert text.contains("\"asInt\":\"240000\"")
+    assert text.contains("\"asDouble\":-0.3}")
+    assert text.contains("\"timeUnixNano\":\"1700000000000000000\"")
+}
+
+test "bench suite metrics match python sample order and labels" {
+    let result: BenchSuiteResult = bs_telemetry_suite_result()
+    let samples: Vec<Metric> = bench_suite_metrics(result)
+    assert samples.len() == 21u64
+    assert samples[0u64].name == "firebreak_bench_suite_passed"
+    assert samples[0u64].value == 0u64
+    assert samples[0u64].labels.len() == 2u64
+    assert samples[0u64].labels[0u64].key == "engine"
+    assert samples[0u64].labels[0u64].value == "bench-suite"
+    assert samples[0u64].labels[1u64].key == "suite"
+    assert samples[0u64].labels[1u64].value == "golden gate"
+    assert samples[1u64].name == "firebreak_bench_suite_checks"
+    assert samples[1u64].value == 2u64
+    assert samples[2u64].name == "firebreak_bench_suite_failed"
+    assert samples[2u64].value == 1u64
+    assert samples[3u64].name == "firebreak_bench_suite_check_passed"
+    assert samples[3u64].labels.len() == 4u64
+    assert samples[3u64].labels[2u64].key == "check"
+    assert samples[3u64].labels[2u64].value == "cpu pass"
+    assert samples[3u64].labels[3u64].key == "benchmark_engine"
+    assert samples[3u64].labels[3u64].value == "cpu-reference"
+    assert samples[3u64].value == 1u64
+    assert samples[4u64].name == "firebreak_bench_suite_check_failures"
+    assert samples[4u64].value == 0u64
+    assert samples[5u64].name == "firebreak_bench_suite_check_counters_match"
+    assert samples[5u64].value == 1u64
+    assert samples[6u64].name == "firebreak_bench_suite_check_baseline_packets_per_second"
+    assert format_sample_value(samples[6u64].value, samples[6u64].float_value) == "120000"
+    assert samples[7u64].name == "firebreak_bench_suite_check_candidate_packets_per_second"
+    assert format_sample_value(samples[7u64].value, samples[7u64].float_value) == "126000"
+    assert samples[8u64].name == "firebreak_bench_suite_check_baseline_mean_total_seconds"
+    assert format_sample_value(samples[8u64].value, samples[8u64].float_value) == "0.00045"
+    assert samples[9u64].name == "firebreak_bench_suite_check_candidate_mean_total_seconds"
+    assert format_sample_value(samples[9u64].value, samples[9u64].float_value) == "0.00042"
+    assert samples[10u64].name == "firebreak_bench_suite_check_throughput_change_fraction"
+    assert format_sample_value(samples[10u64].value, samples[10u64].float_value) == "0.05"
+    assert samples[10u64].labels[2u64].value == "cpu pass"
+    assert samples[11u64].name == "firebreak_bench_suite_check_passed"
+    assert samples[11u64].labels[2u64].value == "cpu regress"
+    assert samples[11u64].value == 0u64
+    assert samples[12u64].name == "firebreak_bench_suite_check_failures"
+    assert samples[12u64].value == 1u64
+    assert samples[14u64].name == "firebreak_bench_suite_check_baseline_packets_per_second"
+    assert format_sample_value(samples[14u64].value, samples[14u64].float_value) == "120000"
+    assert samples[15u64].name == "firebreak_bench_suite_check_candidate_packets_per_second"
+    assert format_sample_value(samples[15u64].value, samples[15u64].float_value) == "84000"
+    assert samples[16u64].name == "firebreak_bench_suite_check_baseline_mean_total_seconds"
+    assert format_sample_value(samples[16u64].value, samples[16u64].float_value) == "0.00045"
+    assert samples[17u64].name == "firebreak_bench_suite_check_candidate_mean_total_seconds"
+    assert format_sample_value(samples[17u64].value, samples[17u64].float_value) == "0.0006"
+    assert samples[18u64].name == "firebreak_bench_suite_check_throughput_change_fraction"
+    assert samples[18u64].labels[2u64].value == "cpu regress"
+    assert format_sample_value(samples[18u64].value, samples[18u64].float_value) == "-0.3"
+    assert samples[19u64].name == "firebreak_bench_suite_check_latency_change_fraction"
+    assert samples[19u64].labels[2u64].value == "cpu regress"
+    assert format_sample_value(samples[19u64].value, samples[19u64].float_value) == "0.33333333333333326"
+    assert samples[20u64].name == "firebreak_build_info"
+    assert samples[20u64].value == 1u64
+    assert samples[20u64].labels[0u64].value == "0.1.0"
+}

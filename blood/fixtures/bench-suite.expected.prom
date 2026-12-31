@@ -1,0 +1,93 @@
+# HELP firebreak_bench_suite_passed Whether every check in the benchmark suite passed (1) or not (0).
+# TYPE firebreak_bench_suite_passed gauge
+firebreak_bench_suite_passed{engine="bench-suite",suite="golden gate"} 0
+# HELP firebreak_bench_suite_checks Checks evaluated in the benchmark suite.
+# TYPE firebreak_bench_suite_checks gauge
+firebreak_bench_suite_checks{engine="bench-suite",suite="golden gate"} 7
+# HELP firebreak_bench_suite_failed Checks that failed in the benchmark suite.
+# TYPE firebreak_bench_suite_failed gauge
+firebreak_bench_suite_failed{engine="bench-suite",suite="golden gate"} 5
+# HELP firebreak_bench_suite_check_passed Whether the benchmark suite check passed (1) or not (0).
+# TYPE firebreak_bench_suite_check_passed gauge
+firebreak_bench_suite_check_passed{engine="bench-suite",suite="golden gate",check="cpu pass",benchmark_engine="cpu-reference"} 1
+firebreak_bench_suite_check_passed{engine="bench-suite",suite="golden gate",check="cpu regress",benchmark_engine="cpu-reference"} 0
+firebreak_bench_suite_check_passed{engine="bench-suite",suite="golden gate",check="cpu floor",benchmark_engine="cpu-reference"} 0
+firebreak_bench_suite_check_passed{engine="bench-suite",suite="golden gate",check="gpu best",benchmark_engine="gpu-classifier"} 1
+firebreak_bench_suite_check_passed{engine="bench-suite",suite="golden gate",check="gpu batch 64",benchmark_engine="gpu-classifier"} 0
+firebreak_bench_suite_check_passed{engine="bench-suite",suite="golden gate",check="gpu auto",benchmark_engine="gpu-classifier"} 0
+firebreak_bench_suite_check_passed{engine="bench-suite",suite="golden gate",check="engine swap",benchmark_engine="gpu-classifier"} 0
+# HELP firebreak_bench_suite_check_failures Failure reasons recorded for the benchmark suite check.
+# TYPE firebreak_bench_suite_check_failures gauge
+firebreak_bench_suite_check_failures{engine="bench-suite",suite="golden gate",check="cpu pass",benchmark_engine="cpu-reference"} 0
+firebreak_bench_suite_check_failures{engine="bench-suite",suite="golden gate",check="cpu regress",benchmark_engine="cpu-reference"} 4
+firebreak_bench_suite_check_failures{engine="bench-suite",suite="golden gate",check="cpu floor",benchmark_engine="cpu-reference"} 1
+firebreak_bench_suite_check_failures{engine="bench-suite",suite="golden gate",check="gpu best",benchmark_engine="gpu-classifier"} 0
+firebreak_bench_suite_check_failures{engine="bench-suite",suite="golden gate",check="gpu batch 64",benchmark_engine="gpu-classifier"} 1
+firebreak_bench_suite_check_failures{engine="bench-suite",suite="golden gate",check="gpu auto",benchmark_engine="gpu-classifier"} 1
+firebreak_bench_suite_check_failures{engine="bench-suite",suite="golden gate",check="engine swap",benchmark_engine="gpu-classifier"} 4
+# HELP firebreak_bench_suite_check_counters_match Whether the candidate counters match the baseline (1) or not (0).
+# TYPE firebreak_bench_suite_check_counters_match gauge
+firebreak_bench_suite_check_counters_match{engine="bench-suite",suite="golden gate",check="cpu pass",benchmark_engine="cpu-reference"} 1
+firebreak_bench_suite_check_counters_match{engine="bench-suite",suite="golden gate",check="cpu regress",benchmark_engine="cpu-reference"} 0
+firebreak_bench_suite_check_counters_match{engine="bench-suite",suite="golden gate",check="cpu floor",benchmark_engine="cpu-reference"} 1
+firebreak_bench_suite_check_counters_match{engine="bench-suite",suite="golden gate",check="gpu best",benchmark_engine="gpu-classifier"} 1
+firebreak_bench_suite_check_counters_match{engine="bench-suite",suite="golden gate",check="gpu batch 64",benchmark_engine="gpu-classifier"} 1
+firebreak_bench_suite_check_counters_match{engine="bench-suite",suite="golden gate",check="gpu auto",benchmark_engine="gpu-classifier"} 1
+firebreak_bench_suite_check_counters_match{engine="bench-suite",suite="golden gate",check="engine swap",benchmark_engine="gpu-classifier"} 0
+# HELP firebreak_bench_suite_check_baseline_packets_per_second Baseline throughput in packets per second for the check.
+# TYPE firebreak_bench_suite_check_baseline_packets_per_second gauge
+firebreak_bench_suite_check_baseline_packets_per_second{engine="bench-suite",suite="golden gate",check="cpu pass",benchmark_engine="cpu-reference"} 120000
+firebreak_bench_suite_check_baseline_packets_per_second{engine="bench-suite",suite="golden gate",check="cpu regress",benchmark_engine="cpu-reference"} 120000
+firebreak_bench_suite_check_baseline_packets_per_second{engine="bench-suite",suite="golden gate",check="cpu floor",benchmark_engine="cpu-reference"} 120000
+firebreak_bench_suite_check_baseline_packets_per_second{engine="bench-suite",suite="golden gate",check="gpu best",benchmark_engine="gpu-classifier"} 52000000
+firebreak_bench_suite_check_baseline_packets_per_second{engine="bench-suite",suite="golden gate",check="gpu batch 64",benchmark_engine="gpu-classifier"} 50000000
+firebreak_bench_suite_check_baseline_packets_per_second{engine="bench-suite",suite="golden gate",check="gpu auto",benchmark_engine="gpu-classifier"} 52000000
+firebreak_bench_suite_check_baseline_packets_per_second{engine="bench-suite",suite="golden gate",check="engine swap",benchmark_engine="gpu-classifier"} 120000
+# HELP firebreak_bench_suite_check_candidate_packets_per_second Candidate throughput in packets per second for the check.
+# TYPE firebreak_bench_suite_check_candidate_packets_per_second gauge
+firebreak_bench_suite_check_candidate_packets_per_second{engine="bench-suite",suite="golden gate",check="cpu pass",benchmark_engine="cpu-reference"} 126000
+firebreak_bench_suite_check_candidate_packets_per_second{engine="bench-suite",suite="golden gate",check="cpu regress",benchmark_engine="cpu-reference"} 90000
+firebreak_bench_suite_check_candidate_packets_per_second{engine="bench-suite",suite="golden gate",check="cpu floor",benchmark_engine="cpu-reference"} 126000
+firebreak_bench_suite_check_candidate_packets_per_second{engine="bench-suite",suite="golden gate",check="gpu best",benchmark_engine="gpu-classifier"} 54000000
+firebreak_bench_suite_check_candidate_packets_per_second{engine="bench-suite",suite="golden gate",check="gpu batch 64",benchmark_engine="gpu-classifier"} 49000000
+firebreak_bench_suite_check_candidate_packets_per_second{engine="bench-suite",suite="golden gate",check="gpu auto",benchmark_engine="gpu-classifier"} 53000000
+firebreak_bench_suite_check_candidate_packets_per_second{engine="bench-suite",suite="golden gate",check="engine swap",benchmark_engine="gpu-classifier"} 52000000
+# HELP firebreak_bench_suite_check_baseline_mean_total_seconds Baseline mean total replay time in seconds for the check.
+# TYPE firebreak_bench_suite_check_baseline_mean_total_seconds gauge
+firebreak_bench_suite_check_baseline_mean_total_seconds{engine="bench-suite",suite="golden gate",check="cpu pass",benchmark_engine="cpu-reference"} 0.00045
+firebreak_bench_suite_check_baseline_mean_total_seconds{engine="bench-suite",suite="golden gate",check="cpu regress",benchmark_engine="cpu-reference"} 0.00045
+firebreak_bench_suite_check_baseline_mean_total_seconds{engine="bench-suite",suite="golden gate",check="cpu floor",benchmark_engine="cpu-reference"} 0.00045
+firebreak_bench_suite_check_baseline_mean_total_seconds{engine="bench-suite",suite="golden gate",check="gpu best",benchmark_engine="gpu-classifier"} 0.00385
+firebreak_bench_suite_check_baseline_mean_total_seconds{engine="bench-suite",suite="golden gate",check="gpu batch 64",benchmark_engine="gpu-classifier"} 0.004
+firebreak_bench_suite_check_baseline_mean_total_seconds{engine="bench-suite",suite="golden gate",check="gpu auto",benchmark_engine="gpu-classifier"} 0.00385
+firebreak_bench_suite_check_baseline_mean_total_seconds{engine="bench-suite",suite="golden gate",check="engine swap",benchmark_engine="gpu-classifier"} 0.00045
+# HELP firebreak_bench_suite_check_candidate_mean_total_seconds Candidate mean total replay time in seconds for the check.
+# TYPE firebreak_bench_suite_check_candidate_mean_total_seconds gauge
+firebreak_bench_suite_check_candidate_mean_total_seconds{engine="bench-suite",suite="golden gate",check="cpu pass",benchmark_engine="cpu-reference"} 0.00042
+firebreak_bench_suite_check_candidate_mean_total_seconds{engine="bench-suite",suite="golden gate",check="cpu regress",benchmark_engine="cpu-reference"} 0.0006
+firebreak_bench_suite_check_candidate_mean_total_seconds{engine="bench-suite",suite="golden gate",check="cpu floor",benchmark_engine="cpu-reference"} 0.00042
+firebreak_bench_suite_check_candidate_mean_total_seconds{engine="bench-suite",suite="golden gate",check="gpu best",benchmark_engine="gpu-classifier"} 0.0037
+firebreak_bench_suite_check_candidate_mean_total_seconds{engine="bench-suite",suite="golden gate",check="gpu batch 64",benchmark_engine="gpu-classifier"} 0.0041
+firebreak_bench_suite_check_candidate_mean_total_seconds{engine="bench-suite",suite="golden gate",check="gpu auto",benchmark_engine="gpu-classifier"} 0.00365
+firebreak_bench_suite_check_candidate_mean_total_seconds{engine="bench-suite",suite="golden gate",check="engine swap",benchmark_engine="gpu-classifier"} 0.00385
+# HELP firebreak_bench_suite_check_throughput_change_fraction Signed candidate throughput change as a fraction of the baseline (negative means slower).
+# TYPE firebreak_bench_suite_check_throughput_change_fraction gauge
+firebreak_bench_suite_check_throughput_change_fraction{engine="bench-suite",suite="golden gate",check="cpu pass",benchmark_engine="cpu-reference"} 0.05
+firebreak_bench_suite_check_throughput_change_fraction{engine="bench-suite",suite="golden gate",check="cpu regress",benchmark_engine="cpu-reference"} -0.25
+firebreak_bench_suite_check_throughput_change_fraction{engine="bench-suite",suite="golden gate",check="cpu floor",benchmark_engine="cpu-reference"} 0.05
+firebreak_bench_suite_check_throughput_change_fraction{engine="bench-suite",suite="golden gate",check="gpu best",benchmark_engine="gpu-classifier"} 0.038461538461538464
+firebreak_bench_suite_check_throughput_change_fraction{engine="bench-suite",suite="golden gate",check="gpu batch 64",benchmark_engine="gpu-classifier"} -0.02
+firebreak_bench_suite_check_throughput_change_fraction{engine="bench-suite",suite="golden gate",check="gpu auto",benchmark_engine="gpu-classifier"} 0.019230769230769232
+firebreak_bench_suite_check_throughput_change_fraction{engine="bench-suite",suite="golden gate",check="engine swap",benchmark_engine="gpu-classifier"} 432.3333333333333
+# HELP firebreak_bench_suite_check_latency_change_fraction Signed candidate mean latency change as a fraction of the baseline (positive means slower).
+# TYPE firebreak_bench_suite_check_latency_change_fraction gauge
+firebreak_bench_suite_check_latency_change_fraction{engine="bench-suite",suite="golden gate",check="cpu pass",benchmark_engine="cpu-reference"} -0.0666666666666666
+firebreak_bench_suite_check_latency_change_fraction{engine="bench-suite",suite="golden gate",check="cpu regress",benchmark_engine="cpu-reference"} 0.33333333333333326
+firebreak_bench_suite_check_latency_change_fraction{engine="bench-suite",suite="golden gate",check="cpu floor",benchmark_engine="cpu-reference"} -0.0666666666666666
+firebreak_bench_suite_check_latency_change_fraction{engine="bench-suite",suite="golden gate",check="gpu best",benchmark_engine="gpu-classifier"} -0.038961038961038946
+firebreak_bench_suite_check_latency_change_fraction{engine="bench-suite",suite="golden gate",check="gpu batch 64",benchmark_engine="gpu-classifier"} 0.025000000000000064
+firebreak_bench_suite_check_latency_change_fraction{engine="bench-suite",suite="golden gate",check="gpu auto",benchmark_engine="gpu-classifier"} -0.05194805194805197
+firebreak_bench_suite_check_latency_change_fraction{engine="bench-suite",suite="golden gate",check="engine swap",benchmark_engine="gpu-classifier"} 7.555555555555556
+# HELP firebreak_build_info Firebreak build information.
+# TYPE firebreak_build_info gauge
+firebreak_build_info{version="0.1.0"} 1
