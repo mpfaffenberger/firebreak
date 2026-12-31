@@ -436,6 +436,70 @@ family with the live-path and `dpdk_mq_*` families (`--prometheus`,
 | `dpdk_adapter_exhausted` | `firebreak_dpdk_adapter_exhausted` | gauge |
 | `dpdk_adapter_stalled` | `firebreak_dpdk_adapter_stalled` | gauge |
 
+### DPDK runtime burst path (`dpdk_burst_model_metrics`)
+
+`firebreak.dpdkburst.dpdk_burst_metrics(runtime, source, sink)` returns the
+`dpdk_burst_*` summary consumed by `dpdk_burst_model_metrics(summary,
+engine=..., include_build_info=...)` and exported by `firebreak dpdk-burst`
+alongside the live-path and ingest families. Configuration gauges (mbuf
+size/segments, pool, queues, descriptor sizes, RETA), RSS steering, peer and
+pool counters, RX/TX burst and drain counters, handle ownership/stale
+handles, source frames, and fail-closed sink counters all carry the
+`cpu-live`/`gpu-live` `engine` label:
+
+| Metric | Kind | Meaning |
+| --- | --- | --- |
+| `firebreak_dpdk_burst_port_id` | gauge | Ethdev port id used by the runtime burst path. |
+| `firebreak_dpdk_burst_mbuf_size` | gauge | Mbuf payload size in bytes (data room minus headroom). |
+| `firebreak_dpdk_burst_mbuf_segments` | gauge | Maximum mbuf segments chained per frame. |
+| `firebreak_dpdk_burst_pool_size` | gauge | Mbuf pool size created by the bring-up plan. |
+| `firebreak_dpdk_burst_rx_queues` | gauge | RX queues on the burst port. |
+| `firebreak_dpdk_burst_tx_queues` | gauge | TX queues on the burst port. |
+| `firebreak_dpdk_burst_rx_desc_size` | gauge | RX descriptor ring size per queue. |
+| `firebreak_dpdk_burst_tx_desc_size` | gauge | TX descriptor ring size per queue. |
+| `firebreak_dpdk_burst_reta_size` | gauge | RSS redirection table (RETA) entries. |
+| `firebreak_dpdk_burst_rss_steered_total` | counter | Frames steered to an RX queue by RSS. |
+| `firebreak_dpdk_burst_rss_fallbacks_total` | counter | Non-IPv4 or unparsed frames falling back to RX queue 0. |
+| `firebreak_dpdk_burst_peer_offered_total` | counter | Frames offered into the simulated runtime RX path. |
+| `firebreak_dpdk_burst_peer_delivered_total` | counter | Frames delivered into RX descriptors. |
+| `firebreak_dpdk_burst_peer_pending` | gauge | Frames still waiting for delivery into RX descriptors. |
+| `firebreak_dpdk_burst_peer_tx_consumed_total` | counter | TX frames completed and freed by the runtime. |
+| `firebreak_dpdk_burst_peer_tx_bytes_total` | counter | Bytes transmitted through the runtime TX path. |
+| `firebreak_dpdk_burst_peer_rx_missed_total` | counter | RX delivery stalls caused by full RX rings. |
+| `firebreak_dpdk_burst_peer_rx_nombuf_total` | counter | RX delivery stalls caused by an empty mbuf pool. |
+| `firebreak_dpdk_burst_segmented_frames_total` | counter | Frames delivered as multi-segment mbuf chains. |
+| `firebreak_dpdk_burst_synthetic_metadata_total` | counter | RX frames given synthetic metadata (no offered frame). |
+| `firebreak_dpdk_burst_pool_in_use` | gauge | Mbufs currently in use. |
+| `firebreak_dpdk_burst_pool_free` | gauge | Mbufs currently free. |
+| `firebreak_dpdk_burst_pool_allocated_total` | counter | Mbufs allocated from the burst pool. |
+| `firebreak_dpdk_burst_pool_freed_total` | counter | Mbufs freed back to the burst pool. |
+| `firebreak_dpdk_burst_pool_alloc_failures_total` | counter | Mbuf allocation failures. |
+| `firebreak_dpdk_burst_rx_bursts_total` | counter | rte_eth_rx_burst calls issued by the source. |
+| `firebreak_dpdk_burst_rx_burst_packets_total` | counter | Packets returned by rte_eth_rx_burst calls. |
+| `firebreak_dpdk_burst_rx_pending` | gauge | Frames pending or ready in the simulated RX path. |
+| `firebreak_dpdk_burst_tx_bursts_total` | counter | rte_eth_tx_burst calls issued by the sink. |
+| `firebreak_dpdk_burst_tx_burst_requests_total` | counter | Mbuf handles submitted to rte_eth_tx_burst. |
+| `firebreak_dpdk_burst_tx_burst_accepted_total` | counter | Mbuf handles accepted by rte_eth_tx_burst. |
+| `firebreak_dpdk_burst_tx_short_bursts_total` | counter | TX bursts that accepted fewer handles than requested. |
+| `firebreak_dpdk_burst_tx_full_events_total` | counter | TX bursts that accepted no handles because the ring was full. |
+| `firebreak_dpdk_burst_tx_drains_total` | counter | TX completion drains requested through the runtime. |
+| `firebreak_dpdk_burst_tx_drained_total` | counter | Completed TX frames consumed by drains. |
+| `firebreak_dpdk_burst_handles_in_flight` | gauge | Runtime mbuf handles not yet transmitted or freed. |
+| `firebreak_dpdk_burst_freed_handles_total` | counter | Mbuf handles released with rte_pktmbuf_free. |
+| `firebreak_dpdk_burst_stale_handles_total` | counter | In-flight handles invalidated by stopping the port. |
+| `firebreak_dpdk_burst_frames_received_total` | counter | Frames received by the burst source. |
+| `firebreak_dpdk_burst_frames_in_flight` | gauge | Frames classified but not yet enforced. |
+| `firebreak_dpdk_burst_enforced_passed_total` | counter | Passed frames accepted by rte_eth_tx_burst. |
+| `firebreak_dpdk_burst_transmitted_bytes_total` | counter | Frame bytes accepted by rte_eth_tx_burst. |
+| `firebreak_dpdk_burst_enforced_dropped_total` | counter | Dropped frames whose handle was freed. |
+| `firebreak_dpdk_burst_tx_full_drops_total` | counter | Fail-closed drops after a TX ring stayed full after a drain. |
+| `firebreak_dpdk_burst_tx_error_drops_total` | counter | Fail-closed drops after a runtime TX error. |
+| `firebreak_dpdk_burst_unmatched_decisions_total` | counter | Decisions with no in-flight frame to enforce. |
+| `firebreak_dpdk_burst_runtime_errors_total` | counter | Runtime call failures handled fail-closed by the sink. |
+| `firebreak_dpdk_burst_free_errors_total` | counter | rte_pktmbuf_free failures or unexpected free counts. |
+| `firebreak_dpdk_burst_logged_total` | counter | Enforced decisions with the log flag set. |
+| `firebreak_dpdk_burst_marked_total` | counter | Enforced decisions with the mark flag set. |
+
 `xdp_action_model_metrics(summary, *, engine="cpu-live", version=None,
 include_build_info=True)` builds samples from an `xdp_action_metrics()`
 mapping (XDP verdict map configuration, userspace publish counters, and

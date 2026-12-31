@@ -27,11 +27,18 @@ AF_XDP and eBPF executors (:mod:`firebreak.xdpexec`,
   RSS capability masks, validates descriptor sizes and mempool references,
   keeps per-port state, records an event log, and supports fault injection
   per operation. A Linux ``libdpdk`` ctypes runtime implementing the same
-  :class:`DpdkRuntime` method surface is the follow-up; the burst path
-  (``rte_eth_rx_burst`` / ``rte_eth_tx_burst`` feeding ``DpdkSource`` /
-  ``DpdkVerdictSink``) comes after that. ``firebreak dpdk-exec`` runs the plan and its
-teardown from the command line against the simulated runtime. See
-docs/dpdk-exec.md.
+  :class:`DpdkRuntime` method surface is the follow-up.
+
+The same runtime boundary also carries the post-bring-up burst path:
+``rte_eth_rx_burst`` returns :class:`DpdkBurstPacket` handles, and
+``rte_eth_tx_burst`` / ``rte_pktmbuf_free`` consume or release those
+handles. :class:`SimulatedDpdkRuntime` implements the burst path over
+:class:`firebreak.dpdkqueue.DpdkQueuePort` / ``DpdkQueuePeer`` built from
+the plan's mempool and queue configuration, so :mod:`firebreak.dpdkburst`
+can drive a started port through the runtime boundary on any host.
+``firebreak dpdk-exec`` runs the plan and its teardown from the command
+line against the simulated runtime. See docs/dpdk-exec.md and
+docs/dpdk-burst.md.
 """
 
 from __future__ import annotations
@@ -40,15 +47,24 @@ import errno
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
+from .dpdk import DpdkDescriptor
 from .dpdkinit import (
     RTE_ETHER_MAX_MTU,
     RTE_ETHER_MIN_MTU,
     RTE_ETH_RSS_KEY_SIZE,
+    RTE_PKTMBUF_HEADROOM,
     RSS_HASH_NAMES,
     RX_OFFLOAD_NAMES,
     TX_OFFLOAD_NAMES,
     DpdkInitPlan,
 )
+from .dpdkqueue import (
+    DEFAULT_RSS_KEY,
+    DpdkQueuePeer,
+    DpdkQueuePort,
+    DpdkRss,
+)
+from .pcap import RawFrame
 
 # DPDK API functions return a negative errno value on failure. These are the
 # Linux errno names the runtime reports; common DPDK codes are listed so the
@@ -94,6 +110,9 @@ DPDK_OPERATIONS = (
     "rte_eth_dev_stop",
     "rte_eth_dev_close",
     "rte_mempool_free",
+    "rte_eth_rx_burst",
+    "rte_eth_tx_burst",
+    "rte_pktmbuf_free",
 )
 
 
@@ -151,16 +170,41 @@ class DpdkRuntimeError(DpdkExecError):
         super().__init__(message)
 
 
+@dataclass(frozen=True)
+class DpdkBurstPacket:
+    """One frame returned by ``rte_eth_rx_burst``.
+
+    ``handle`` is the runtime-owned mbuf handle passed back to
+    ``rte_eth_tx_burst`` or ``rte_pktmbuf_free``; ``data`` is a copy of the
+    frame payload for classification while the mbuf chain stays owned by the
+    runtime. ``index``, timestamps, and ``orig_len`` come from the offered
+    frame, or are synthesized when the peer had no metadata.
+    """
+
+    handle: int
+    index: int
+    data: bytes
+    ts_sec: int = 0
+    ts_frac: int = 0
+    ts_resolution: int = 1_000_000
+    orig_len: int = 0
+
+
 class DpdkRuntime:
     """Call boundary between the executor and a DPDK runtime.
 
-    Each method mirrors one DPDK call from the bring-up plan and raises
-    :class:`DpdkRuntimeError` on failure (a Linux ``libdpdk`` runtime turns
-    a negative return code into that error). All methods return ``None``
-    except :meth:`eth_dev_count_avail`; native handles stay inside the
-    runtime and the executor tracks logical names (mempool names, port ids,
-    queue ids). The default implementation used by the executor is
-    :class:`SimulatedDpdkRuntime`.
+    Each bring-up method mirrors one DPDK call from the bring-up plan and
+    raises :class:`DpdkRuntimeError` on failure (a Linux ``libdpdk`` runtime
+    turns a negative return code into that error). The burst methods carry
+    the post-bring-up data plane: :meth:`eth_rx_burst` returns
+    :class:`DpdkBurstPacket` handles, :meth:`eth_tx_burst` consumes accepted
+    handles (returning the count), :meth:`eth_tx_drain` completes queued TX
+    and frees its mbufs, :meth:`pktmbuf_free` releases handles on drop or
+    fail-closed paths, :meth:`eth_rx_pending` reports remaining simulated
+    frames, and :meth:`eth_burst_metrics` returns the port's burst counters.
+    Native handles stay inside the runtime and the executor tracks logical
+    names (mempool names, port ids, queue ids). The default implementation
+    is :class:`SimulatedDpdkRuntime`.
     """
 
     def eal_init(self, argv: Sequence[str]) -> None:
@@ -227,6 +271,28 @@ class DpdkRuntime:
     def mempool_free(self, name: str) -> None:
         raise NotImplementedError
 
+    def eth_rx_burst(
+        self, port_id: int, queue_id: int, nb_pkts: int
+    ) -> list[DpdkBurstPacket]:
+        raise NotImplementedError
+
+    def eth_tx_burst(
+        self, port_id: int, queue_id: int, handles: Sequence[int]
+    ) -> int:
+        raise NotImplementedError
+
+    def eth_tx_drain(self, port_id: int) -> int:
+        raise NotImplementedError
+
+    def pktmbuf_free(self, handles: Sequence[int]) -> int:
+        raise NotImplementedError
+
+    def eth_rx_pending(self, port_id: int) -> int:
+        raise NotImplementedError
+
+    def eth_burst_metrics(self, port_id: int) -> dict[str, int]:
+        raise NotImplementedError
+
 
 def _known_mask(table: Mapping[str, int]) -> int:
     mask = 0
@@ -281,6 +347,27 @@ class SimulatedPortState:
         }
 
 
+class SimulatedBurstState:
+    """Burst data plane attached to a started simulated port."""
+
+    def __init__(self, port: DpdkQueuePort, peer: DpdkQueuePeer) -> None:
+        self.port = port
+        self.peer = peer
+        self.rx_bursts = 0
+        self.rx_packets = 0
+        self.tx_bursts = 0
+        self.tx_burst_requests = 0
+        self.tx_burst_accepted = 0
+        self.tx_short_bursts = 0
+        self.tx_full_events = 0
+        self.tx_drains = 0
+        self.tx_drained = 0
+        self.freed_handles = 0
+        self.stale_handles = 0
+        self.synthetic_metadata = 0
+        self.next_synthetic_index = 0
+
+
 class SimulatedDpdkRuntime(DpdkRuntime):
     """In-process reference ethdev runtime for tests and dry exercises.
 
@@ -302,6 +389,7 @@ class SimulatedDpdkRuntime(DpdkRuntime):
         tx_offload_caps: int | None = None,
         rss_hash_caps: int | None = None,
         fail_on: Mapping[str, int] | None = None,
+        max_segments: int = 1,
     ) -> None:
         if isinstance(nb_ports, bool) or not isinstance(nb_ports, int):
             raise ValueError(
@@ -309,7 +397,16 @@ class SimulatedDpdkRuntime(DpdkRuntime):
             )
         if nb_ports < 0:
             raise ValueError(f"nb_ports must be >= 0, got {nb_ports}")
+        if (
+            isinstance(max_segments, bool)
+            or not isinstance(max_segments, int)
+            or max_segments < 1
+        ):
+            raise ValueError(
+                f"max_segments must be a positive integer, got {max_segments!r}"
+            )
         self.nb_ports = nb_ports
+        self.max_segments = max_segments
         self.rx_offload_caps = (
             _known_mask(RX_OFFLOAD_NAMES)
             if rx_offload_caps is None
@@ -335,6 +432,10 @@ class SimulatedDpdkRuntime(DpdkRuntime):
             for port_id in range(nb_ports)
         }
         self.events: list[str] = []
+        self.burst_ports: dict[int, SimulatedBurstState] = {}
+        self._burst_handles: dict[int, tuple[int, int, int, int]] = {}
+        self._next_burst_handle = 1
+        self.stale_burst_handles = 0
 
     # -- helpers ---------------------------------------------------------
 
@@ -381,6 +482,80 @@ class SimulatedDpdkRuntime(DpdkRuntime):
                 f"port {port_id} is not configured",
             )
         return port
+
+    def _require_started(
+        self, operation: str, port_id: int
+    ) -> tuple[SimulatedPortState, SimulatedBurstState]:
+        port = self._require_configured(operation, port_id)
+        if not port.started:
+            raise DpdkRuntimeError(
+                operation,
+                -errno.EINVAL,
+                f"port {port_id} is not started",
+            )
+        state = self.burst_ports.get(port_id)
+        if state is None:
+            raise DpdkRuntimeError(
+                operation,
+                -errno.EINVAL,
+                f"port {port_id} has no burst state; restart the port",
+            )
+        return port, state
+
+    def _build_burst_state(
+        self, port: SimulatedPortState
+    ) -> SimulatedBurstState:
+        rx_desc_sizes = [
+            port.rx_queues[queue]["nb_desc"]
+            for queue in range(port.nb_rx_queues)
+        ]
+        tx_desc_sizes = [
+            port.tx_queues[queue]["nb_desc"]
+            for queue in range(port.nb_tx_queues)
+        ]
+        pool_names = {
+            config["mempool"] for config in port.rx_queues.values()
+        }
+        if len(pool_names) != 1:
+            raise ValueError(
+                "simulated burst path requires all RX queues to share one "
+                "mempool"
+            )
+        pool_name = next(iter(pool_names))
+        pool_info = self.pools.get(pool_name)
+        if pool_info is None:
+            raise ValueError(f"mempool {pool_name!r} is not available")
+        if pool_info["data_room_size"] <= RTE_PKTMBUF_HEADROOM:
+            raise ValueError(
+                "mempool data_room_size leaves no payload room after "
+                f"{RTE_PKTMBUF_HEADROOM}-byte headroom"
+            )
+        mbuf_size = (
+            pool_info["data_room_size"] - RTE_PKTMBUF_HEADROOM
+        )
+        queue_port = DpdkQueuePort(
+            mbuf_size=mbuf_size,
+            pool_size=pool_info["num_mbufs"],
+            rx_queues=port.nb_rx_queues,
+            rx_desc_size=rx_desc_sizes[0],
+            tx_queues=port.nb_tx_queues,
+            tx_desc_size=tx_desc_sizes[0],
+            max_segments=self.max_segments,
+            rx_desc_sizes=rx_desc_sizes,
+            tx_desc_sizes=tx_desc_sizes,
+        )
+        rss = DpdkRss(
+            queue_port.rx_queues,
+            key=(
+                port.rss_key
+                if port.rss_key is not None
+                else DEFAULT_RSS_KEY
+            ),
+        )
+        peer = DpdkQueuePeer(
+            queue_port, [], rss=rss, capture_tx=True
+        )
+        return SimulatedBurstState(queue_port, peer)
 
     def _check_offloads(
         self,
@@ -692,7 +867,17 @@ class SimulatedDpdkRuntime(DpdkRuntime):
                 f"(got {len(port.rx_queues)} rx, "
                 f"{len(port.tx_queues)} tx)",
             )
+        try:
+            state: SimulatedBurstState | None = (
+                self._build_burst_state(port)
+            )
+        except (ValueError, IndexError):
+            # Bring-up stays permissive (mixed mempools or tiny data rooms
+            # still start); burst calls on such a port fail closed.
+            state = None
         port.started = True
+        if state is not None:
+            self.burst_ports[port_id] = state
 
     def eth_promiscuous_enable(self, port_id: int) -> None:
         operation = "rte_eth_promiscuous_enable"
@@ -717,6 +902,17 @@ class SimulatedDpdkRuntime(DpdkRuntime):
             )
         port.started = False
         port.promiscuous = False
+        state = self.burst_ports.pop(port_id, None)
+        if state is not None:
+            stale = [
+                handle
+                for handle, entry in self._burst_handles.items()
+                if entry[0] == port_id
+            ]
+            for handle in stale:
+                del self._burst_handles[handle]
+            state.stale_handles += len(stale)
+            self.stale_burst_handles += len(stale)
 
     def eth_dev_close(self, port_id: int) -> None:
         operation = "rte_eth_dev_close"
@@ -735,6 +931,320 @@ class SimulatedDpdkRuntime(DpdkRuntime):
                 f"port {port_id} is not configured",
             )
         self.ports[port_id] = SimulatedPortState(port_id)
+
+    # -- burst path -------------------------------------------------------
+
+    def offer_rx_frame(self, port_id: int, frame: RawFrame) -> None:
+        """Queue one frame into the started port's RX path (test helper)."""
+        operation = "rte_eth_offer_rx"
+        self._require_eal(operation)
+        _, state = self._require_started(operation, port_id)
+        if not isinstance(frame, RawFrame):
+            raise DpdkRuntimeError(
+                operation,
+                -errno.EINVAL,
+                f"frame must be a RawFrame, got {type(frame).__name__}",
+            )
+        try:
+            state.peer.offer(frame)
+        except ValueError as exc:
+            raise DpdkRuntimeError(
+                operation, -errno.EINVAL, str(exc)
+            ) from exc
+
+    def eth_rx_burst(
+        self, port_id: int, queue_id: int, nb_pkts: int
+    ) -> list[DpdkBurstPacket]:
+        operation = "rte_eth_rx_burst"
+        self._enter(
+            operation,
+            f"rte_eth_rx_burst({port_id}, {queue_id}, {nb_pkts})",
+        )
+        port, state = self._require_started(operation, port_id)
+        if (
+            isinstance(queue_id, bool)
+            or not isinstance(queue_id, int)
+            or queue_id < 0
+            or queue_id >= port.nb_rx_queues
+        ):
+            raise DpdkRuntimeError(
+                operation,
+                -errno.EINVAL,
+                f"rx queue {queue_id} is outside 0-{port.nb_rx_queues - 1}",
+            )
+        if (
+            isinstance(nb_pkts, bool)
+            or not isinstance(nb_pkts, int)
+            or nb_pkts <= 0
+        ):
+            raise DpdkRuntimeError(
+                operation,
+                -errno.EINVAL,
+                f"nb_pkts must be a positive integer, got {nb_pkts!r}",
+            )
+        try:
+            state.peer.poll_tx()
+            state.peer.deliver()
+            descriptors = state.port.rx_burst(queue_id, nb_pkts)
+        except (ValueError, IndexError) as exc:
+            raise DpdkRuntimeError(
+                operation, -errno.EINVAL, str(exc)
+            ) from exc
+        packets: list[DpdkBurstPacket] = []
+        for descriptor in descriptors:
+            meta = state.peer.take_rx_metadata(descriptor.mbuf)
+            payload = state.port.pool.read_chain(
+                descriptor.mbuf, descriptor.length
+            )
+            handle = self._next_burst_handle
+            self._next_burst_handle += 1
+            self._burst_handles[handle] = (
+                port_id,
+                queue_id,
+                descriptor.mbuf,
+                descriptor.length,
+            )
+            if meta is None:
+                index = state.next_synthetic_index
+                state.next_synthetic_index += 1
+                state.synthetic_metadata += 1
+                packet = DpdkBurstPacket(
+                    handle=handle,
+                    index=index,
+                    data=payload,
+                    orig_len=descriptor.length,
+                )
+            else:
+                packet = DpdkBurstPacket(
+                    handle=handle,
+                    index=meta.index,
+                    data=payload,
+                    ts_sec=meta.ts_sec,
+                    ts_frac=meta.ts_frac,
+                    ts_resolution=meta.ts_resolution,
+                    orig_len=meta.orig_len,
+                )
+            packets.append(packet)
+        state.rx_bursts += 1
+        state.rx_packets += len(packets)
+        return packets
+
+    def eth_tx_burst(
+        self, port_id: int, queue_id: int, handles: Sequence[int]
+    ) -> int:
+        operation = "rte_eth_tx_burst"
+        if isinstance(handles, (str, bytes, bytearray)):
+            raise DpdkRuntimeError(
+                operation,
+                -errno.EINVAL,
+                "handles must be a sequence of integers",
+            )
+        try:
+            handle_list = list(handles)
+        except TypeError as exc:
+            raise DpdkRuntimeError(
+                operation,
+                -errno.EINVAL,
+                "handles must be a sequence of integers",
+            ) from exc
+        self._enter(
+            operation,
+            f"rte_eth_tx_burst({port_id}, {queue_id}, {len(handle_list)})",
+        )
+        port, state = self._require_started(operation, port_id)
+        if (
+            isinstance(queue_id, bool)
+            or not isinstance(queue_id, int)
+            or queue_id < 0
+            or queue_id >= port.nb_tx_queues
+        ):
+            raise DpdkRuntimeError(
+                operation,
+                -errno.EINVAL,
+                f"tx queue {queue_id} is outside 0-{port.nb_tx_queues - 1}",
+            )
+        if not handle_list:
+            return 0
+        descriptors: list[DpdkDescriptor] = []
+        seen: set[int] = set()
+        for handle in handle_list:
+            if isinstance(handle, bool) or not isinstance(handle, int):
+                raise DpdkRuntimeError(
+                    operation,
+                    -errno.EINVAL,
+                    f"mbuf handle must be an integer, got {handle!r}",
+                )
+            if handle in seen:
+                raise DpdkRuntimeError(
+                    operation,
+                    -errno.EINVAL,
+                    f"duplicate mbuf handle {handle} in TX burst",
+                )
+            seen.add(handle)
+            entry = self._burst_handles.get(handle)
+            if entry is None or entry[0] != port_id:
+                raise DpdkRuntimeError(
+                    operation,
+                    -errno.EINVAL,
+                    f"mbuf handle {handle} is not in flight on port "
+                    f"{port_id}",
+                )
+            _, _rx_queue, mbuf, length = entry
+            descriptors.append(DpdkDescriptor(mbuf, length))
+        try:
+            accepted = state.port.tx_burst(queue_id, descriptors)
+        except (ValueError, IndexError) as exc:
+            raise DpdkRuntimeError(
+                operation, -errno.EINVAL, str(exc)
+            ) from exc
+        for handle in handle_list[:accepted]:
+            del self._burst_handles[handle]
+        state.tx_bursts += 1
+        state.tx_burst_requests += len(handle_list)
+        state.tx_burst_accepted += accepted
+        if accepted < len(handle_list):
+            state.tx_short_bursts += 1
+        if accepted == 0:
+            state.tx_full_events += 1
+        return accepted
+
+    def eth_tx_drain(self, port_id: int) -> int:
+        operation = "rte_eth_tx_drain"
+        self._require_eal(operation)
+        _, state = self._require_started(operation, port_id)
+        consumed = state.peer.poll_tx()
+        state.tx_drains += 1
+        state.tx_drained += consumed
+        return consumed
+
+    def pktmbuf_free(self, handles: Sequence[int]) -> int:
+        operation = "rte_pktmbuf_free"
+        if isinstance(handles, (str, bytes, bytearray)):
+            raise DpdkRuntimeError(
+                operation,
+                -errno.EINVAL,
+                "handles must be a sequence of integers",
+            )
+        try:
+            handle_list = list(handles)
+        except TypeError as exc:
+            raise DpdkRuntimeError(
+                operation,
+                -errno.EINVAL,
+                "handles must be a sequence of integers",
+            ) from exc
+        self._enter(operation, f"rte_pktmbuf_free({len(handle_list)})")
+        self._require_eal(operation)
+        if not handle_list:
+            return 0
+        entries: list[tuple[int, int, int, int, int]] = []
+        seen: set[int] = set()
+        for handle in handle_list:
+            if isinstance(handle, bool) or not isinstance(handle, int):
+                raise DpdkRuntimeError(
+                    operation,
+                    -errno.EINVAL,
+                    f"mbuf handle must be an integer, got {handle!r}",
+                )
+            if handle in seen:
+                raise DpdkRuntimeError(
+                    operation,
+                    -errno.EINVAL,
+                    f"duplicate mbuf handle {handle} in free",
+                )
+            seen.add(handle)
+            entry = self._burst_handles.get(handle)
+            if entry is None:
+                raise DpdkRuntimeError(
+                    operation,
+                    -errno.EINVAL,
+                    f"mbuf handle {handle} is not in flight",
+                )
+            port_id, rx_queue, mbuf, length = entry
+            if port_id not in self.burst_ports:
+                raise DpdkRuntimeError(
+                    operation,
+                    -errno.EINVAL,
+                    f"port {port_id} for mbuf handle {handle} is not "
+                    "started",
+                )
+            entries.append((handle, port_id, rx_queue, mbuf, length))
+        for handle, port_id, _rx_queue, mbuf, _length in entries:
+            state = self.burst_ports[port_id]
+            state.port.pool.free_chain(mbuf)
+            del self._burst_handles[handle]
+            state.freed_handles += 1
+        return len(entries)
+
+    def eth_rx_pending(self, port_id: int) -> int:
+        operation = "rte_eth_rx_pending"
+        self._require_eal(operation)
+        self._require_configured(operation, port_id)
+        state = self.burst_ports.get(port_id)
+        if state is None:
+            return 0
+        return state.peer.frames_pending + sum(
+            ring.ready for ring in state.port.rx_rings
+        )
+
+    def eth_burst_metrics(self, port_id: int) -> dict[str, int]:
+        operation = "rte_eth_stats_get"
+        self._require_eal(operation)
+        port = self._require_configured(operation, port_id)
+        state = self.burst_ports.get(port_id)
+        if not port.started or state is None:
+            raise DpdkRuntimeError(
+                operation,
+                -errno.EINVAL,
+                f"port {port_id} is not started",
+            )
+        queue_port = state.port
+        peer = state.peer
+        pool = queue_port.pool
+        in_flight = sum(
+            1
+            for entry in self._burst_handles.values()
+            if entry[0] == port_id
+        )
+        return {
+            "mbuf_size": pool.mbuf_size,
+            "mbuf_segments": queue_port.max_segments,
+            "pool_size": pool.pool_size,
+            "rx_queues": queue_port.rx_queues,
+            "tx_queues": queue_port.tx_queues,
+            "rx_desc_size": queue_port.rx_rings[0].size,
+            "tx_desc_size": queue_port.tx_rings[0].size,
+            "reta_size": peer.rss.reta_size,
+            "rss_steered": peer.rss.steered,
+            "rss_fallbacks": peer.rss.fallbacks,
+            "peer_offered": peer.offered,
+            "peer_delivered": peer.delivered,
+            "peer_pending": peer.frames_pending,
+            "peer_tx_consumed": peer.tx_consumed,
+            "peer_tx_bytes": peer.transmitted_bytes,
+            "peer_rx_missed": sum(peer.rx_missed),
+            "peer_rx_nombuf": sum(peer.rx_nombuf),
+            "segmented_frames": peer.segmented_frames,
+            "synthetic_metadata": state.synthetic_metadata,
+            "pool_in_use": pool.in_use,
+            "pool_free": pool.free_mbufs,
+            "pool_allocated": pool.allocated,
+            "pool_freed": pool.freed,
+            "pool_alloc_failures": pool.alloc_failures,
+            "rx_bursts": state.rx_bursts,
+            "rx_burst_packets": state.rx_packets,
+            "rx_pending": self.eth_rx_pending(port_id),
+            "tx_bursts": state.tx_bursts,
+            "tx_burst_requests": state.tx_burst_requests,
+            "tx_burst_accepted": state.tx_burst_accepted,
+            "tx_short_bursts": state.tx_short_bursts,
+            "tx_full_events": state.tx_full_events,
+            "tx_drains": state.tx_drains,
+            "tx_drained": state.tx_drained,
+            "handles_in_flight": in_flight,
+            "freed_handles": state.freed_handles,
+            "stale_handles": state.stale_handles,
+        }
 
     def mempool_free(self, name: str) -> None:
         operation = "rte_mempool_free"

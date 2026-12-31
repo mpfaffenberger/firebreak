@@ -200,3 +200,6 @@ With `--serve` the same combined samples are served over HTTP on `/metrics`,
   offload/descriptor-status flags, and this model
   (`dpdk_model_metrics` does not yet include `dpdk_mq_*`). Programming a
   real NIC's redirection table is planned in [dpdk-reta.md](dpdk-reta.md).
+  The post-bring-up runtime burst boundary (`rte_eth_rx_burst` /
+  `rte_eth_tx_burst`) is implemented in `firebreak.dpdkburst` / `firebreak
+  dpdk-burst` over the simulated runtime; see [dpdk-burst.md](dpdk-burst.md).

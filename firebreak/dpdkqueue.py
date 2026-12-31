@@ -243,7 +243,8 @@ class DpdkQueuePort:
     same ``MbufPool``. RX queue ``q`` maps to TX queue ``q % tx_queues`` for
     queue-affine reinjection. Descriptor sizes and queue counts must be
     positive, and descriptor sizes must be powers of two (validated by the
-    ring classes). ``max_segments`` caps how many mbufs a frame may chain
+    ring classes); per-queue sizes can be given with `rx_desc_sizes` /
+    `tx_desc_sizes`. ``max_segments`` caps how many mbufs a frame may chain
     (default 1, so frames fit in a single mbuf); the maximum frame size is
     ``mbuf_size * max_segments`` (``max_frame_bytes``).
     """
@@ -258,20 +259,40 @@ class DpdkQueuePort:
         tx_queues: int = DEFAULT_TX_QUEUES,
         tx_desc_size: int = DEFAULT_TX_DESC_SIZE,
         max_segments: int = DEFAULT_MAX_SEGMENTS,
+        rx_desc_sizes: Sequence[int] | None = None,
+        tx_desc_sizes: Sequence[int] | None = None,
     ) -> None:
         _check_positive("rx_queues", rx_queues)
         _check_positive("tx_queues", tx_queues)
         _check_positive("max_segments", max_segments)
+        if rx_desc_sizes is None:
+            rx_desc_sizes = [rx_desc_size] * rx_queues
+        else:
+            rx_desc_sizes = list(rx_desc_sizes)
+            if len(rx_desc_sizes) != rx_queues:
+                raise ValueError(
+                    f"rx_desc_sizes must have {rx_queues} entries, got "
+                    f"{len(rx_desc_sizes)}"
+                )
+        if tx_desc_sizes is None:
+            tx_desc_sizes = [tx_desc_size] * tx_queues
+        else:
+            tx_desc_sizes = list(tx_desc_sizes)
+            if len(tx_desc_sizes) != tx_queues:
+                raise ValueError(
+                    f"tx_desc_sizes must have {tx_queues} entries, got "
+                    f"{len(tx_desc_sizes)}"
+                )
         self.max_segments = max_segments
         self.pool = MbufPool(mbuf_size, pool_size)
         self.rx_queues = rx_queues
         self.tx_queues = tx_queues
         self.rx_rings = [
-            DpdkRxRing(rx_desc_size, f"rx-{queue}")
+            DpdkRxRing(rx_desc_sizes[queue], f"rx-{queue}")
             for queue in range(rx_queues)
         ]
         self.tx_rings = [
-            DpdkTxRing(tx_desc_size, f"tx-{queue}")
+            DpdkTxRing(tx_desc_sizes[queue], f"tx-{queue}")
             for queue in range(tx_queues)
         ]
         self.rx_burst_packets = [0] * rx_queues

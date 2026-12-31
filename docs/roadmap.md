@@ -218,10 +218,12 @@ load failures without retrying the same generation, and aggregates counters
 across generations; tested on the CPU reference and the RTX 3090 (see
 [xdp-program-path.md](xdp-program-path.md)). A live Linux
 socket beyond
-that offline adapter, a Linux `libdpdk` runtime behind the DPDK executor
-and a live Linux `libdpdk` packet pump beyond the offline `dpdk-adapter`
-model, and running the loader and its verifier against a real Linux kernel remain
-open.
+that offline adapter, a real Linux `libdpdk` runtime behind the DPDK
+executor's bring-up and burst boundary (`firebreak.dpdkexec` /
+`firebreak.dpdkburst` carry the simulated post-bring-up burst path tested on
+the RTX 3090, including `firebreak dpdk-burst`), a live Linux `libdpdk`
+packet pump beyond the offline `dpdk-adapter` model, and running the loader
+and its verifier against a real Linux kernel remain open.
 
 ## Phase 5 — Ecosystem
 

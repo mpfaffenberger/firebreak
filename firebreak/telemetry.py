@@ -1575,6 +1575,141 @@ _DPDK_ADAPTER_BOOL_KEYS = frozenset(
 )
 
 
+DPDK_BURST_METRIC_SPECS: tuple[tuple[str, str, str, str], ...] = (
+    ("dpdk_burst_port_id", "firebreak_dpdk_burst_port_id", GAUGE,
+     "Ethdev port id used by the runtime burst path."),
+    ("dpdk_burst_mbuf_size", "firebreak_dpdk_burst_mbuf_size", GAUGE,
+     "Mbuf payload size in bytes (data room minus headroom)."),
+    ("dpdk_burst_mbuf_segments", "firebreak_dpdk_burst_mbuf_segments", GAUGE,
+     "Maximum mbuf segments chained per frame."),
+    ("dpdk_burst_pool_size", "firebreak_dpdk_burst_pool_size", GAUGE,
+     "Mbuf pool size created by the bring-up plan."),
+    ("dpdk_burst_rx_queues", "firebreak_dpdk_burst_rx_queues", GAUGE,
+     "RX queues on the burst port."),
+    ("dpdk_burst_tx_queues", "firebreak_dpdk_burst_tx_queues", GAUGE,
+     "TX queues on the burst port."),
+    ("dpdk_burst_rx_desc_size", "firebreak_dpdk_burst_rx_desc_size", GAUGE,
+     "RX descriptor ring size per queue."),
+    ("dpdk_burst_tx_desc_size", "firebreak_dpdk_burst_tx_desc_size", GAUGE,
+     "TX descriptor ring size per queue."),
+    ("dpdk_burst_reta_size", "firebreak_dpdk_burst_reta_size", GAUGE,
+     "RSS redirection table (RETA) entries."),
+    ("dpdk_burst_rss_steered",
+     "firebreak_dpdk_burst_rss_steered_total", COUNTER,
+     "Frames steered to an RX queue by RSS."),
+    ("dpdk_burst_rss_fallbacks",
+     "firebreak_dpdk_burst_rss_fallbacks_total", COUNTER,
+     "Non-IPv4 or unparsed frames falling back to RX queue 0."),
+    ("dpdk_burst_peer_offered",
+     "firebreak_dpdk_burst_peer_offered_total", COUNTER,
+     "Frames offered into the simulated runtime RX path."),
+    ("dpdk_burst_peer_delivered",
+     "firebreak_dpdk_burst_peer_delivered_total", COUNTER,
+     "Frames delivered into RX descriptors."),
+    ("dpdk_burst_peer_pending", "firebreak_dpdk_burst_peer_pending", GAUGE,
+     "Frames still waiting for delivery into RX descriptors."),
+    ("dpdk_burst_peer_tx_consumed",
+     "firebreak_dpdk_burst_peer_tx_consumed_total", COUNTER,
+     "TX frames completed and freed by the runtime."),
+    ("dpdk_burst_peer_tx_bytes",
+     "firebreak_dpdk_burst_peer_tx_bytes_total", COUNTER,
+     "Bytes transmitted through the runtime TX path."),
+    ("dpdk_burst_peer_rx_missed",
+     "firebreak_dpdk_burst_peer_rx_missed_total", COUNTER,
+     "RX delivery stalls caused by full RX rings."),
+    ("dpdk_burst_peer_rx_nombuf",
+     "firebreak_dpdk_burst_peer_rx_nombuf_total", COUNTER,
+     "RX delivery stalls caused by an empty mbuf pool."),
+    ("dpdk_burst_segmented_frames",
+     "firebreak_dpdk_burst_segmented_frames_total", COUNTER,
+     "Frames delivered as multi-segment mbuf chains."),
+    ("dpdk_burst_synthetic_metadata",
+     "firebreak_dpdk_burst_synthetic_metadata_total", COUNTER,
+     "RX frames given synthetic metadata (no offered frame)."),
+    ("dpdk_burst_pool_in_use", "firebreak_dpdk_burst_pool_in_use", GAUGE,
+     "Mbufs currently in use."),
+    ("dpdk_burst_pool_free", "firebreak_dpdk_burst_pool_free", GAUGE,
+     "Mbufs currently free."),
+    ("dpdk_burst_pool_allocated",
+     "firebreak_dpdk_burst_pool_allocated_total", COUNTER,
+     "Mbufs allocated from the burst pool."),
+    ("dpdk_burst_pool_freed",
+     "firebreak_dpdk_burst_pool_freed_total", COUNTER,
+     "Mbufs freed back to the burst pool."),
+    ("dpdk_burst_pool_alloc_failures",
+     "firebreak_dpdk_burst_pool_alloc_failures_total", COUNTER,
+     "Mbuf allocation failures."),
+    ("dpdk_burst_rx_bursts", "firebreak_dpdk_burst_rx_bursts_total",
+     COUNTER, "rte_eth_rx_burst calls issued by the source."),
+    ("dpdk_burst_rx_burst_packets",
+     "firebreak_dpdk_burst_rx_burst_packets_total", COUNTER,
+     "Packets returned by rte_eth_rx_burst calls."),
+    ("dpdk_burst_rx_pending", "firebreak_dpdk_burst_rx_pending", GAUGE,
+     "Frames pending or ready in the simulated RX path."),
+    ("dpdk_burst_tx_bursts", "firebreak_dpdk_burst_tx_bursts_total",
+     COUNTER, "rte_eth_tx_burst calls issued by the sink."),
+    ("dpdk_burst_tx_burst_requests",
+     "firebreak_dpdk_burst_tx_burst_requests_total", COUNTER,
+     "Mbuf handles submitted to rte_eth_tx_burst."),
+    ("dpdk_burst_tx_burst_accepted",
+     "firebreak_dpdk_burst_tx_burst_accepted_total", COUNTER,
+     "Mbuf handles accepted by rte_eth_tx_burst."),
+    ("dpdk_burst_tx_short_bursts",
+     "firebreak_dpdk_burst_tx_short_bursts_total", COUNTER,
+     "TX bursts that accepted fewer handles than requested."),
+    ("dpdk_burst_tx_full_events",
+     "firebreak_dpdk_burst_tx_full_events_total", COUNTER,
+     "TX bursts that accepted no handles because the ring was full."),
+    ("dpdk_burst_tx_drains", "firebreak_dpdk_burst_tx_drains_total",
+     COUNTER, "TX completion drains requested through the runtime."),
+    ("dpdk_burst_tx_drained", "firebreak_dpdk_burst_tx_drained_total",
+     COUNTER, "Completed TX frames consumed by drains."),
+    ("dpdk_burst_handles_in_flight",
+     "firebreak_dpdk_burst_handles_in_flight", GAUGE,
+     "Runtime mbuf handles not yet transmitted or freed."),
+    ("dpdk_burst_freed_handles",
+     "firebreak_dpdk_burst_freed_handles_total", COUNTER,
+     "Mbuf handles released with rte_pktmbuf_free."),
+    ("dpdk_burst_stale_handles",
+     "firebreak_dpdk_burst_stale_handles_total", COUNTER,
+     "In-flight handles invalidated by stopping the port."),
+    ("dpdk_burst_frames_received",
+     "firebreak_dpdk_burst_frames_received_total", COUNTER,
+     "Frames received by the burst source."),
+    ("dpdk_burst_frames_in_flight",
+     "firebreak_dpdk_burst_frames_in_flight", GAUGE,
+     "Frames classified but not yet enforced."),
+    ("dpdk_burst_enforced_passed",
+     "firebreak_dpdk_burst_enforced_passed_total", COUNTER,
+     "Passed frames accepted by rte_eth_tx_burst."),
+    ("dpdk_burst_transmitted_bytes",
+     "firebreak_dpdk_burst_transmitted_bytes_total", COUNTER,
+     "Frame bytes accepted by rte_eth_tx_burst."),
+    ("dpdk_burst_enforced_dropped",
+     "firebreak_dpdk_burst_enforced_dropped_total", COUNTER,
+     "Dropped frames whose handle was freed."),
+    ("dpdk_burst_tx_full_drops",
+     "firebreak_dpdk_burst_tx_full_drops_total", COUNTER,
+     "Fail-closed drops after a TX ring stayed full after a drain."),
+    ("dpdk_burst_tx_error_drops",
+     "firebreak_dpdk_burst_tx_error_drops_total", COUNTER,
+     "Fail-closed drops after a runtime TX error."),
+    ("dpdk_burst_unmatched_decisions",
+     "firebreak_dpdk_burst_unmatched_decisions_total", COUNTER,
+     "Decisions with no in-flight frame to enforce."),
+    ("dpdk_burst_runtime_errors",
+     "firebreak_dpdk_burst_runtime_errors_total", COUNTER,
+     "Runtime call failures handled fail-closed by the sink."),
+    ("dpdk_burst_free_errors",
+     "firebreak_dpdk_burst_free_errors_total", COUNTER,
+     "rte_pktmbuf_free failures or unexpected free counts."),
+    ("dpdk_burst_logged", "firebreak_dpdk_burst_logged_total", COUNTER,
+     "Enforced decisions with the log flag set."),
+    ("dpdk_burst_marked", "firebreak_dpdk_burst_marked_total", COUNTER,
+     "Enforced decisions with the mark flag set."),
+)
+
+
 def ingest_metrics(
     summary: Mapping[str, Any],
     *,
@@ -1816,6 +1951,30 @@ def dpdk_adapter_metrics(
                 labels=labels,
             )
         )
+    if include_build_info:
+        samples.append(_build_info_sample(version))
+    return samples
+
+
+def dpdk_burst_model_metrics(
+    summary: Mapping[str, Any],
+    *,
+    engine: str = DEFAULT_DPDK_ENGINE,
+    version: str | None = None,
+    include_build_info: bool = True,
+) -> list[Metric]:
+    """Build exporter metrics from a ``dpdk_burst_metrics()`` mapping.
+
+    Runtime burst-path configuration gauges plus the source, fail-closed
+    sink, and simulated runtime counters all carry an ``engine`` label.
+    Pass ``include_build_info=False`` when combining families into one scrape.
+    """
+    keys = tuple(spec[0] for spec in DPDK_BURST_METRIC_SPECS)
+    _require_summary_keys("DPDK burst", summary, keys)
+    labels = (("engine", engine),)
+    samples = _summary_samples(
+        summary, DPDK_BURST_METRIC_SPECS, labels, "DPDK burst"
+    )
     if include_build_info:
         samples.append(_build_info_sample(version))
     return samples
