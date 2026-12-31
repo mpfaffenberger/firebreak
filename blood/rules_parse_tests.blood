@@ -1,0 +1,175 @@
+namespace firebreak
+
+fn lines(parts: Vec<str>) -> str {
+    std.text.join(parts, "\n")
+}
+
+fn rules_rejected(text: str) -> bool {
+    try {
+        let _rs = parse_rules_text(text, "test.yaml")?
+        false
+    } catch {
+        RuleError { .. } => true,
+    }
+}
+
+test "rules YAML parses all v1 fields" {
+    let text: str = lines([
+        "version: 1",
+        "default_action: drop",
+        "rules:",
+        "  - name: ' allow-dns '",
+        "    action: accept",
+        "    protocol: UDP",
+        "    dst_port: 53",
+        "  - name: web",
+        "    action: log",
+        "    src: 10.0.0.0/8",
+        "    dst: 192.168.0.0/16",
+        "    protocol: tcp",
+        "    src_port: 1024-65535",
+        "    dst_port: 80-443",
+        "    tcp_flags: [syn, ack]",
+        "  - name: flags-str",
+        "    action: mark",
+        "    tcp_flags: syn+ack",
+        "  - name: any-proto",
+        "    action: drop",
+        "    protocol: any",
+        "  - name: num-proto",
+        "    action: accept",
+        "    protocol: 17",
+        "  - name: flags-list",
+        "    action: log",
+        "    tcp_flags:",
+        "      - psh",
+        "      - ACK",
+    ])
+    let rs = parse_rules_text(text, "valid.yaml")?
+    assert rs.version == 1u64
+    assert rs.default_action == ACTION_DROP
+    assert rs.rules.len() == 6u64
+
+    assert rs.rules[0].name == "allow-dns"
+    assert rs.rules[0].action == ACTION_ACCEPT
+    assert rs.rules[0].src is .None
+    assert rs.rules[0].dst is .None
+    match rs.rules[0].protocol {
+        .Some(p) => assert p == 17u8,
+        .None => assert false,
+    }
+    match rs.rules[0].dst_port {
+        .Some(pr) => {
+            assert pr.start == 53u16
+            assert pr.end == 53u16
+        },
+        .None => assert false,
+    }
+    assert rs.rules[0].src_port is .None
+    assert rs.rules[0].tcp_flags is .None
+
+    match rs.rules[1].src {
+        .Some(c) => {
+            assert c.network == 0x0A00_0000u32
+            assert c.mask == 0xFF00_0000u32
+            assert c.prefixlen == 8u8
+        },
+        .None => assert false,
+    }
+    match rs.rules[1].dst {
+        .Some(c) => {
+            assert c.network == 0xC0A8_0000u32
+            assert c.mask == 0xFFFF_0000u32
+        },
+        .None => assert false,
+    }
+    match rs.rules[1].protocol {
+        .Some(p) => assert p == 6u8,
+        .None => assert false,
+    }
+    match rs.rules[1].src_port {
+        .Some(pr) => {
+            assert pr.start == 1024u16
+            assert pr.end == 65535u16
+        },
+        .None => assert false,
+    }
+    match rs.rules[1].dst_port {
+        .Some(pr) => {
+            assert pr.start == 80u16
+            assert pr.end == 443u16
+        },
+        .None => assert false,
+    }
+    match rs.rules[1].tcp_flags {
+        .Some(f) => assert f == 18u8,
+        .None => assert false,
+    }
+    match rs.rules[2].tcp_flags {
+        .Some(f) => assert f == 18u8,
+        .None => assert false,
+    }
+    assert rs.rules[3].protocol is .None
+    match rs.rules[4].protocol {
+        .Some(p) => assert p == 17u8,
+        .None => assert false,
+    }
+    match rs.rules[5].tcp_flags {
+        .Some(f) => assert f == 24u8,
+        .None => assert false,
+    }
+}
+
+test "rules defaults: version and rules are optional" {
+    let rs = parse_rules_text("default_action: accept\n", "t.yaml")?
+    assert rs.version == 1u64
+    assert rs.default_action == ACTION_ACCEPT
+    assert rs.rules.len() == 0u64
+
+    let rs_null = parse_rules_text("default_action: log\nrules:\n", "t.yaml")?
+    assert rs_null.rules.len() == 0u64
+    assert rs_null.default_action == ACTION_LOG
+
+    let rs_empty = parse_rules_text("default_action: mark\nrules: []\n", "t.yaml")?
+    assert rs_empty.rules.len() == 0u64
+}
+
+test "rules YAML rejects invalid input" {
+    // Document shape and required keys
+    assert rules_rejected("")
+    assert rules_rejected("[]")
+    assert rules_rejected("rules: []\n")
+    assert rules_rejected("default_action: drop\nversion: 2\n")
+    assert rules_rejected("default_action: drop\nversion: '1'\n")
+    assert rules_rejected("default_action: drop\nversion: true\n")
+    assert rules_rejected("default_action: drop\nextra: 1\n")
+    assert rules_rejected("default_action: Drop\n")
+    assert rules_rejected("default_action: 123\n")
+    assert rules_rejected("default_action: drop\nrules: not-a-list\n")
+    assert rules_rejected("default_action: [drop\n")
+
+    // Rule shape and fields
+    assert rules_rejected(lines(["default_action: drop", "rules:", "  - 5"]))
+    assert rules_rejected(lines(["default_action: drop", "rules:", "  - action: drop"]))
+    assert rules_rejected(lines(["default_action: drop", "rules:", "  - name: ''", "    action: drop"]))
+    assert rules_rejected(lines(["default_action: drop", "rules:", "  - name: 123", "    action: drop"]))
+    assert rules_rejected(lines(["default_action: drop", "rules:", "  - name: a", "    action: drop", "  - name: a", "    action: drop"]))
+    assert rules_rejected(lines(["default_action: drop", "rules:", "  - name: a", "    action: drop", "    bogus: 1"]))
+    assert rules_rejected(lines(["default_action: drop", "rules:", "  - name: a"]))
+    assert rules_rejected(lines(["default_action: drop", "rules:", "  - name: a", "    action: Accept"]))
+    assert rules_rejected(lines(["default_action: drop", "rules:", "  - name: a", "    action: 1"]))
+
+    // Predicates
+    assert rules_rejected(lines(["default_action: drop", "rules:", "  - name: a", "    action: drop", "    src: 10.0.0.0/33"]))
+    assert rules_rejected(lines(["default_action: drop", "rules:", "  - name: a", "    action: drop", "    dst: nope"]))
+    assert rules_rejected(lines(["default_action: drop", "rules:", "  - name: a", "    action: drop", "    src: 123"]))
+    assert rules_rejected(lines(["default_action: drop", "rules:", "  - name: a", "    action: drop", "    protocol: sctp"]))
+    assert rules_rejected(lines(["default_action: drop", "rules:", "  - name: a", "    action: drop", "    protocol: 256"]))
+    assert rules_rejected(lines(["default_action: drop", "rules:", "  - name: a", "    action: drop", "    src_port: 0-65536"]))
+    assert rules_rejected(lines(["default_action: drop", "rules:", "  - name: a", "    action: drop", "    dst_port: 10-9"]))
+    assert rules_rejected(lines(["default_action: drop", "rules:", "  - name: a", "    action: drop", "    dst_port: true"]))
+    assert rules_rejected(lines(["default_action: drop", "rules:", "  - name: a", "    action: drop", "    tcp_flags: syn+bogus"]))
+    assert rules_rejected(lines(["default_action: drop", "rules:", "  - name: a", "    action: drop", "    tcp_flags: []"]))
+    assert rules_rejected(lines(["default_action: drop", "rules:", "  - name: a", "    action: drop", "    tcp_flags:", "      - 1"]))
+    assert rules_rejected(lines(["default_action: drop", "rules:", "  - name: a", "    action: drop", "    tcp_flags: 5"]))
+}

@@ -1,0 +1,100 @@
+namespace firebreak
+
+/// Returns true when `addr` falls inside the CIDR's network range.
+pub fn cidr_matches(cidr: Cidr, addr: u32) -> bool {
+    (addr & cidr.mask) == cidr.network
+}
+
+/// Port predicate: absent ports never match. Range ends are inclusive.
+pub fn port_range_matches(range: PortRange, port: Option<u16>) -> bool {
+    if port is .Some(p) {
+        range.start <= p && p <= range.end
+    } else {
+        false
+    }
+}
+
+/// True when `packet` matches every predicate the rule sets.
+/// Unparsed packets never match any rule (they fall through to the default).
+pub fn rule_matches(rule: Rule, packet: Packet) -> bool {
+    if !packet.parsed {
+        return false
+    }
+    if rule.src is .Some(cidr) && !cidr_matches(cidr, packet.src_ip) {
+        return false
+    }
+    if rule.dst is .Some(cidr) && !cidr_matches(cidr, packet.dst_ip) {
+        return false
+    }
+    if rule.protocol is .Some(proto) && packet.protocol != proto {
+        return false
+    }
+    if rule.src_port is .Some(range) && !port_range_matches(range, packet.src_port) {
+        return false
+    }
+    if rule.dst_port is .Some(range) && !port_range_matches(range, packet.dst_port) {
+        return false
+    }
+    if rule.tcp_flags is .Some(mask) {
+        if packet.protocol != 6u8 {
+            return false
+        }
+        if packet.tcp_flags is .Some(actual) {
+            if (actual & mask) != mask {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+pub struct Classifier {
+    pub ruleset: RuleSet
+    pub hits: Vec<u64>
+    pub total: u64
+    pub default_hits: u64
+}
+
+pub fn new_classifier(move ruleset: RuleSet) -> Classifier {
+    let n: u64 = ruleset.rules.len()
+    Classifier {
+        ruleset: ruleset,
+        hits: Vec.filled(n, 0u64),
+        total: 0u64,
+        default_hits: 0u64,
+    }
+}
+
+/// First-match verdict for one packet, updating rule and default counters.
+@derive(Copy, Eq)
+pub struct Verdict {
+    pub index: u64
+    pub action: u8
+    pub rule_index: Option<u64>
+}
+
+pub fn classify_packet(mut c: Classifier, packet: Packet) -> Verdict {
+    c.total += 1u64
+    if packet.parsed {
+        let n: u64 = c.ruleset.rules.len()
+        for i in 0..n {
+            if rule_matches(c.ruleset.rules[i], packet) {
+                let action: u8 = c.ruleset.rules[i].action
+                c.hits[i] += 1u64
+                return Verdict {
+                    index: packet.index,
+                    action: action,
+                    rule_index: .Some(i),
+                }
+            }
+        }
+    }
+    c.default_hits += 1u64
+    Verdict {
+        index: packet.index,
+        action: c.ruleset.default_action,
+        rule_index: .None,
+    }
+}

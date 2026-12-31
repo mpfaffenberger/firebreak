@@ -1,0 +1,46 @@
+# Firebreak — Blood port
+
+This directory is the Blood workspace for the Firebreak rewrite. The Python package at the repository root remains the **reference oracle** until the Blood port reaches parity; do not add new Python features here.
+
+## What is ported (Phase 0, slice 1)
+
+| Python module | Blood file | Status |
+| --- | --- | --- |
+| `firebreak.rules` | `rules.blood`, `rules_yaml.blood` | v1 YAML rule model, validation, CIDR / port-range / protocol / TCP-flag parsing |
+| `firebreak.pcap` | `pcap.blood` | classic pcap reader (all four magics, little/big endian, us/ns timestamps) + Ethernet / stacked VLAN / IPv4 / TCP / UDP / ICMP frame parser |
+| `firebreak.classifier` | `classifier.blood` | CPU first-match classifier with per-rule and default counters |
+| `firebreak.cli` (`pcap` text mode) | `main.blood` | `pcap --rules RULES.yaml PCAPFILE` text output (verdict lines + counters) |
+
+Not ported yet: `--json` output, `--reload`, payload bytes/signatures, flow/NAT/stream/live-path/GPU slices, `bench`, `doctor`, and the rest of the CLI. See [`docs/blood-rewrite.md`](../docs/blood-rewrite.md) for the phase plan and follow-ups.
+
+## Run it
+
+Blood 0.0.28 was used to check, test and build this package on the Windows RTX 3090 host (`Aureole`, host id `d2389ccd`).
+
+```powershell
+# One-time toolchain on Windows: Blood installer from anomalyco/blood,
+# Scoop LLVM (clang + lld-link), MSVC Build-Tools and the Windows SDK.
+$env:Path = "$env:LOCALAPPDATA\Programs\Blood\bin;C:\Users\mpfaffenberger\scoop\apps\llvm\current\bin;$env:Path"
+
+cd blood
+blood check
+blood test
+blood lint
+blood build firebreak.main -o firebreak.exe
+firebreak.exe pcap --rules fixtures/rules.yaml fixtures/sample-us.pcap
+```
+
+The `yaml` dependency is pinned to Blood `v0.0.28` in `package.lock`. On non-Windows hosts install Blood from https://github.com/anomalyco/blood and the platform toolchain per its `docs/`.
+
+## Differential testing
+
+`fixtures/` holds the shared rules, pcaps, and Python-generated expected text:
+
+- `fixtures/rules.yaml` — all v1 predicates (CIDR, port ranges, flags, protocol, actions)
+- `fixtures/sample-us.pcap` — 18 packets: DNS, TCP SYN to :443, ACK+PSH, admin-range source, ICMP, RST, ARP, double VLAN, non-first fragment, IPv4 options, truncated TCP, other protocols, IPv6, tiny frame, first-match tie
+- `fixtures/sample-ns-be.pcap` — big-endian nanosecond-timestamp pcap
+- `fixtures/*.expected.txt` — exact Python `firebreak pcap` text output (LF-normalized)
+
+With Blood installed, `python -m pytest tests/test_blood_port.py -q` runs `blood check`/`test`/`lint`, builds the binary, and compares its output against the Python oracle. Set `BLOOD_BIN` if `blood` is not on `PATH`.
+
+Blood's `*_tests.blood` files are pure in-memory tests and embed the same golden fixture, so `blood test` passes without a filesystem or Python.

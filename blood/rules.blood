@@ -1,0 +1,223 @@
+namespace firebreak
+
+pub const ACTION_ACCEPT: u8 = 0u8
+pub const ACTION_DROP: u8 = 1u8
+pub const ACTION_MARK: u8 = 2u8
+pub const ACTION_LOG: u8 = 3u8
+
+pub fn action_name(action: u8) -> str {
+    if action == ACTION_ACCEPT {
+        "accept"
+    } else if action == ACTION_DROP {
+        "drop"
+    } else if action == ACTION_MARK {
+        "mark"
+    } else if action == ACTION_LOG {
+        "log"
+    } else {
+        "unknown"
+    }
+}
+
+pub fn parse_action(name: str) -> Option<u8> {
+    if name == "accept" {
+        .Some(ACTION_ACCEPT)
+    } else if name == "drop" {
+        .Some(ACTION_DROP)
+    } else if name == "mark" {
+        .Some(ACTION_MARK)
+    } else if name == "log" {
+        .Some(ACTION_LOG)
+    } else {
+        .None
+    }
+}
+
+pub struct RuleError {
+    pub msg: str
+}
+
+/// IPv4 CIDR with the network address already masked and the prefix length kept
+/// for diagnostics and parity with the Python rule model.
+@derive(Copy, Eq)
+pub struct Cidr {
+    pub network: u32
+    pub mask: u32
+    pub prefixlen: u8
+}
+
+@derive(Copy, Eq)
+pub struct PortRange {
+    pub start: u16
+    pub end: u16
+}
+
+pub struct Rule {
+    pub name: str
+    pub action: u8
+    pub src: Option<Cidr>
+    pub dst: Option<Cidr>
+    pub protocol: Option<u8>
+    pub src_port: Option<PortRange>
+    pub dst_port: Option<PortRange>
+    pub tcp_flags: Option<u8>
+}
+
+pub struct RuleSet {
+    pub version: u64
+    pub default_action: u8
+    pub rules: Vec<Rule>
+}
+
+fn parse_dec_u64(text: str) -> Option<u64> {
+    if text.len() == 0u64 {
+        return .None
+    }
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+    }
+    .Some(std.text.parse_u64(text) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    })
+}
+
+fn parse_ipv4_addr(text: str) -> Option<u32> {
+    let parts: Vec<str> = std.text.split(text, ".")
+    if parts.len() != 4u64 {
+        return .None
+    }
+    let value: u64 = 0u64
+    for i in 0..4u64 {
+        let part: str = parts[i]
+        if part.len() == 0u64 {
+            return .None
+        }
+        if part.len() > 1u64 && part.byte(0) == '0' {
+            return .None
+        }
+        let octet: u64 = parse_dec_u64(part) ?? 999u64
+        if octet > 255u64 {
+            return .None
+        }
+        value = (value << 8u64) | octet
+    }
+    .Some(value.to_u32())
+}
+
+/// Parses `a.b.c.d/prefix` (prefix optional, defaults to /32) into a Cidr.
+pub fn parse_cidr(text: str) -> Option<Cidr> {
+    let trimmed: str = text.trim()
+    let parts: Vec<str> = std.text.split(trimmed, "/")
+    if parts.len() > 2u64 {
+        return .None
+    }
+    let addr: u32 = parse_ipv4_addr(parts[0]) ?? return .None
+    let prefix: u64 = if parts.len() == 2u64 {
+        parse_dec_u64(parts[1].trim()) ?? return .None
+    } else {
+        32u64
+    }
+    if prefix > 32u64 {
+        return .None
+    }
+    let mask: u32 = ((0xFFFF_FFFFu64 << (32u64 - prefix)) & 0xFFFF_FFFFu64).to_u32()
+    .Some(Cidr {
+        network: addr & mask,
+        mask: mask,
+        prefixlen: prefix.to_u8(),
+    })
+}
+
+fn parse_port_range(text: str) -> Option<PortRange> {
+    let trimmed: str = text.trim()
+    let parts: Vec<str> = std.text.split(trimmed, "-")
+    if parts.len() == 1u64 {
+        let port: u64 = parse_dec_u64(parts[0].trim()) ?? return .None
+        if port > 65535u64 {
+            return .None
+        }
+        let p: u16 = port.to_u16()
+        .Some(PortRange { start: p, end: p })
+    } else if parts.len() == 2u64 {
+        let lo: u64 = parse_dec_u64(parts[0].trim()) ?? return .None
+        let hi: u64 = parse_dec_u64(parts[1].trim()) ?? return .None
+        if lo > 65535u64 || hi > 65535u64 || lo > hi {
+            return .None
+        }
+        .Some(PortRange { start: lo.to_u16(), end: hi.to_u16() })
+    } else {
+        .None
+    }
+}
+
+/// Parses a protocol scalar: `any`, `tcp`, `udp`, `icmp`, or a 0..255 number.
+pub fn parse_protocol(text: str) -> Option<Option<u8>> {
+    let lowered: str = text.trim().lower()
+    if lowered == "any" {
+        return .Some(.None)
+    }
+    if lowered == "tcp" {
+        return .Some(.Some(6u8))
+    }
+    if lowered == "udp" {
+        return .Some(.Some(17u8))
+    }
+    if lowered == "icmp" {
+        return .Some(.Some(1u8))
+    }
+    let n: u64 = parse_dec_u64(lowered) ?? return .None
+    if n > 255u64 {
+        return .None
+    }
+    .Some(.Some(n.to_u8()))
+}
+
+fn flag_bit(token: str) -> Option<u8> {
+    if token == "fin" || token == "f" {
+        .Some(1u8)
+    } else if token == "syn" || token == "s" {
+        .Some(2u8)
+    } else if token == "rst" || token == "r" {
+        .Some(4u8)
+    } else if token == "psh" || token == "p" {
+        .Some(8u8)
+    } else if token == "ack" || token == "a" {
+        .Some(16u8)
+    } else if token == "urg" || token == "u" {
+        .Some(32u8)
+    } else if token == "ece" || token == "e" {
+        .Some(64u8)
+    } else if token == "cwr" || token == "c" {
+        .Some(128u8)
+    } else {
+        .None
+    }
+}
+
+fn is_flag_sep(b: u8) -> bool {
+    b == '+' || b == ',' || b == '|' || b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+fn split_flag_tokens(text: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let current: str = ""
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if is_flag_sep(b) {
+            if !current.is_empty() {
+                tokens.push(current)
+                current = ""
+            }
+        } else {
+            current.push_ascii(std.text.Ascii(b))
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current)
+    }
+    tokens
+}

@@ -1,0 +1,352 @@
+namespace firebreak
+
+fn is_scalar(doc: yaml.Doc, id: yaml.NodeId) -> bool {
+    match doc.kind(id) {
+        .Scalar => true,
+        _ => false,
+    }
+}
+
+/// Returns scalar text only when the node is a YAML string (not null, bool,
+/// number, map or sequence), mirroring Python's `isinstance(value, str)` checks.
+fn scalar_string(doc: yaml.Doc, id: yaml.NodeId) -> Option<str> {
+    if !is_scalar(doc, id) {
+        return .None
+    }
+    if doc.is_null(id) {
+        return .None
+    }
+    if doc.as_u64(id) is .Some(_) {
+        return .None
+    }
+    if doc.as_i64(id) is .Some(_) {
+        return .None
+    }
+    if doc.as_bool(id) is .Some(_) {
+        return .None
+    }
+    if doc.as_f64(id) is .Some(_) {
+        return .None
+    }
+    doc.as_str(id)
+}
+
+/// Returns scalar text for any non-null scalar (numbers included), used for
+/// fields where Python accepts either an int or a string.
+fn scalar_text(doc: yaml.Doc, id: yaml.NodeId) -> Option<str> {
+    if !is_scalar(doc, id) {
+        return .None
+    }
+    if doc.is_null(id) {
+        return .None
+    }
+    doc.as_str(id)
+}
+
+fn parse_flag_tokens(tokens: Vec<str>, where_text: str) -> u8 fails { RuleError } {
+    let mask: u8 = 0u8
+    for i in 0..tokens.len() {
+        let token: str = tokens[i].trim().lower()
+        let bit: u8 = flag_bit(token) ?? {
+            fail RuleError { msg: "${where_text}: unknown tcp_flags token '${token}'" }
+        }
+        mask = mask | bit
+    }
+    mask
+}
+
+fn yaml_error(source: str, msg: str) -> RuleError {
+    RuleError { msg: "invalid YAML in ${source}: ${msg}" }
+}
+
+/// Parses and validates the v1 YAML rule format (`docs/rule-format.md`).
+pub fn parse_rules_text(text: str, source: str) -> RuleSet fails { RuleError } {
+    let doc: yaml.Doc = yaml.parse(text) catch {
+        yaml.Error { msg, .. } => fail yaml_error(source, msg),
+    }
+
+    let root_opt: Option<yaml.NodeId> = doc.root_id()
+    let .Some(root) = root_opt else {
+        fail RuleError { msg: "${source}: empty rules document" }
+    }
+    if doc.is_null(root) {
+        fail RuleError { msg: "${source}: rules document must be a mapping" }
+    }
+    match doc.kind(root) {
+        .Map => { },
+        _ => fail RuleError { msg: "${source}: rules document must be a mapping" },
+    }
+
+    // Reject unknown top-level keys, like the Python loader.
+    let pairs: u64 = doc.pair_count(root)
+    for i in 0..pairs {
+        let kid_opt: Option<yaml.NodeId> = doc.at(root, i * 2u64)
+        if kid_opt is .Some(kid) {
+            let key: str = doc.as_str(kid) ?? ""
+            if key != "version" && key != "default_action" && key != "rules" {
+                fail RuleError { msg: "${source}: unknown top-level key '${key}'" }
+            }
+        }
+    }
+
+    let version: u64 = 1u64
+    let ver_opt: Option<yaml.NodeId> = doc.get(root, "version")
+    if ver_opt is .Some(ver_id) {
+        if doc.as_u64(ver_id) is .Some(v) {
+            if v == 1u64 {
+                version = 1u64
+            } else {
+                fail RuleError {
+                    msg: "${source}: unsupported rules version ${v}; only version 1 is supported"
+                }
+            }
+        } else {
+            fail RuleError {
+                msg: "${source}: version must be integer 1"
+            }
+        }
+    }
+
+    let da_opt: Option<yaml.NodeId> = doc.get(root, "default_action")
+    let .Some(da_id) = da_opt else {
+        fail RuleError { msg: "${source}: missing required key 'default_action'" }
+    }
+    let da_raw: Option<str> = scalar_string(doc, da_id)
+    let .Some(da_str) = da_raw else {
+        fail RuleError { msg: "${source}: default_action must be a string" }
+    }
+    let .Some(default_action) = parse_action(da_str) else {
+        fail RuleError {
+            msg: "${source}: invalid default_action '${da_str}' (expected accept, drop, mark, or log)"
+        }
+    }
+
+    let rules: Vec<Rule> = []
+    let names: Vec<str> = []
+    let rules_opt: Option<yaml.NodeId> = doc.get(root, "rules")
+    if rules_opt is .Some(rules_id) {
+        if !doc.is_null(rules_id) {
+            match doc.kind(rules_id) {
+                .Seq => { },
+                _ => fail RuleError { msg: "${source}: 'rules' must be a list" },
+            }
+            let rule_count: u64 = doc.child_count(rules_id)
+            for ri in 0..rule_count {
+                let item_opt: Option<yaml.NodeId> = doc.at(rules_id, ri)
+                let .Some(rule_id) = item_opt else {
+                    fail RuleError { msg: "${source}: rule ${ri}: missing rule node" }
+                }
+                if doc.is_null(rule_id) {
+                    fail RuleError { msg: "${source}: rule ${ri}: rule must be a mapping" }
+                }
+                match doc.kind(rule_id) {
+                    .Map => { },
+                    _ => fail RuleError { msg: "${source}: rule ${ri}: rule must be a mapping" },
+                }
+
+                let raw_name_opt: Option<yaml.NodeId> = doc.get(rule_id, "name")
+                let .Some(name_id) = raw_name_opt else {
+                    fail RuleError { msg: "${source}: rule ${ri}: missing required key 'name'" }
+                }
+                let name_str_opt: Option<str> = scalar_string(doc, name_id)
+                let .Some(raw_name) = name_str_opt else {
+                    fail RuleError { msg: "${source}: rule ${ri}: 'name' must be a string" }
+                }
+                let rule_name: str = raw_name.trim()
+                if rule_name.is_empty() {
+                    fail RuleError { msg: "${source}: rule ${ri}: 'name' must be non-empty" }
+                }
+                let where_text: str = "${source}: rule '${rule_name}'"
+
+                for ni in 0..names.len() {
+                    if names[ni] == rule_name {
+                        fail RuleError { msg: "duplicate rule name '${rule_name}'" }
+                    }
+                }
+
+                let rpairs: u64 = doc.pair_count(rule_id)
+                for k in 0..rpairs {
+                    let kid_opt: Option<yaml.NodeId> = doc.at(rule_id, k * 2u64)
+                    if kid_opt is .Some(kid) {
+                        let key: str = doc.as_str(kid) ?? ""
+                        if key != "name"
+                            && key != "action"
+                            && key != "src"
+                            && key != "dst"
+                            && key != "protocol"
+                            && key != "src_port"
+                            && key != "dst_port"
+                            && key != "tcp_flags" {
+                            fail RuleError {
+                                msg: "${where_text}: unknown key '${key}'"
+                            }
+                        }
+                    }
+                }
+
+                let act_opt: Option<yaml.NodeId> = doc.get(rule_id, "action")
+                let .Some(act_id) = act_opt else {
+                    fail RuleError { msg: "${where_text}: missing required key 'action'" }
+                }
+                let act_str_opt: Option<str> = scalar_string(doc, act_id)
+                let .Some(act_str) = act_str_opt else {
+                    fail RuleError { msg: "${where_text}: 'action' must be a string" }
+                }
+                let .Some(action) = parse_action(act_str) else {
+                    fail RuleError {
+                        msg: "${where_text}: invalid action '${act_str}' (expected accept, drop, mark, or log)"
+                    }
+                }
+
+                let src: Option<Cidr> = .None
+                let src_opt: Option<yaml.NodeId> = doc.get(rule_id, "src")
+                if src_opt is .Some(src_id) {
+                    let src_str_opt: Option<str> = scalar_string(doc, src_id)
+                    let .Some(src_text) = src_str_opt else {
+                        fail RuleError { msg: "${where_text}: 'src' must be a CIDR string" }
+                    }
+                    let .Some(cidr) = parse_cidr(src_text) else {
+                        fail RuleError {
+                            msg: "${where_text}: invalid src CIDR '${src_text}'"
+                        }
+                    }
+                    src = .Some(cidr)
+                }
+
+                let dst: Option<Cidr> = .None
+                let dst_opt: Option<yaml.NodeId> = doc.get(rule_id, "dst")
+                if dst_opt is .Some(dst_id) {
+                    let dst_str_opt: Option<str> = scalar_string(doc, dst_id)
+                    let .Some(dst_text) = dst_str_opt else {
+                        fail RuleError { msg: "${where_text}: 'dst' must be a CIDR string" }
+                    }
+                    let .Some(cidr) = parse_cidr(dst_text) else {
+                        fail RuleError {
+                            msg: "${where_text}: invalid dst CIDR '${dst_text}'"
+                        }
+                    }
+                    dst = .Some(cidr)
+                }
+
+                let protocol: Option<u8> = .None
+                let proto_opt: Option<yaml.NodeId> = doc.get(rule_id, "protocol")
+                if proto_opt is .Some(proto_id) {
+                    let proto_text_opt: Option<str> = scalar_text(doc, proto_id)
+                    let .Some(proto_text) = proto_text_opt else {
+                        fail RuleError { msg: "${where_text}: 'protocol' must be a name or number" }
+                    }
+                    let .Some(proto_parsed) = parse_protocol(proto_text) else {
+                        fail RuleError {
+                            msg: "${where_text}: invalid protocol '${proto_text}'"
+                        }
+                    }
+                    protocol = proto_parsed
+                }
+
+                let src_port: Option<PortRange> = .None
+                let sp_opt: Option<yaml.NodeId> = doc.get(rule_id, "src_port")
+                if sp_opt is .Some(sp_id) {
+                    let sp_text_opt: Option<str> = scalar_text(doc, sp_id)
+                    let .Some(sp_text) = sp_text_opt else {
+                        fail RuleError { msg: "${where_text}: 'src_port' must be a port or range" }
+                    }
+                    let .Some(pr) = parse_port_range(sp_text) else {
+                        fail RuleError {
+                            msg: "${where_text}: invalid src_port '${sp_text}'"
+                        }
+                    }
+                    src_port = .Some(pr)
+                }
+
+                let dst_port: Option<PortRange> = .None
+                let dp_opt: Option<yaml.NodeId> = doc.get(rule_id, "dst_port")
+                if dp_opt is .Some(dp_id) {
+                    let dp_text_opt: Option<str> = scalar_text(doc, dp_id)
+                    let .Some(dp_text) = dp_text_opt else {
+                        fail RuleError { msg: "${where_text}: 'dst_port' must be a port or range" }
+                    }
+                    let .Some(pr) = parse_port_range(dp_text) else {
+                        fail RuleError {
+                            msg: "${where_text}: invalid dst_port '${dp_text}'"
+                        }
+                    }
+                    dst_port = .Some(pr)
+                }
+
+                let tcp_flags: Option<u8> = .None
+                let tf_opt: Option<yaml.NodeId> = doc.get(rule_id, "tcp_flags")
+                if tf_opt is .Some(tf_id) {
+                    if doc.is_null(tf_id) {
+                        tcp_flags = .None
+                    } else {
+                        match doc.kind(tf_id) {
+                            .Seq => {
+                                let tokens: Vec<str> = []
+                                let item_count: u64 = doc.child_count(tf_id)
+                                for ti in 0..item_count {
+                                    let ti_opt: Option<yaml.NodeId> = doc.at(tf_id, ti)
+                                    let .Some(item_id) = ti_opt else {
+                                        continue
+                                    }
+                                    let item_str_opt: Option<str> = scalar_string(doc, item_id)
+                                    let .Some(item_str) = item_str_opt else {
+                                        fail RuleError {
+                                            msg: "${where_text}: tcp_flags list entries must be strings"
+                                        }
+                                    }
+                                    let t: str = item_str.trim().lower()
+                                    if !t.is_empty() {
+                                        tokens.push(t)
+                                    }
+                                }
+                                if tokens.len() == 0u64 {
+                                    fail RuleError {
+                                        msg: "${where_text}: tcp_flags must name at least one flag"
+                                    }
+                                }
+                                tcp_flags = .Some(parse_flag_tokens(tokens, where_text)?)
+                            },
+                            .Scalar => {
+                                let tf_text_opt: Option<str> = scalar_string(doc, tf_id)
+                                let .Some(tf_text) = tf_text_opt else {
+                                    fail RuleError {
+                                        msg: "${where_text}: 'tcp_flags' must be a string or list"
+                                    }
+                                }
+                                let lowered: str = tf_text.lower()
+                                let tokens: Vec<str> = split_flag_tokens(lowered)
+                                if tokens.len() == 0u64 {
+                                    fail RuleError {
+                                        msg: "${where_text}: tcp_flags must name at least one flag"
+                                    }
+                                }
+                                tcp_flags = .Some(parse_flag_tokens(tokens, where_text)?)
+                            },
+                            _ => fail RuleError {
+                                msg: "${where_text}: 'tcp_flags' must be a string or list"
+                            },
+                        }
+                    }
+                }
+
+                names.push(rule_name.clone())
+                rules.push(Rule {
+                    name: rule_name,
+                    action: action,
+                    src: src,
+                    dst: dst,
+                    protocol: protocol,
+                    src_port: src_port,
+                    dst_port: dst_port,
+                    tcp_flags: tcp_flags,
+                })
+            }
+        }
+    }
+
+    RuleSet {
+        version: version,
+        default_action: default_action,
+        rules: rules,
+    }
+}

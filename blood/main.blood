@@ -1,0 +1,178 @@
+namespace firebreak
+
+pub struct CliError {
+    pub msg: str
+    pub code: u8
+}
+
+fn endpoint_text(ip: u32, port: Option<u16>) -> str {
+    let s = ""
+    s.push(ipv4_text(ip))
+    if port is .Some(p) {
+        s.push(":")
+        s.push_u64(p.to_u64())
+    }
+    s
+}
+
+/// One text verdict line, matching `firebreak pcap` text output.
+pub fn format_verdict(verdict: Verdict, packet: Packet, ruleset: RuleSet) -> str {
+    let line = ""
+    line.push_u64(packet.index)
+    line.push(" ")
+    line.push(timestamp_text(packet))
+    line.push(" ")
+    if packet.parsed {
+        line.push(protocol_name(packet.protocol))
+        line.push(" ")
+        line.push(endpoint_text(packet.src_ip, packet.src_port))
+        line.push(" -> ")
+        line.push(endpoint_text(packet.dst_ip, packet.dst_port))
+    } else {
+        line.push("unparsed - -> -")
+    }
+    line.push(" ")
+    line.push(action_name(verdict.action))
+    line.push(" ")
+    if verdict.rule_index is .Some(ri) {
+        line.push(ruleset.rules[ri].name)
+    } else {
+        line.push("default")
+    }
+    line
+}
+
+/// Full text report for a pcap run (verdict lines, blank line, counters).
+pub fn run_text(move ruleset: RuleSet, move packets: Vec<Packet>) -> str {
+    let classifier: Classifier = new_classifier(move ruleset)
+    let out: str = ""
+    let count: u64 = packets.len()
+    for i in 0..count {
+        let verdict: Verdict = classify_packet(mut classifier, packets[i])
+        out.push(format_verdict(verdict, packets[i], classifier.ruleset))
+        out.push("\n")
+    }
+    if count > 0u64 {
+        out.push("\n")
+    }
+    out.push("Packets: ")
+    out.push_u64(classifier.total)
+    out.push("\n")
+    out.push("Default (")
+    out.push(action_name(classifier.ruleset.default_action))
+    out.push("): ")
+    out.push_u64(classifier.default_hits)
+    out.push("\n")
+    let n: u64 = classifier.ruleset.rules.len()
+    for i in 0..n {
+        out.push("Rule ")
+        out.push(classifier.ruleset.rules[i].name)
+        out.push(" (")
+        out.push(action_name(classifier.ruleset.rules[i].action))
+        out.push("): ")
+        out.push_u64(classifier.hits[i])
+        out.push("\n")
+    }
+    out
+}
+
+fn usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(
+        "usage: firebreak pcap --rules RULES.yaml PCAPFILE"
+    )
+}
+
+fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    if args.len() < 1u64 {
+        usage()
+        return 2u8
+    }
+    if args[0] != "pcap" {
+        usage()
+        return 2u8
+    }
+
+    let rules_path: Option<str> = .None
+    let pcap_path: Option<str> = .None
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--rules" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            rules_path = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if arg == "--json" {
+            fail CliError {
+                msg: "--json is not supported by the Blood CLI yet",
+                code: 2u8,
+            }
+        } else if arg.len() > 1u64 && arg.byte(0) == '-' && arg.byte(1) == '-' {
+            usage()
+            return 2u8
+        } else if pcap_path is .None {
+            pcap_path = .Some(arg.clone())
+            i += 1u64
+        } else {
+            usage()
+            return 2u8
+        }
+    }
+
+    let .Some(rules_file) = rules_path else {
+        usage()
+        return 2u8
+    }
+    let .Some(pcap_file) = pcap_path else {
+        usage()
+        return 2u8
+    }
+
+    let rules_text: str = std.sys.Fs.read_text(rules_file) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "cannot read rules file ${rules_file}",
+            code: 1u8,
+        },
+        std.Malformed { .. } => fail CliError {
+            msg: "rules file ${rules_file} is not valid UTF-8",
+            code: 1u8,
+        },
+    }
+
+    let ruleset: RuleSet = parse_rules_text(rules_text, rules_file) catch {
+        RuleError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+
+    let data: Vec<u8> = std.sys.Fs.read(pcap_file) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "cannot read pcap file ${pcap_file}",
+            code: 1u8,
+        },
+    }
+
+    let packets: Vec<Packet> = parse_pcap_bytes(data) catch {
+        PcapError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+
+    let text: str = run_text(move ruleset, move packets)
+    std.sys.Stdio.write_out(text) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "cannot write output",
+            code: 1u8,
+        },
+    }
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    try {
+        run(std.os.args())?
+    } catch {
+        CliError { msg, code } => {
+            std.sys.Stdio.eprintln("error: ${msg}")
+            code
+        },
+    }
+}

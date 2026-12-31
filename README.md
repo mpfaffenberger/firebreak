@@ -82,11 +82,14 @@ python -m firebreak gpu-bench --rules rules.yaml --batch-sizes 64,256,1024,4096 
 
 ## The Blood rewrite
 
-Firebreak is being rewritten from Python into [Blood](https://blood-lang.org) — a fast, memory-safe, effect-typed language with no GC. The Python implementation stays as the differential oracle while each slice gets ported, tested, and merged. Check `blood/` and the rewrite docs as they land.
+Firebreak is being rewritten from Python into [Blood](https://blood-lang.org) — a fast, memory-safe, effect-typed language with no GC. The Python implementation stays as the differential oracle while each slice gets ported, tested, and merged.
+
+**Landed:** the Phase 0 core path in [`blood/`](blood/) — v1 YAML rule model/parser, classic pcap reader, Ethernet/VLAN/IPv4/TCP/UDP/ICMP frame parser, CPU first-match classifier, and `firebreak pcap` text output — verified against the Python reference on the shared fixtures. See [docs/blood-rewrite.md](docs/blood-rewrite.md) for scope, parity notes and the next slices.
 
 ## Docs
 
 - [Architecture](docs/architecture.md) · [Roadmap](docs/roadmap.md) · [Rule format](docs/rule-format.md)
+- [Blood rewrite](docs/blood-rewrite.md)
 - [Live path](docs/live-path.md) · [AF_XDP](docs/xdp.md) · [DPDK](docs/dpdk.md)
 - [Telemetry](docs/telemetry.md) · [Benchmark suite](docs/bench-suite.md) · [Setup](docs/setup.md)
 - [GPU environment](docs/gpu-environment.md) · [Rule packs](docs/rule-packs.md)
