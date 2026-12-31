@@ -35,7 +35,8 @@ frames, and exhaustion/closed flags.
 
 ## `XdpPumpSink`
 
-`XdpPumpSink(source)` implements `VerdictSink` over the same pump:
+`XdpPumpSink(source, verdict_path=None)` implements `VerdictSink` over
+the same pump:
 
 - `pass` transmits the received chunk on the TX ring. When the ring is full
 the sink recycles completions and retries once; if it is still full the
@@ -45,8 +46,20 @@ and counted in `tx_full_drops`.
 - A decision whose frame index is not in flight is counted in
   `unmatched_decisions` and ignored, so a stray or duplicate decision never
   transmits or frees memory the pump does not own.
+- With an optional `verdict_path` (`xdpaction.VerdictShimPath`) each
+  matched decision is first published into the XDP verdict map and applied
+  through the kernel-side action shim, and enforcement follows the shim's
+  `XDP_PASS`/`XDP_DROP` result instead of the raw decision. Entries are
+  stamped with the policy generation that produced the decision
+  (`LiveDecision.generation`, falling back to the path's configured
+  generation), so entries stay consistent across live rule reloads. A shim
+  fail-closed result drops the frame, releases its UMEM chunk, and sets
+  the log flag (never mark); unmatched decisions are counted and never
+  published.
 - `log`/`mark` side flags and transmitted/dropped/freed counts are exposed by
-  `metrics()` as `adapter_*` counters.
+  `metrics()` as `adapter_*` counters, plus the `adapter_verdict_*`
+  map/shim counters (`verdict_shim_metrics("adapter", ...)`), which are
+  zero when the path is disabled.
 
 ## `run_xdp_adapter`
 
@@ -74,11 +87,15 @@ allocated `ctypes` buffers:
   closed sessions, `POLLERR` raising `XdpAdapterError`, TX-ring-full
   fail-closed release, completion recycling plus the single transmit retry,
   unmatched/duplicate decisions, a classifier fault dropping every frame,
-  live-path backpressure retry, and argument validation.
+  live-path backpressure retry, argument validation, and the kernel
+  verdict-shim path (direct-vs-shimmed parity, small-map overwrite
+  harmlessness, every shim fail-closed result, invalid and unmatched
+  decisions, per-decision generation stamping, and following a live policy
+  reload).
 - `tests/test_gpu_xdpadapter.py` classifies the adapter-received frames on the
   RTX 3090 with `GpuBatchClassifier` and asserts the same decisions, captured
   TX payloads, sink counters, chunk state, and live-path metrics as the CPU
-  reference.
+  reference, both with and without the kernel verdict shim enabled.
 
 ```
 python -m pytest tests/test_xdpadapter.py -q
@@ -88,6 +105,6 @@ python -m pytest tests/test_gpu_xdpadapter.py -v
 ## Out of scope
 
 Real Linux AF_XDP syscalls against a NIC, multi-queue socket groups with
-`XDP_SHARED_UMEM`, kernel verdict application on the adapter (the
-`VerdictShimPath` wiring), a CLI entry point, the DPDK runtime behind
-`firebreak.dpdkexec`, and the eBPF program model/interpreter (#80).
+`XDP_SHARED_UMEM`, a CLI entry point, the DPDK runtime behind
+`firebreak.dpdkexec`, and a real kernel program load for the emitted
+verdict program.

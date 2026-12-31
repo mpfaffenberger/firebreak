@@ -574,7 +574,8 @@ class VerdictShimPath:
     Pairs an ``XdpVerdictMap``, its ``VerdictMapSink`` publisher, and an
     ``XdpActionShim`` so a live pump can route each decision through the same
     kernel-shim boundary ``firebreak xdp-apply`` models: publish the decision
-    as a verdict entry stamped with ``generation`` and immediately apply that
+    as a verdict entry stamped with ``generation`` (or the per-decision
+    ``generation`` override passed to ``apply``) and immediately apply that
     frame's entry through the shim. Because each decision is applied right
     after it is published, a later frame reusing an earlier frame's slot
     cannot clobber an unapplied verdict: the map still counts the overwrite,
@@ -605,11 +606,20 @@ class VerdictShimPath:
         self.publisher = VerdictMapSink(verdict_map, generation)
         self.generation = generation
 
-    def apply(self, decision: LiveDecision) -> XdpActionResult:
-        """Publish ``decision`` and apply its entry through the shim."""
-        self.publisher.generation = self.generation
+    def apply(
+        self, decision: LiveDecision, generation: int | None = None
+    ) -> XdpActionResult:
+        """Publish ``decision`` and apply its entry through the shim.
+
+        ``generation`` overrides the path's configured generation for
+        this decision (for example the policy generation that produced
+        it); when omitted the path's ``generation`` is used.
+        """
+        active = self.generation if generation is None else generation
+        _check_nonnegative("generation", active)
+        self.publisher.generation = active
         self.publisher.emit(decision)
-        return self.shim.apply(decision.index, self.generation)
+        return self.shim.apply(decision.index, active)
 
     def stats(self) -> dict[str, int]:
         """Flatten the map, publisher, and shim counters (unprefixed)."""

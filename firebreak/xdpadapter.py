@@ -18,7 +18,11 @@ live adapter plugs into. This module is the glue between the two:
   transmits the received chunk (recycling completions and retrying once when
   the TX ring is full, then failing closed by releasing the chunk), a
   ``drop`` releases it, and unmatched decision indexes are counted and left
-  in flight rather than guessed at.
+  in flight rather than guessed at. With an optional ``verdict_path``
+  (``xdpaction.VerdictShimPath``) each matched decision is first
+  published into the XDP verdict map stamped with its policy generation
+  and applied through the kernel-side action shim, and enforcement
+  follows the shim's ``XDP_PASS``/``XDP_DROP`` result.
 - :func:`run_xdp_adapter` drives a :class:`~firebreak.livepath.LivePath`
   over the adapter: pull a batch, honor ``LivePath.submit`` backpressure by
   draining and retrying, drain after each batch so decisions reach the sink
@@ -36,6 +40,7 @@ from typing import Any
 
 from .livepath import LiveDecision, LivePath
 from .pcap import RawFrame
+from .xdpaction import VerdictShimPath, verdict_shim_metrics
 from .xdpexec import XdpExecError
 from .xdpio import POLLIN, POLLOUT
 from .xdppump import XdpRingPump
@@ -244,15 +249,32 @@ class XdpPumpSink:
     not in flight are counted in ``unmatched_decisions`` and otherwise
     ignored, so an unknown index never transmits or frees memory the pump
     does not own.
+
+    With a ``verdict_path`` (``xdpaction.VerdictShimPath``) each matched
+    decision is first published into an XDP verdict map stamped with the
+    decision's policy generation (``decision.generation``, falling back to
+    the path's configured generation) and applied through the kernel-side
+    action shim, and enforcement follows the shim's
+    ``XDP_PASS``/``XDP_DROP`` result instead of the raw decision. A shim
+    fail-closed result (missing, mismatched, or stale entry, or an action
+    other than ``XDP_PASS``/``XDP_DROP``) drops the frame, releases its
+    UMEM chunk, sets the log flag (never mark), and is counted in the
+    ``adapter_verdict_*`` metrics; unmatched decisions are counted without
+    being published.
     """
 
-    def __init__(self, source: XdpPumpSource) -> None:
+    def __init__(
+        self,
+        source: XdpPumpSource,
+        verdict_path: VerdictShimPath | None = None,
+    ) -> None:
         if not isinstance(source, XdpPumpSource):
             raise ValueError(
                 f"expected XdpPumpSource, got {type(source).__name__}"
             )
         self.source = source
         self.pump = source.pump
+        self.verdict_path = verdict_path
         self.transmitted = 0
         self.dropped_freed = 0
         self.tx_full_drops = 0
@@ -266,7 +288,17 @@ class XdpPumpSink:
             self.unmatched_decisions += 1
             return
         addr, length = entry
-        if decision.passed:
+        passed = decision.passed
+        log = decision.log
+        mark = decision.mark
+        if self.verdict_path is not None:
+            result = self.verdict_path.apply(
+                decision, generation=decision.generation
+            )
+            passed = result.passed
+            log = result.log
+            mark = result.mark
+        if passed:
             sent = self.pump.transmit(addr, length)
             if not sent:
                 self.pump.recycle_completions()
@@ -279,13 +311,13 @@ class XdpPumpSink:
         else:
             self.dropped_freed += 1
             self.pump.release_chunk(addr)
-        if decision.log:
+        if log:
             self.logged += 1
-        if decision.mark:
+        if mark:
             self.marked += 1
 
     def metrics(self) -> dict[str, int]:
-        return {
+        metrics = {
             "adapter_transmitted": self.transmitted,
             "adapter_dropped_freed": self.dropped_freed,
             "adapter_tx_full_drops": self.tx_full_drops,
@@ -293,6 +325,8 @@ class XdpPumpSink:
             "adapter_logged": self.logged,
             "adapter_marked": self.marked,
         }
+        metrics.update(verdict_shim_metrics("adapter", self.verdict_path))
+        return metrics
 
 
 def run_xdp_adapter(
