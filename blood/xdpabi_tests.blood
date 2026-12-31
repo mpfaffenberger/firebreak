@@ -1,0 +1,725 @@
+namespace firebreak
+
+// In-memory parity tests for blood/xdpabi.blood against the Python oracle
+// (tests/test_xdpabi.py). CLI output parity lives in tests/test_blood_port.py
+// and uses the blood/fixtures/xdp-config.* fixtures.
+
+fn xat_bytes(hex_text: str) -> Vec<u8> {
+    std.enc.hex_decode_vec(hex_text) catch { std.Malformed { .. } => [] }
+}
+
+fn xat_ring_err(producer: u64, consumer: u64, desc: u64, flags: Option<u64>) -> str {
+    try {
+        let _r: XdpRingOffset = xdp_new_ring_offset(producer, consumer, desc, flags)?
+        ""
+    } catch {
+        XdpAbiError { msg } => msg,
+    }
+}
+
+fn xat_umem_err(addr: u64, length: u64, chunk_size: u64, headroom: u64, flags: u64, meta: u64) -> str {
+    try {
+        let _r: XdpUmemReg = xdp_umem_reg(addr, length, chunk_size, headroom, flags, meta)?
+        ""
+    } catch {
+        XdpAbiError { msg } => msg,
+    }
+}
+
+fn xat_pack_umem_err(addr: u64, length: u64, chunk_size: u64, headroom: u64, flags: u64, meta: u64, version: u64) -> str {
+    let reg: XdpUmemReg = XdpUmemReg {
+        addr: addr,
+        length: length,
+        chunk_size: chunk_size,
+        headroom: headroom,
+        flags: flags,
+        tx_metadata_len: meta,
+    }
+    try {
+        let _d: Vec<u8> = xdp_pack_umem_reg(reg, version)?
+        ""
+    } catch {
+        XdpAbiError { msg } => msg,
+    }
+}
+
+fn xat_unpack_umem_err(data: Vec<u8>) -> str {
+    try {
+        let _r: XdpUmemReg = xdp_unpack_umem_reg(data)?
+        ""
+    } catch {
+        XdpAbiError { msg } => msg,
+    }
+}
+
+fn xat_pack_sockaddr_err(ifindex: u64, queue_id: u64, flags: u64, fd: u64) -> str {
+    let addr: SockaddrXdp = SockaddrXdp {
+        ifindex: ifindex,
+        queue_id: queue_id,
+        flags: flags,
+        shared_umem_fd: fd,
+    }
+    try {
+        let _d: Vec<u8> = xdp_pack_sockaddr_xdp(addr)?
+        ""
+    } catch {
+        XdpAbiError { msg } => msg,
+    }
+}
+
+fn xat_unpack_sockaddr_err(data: Vec<u8>) -> str {
+    try {
+        let _a: SockaddrXdp = xdp_unpack_sockaddr_xdp(data)?
+        ""
+    } catch {
+        XdpAbiError { msg } => msg,
+    }
+}
+
+fn xat_desc_err(data: Vec<u8>, offset: u64) -> str {
+    try {
+        let _d: XdpDesc = xdp_unpack_xdp_desc(data, offset)?
+        ""
+    } catch {
+        XdpAbiError { msg } => msg,
+    }
+}
+
+fn xat_pack_desc_err(addr: u64, length: u64, options: u64) -> str {
+    let desc: XdpDesc = XdpDesc { addr: addr, length: length, options: options }
+    try {
+        let _d: Vec<u8> = xdp_pack_xdp_desc(desc)?
+        ""
+    } catch {
+        XdpAbiError { msg } => msg,
+    }
+}
+
+test "xdpabi constants match the if_xdp UAPI" {
+    assert AF_XDP == 44u64
+    assert PF_XDP == 44u64
+    assert SOL_XDP == 283u64
+    assert XDP_MMAP_OFFSETS == 1u32
+    assert XDP_RX_RING == 2u32
+    assert XDP_TX_RING == 3u32
+    assert XDP_UMEM_REG == 4u32
+    assert XDP_UMEM_FILL_RING == 5u32
+    assert XDP_UMEM_COMPLETION_RING == 6u32
+    assert XDP_STATISTICS == 7u32
+    assert XDP_OPTIONS == 8u32
+    assert XDP_SHARED_UMEM == 1u64
+    assert XDP_COPY == 2u64
+    assert XDP_ZEROCOPY == 4u64
+    assert XDP_USE_NEED_WAKEUP == 8u64
+    assert XDP_USE_SG == 16u64
+    assert XDP_PGOFF_RX_RING == 0u64
+    assert XDP_PGOFF_TX_RING == 0x80000000u64
+    assert XDP_UMEM_PGOFF_FILL_RING == 0x100000000u64
+    assert XDP_UMEM_PGOFF_COMPLETION_RING == 0x180000000u64
+    assert XDP_UMEM_MIN_CHUNK_SIZE == 2048u64
+    assert XDP_UMEM_REG_V1_SIZE == 24u64
+    assert XDP_UMEM_REG_SIZE == 32u64
+    assert XDP_RING_OFFSET_V1_SIZE == 24u64
+    assert XDP_RING_OFFSET_SIZE == 32u64
+    assert XDP_MMAP_OFFSETS_V1_SIZE == 96u64
+    assert XDP_MMAP_OFFSETS_SIZE == 128u64
+    assert XDP_SOCKADDR_XDP_SIZE == 16u64
+    assert XDP_DESC_SIZE == 16u64
+    assert XDP_UMEM_DESC_SIZE == 8u64
+    assert XDP_STATISTICS_MIN_SIZE == 24u64
+    assert XDP_STATISTICS_SIZE == 48u64
+    assert XDP_OPTIONS_SIZE == 4u64
+    assert XDP_OPTIONS_ZEROCOPY == 1u64
+    assert DEFAULT_PAGE_SIZE == 4096u64
+}
+
+test "xdpabi hex formatter is minimal lowercase" {
+    assert xdp_hex_u64(0u64) == "0"
+    assert xdp_hex_u64(2u64) == "2"
+    assert xdp_hex_u64(0x10u64) == "10"
+    assert xdp_hex_u64(0x80000000u64) == "80000000"
+    assert xdp_hex_u64(0x180000000u64) == "180000000"
+    assert xdp_hex_u64(0xdeadbeefcafeu64) == "deadbeefcafe"
+}
+
+test "xdpabi page_align rounds to pages" {
+    assert xdp_page_align(0u64, 4096u64)? == 0u64
+    assert xdp_page_align(1u64, 4096u64)? == 4096u64
+    assert xdp_page_align(4096u64, 4096u64)? == 4096u64
+    assert xdp_page_align(4097u64, 2048u64)? == 6144u64
+    let err: str = try {
+        let _v: u64 = xdp_page_align(1u64, 4095u64)?
+        ""
+    } catch {
+        XdpAbiError { msg } => msg,
+    }
+    assert err.contains("page_size must be a power of two")
+}
+
+test "xdpabi umem_reg v1 and v2 round trip" {
+    let reg: XdpUmemReg = xdp_umem_reg(
+        0x1000u64,
+        4096u64 * 64u64,
+        2048u64,
+        128u64,
+        XDP_UMEM_TX_METADATA_LEN,
+        32u64,
+    )?
+    let data: Vec<u8> = xdp_pack_umem_reg(reg, 2u64)?
+    assert data.len() == 32u64
+    assert data == xat_bytes("0010000000000000000004000000000000080000800000000400000020000000")
+    let back: XdpUmemReg = xdp_unpack_umem_reg(data)?
+    assert back == reg
+    let plain: XdpUmemReg = xdp_umem_reg(0x4000u64, 8192u64, 2048u64, 64u64, 0u64, 0u64)?
+    let v1: Vec<u8> = xdp_pack_umem_reg(plain, 1u64)?
+    assert v1.len() == 24u64
+    assert v1 == xat_bytes("004000000000000000200000000000000008000040000000")
+    assert xdp_unpack_umem_reg(v1)? == plain
+    let mut_v1: Vec<u8> = []
+    for b in 0..v1.len() {
+        mut_v1.push(v1[b])
+    }
+    mut_v1.push(0u8)
+    assert xdp_unpack_umem_reg(mut_v1)? == plain
+    let mut8: Vec<u8> = []
+    for b in 0..v1.len() {
+        mut8.push(v1[b])
+    }
+    for k in 0..8u64 {
+        mut8.push(0u8)
+    }
+    assert xdp_unpack_umem_reg(mut8)? == plain
+    let short: Vec<u8> = []
+    for b in 0..23u64 {
+        short.push(v1[b])
+    }
+    assert xat_unpack_umem_err(short).contains("at least 24 bytes")
+    assert xat_pack_umem_err(0u64, 4096u64, 2048u64, 0u64, 1u64, 0u64, 1u64).contains("no flags or tx_metadata_len")
+    assert xat_pack_umem_err(0u64, 4096u64, 2048u64, 0u64, 0u64, 16u64, 1u64).contains("no flags or tx_metadata_len")
+    assert xat_pack_umem_err(0u64, 4096u64, 2048u64, 0u64, 0u64, 0u64, 3u64).contains("unsupported xdp_umem_reg version 3")
+    assert xat_umem_err(0u64, 4096u64, 4294967296u64, 0u64, 0u64, 0u64).contains("umem_reg.chunk_size must fit in 32 bits")
+}
+
+test "xdpabi sockaddr_xdp codec and validation" {
+    let addr: SockaddrXdp = SockaddrXdp {
+        ifindex: 3u64,
+        queue_id: 2u64,
+        flags: XDP_COPY | XDP_USE_NEED_WAKEUP,
+        shared_umem_fd: 0u64,
+    }
+    let data: Vec<u8> = xdp_pack_sockaddr_xdp(addr)?
+    assert data.len() == 16u64
+    assert data == xat_bytes("2c000a00030000000200000000000000")
+    assert xdp_unpack_sockaddr_xdp(data)? == addr
+    let mut16: Vec<u8> = []
+    for b in 0..16u64 {
+        mut16.push(data[b])
+    }
+    for _k in 0..4u64 {
+        mut16.push(0xffu8)
+    }
+    assert xdp_unpack_sockaddr_xdp(mut16)? == addr
+    let short: Vec<u8> = []
+    for b in 0..15u64 {
+        short.push(data[b])
+    }
+    assert xat_unpack_sockaddr_err(short).contains("at least 16 bytes")
+    let bad_family: Vec<u8> = xat_bytes("02000a00010000000000000000000000")
+    assert xat_unpack_sockaddr_err(bad_family).contains("family must be AF_XDP (44), got 2")
+    assert xat_pack_sockaddr_err(4294967296u64, 0u64, 0u64, 0u64).contains("sockaddr_xdp.ifindex must fit in 32 bits")
+    assert xat_pack_sockaddr_err(1u64, 4294967296u64, 0u64, 0u64).contains("sockaddr_xdp.queue_id must fit in 32 bits")
+    assert xat_pack_sockaddr_err(1u64, 0u64, 65536u64, 0u64).contains("sockaddr_xdp.flags must fit in 16 bits")
+    assert xat_pack_sockaddr_err(1u64, 0u64, 0u64, 4294967296u64).contains("sockaddr_xdp.shared_umem_fd must fit in 32 bits")
+}
+
+test "xdpabi xdp_desc codec and validation" {
+    let desc: XdpDesc = XdpDesc {
+        addr: 0x1000u64,
+        length: 2048u64,
+        options: XDP_PKT_CONTD,
+    }
+    let data: Vec<u8> = xdp_pack_xdp_desc(desc)?
+    assert data.len() == 16u64
+    assert data == xat_bytes("00100000000000000008000001000000")
+    assert xdp_unpack_xdp_desc(data, 0u64)? == desc
+    let padded: Vec<u8> = xat_bytes("ffffffffffffffff00100000000000000008000001000000")
+    assert xdp_unpack_xdp_desc(padded, 8u64)? == desc
+    assert xat_desc_err(data, 1u64).contains("at offset 1, got 15")
+    assert xat_desc_err(data, 16u64).contains("at offset 16, got 0")
+    assert xat_desc_err(data, 40u64).contains("at offset 40, got 0")
+    assert xat_pack_desc_err(4294967296u64, 2048u64, 0u64) == ""
+    assert xat_pack_desc_err(0u64, 4294967296u64, 0u64).contains("xdp_desc.length must fit in 32 bits")
+    assert xat_pack_desc_err(0u64, 0u64, 4294967296u64).contains("xdp_desc.options must fit in 32 bits")
+}
+
+test "xdpabi ring_offset validation" {
+    let ring: XdpRingOffset = xdp_new_ring_offset(0u64, 128u64, 320u64, .None)?
+    assert ring.producer == 0u64
+    assert ring.consumer == 128u64
+    assert ring.desc == 320u64
+    assert ring.flags == .None
+    let v2: XdpRingOffset = xdp_new_ring_offset(0u64, 128u64, 320u64, .Some(196u64))?
+    assert v2.flags == .Some(196u64)
+    assert xat_ring_err(0u64, 2u64, 64u64, .None).contains("fields overlap: producer at 0 and consumer at 2")
+    assert xat_ring_err(0u64, 0u64, 64u64, .None).contains("fields overlap: producer at 0 and consumer at 0")
+    assert xat_ring_err(0u64, 32u64, 64u64, .Some(34u64)).contains("fields overlap: consumer at 32 and flags at 34")
+    assert xat_ring_err(0u64, 128u64, 4u64, .None).contains("desc offset 4 must follow the counter/flag fields (end 132)")
+    assert xat_ring_err(0u64, 128u64, 132u64, .None) == ""
+}
+
+test "xdpabi mmap_offsets codec and validation" {
+    let v1: XdpMmapOffsets = xdp_reference_mmap_offsets(1u64)?
+    let v2: XdpMmapOffsets = xdp_reference_mmap_offsets(2u64)?
+    assert xdp_mmap_offsets_version(v1) == 1u64
+    assert xdp_mmap_offsets_version(v2) == 2u64
+    let d1: Vec<u8> = xdp_pack_mmap_offsets(v1, .None)?
+    assert d1.len() == 96u64
+    let d2: Vec<u8> = xdp_pack_mmap_offsets(v2, .None)?
+    assert d2.len() == 128u64
+    assert xdp_unpack_mmap_offsets(d1)? == v1
+    assert xdp_unpack_mmap_offsets(d2)? == v2
+    let p1: Vec<u8> = xdp_pack_mmap_offsets(v2, .Some(1u64))?
+    assert p1.len() == 96u64
+    let p2_msg: str = try {
+        let _b: Vec<u8> = xdp_pack_mmap_offsets(v1, .Some(2u64))?
+        ""
+    } catch {
+        XdpAbiError { msg } => msg,
+    }
+    assert p2_msg == "v2 xdp_mmap_offsets requires per-ring flags offsets"
+    let bad_mix: XdpMmapOffsets = XdpMmapOffsets {
+        rx: xdp_new_ring_offset(0u64, 128u64, 320u64, .Some(196u64))?,
+        tx: xdp_new_ring_offset(0u64, 128u64, 320u64, .None)?,
+        fill: xdp_new_ring_offset(0u64, 128u64, 320u64, .Some(196u64))?,
+        completion: xdp_new_ring_offset(0u64, 128u64, 320u64, .Some(196u64))?,
+    }
+    let mix_msg: str = try {
+        let _o: XdpMmapOffsets = xdp_new_mmap_offsets(bad_mix.rx, bad_mix.tx, bad_mix.fill, bad_mix.completion)?
+        ""
+    } catch {
+        XdpAbiError { msg } => msg,
+    }
+    assert mix_msg.contains("all v1")
+    assert xdp_new_mmap_offsets(
+        xdp_new_ring_offset(0u64, 128u64, 320u64, .None)?,
+        xdp_new_ring_offset(0u64, 128u64, 320u64, .None)?,
+        xdp_new_ring_offset(0u64, 128u64, 320u64, .None)?,
+        xdp_new_ring_offset(0u64, 128u64, 320u64, .None)?,
+    )? == v1
+    let short: Vec<u8> = []
+    for b in 0..95u64 {
+        short.push(d1[b])
+    }
+    let short_msg: str = try {
+        let _o: XdpMmapOffsets = xdp_unpack_mmap_offsets(short)?
+        ""
+    } catch {
+        XdpAbiError { msg } => msg,
+    }
+    assert short_msg.contains("at least 96 bytes")
+    let bad_version: str = try {
+        let _o: XdpMmapOffsets = xdp_reference_mmap_offsets(3u64)?
+        ""
+    } catch {
+        XdpAbiError { msg } => msg,
+    }
+    assert bad_version.contains("unsupported xdp_mmap_offsets version 3")
+    let pad1: Vec<u8> = []
+    for b in 0..96u64 {
+        pad1.push(d1[b])
+    }
+    for _k in 0..8u64 {
+        pad1.push(0u8)
+    }
+    assert xdp_unpack_mmap_offsets(pad1)? == v1
+}
+
+test "xdpabi statistics codec and compat" {
+    let stats: XdpStatistics = xdp_new_statistics(1u64, 2u64, 3u64, 4u64, 5u64, 6u64)?
+    let data: Vec<u8> = xdp_pack_statistics(stats)?
+    assert data.len() == 48u64
+    assert data == xat_bytes("010000000000000002000000000000000300000000000000040000000000000005000000000000000600000000000000")
+    assert xdp_unpack_statistics(data)? == stats
+    let padded: Vec<u8> = []
+    for b in 0..48u64 {
+        padded.push(data[b])
+    }
+    for _k in 0..4u64 {
+        padded.push(0xffu8)
+    }
+    assert xdp_unpack_statistics(padded)? == stats
+    let short: XdpStatistics = xdp_unpack_statistics(xat_bytes("070000000000000008000000000000000900000000000000"))?
+    assert short.rx_dropped == 7u64
+    assert short.rx_invalid_descs == 8u64
+    assert short.tx_invalid_descs == 9u64
+    assert short.rx_ring_full == 0u64
+    assert short.rx_fill_ring_empty_descs == 0u64
+    assert short.tx_ring_empty_descs == 0u64
+    let four: XdpStatistics = xdp_unpack_statistics(xat_bytes("0100000000000000020000000000000003000000000000000400000000000000"))?
+    assert four.rx_ring_full == 4u64
+    assert four.rx_fill_ring_empty_descs == 0u64
+    let five: XdpStatistics = xdp_unpack_statistics(xat_bytes("01000000000000000200000000000000030000000000000004000000000000000500000000000000"))?
+    assert five.rx_fill_ring_empty_descs == 5u64
+    assert five.tx_ring_empty_descs == 0u64
+    let zeros23: Vec<u8> = []
+    for _k in 0..23u64 {
+        zeros23.push(0u8)
+    }
+    let msg: str = try {
+        let _s: XdpStatistics = xdp_unpack_statistics(zeros23)?
+        ""
+    } catch {
+        XdpAbiError { msg } => msg,
+    }
+    assert msg.contains("at least 24 bytes")
+}
+
+test "xdpabi options codec and validation" {
+    let options: XdpOptions = xdp_new_options(XDP_OPTIONS_ZEROCOPY)?
+    let data: Vec<u8> = xdp_pack_options(options)?
+    assert data.len() == 4u64
+    assert data == xat_bytes("01000000")
+    assert xdp_unpack_options(data)? == options
+    let padded: Vec<u8> = xat_bytes("010000000000")
+    assert xdp_unpack_options(padded)? == options
+    assert xdp_options_zerocopy(options)
+    let names: Vec<str> = xdp_format_flags(options.flags, XA_FLAG_SET_OPTIONS)
+    assert names.len() == 1u64
+    assert names[0] == "zerocopy"
+    assert xdp_unknown_flags(options.flags, XA_FLAG_SET_OPTIONS) == 0u64
+    let plain: XdpOptions = xdp_unpack_options(xat_bytes("00000000"))?
+    assert !xdp_options_zerocopy(plain)
+    assert xdp_format_flags(plain.flags, XA_FLAG_SET_OPTIONS).len() == 0u64
+    let future: XdpOptions = xdp_unpack_options(xat_bytes("06000000"))?
+    assert !xdp_options_zerocopy(future)
+    assert xdp_format_flags(future.flags, XA_FLAG_SET_OPTIONS).len() == 0u64
+    assert xdp_unknown_flags(future.flags, XA_FLAG_SET_OPTIONS) == 0x6u64
+    let mixed: XdpOptions = xdp_unpack_options(xat_bytes("05000000"))?
+    assert xdp_options_zerocopy(mixed)
+    assert xdp_unknown_flags(mixed.flags, XA_FLAG_SET_OPTIONS) == 0x4u64
+    let short: Vec<u8> = xat_bytes("000000")
+    let msg: str = try {
+        let _o: XdpOptions = xdp_unpack_options(short)?
+        ""
+    } catch {
+        XdpAbiError { msg } => msg,
+    }
+    assert msg.contains("at least 4 bytes")
+    let wide: str = try {
+        let _o: XdpOptions = xdp_new_options(4294967296u64)?
+        ""
+    } catch {
+        XdpAbiError { msg } => msg,
+    }
+    assert wide.contains("xdp_options.flags must fit in 32 bits")
+}
+
+test "xdpabi flag parsing and formatting" {
+    assert xdp_parse_bind_flags("")? == 0u64
+    assert xdp_parse_bind_flags("none")? == 0u64
+    assert xdp_parse_bind_flags("shared-umem,sg")? == (XDP_SHARED_UMEM | XDP_USE_SG)
+    assert xdp_parse_bind_flags("copy+need-wakeup")? == (XDP_COPY | XDP_USE_NEED_WAKEUP)
+    assert xdp_parse_bind_flags(" Shared-UMEM , copy ")? == (XDP_SHARED_UMEM | XDP_COPY)
+    assert xdp_parse_bind_flags("copy,, sg")? == (XDP_COPY | XDP_USE_SG)
+    assert xdp_parse_umem_flags("tx-metadata,tx-sw-csum")? == (XDP_UMEM_TX_METADATA_LEN | XDP_UMEM_TX_SW_CSUM)
+    assert xdp_parse_umem_flags("unaligned")? == XDP_UMEM_UNALIGNED_CHUNK_FLAG
+    let bad_bind: str = try {
+        let _v: u64 = xdp_parse_bind_flags("bogus")?
+        ""
+    } catch {
+        XdpAbiError { msg } => msg,
+    }
+    assert bad_bind == "unknown bind flag 'bogus'; expected none or: copy, need-wakeup, sg, shared-umem, zerocopy"
+    let bad_umem: str = try {
+        let _v: u64 = xdp_parse_umem_flags("bogus")?
+        ""
+    } catch {
+        XdpAbiError { msg } => msg,
+    }
+    assert bad_umem == "unknown umem flag 'bogus'; expected none or: tx-metadata, tx-sw-csum, unaligned"
+    let shared_sg: Vec<str> = xdp_format_flags(XDP_SHARED_UMEM | XDP_USE_SG, XA_FLAG_SET_BIND)
+    assert shared_sg.len() == 2u64
+    assert shared_sg[0] == "shared-umem"
+    assert shared_sg[1] == "sg"
+    let copy_only: Vec<str> = xdp_format_flags(XDP_COPY, XA_FLAG_SET_BIND)
+    assert copy_only.len() == 1u64
+    assert copy_only[0] == "copy"
+    let copy_wake: Vec<str> = xdp_format_flags(XDP_COPY | XDP_USE_NEED_WAKEUP, XA_FLAG_SET_BIND)
+    assert copy_wake[0] == "copy"
+    assert copy_wake[1] == "need-wakeup"
+    let umem_names: Vec<str> = xdp_format_flags(
+        XDP_UMEM_TX_SW_CSUM | XDP_UMEM_TX_METADATA_LEN,
+        XA_FLAG_SET_UMEM,
+    )
+    assert umem_names[0] == "tx-sw-csum"
+    assert umem_names[1] == "tx-metadata"
+    assert xdp_bind_unknown_flags(0x1fu64) == 0u64
+    assert xdp_bind_unknown_flags(0x20u64) == 0x20u64
+    assert xdp_bind_unknown_flags(0x21u64) == 0x20u64
+    assert xdp_umem_unknown_flags(0x7u64) == 0u64
+    assert xdp_umem_unknown_flags(0x8u64) == 0x8u64
+}
+
+test "xdpabi default socket plan" {
+    let plan: XdpSocketPlan = xdp_socket_plan_default()?
+    assert plan.ifindex == 1u64
+    assert plan.queue_id == 0u64
+    assert plan.chunk_size == 2048u64
+    assert plan.chunk_count == 256u64
+    assert plan.rx_ring_size == 64u64
+    assert plan.tx_ring_size == 64u64
+    assert plan.headroom == 0u64
+    assert plan.umem_addr == 0u64
+    assert plan.bind_flags == XDP_COPY
+    assert plan.shared_umem_fd == 0u64
+    assert plan.umem_flags == 0u64
+    assert plan.tx_metadata_len == 0u64
+    assert plan.page_size == DEFAULT_PAGE_SIZE
+    assert xdp_plan_umem_length(plan) == 524288u64
+    assert xdp_plan_umem_allocation_length(plan) == 524288u64
+    let calls: Vec<XdpSockoptCall> = xdp_plan_setsockopt_calls(plan, 2u64)?
+    assert calls.len() == 5u64
+    assert calls[0].option == XDP_UMEM_REG
+    assert calls[0].name == "XDP_UMEM_REG"
+    assert calls[0].payload.len() == 32u64
+    assert calls[1].option == XDP_UMEM_FILL_RING
+    assert calls[1].name == "XDP_UMEM_FILL_RING"
+    assert calls[1].payload == xat_bytes("40000000")
+    assert calls[2].option == XDP_UMEM_COMPLETION_RING
+    assert calls[2].name == "XDP_UMEM_COMPLETION_RING"
+    assert calls[2].payload == xat_bytes("40000000")
+    assert calls[3].option == XDP_RX_RING
+    assert calls[3].name == "XDP_RX_RING"
+    assert calls[3].payload == xat_bytes("40000000")
+    assert calls[4].option == XDP_TX_RING
+    assert calls[4].name == "XDP_TX_RING"
+    assert calls[4].payload == xat_bytes("40000000")
+    let bind: Vec<u8> = xdp_plan_bind_bytes(plan)?
+    assert bind.len() == 16u64
+    assert bind == xat_bytes("2c000200010000000000000000000000")
+    let v1_calls: Vec<XdpSockoptCall> = xdp_plan_setsockopt_calls(plan, 1u64)?
+    assert v1_calls[0].payload.len() == 24u64
+    let bad_ver: str = try {
+        let _c: Vec<XdpSockoptCall> = xdp_plan_setsockopt_calls(plan, 3u64)?
+        ""
+    } catch {
+        XdpAbiError { msg } => msg,
+    }
+    assert bad_ver == "unsupported xdp_umem_reg version 3"
+}
+
+test "xdpabi shared umem and tx metadata plan" {
+    let plan: XdpSocketPlan = xdp_socket_plan(
+        2u64,
+        1u64,
+        4096u64,
+        512u64,
+        256u64,
+        64u64,
+        64u64,
+        8192u64,
+        XDP_SHARED_UMEM | XDP_USE_SG,
+        7u64,
+        XDP_UMEM_TX_METADATA_LEN,
+        32u64,
+        8192u64,
+    )?
+    assert xdp_plan_umem_length(plan) == 2097152u64
+    assert xdp_plan_umem_allocation_length(plan) == 2097152u64
+    let bind: Vec<u8> = xdp_plan_bind_bytes(plan)?
+    assert bind == xat_bytes("2c001100020000000100000007000000")
+    assert xdp_plan_umem_reg(plan).flags == XDP_UMEM_TX_METADATA_LEN
+    assert xdp_plan_umem_reg(plan).tx_metadata_len == 32u64
+    let names: Vec<str> = xdp_plan_bind_flag_names(plan)
+    assert names.len() == 2u64
+    assert names[0] == "shared-umem"
+    assert names[1] == "sg"
+}
+
+test "xdpabi plan rounds non-page umem allocations" {
+    let plan: XdpSocketPlan = xdp_socket_plan(
+        1u64,
+        0u64,
+        2048u64,
+        3u64,
+        64u64,
+        64u64,
+        0u64,
+        0u64,
+        XDP_COPY,
+        0u64,
+        0u64,
+        0u64,
+        DEFAULT_PAGE_SIZE,
+    )?
+    assert xdp_plan_umem_length(plan) == 6144u64
+    assert xdp_plan_umem_allocation_length(plan) == 8192u64
+}
+
+test "xdpabi plan validates every field" {
+    assert xat_plan_msg(0u64) == "ifindex must be at least 1, got 0"
+    assert xat_plan_msg(1u64) == "ifindex must fit in 32 bits, got 4294967296"
+    assert xat_plan_msg(2u64) == "queue_id must fit in 32 bits, got 4294967296"
+    assert xat_plan_msg(3u64) == "page_size must be a power of two, got 3000"
+    assert xat_plan_msg(4u64) == "chunk_size must be a power of two, got 3000"
+    assert xat_plan_msg(5u64) == "chunk_size must be at least 2048, got 1024"
+    assert xat_plan_msg(6u64) == "chunk_size must not exceed the 1024-byte page size, got 2048"
+    assert xat_plan_msg(7u64) == "chunk_count must be at least 1, got 0"
+    assert xat_plan_msg(8u64) == "headroom must be smaller than chunk_size (2048), got 2048"
+    assert xat_plan_msg(9u64) == "umem_addr must be 4096-byte page aligned, got 2048"
+    assert xat_plan_msg(10u64) == "rx_ring_size must be a power of two, got 48"
+    assert xat_plan_msg(11u64) == "tx_ring_size must be a power of two, got 3"
+    assert xat_plan_msg(12u64) == "unknown bind_flags bits 0x20"
+    assert xat_plan_msg(13u64) == "bind_flags cannot set both XDP_COPY and XDP_ZEROCOPY"
+    assert xat_plan_msg(14u64) == "XDP_SHARED_UMEM requires a positive shared_umem_fd"
+    assert xat_plan_msg(15u64) == "shared_umem_fd requires XDP_SHARED_UMEM in bind_flags"
+    assert xat_plan_msg(16u64) == "unknown umem_flags bits 0x8"
+    assert xat_plan_msg(17u64) == "tx_metadata_len with XDP_UMEM_TX_METADATA_LEN must be 16..248 and a multiple of 8"
+    assert xat_plan_msg(18u64) == "tx_metadata_len requires XDP_UMEM_TX_METADATA_LEN in umem_flags"
+    assert xat_plan_msg(19u64) == ""
+}
+
+fn xat_plan_case(case_id: u64) -> XdpSocketPlan fails { XdpAbiError } {
+    if case_id == 0u64 {
+        return xdp_socket_plan(0u64, 0u64, 2048u64, 256u64, 64u64, 64u64, 0u64, 0u64, XDP_COPY, 0u64, 0u64, 0u64, 4096u64)?
+    }
+    if case_id == 1u64 {
+        return xdp_socket_plan(4294967296u64, 0u64, 2048u64, 256u64, 64u64, 64u64, 0u64, 0u64, XDP_COPY, 0u64, 0u64, 0u64, 4096u64)?
+    }
+    if case_id == 2u64 {
+        return xdp_socket_plan(1u64, 4294967296u64, 2048u64, 256u64, 64u64, 64u64, 0u64, 0u64, XDP_COPY, 0u64, 0u64, 0u64, 4096u64)?
+    }
+    if case_id == 3u64 {
+        return xdp_socket_plan(1u64, 0u64, 2048u64, 256u64, 64u64, 64u64, 0u64, 0u64, XDP_COPY, 0u64, 0u64, 0u64, 3000u64)?
+    }
+    if case_id == 4u64 {
+        return xdp_socket_plan(1u64, 0u64, 3000u64, 256u64, 64u64, 64u64, 0u64, 0u64, XDP_COPY, 0u64, 0u64, 0u64, 4096u64)?
+    }
+    if case_id == 5u64 {
+        return xdp_socket_plan(1u64, 0u64, 1024u64, 256u64, 64u64, 64u64, 0u64, 0u64, XDP_COPY, 0u64, 0u64, 0u64, 4096u64)?
+    }
+    if case_id == 6u64 {
+        return xdp_socket_plan(1u64, 0u64, 2048u64, 256u64, 64u64, 64u64, 0u64, 0u64, XDP_COPY, 0u64, 0u64, 0u64, 1024u64)?
+    }
+    if case_id == 7u64 {
+        return xdp_socket_plan(1u64, 0u64, 2048u64, 0u64, 64u64, 64u64, 0u64, 0u64, XDP_COPY, 0u64, 0u64, 0u64, 4096u64)?
+    }
+    if case_id == 8u64 {
+        return xdp_socket_plan(1u64, 0u64, 2048u64, 256u64, 64u64, 64u64, 2048u64, 0u64, XDP_COPY, 0u64, 0u64, 0u64, 4096u64)?
+    }
+    if case_id == 9u64 {
+        return xdp_socket_plan(1u64, 0u64, 2048u64, 256u64, 64u64, 64u64, 0u64, 2048u64, XDP_COPY, 0u64, 0u64, 0u64, 4096u64)?
+    }
+    if case_id == 10u64 {
+        return xdp_socket_plan(1u64, 0u64, 2048u64, 256u64, 48u64, 64u64, 0u64, 0u64, XDP_COPY, 0u64, 0u64, 0u64, 4096u64)?
+    }
+    if case_id == 11u64 {
+        return xdp_socket_plan(1u64, 0u64, 2048u64, 256u64, 64u64, 3u64, 0u64, 0u64, XDP_COPY, 0u64, 0u64, 0u64, 4096u64)?
+    }
+    if case_id == 12u64 {
+        return xdp_socket_plan(1u64, 0u64, 2048u64, 256u64, 64u64, 64u64, 0u64, 0u64, 0x20u64, 0u64, 0u64, 0u64, 4096u64)?
+    }
+    if case_id == 13u64 {
+        return xdp_socket_plan(1u64, 0u64, 2048u64, 256u64, 64u64, 64u64, 0u64, 0u64, XDP_COPY | XDP_ZEROCOPY, 0u64, 0u64, 0u64, 4096u64)?
+    }
+    if case_id == 14u64 {
+        return xdp_socket_plan(1u64, 0u64, 2048u64, 256u64, 64u64, 64u64, 0u64, 0u64, XDP_SHARED_UMEM, 0u64, 0u64, 0u64, 4096u64)?
+    }
+    if case_id == 15u64 {
+        return xdp_socket_plan(1u64, 0u64, 2048u64, 256u64, 64u64, 64u64, 0u64, 0u64, XDP_COPY, 3u64, 0u64, 0u64, 4096u64)?
+    }
+    if case_id == 16u64 {
+        return xdp_socket_plan(1u64, 0u64, 2048u64, 256u64, 64u64, 64u64, 0u64, 0u64, XDP_COPY, 0u64, 0x8u64, 0u64, 4096u64)?
+    }
+    if case_id == 17u64 {
+        return xdp_socket_plan(1u64, 0u64, 2048u64, 256u64, 64u64, 64u64, 0u64, 0u64, XDP_COPY, 0u64, XDP_UMEM_TX_METADATA_LEN, 8u64, 4096u64)?
+    }
+    if case_id == 18u64 {
+        return xdp_socket_plan(1u64, 0u64, 2048u64, 256u64, 64u64, 64u64, 0u64, 0u64, XDP_COPY, 0u64, 0u64, 16u64, 4096u64)?
+    }
+    if case_id == 19u64 {
+        return xdp_socket_plan(1u64, 0u64, 2048u64, 1u64, 1u64, 1u64, 0u64, 0u64, XDP_COPY, 0u64, XDP_UMEM_TX_METADATA_LEN, 248u64, 4096u64)?
+    }
+    xdp_socket_plan_default()?
+}
+
+fn xat_plan_msg(case_id: u64) -> str {
+    try {
+        let _p: XdpSocketPlan = xat_plan_case(case_id)?
+        ""
+    } catch {
+        XdpAbiError { msg } => msg,
+    }
+}
+
+test "xdpabi plan mmap regions follow kernel offsets" {
+    let plan: XdpSocketPlan = xdp_socket_plan_default()?
+    let offsets: XdpMmapOffsets = xdp_reference_mmap_offsets(2u64)?
+    let regions: Vec<XdpMmapRegion> = xdp_plan_mmap_regions(plan, offsets)?
+    assert regions.len() == 4u64
+    assert regions[0].name == "rx"
+    assert regions[0].offset == 0u64
+    assert regions[0].pgoff == 0u64
+    assert regions[0].length == 4096u64
+    assert regions[1].name == "tx"
+    assert regions[1].offset == 0x80000000u64
+    assert regions[1].pgoff == 0x80000u64
+    assert regions[1].length == 4096u64
+    assert regions[2].name == "fill"
+    assert regions[2].offset == 0x100000000u64
+    assert regions[2].pgoff == 0x100000u64
+    assert regions[2].length == 4096u64
+    assert regions[3].name == "completion"
+    assert regions[3].offset == 0x180000000u64
+    assert regions[3].pgoff == 0x180000u64
+    assert regions[3].length == 4096u64
+    let v1: XdpMmapOffsets = xdp_reference_mmap_offsets(1u64)?
+    assert xdp_plan_getsockopt_length(.Some(v1)) == 96u64
+    assert xdp_plan_getsockopt_length(.Some(offsets)) == 128u64
+    assert xdp_plan_getsockopt_length(.None) == 128u64
+}
+
+test "xdpabi document json matches the reference shape" {
+    let plan: XdpSocketPlan = xdp_socket_plan_default()?
+    let offsets: XdpMmapOffsets = xdp_reference_mmap_offsets(2u64)?
+    let doc: XdpConfigDoc = xdp_plan_document(plan, .Some(offsets), 2u64, .Some("reference-v2"))?
+    let json: str = xdp_doc_json(doc)?
+    assert json.starts_with("{\n  \"ifindex\": 1,\n  \"queue_id\": 0,\n  \"page_size\": 4096,\n")
+    assert json.ends_with("\n}\n")
+    assert json.contains("\"umem\": {\n    \"addr\": 0,\n")
+    assert json.contains("\"flag_names\": [],\n    \"tx_metadata_len\": 0,\n    \"reg_version\": 2,\n    \"reg_size\": 32,\n")
+    assert json.contains("\"rings\": {\n    \"rx_ring_size\": 64,\n    \"tx_ring_size\": 64,\n    \"fill_ring_size\": 64,\n    \"completion_ring_size\": 64\n  },\n")
+    assert json.contains("\"setsockopt\": [\n    {\n      \"option\": 4,\n      \"name\": \"XDP_UMEM_REG\",\n      \"length\": 32,\n")
+    assert json.contains("\"getsockopt\": {\n    \"option\": 1,\n    \"name\": \"XDP_MMAP_OFFSETS\",\n    \"length\": 128\n  },\n")
+    assert json.contains("\"bind\": {\n    \"family\": 44,\n    \"ifindex\": 1,\n    \"queue_id\": 0,\n    \"flags\": 2,\n    \"flag_names\": [\n      \"copy\"\n    ],\n")
+    assert json.contains("\"mmap_offsets\": {\n    \"version\": 2,\n    \"rx\": {\n      \"producer\": 0,\n      \"consumer\": 128,\n      \"desc\": 320,\n      \"flags\": 196\n    },\n")
+    assert json.contains("\"mmap_offsets_source\": \"reference-v2\",\n  \"mmap_regions\": [\n    {\n      \"name\": \"rx\",\n      \"offset\": 0,\n      \"pgoff\": 0,\n      \"length\": 4096\n    },\n")
+    assert json.contains("      \"name\": \"completion\",\n      \"offset\": 6442450944,\n      \"pgoff\": 1572864,\n      \"length\": 4096\n    }\n  ]\n}\n")
+}
+
+test "xdpabi document json without offsets and with v1 offsets" {
+    let plan: XdpSocketPlan = xdp_socket_plan_default()?
+    let bare: XdpConfigDoc = xdp_plan_document(plan, .None, 2u64, .None)?
+    let bare_json: str = xdp_doc_json(bare)?
+    assert bare_json.contains("\"mmap_offsets\": null,\n  \"mmap_offsets_source\": null,\n  \"mmap_regions\": []\n}\n")
+    let v1: XdpMmapOffsets = xdp_reference_mmap_offsets(1u64)?
+    let v1_doc: XdpConfigDoc = xdp_plan_document(plan, .Some(v1), 1u64, .None)?
+    let v1_json: str = xdp_doc_json(v1_doc)?
+    assert v1_json.contains("\"reg_version\": 1,\n    \"reg_size\": 24,\n")
+    assert v1_json.contains("\"name\": \"XDP_MMAP_OFFSETS\",\n    \"length\": 96\n")
+    assert v1_json.contains("\"mmap_offsets\": {\n    \"version\": 1,\n    \"rx\": {\n      \"producer\": 0,\n      \"consumer\": 128,\n      \"desc\": 320\n    },\n")
+    assert v1_json.contains("\"mmap_offsets_source\": \"provided\"")
+}
+
+test "xdpabi text lines match the reference shape" {
+    let plan: XdpSocketPlan = xdp_socket_plan_default()?
+    let offsets: XdpMmapOffsets = xdp_reference_mmap_offsets(2u64)?
+    let doc: XdpConfigDoc = xdp_plan_document(plan, .Some(offsets), 2u64, .Some("reference-v2"))?
+    let text: str = xdp_format_config_lines(doc)?
+    assert text.contains("AF_XDP plan: ifindex 1, queue 0, page size 4096, bind flags copy (0x2)\n")
+    assert text.contains("UMEM: 256 x 2048-byte chunks = 524288 bytes (allocation 524288), addr 0x0, headroom 0, umem flags none (0x0), tx metadata 0, xdp_umem_reg v2 (32 bytes)\n")
+    assert text.contains("Setsockopt (SOL_XDP 283):\n  1. XDP_UMEM_REG (4): 32 bytes\n  2. XDP_UMEM_FILL_RING (5): 4 bytes\n  3. XDP_UMEM_COMPLETION_RING (6): 4 bytes\n  4. XDP_RX_RING (2): 4 bytes\n  5. XDP_TX_RING (3): 4 bytes\n")
+    assert text.contains("Getsockopt: XDP_MMAP_OFFSETS (1): 128 bytes\n  rx: producer 0 consumer 128 desc 320 flags 196\n")
+    assert text.contains("Bind: sockaddr_xdp (16 bytes) family 44, ifindex 1, queue 0, flags 0x2 (copy), shared umem fd 0\n")
+    assert text.contains("Ring mmaps (reference-v2 offsets):\n  rx: offset 0x0 (pgoff 0x0), 4096 bytes\n  tx: offset 0x80000000 (pgoff 0x80000), 4096 bytes\n  fill: offset 0x100000000 (pgoff 0x100000), 4096 bytes\n  completion: offset 0x180000000 (pgoff 0x180000), 4096 bytes\n")
+}
