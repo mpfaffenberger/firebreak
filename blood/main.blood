@@ -256,7 +256,7 @@ fn sort_reload_specs(mut specs: Vec<ReloadSpec>) {
 
 fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(
-        "usage: firebreak pcap --rules RULES.yaml [--json] [--reload INDEX=FILE]... PCAPFILE\n       firebreak flows [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak nat --nat NAT.yaml [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak stream-scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] PCAPFILE\n       firebreak rulepack list|show|validate [--packs DIR] [--json] [NAME]\n       firebreak flows [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak nat --nat NAT.yaml [--json] PCAPFILE\n       firebreak scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak stream-scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] PCAPFILE\n       firebreak rulepack list|show|validate [--packs DIR] [--json] [NAME]\n       firebreak bench-suite --suite SUITE.yaml [--json]"
+        "usage: firebreak pcap --rules RULES.yaml [--json] [--reload INDEX=FILE]... PCAPFILE\n       firebreak flows [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak nat --nat NAT.yaml [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak stream-scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak rulepack list|show|validate [--packs DIR] [--json] [NAME]\n       firebreak bench-suite --suite SUITE.yaml [--json]"
     )
 }
 
@@ -1384,11 +1384,13 @@ pub fn render_stream_scan_json(
     std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
 }
 
-fn run_stream_scan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+fn run_stream_scan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { CliError } {
     let signatures_path: Option<str> = .None
     let pcap_path: Option<str> = .None
     let alerts_path: Option<str> = .None
     let prometheus_path: Option<str> = .None
+    let dashboard_path: Option<str> = .None
+    let otlp_path: Option<str> = .None
     let want_json: bool = false
     let i: u64 = 1u64
     while i < args.len() {
@@ -1428,6 +1430,30 @@ fn run_stream_scan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fai
                 return 2u8
             }
             prometheus_path = .Some(prom_value.clone())
+            i += 2u64
+        } else if arg == "--dashboard" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            let dash_value: str = args[i + 1u64]
+            if dash_value.len() > 1u64 && dash_value.byte(0) == '-' {
+                usage()
+                return 2u8
+            }
+            dashboard_path = .Some(dash_value.clone())
+            i += 2u64
+        } else if arg == "--otlp-file" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            let otlp_value: str = args[i + 1u64]
+            if otlp_value.len() > 1u64 && otlp_value.byte(0) == '-' {
+                usage()
+                return 2u8
+            }
+            otlp_path = .Some(otlp_value.clone())
             i += 2u64
         } else if arg == "--json" {
             want_json = true
@@ -1489,6 +1515,50 @@ fn run_stream_scan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fai
             std.sys.write_text(path, metrics) catch {
                 std.sys.IoError { .. } => fail CliError {
                     msg: "cannot write metrics file ${path}",
+                    code: 1u8,
+                },
+            }
+        }
+    }
+    if dashboard_path is .Some(path) {
+        if path.len() > 0u64 {
+            let samples: Vec<Metric> = stream_metrics(
+                run.summary,
+                run.severity_counts,
+                STREAM_ENGINE,
+            )
+            let now_ns: i64 = std.time.wall_ns()
+            let stamp: std.time.Timestamp = std.time.Timestamp { ns: now_ns }
+            let generated_at: str = std.time.format_civil(
+                std.time.utc(stamp),
+                "%Y-%m-%d %H:%M:%S UTC",
+            )
+            let html: str = render_dashboard(
+                samples,
+                "Firebreak live path",
+                .Some(generated_at),
+            )
+            std.sys.write_text(path, html) catch {
+                std.sys.IoError { .. } => fail CliError {
+                    msg: "cannot write dashboard file ${path}",
+                    code: 1u8,
+                },
+            }
+        }
+    }
+    if otlp_path is .Some(path) {
+        if path.len() > 0u64 {
+            let otlp_samples: Vec<Metric> = stream_metrics(
+                run.summary,
+                run.severity_counts,
+                STREAM_ENGINE,
+            )
+            let now_ns: i64 = std.time.wall_ns()
+            let body: str = render_otlp_json(otlp_samples, now_ns.to_u64())
+            body.push("\n")
+            std.sys.write_text(path, body) catch {
+                std.sys.IoError { .. } => fail CliError {
+                    msg: "cannot write OTLP file ${path}",
                     code: 1u8,
                 },
             }
