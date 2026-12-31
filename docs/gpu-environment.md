@@ -162,3 +162,17 @@ error exits) and `tests/test_gpu_benchsuite_export.py` 1 passed (`gpu-bench
 --json` on the RTX 3090 feeding a `gpu-classifier` check through `bench-suite
 --prometheus/--otlp-file`, with the check's candidate packets/s matching the
 GPU sweep) and the full suite 634 passed.
+
+The Phase 4 multi-queue DPDK RSS model (`firebreak.dpdkqueue`,
+`firebreak dpdk-mq-replay`) is verified on the RTX 3090 through
+`tests/test_gpu_dpdkqueue.py`. Verify with:
+
+```powershell
+python -m pytest tests/test_gpu_dpdkqueue.py -v
+# 4 passed
+```
+Verified on 2026-12-30 on the RTX 3090: `tests/test_gpu_dpdkqueue.py` 4
+passed (GPU vs CPU decisions, per-queue DPDK counters, and payloads per TX
+queue for the multi-queue pipeline, GPU/CPU CLI JSON parity including
+`dpdk_mq_per_queue`, GPU text output naming the RTX 3090, GPU-unavailable
+guard) and the full suite 712 passed.

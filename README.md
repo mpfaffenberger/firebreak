@@ -68,6 +68,12 @@ engine. The DPDK mbuf-pool and RX/TX burst-port reference model
 (`firebreak.dpdk`, `firebreak dpdk-replay`) models DPDK descriptor rings,
 mbuf ownership, partial TX bursts, and a fail-closed verdict sink, also
 differentially tested with the CPU reference and the RTX 3090 GPU engine.
+The multi-queue DPDK RSS port model (`firebreak.dpdkqueue`,
+`firebreak dpdk-mq-replay`) adds a shared mbuf pool with per-queue RX/TX
+rings, Toeplitz RSS steering with a RETA redirection table, round-robin RX
+pulling, and queue-affine fail-closed TX, also differentially tested with
+the CPU reference and the RTX 3090 GPU engine (see
+[docs/dpdk-queue.md](docs/dpdk-queue.md)).
 Threaded producer/consumer ingestion (`firebreak.threaded`, `firebreak ingest
 --pipeline threaded`) fills the bounded ingress ring on a producer thread and
 classifies/enforces batches on a consumer thread with condition wakeups,
@@ -150,6 +156,7 @@ python -m firebreak xdp-replay --rules path\to\rules.yaml --chunk-size 2048 path
 python -m firebreak xdp-apply --rules path\to\rules.yaml path\to\trace.pcap
 python -m firebreak xdp-apply --engine gpu --rules path\to\rules.yaml --map-slots 256 path\to\trace.pcap
 python -m firebreak dpdk-replay --rules path\to\rules.yaml --mbuf-size 2048 path\to\trace.pcap
+python -m firebreak dpdk-mq-replay --rules path\to\rules.yaml --num-queues 2 path\to\trace.pcap
 python -m firebreak rulepack list --packs examples\rulepacks
 python -m firebreak rulepack show web-baseline --packs examples\rulepacks
 python -m firebreak rulepack validate --packs examples\rulepacks
@@ -197,6 +204,9 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
 - [DPDK model](docs/dpdk.md) — Phase 4 DPDK mbuf pool, RX/TX burst
   descriptor rings, partial bursts, fail-closed verdict sink, and
   `firebreak dpdk-replay`.
+- [Multi-queue DPDK RSS model](docs/dpdk-queue.md) — Phase 4 shared mbuf
+  pool with per-queue RX/TX rings, Toeplitz RSS and RETA steering,
+  queue-affine fail-closed TX, and `firebreak dpdk-mq-replay`.
 - [XDP action shim](docs/xdp-actions.md) — Phase 4 XDP verdict map,
   kernel-side action shim with fail-closed lookup rules and log/mark flag
   handling, and `firebreak xdp-apply`.

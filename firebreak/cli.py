@@ -29,6 +29,13 @@ from .dpdk import (
     dpdk_metrics,
     pump_dpdk,
 )
+from .dpdkqueue import (
+    DpdkQueuePeer,
+    DpdkQueuePort,
+    DpdkQueueSource,
+    DpdkQueueVerdictSink,
+    dpdk_mq_metrics,
+)
 from .flowtable import (
     FLOW_STATES,
     FlowEntry,
@@ -817,6 +824,111 @@ def build_parser() -> argparse.ArgumentParser:
         "pcap", metavar="PCAP", help="classic pcap file to replay"
     )
 
+    dpdk_mq_parser = subparsers.add_parser(
+        "dpdk-mq-replay",
+        help="replay a pcap through the modelled multi-queue DPDK RSS path",
+    )
+    dpdk_mq_parser.add_argument(
+        "--rules", "-r", required=True, metavar="FILE", help="YAML rules file"
+    )
+    dpdk_mq_parser.add_argument(
+        "--engine",
+        choices=("cpu", "gpu"),
+        default="cpu",
+        help="classification engine (default: cpu)",
+    )
+    dpdk_mq_parser.add_argument(
+        "--batch-size",
+        type=_positive_int,
+        default=256,
+        metavar="N",
+        help="frames per ring batch (default: 256)",
+    )
+    dpdk_mq_parser.add_argument(
+        "--ring-capacity",
+        type=_positive_int,
+        default=1024,
+        metavar="N",
+        help="bounded ingress ring capacity in frames (default: 1024)",
+    )
+    dpdk_mq_parser.add_argument(
+        "--max-inflight",
+        type=_positive_int,
+        default=4,
+        metavar="N",
+        help="maximum queued batches before backpressure (default: 4)",
+    )
+    dpdk_mq_parser.add_argument(
+        "--quarantine-after",
+        type=_positive_int,
+        default=None,
+        metavar="N",
+        help=(
+            "latch fail-closed quarantine after N consecutive classifier "
+            "faults (default: disabled)"
+        ),
+    )
+    dpdk_mq_parser.add_argument(
+        "--num-queues",
+        type=_positive_int,
+        default=2,
+        metavar="N",
+        help="DPDK RX/TX queues per port (default: 2)",
+    )
+    dpdk_mq_parser.add_argument(
+        "--reta-size",
+        type=_positive_int,
+        default=64,
+        metavar="N",
+        help="RSS redirection table entries, a power of two (default: 64)",
+    )
+    dpdk_mq_parser.add_argument(
+        "--mbuf-size",
+        type=_positive_int,
+        default=2048,
+        metavar="N",
+        help="DPDK mbuf payload size in bytes (default: 2048)",
+    )
+    dpdk_mq_parser.add_argument(
+        "--pool-size",
+        type=_positive_int,
+        default=256,
+        metavar="N",
+        help="shared DPDK mbuf pool size (default: 256)",
+    )
+    dpdk_mq_parser.add_argument(
+        "--rx-desc-size",
+        type=_positive_int,
+        default=64,
+        metavar="N",
+        help="RX descriptor ring size per queue, a power of two (default: 64)",
+    )
+    dpdk_mq_parser.add_argument(
+        "--tx-desc-size",
+        type=_positive_int,
+        default=64,
+        metavar="N",
+        help="TX descriptor ring size per queue, a power of two (default: 64)",
+    )
+    dpdk_mq_parser.add_argument(
+        "--threads",
+        type=_positive_int,
+        default=256,
+        metavar="N",
+        help="CUDA threads per block for --engine gpu (default: 256)",
+    )
+    dpdk_mq_parser.add_argument(
+        "--json",
+        action="store_true",
+        help=(
+            "emit one JSON document with decisions, per-queue DPDK stats, "
+            "ring, and live metrics"
+        ),
+    )
+    dpdk_mq_parser.add_argument(
+        "pcap", metavar="PCAP", help="classic pcap file to replay"
+    )
+
     rulepack_parser = subparsers.add_parser(
         "rulepack",
         help="list, show and validate rule packs (rules + signatures bundles)",
@@ -1351,6 +1463,28 @@ def format_dpdk_line(metrics: dict[str, Any]) -> str:
         f"{metrics['dpdk_tx_full_drops']} tx-full drops, "
         f"{metrics['dpdk_mbufs_in_use']} of {metrics['dpdk_pool_size']} "
         f"x {metrics['dpdk_mbuf_size']}-byte mbufs in use"
+    )
+
+
+def format_dpdk_mq_line(metrics: dict[str, Any]) -> str:
+    return (
+        f"DPDK-MQ: {metrics['dpdk_mq_frames_received']} received, "
+        f"{metrics['dpdk_mq_enforced_passed']} transmitted, "
+        f"{metrics['dpdk_mq_enforced_dropped']} dropped, "
+        f"{metrics['dpdk_mq_tx_full_drops']} tx-full drops, "
+        f"{metrics['dpdk_mq_rss_fallbacks']} RSS fallbacks, "
+        f"{metrics['dpdk_mq_mbufs_in_use']} of "
+        f"{metrics['dpdk_mq_pool_size']} x "
+        f"{metrics['dpdk_mq_mbuf_size']}-byte mbufs in use"
+    )
+
+
+def format_dpdk_mq_queue_line(entry: dict[str, Any]) -> str:
+    return (
+        f"DPDK-MQ queue {entry['queue']} -> tx {entry['tx_queue']}: "
+        f"{entry['received']} received, {entry['transmitted']} transmitted, "
+        f"{entry['dropped']} dropped, {entry['tx_full_drops']} tx-full drops, "
+        f"{entry['rx_missed']} rx-missed"
     )
 
 
@@ -2759,6 +2893,120 @@ def _run_dpdk_replay(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_dpdk_mq_replay(args: argparse.Namespace) -> int:
+    try:
+        ruleset = load_rules_file(args.rules)
+    except RuleError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"error: cannot read rules file {args.rules}: {exc}", file=sys.stderr)
+        return 1
+
+    gpu_name: str | None = None
+    if args.engine == "gpu":
+        try:
+            from .gpu import GpuUnavailableError, gpu_device_name
+
+            classifier: Any = GpuBatchClassifier(
+                ruleset, threads_per_block=args.threads
+            )
+        except ImportError as exc:
+            print(
+                f"error: GPU dependencies are not installed: {exc}",
+                file=sys.stderr,
+            )
+            return 2
+        except GpuUnavailableError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        gpu_name = gpu_device_name()
+        engine = "gpu-live"
+    else:
+        classifier = CpuBatchClassifier(ruleset)
+        engine = "cpu-live"
+
+    try:
+        port = DpdkQueuePort(
+            num_queues=args.num_queues,
+            mbuf_size=args.mbuf_size,
+            pool_size=args.pool_size,
+            rx_desc_size=args.rx_desc_size,
+            tx_desc_size=args.tx_desc_size,
+            reta_size=args.reta_size,
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        frames = list(iter_pcap_frames_file(args.pcap))
+    except PcapError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(
+            f"error: cannot read pcap file {args.pcap}: {exc}",
+            file=sys.stderr,
+        )
+        return 1
+
+    try:
+        peer = DpdkQueuePeer(port, frames)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    source = DpdkQueueSource(port, peer)
+    sink = DpdkQueueVerdictSink(source)
+    path = LivePath(
+        classifier,
+        max_inflight_batches=args.max_inflight,
+        max_consecutive_faults=args.quarantine_after,
+    )
+    loop = IngestLoop(
+        source,
+        path,
+        ring_capacity=args.ring_capacity,
+        batch_size=args.batch_size,
+        sink=sink,
+    )
+    decisions = pump_dpdk(loop, source)
+
+    ingest_metrics = loop.metrics()
+    live_metrics = path.metrics()
+    mq_doc = dpdk_mq_metrics(port, peer, source, sink)
+
+    if args.json:
+        document = {
+            "engine": engine,
+            "gpu": gpu_name,
+            "pcap": args.pcap,
+            "rules": args.rules,
+            "batch_size": args.batch_size,
+            "num_queues": args.num_queues,
+            **mq_doc,
+            **ingest_metrics,
+            **live_metrics,
+            "decisions": [decision.to_dict() for decision in decisions],
+        }
+        json.dump(document, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+        return 0
+
+    for decision in decisions:
+        print(format_live_decision_text(decision))
+    if decisions:
+        print()
+    for line in format_live_metrics_lines(live_metrics, gpu_name):
+        print(line)
+    print(format_ingest_ring_line(ingest_metrics))
+    print(format_dpdk_mq_line(mq_doc))
+    for entry in mq_doc["dpdk_mq_per_queue"]:
+        print(format_dpdk_mq_queue_line(entry))
+    return 0
+
+
 def _run_gpu_parse(args: argparse.Namespace) -> int:
     try:
         frames = list(iter_pcap_frames_file(args.pcap))
@@ -3101,6 +3349,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_xdp_apply(args)
     if args.command == "dpdk-replay":
         return _run_dpdk_replay(args)
+    if args.command == "dpdk-mq-replay":
+        return _run_dpdk_mq_replay(args)
     if args.command == "rulepack":
         return _run_rulepack(args)
     if args.command == "gpu-parse":

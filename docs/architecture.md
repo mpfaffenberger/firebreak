@@ -63,6 +63,12 @@ Firebreak is an experimental GPU-accelerated packet classifier and intrusion-det
   `DpdkSource`/`DpdkVerdictSink` plug into the ingest contract with
   fail-closed TX handling; `firebreak dpdk-replay` replays a pcap through
   it; see [dpdk.md](dpdk.md).
+- **Phase 4 model:** `firebreak.dpdkqueue` extends the DPDK model to
+  multi-queue ports: a shared `MbufPool`, per-queue `DpdkRxRing`/`DpdkTxRing`
+  rings, Toeplitz RSS steering with a RETA table, a round-robin
+  `DpdkQueueSource`, and a queue-affine fail-closed `DpdkQueueVerdictSink`;
+  `firebreak dpdk-mq-replay` replays a pcap through it; see
+  [dpdk-queue.md](dpdk-queue.md).
 - **Phase 4 model:** `firebreak.xdpaction` models kernel verdict application:
   userspace publishes verdict entries (XDP action code, frame index, policy
   generation, log/mark flags) into a fixed-size verdict map via
@@ -452,10 +458,13 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     exhausted and drains TX so the pool returns to all-free.
     `firebreak dpdk-replay` replays a pcap with the CPU or GPU engine and
     emits decisions, live/ingest/DPDK metrics; `--json` adds every `dpdk_*`
-    counter. Exact semantics are in [dpdk.md](dpdk.md); real DPDK/EAL
-    adapters, multi-queue/multi-segment mbufs, and kernel verdict application
-    remain open; threaded execution is in `firebreak.threaded` (see
-    [threaded-ingest.md](threaded-ingest.md)).
+    counter. Multi-queue ports are modelled in `firebreak.dpdkqueue` /
+    `firebreak dpdk-mq-replay` (shared mbuf pool, per-queue RX/TX rings,
+    Toeplitz RSS and RETA steering, queue-affine fail-closed TX; see
+    [dpdk-queue.md](dpdk-queue.md)). Exact semantics are in [dpdk.md](dpdk.md);
+    real DPDK/EAL adapters, multi-segment mbufs, and kernel verdict
+    application remain open; threaded execution is in `firebreak.threaded`
+    (see [threaded-ingest.md](threaded-ingest.md)).
 
 23. **Phase 4 threaded ingestion: producer/consumer pipeline (`firebreak.threaded`,
     `firebreak ingest --pipeline threaded`).** `ThreadedIngest` fills the bounded
