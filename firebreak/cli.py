@@ -56,6 +56,19 @@ from .dpdkqueue import (
     pump_dpdk_queues,
     queue_metrics,
 )
+from .dpdkinit import (
+    DEFAULT_RSS_KEY,
+    RTE_ETH_RSS_KEY_SIZE,
+    RX_OFFLOAD_NAMES,
+    RSS_HASH_NAMES,
+    TX_OFFLOAD_NAMES,
+    DpdkEalConfig,
+    DpdkInitPlan,
+    DpdkMempoolConfig,
+    DpdkPortConfig,
+    describe_dpdk_init,
+    parse_offload_flags as parse_dpdk_flags,
+)
 from .ingest import IngestLoop, PcapSource
 from .threaded import ThreadedIngest
 from .livepath import (
@@ -227,6 +240,43 @@ def _umem_flags_arg(value: str) -> int:
         return parse_umem_flags(value)
     except ValueError as exc:
         raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _dpdk_rx_offloads_arg(value: str) -> int:
+    try:
+        return parse_dpdk_flags(value, RX_OFFLOAD_NAMES)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _dpdk_tx_offloads_arg(value: str) -> int:
+    try:
+        return parse_dpdk_flags(value, TX_OFFLOAD_NAMES)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _dpdk_rss_hash_arg(value: str) -> int:
+    try:
+        return parse_dpdk_flags(value, RSS_HASH_NAMES)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _dpdk_rss_key_arg(value: str) -> bytes:
+    text = value.strip().replace(":", "").replace(" ", "")
+    try:
+        key = bytes.fromhex(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"expected a {RTE_ETH_RSS_KEY_SIZE}-byte hex RSS key"
+        ) from exc
+    if len(key) != RTE_ETH_RSS_KEY_SIZE:
+        raise argparse.ArgumentTypeError(
+            f"expected a {RTE_ETH_RSS_KEY_SIZE}-byte hex RSS key, "
+            f"got {len(key)} bytes"
+        )
+    return key
 
 
 def _serve_endpoint(value: str) -> tuple[str, int]:
@@ -1217,6 +1267,210 @@ def build_parser() -> argparse.ArgumentParser:
         help="emit one JSON document with the executed load",
     )
 
+    dpdk_plan_parser = subparsers.add_parser(
+        "dpdk-plan",
+        help="build the DPDK EAL/mempool/port bring-up plan",
+    )
+    dpdk_plan_parser.add_argument(
+        "--lcores", default="0", help="EAL lcore list/range (default: 0)"
+    )
+    dpdk_plan_parser.add_argument(
+        "--channels",
+        type=_positive_int,
+        default=4,
+        metavar="N",
+        help="memory channels (default: 4)",
+    )
+    dpdk_plan_parser.add_argument(
+        "--socket-mem",
+        type=_positive_int,
+        default=512,
+        metavar="MB",
+        help="socket memory in MB (default: 512)",
+    )
+    dpdk_plan_parser.add_argument(
+        "--prefix", default="firebreak", help="EAL file prefix"
+    )
+    dpdk_plan_parser.add_argument(
+        "--iova-mode",
+        choices=("pa", "va"),
+        default="va",
+        help="EAL IOVA mode (default: va)",
+    )
+    dpdk_plan_parser.add_argument(
+        "--hugepage-dir", default=None, metavar="DIR", help="hugepage dir"
+    )
+    dpdk_plan_parser.add_argument(
+        "--allow-device",
+        action="append",
+        default=[],
+        metavar="BDF",
+        help="allow a PCI device (repeatable)",
+    )
+    dpdk_plan_parser.add_argument(
+        "--block-device",
+        action="append",
+        default=[],
+        metavar="BDF",
+        help="block a PCI device (repeatable)",
+    )
+    dpdk_plan_parser.add_argument(
+        "--vdev",
+        action="append",
+        default=[],
+        metavar="DEV",
+        help="add a virtual device (repeatable)",
+    )
+    dpdk_plan_parser.add_argument(
+        "--no-huge",
+        action="store_true",
+        help="run EAL without hugepages",
+    )
+    dpdk_plan_parser.add_argument(
+        "--log-level", default=None, metavar="LEVEL", help="EAL log level"
+    )
+    dpdk_plan_parser.add_argument(
+        "--mempool-name",
+        default="firebreak_mbufs",
+        help="mempool name (default: firebreak_mbufs)",
+    )
+    dpdk_plan_parser.add_argument(
+        "--mbufs",
+        type=_positive_int,
+        default=4095,
+        metavar="N",
+        help="mbufs in the pool (default: 4095)",
+    )
+    dpdk_plan_parser.add_argument(
+        "--mbuf-cache",
+        type=_nonnegative_int,
+        default=256,
+        metavar="N",
+        help="per-lcore mempool cache (default: 256)",
+    )
+    dpdk_plan_parser.add_argument(
+        "--data-room",
+        type=_positive_int,
+        default=2304,
+        metavar="N",
+        help="mbuf data room size (default: 2304)",
+    )
+    dpdk_plan_parser.add_argument(
+        "--mbuf-priv",
+        type=_nonnegative_int,
+        default=0,
+        metavar="N",
+        help="private data per mbuf (default: 0)",
+    )
+    dpdk_plan_parser.add_argument(
+        "--mempool-socket",
+        type=int,
+        default=0,
+        metavar="ID",
+        help="mempool socket id, -1 for any (default: 0)",
+    )
+    dpdk_plan_parser.add_argument(
+        "--port",
+        type=_nonnegative_int,
+        default=0,
+        metavar="N",
+        help="port id (default: 0)",
+    )
+    dpdk_plan_parser.add_argument(
+        "--mtu",
+        type=_positive_int,
+        default=1500,
+        metavar="N",
+        help="port MTU (default: 1500)",
+    )
+    dpdk_plan_parser.add_argument(
+        "--promiscuous",
+        action="store_true",
+        help="enable promiscuous mode",
+    )
+    dpdk_plan_parser.add_argument(
+        "--rx-queues",
+        type=_positive_int,
+        default=1,
+        metavar="N",
+        help="RX queue count (default: 1)",
+    )
+    dpdk_plan_parser.add_argument(
+        "--tx-queues",
+        type=_positive_int,
+        default=1,
+        metavar="N",
+        help="TX queue count (default: 1)",
+    )
+    dpdk_plan_parser.add_argument(
+        "--rx-desc",
+        type=_positive_int,
+        default=64,
+        metavar="N",
+        help="RX ring descriptors (default: 64)",
+    )
+    dpdk_plan_parser.add_argument(
+        "--tx-desc",
+        type=_positive_int,
+        default=64,
+        metavar="N",
+        help="TX ring descriptors (default: 64)",
+    )
+    dpdk_plan_parser.add_argument(
+        "--rx-offloads",
+        type=_dpdk_rx_offloads_arg,
+        default=0,
+        metavar="FLAGS",
+        help=(
+            "comma-separated RX offloads: "
+            + ", ".join(RX_OFFLOAD_NAMES)
+        ),
+    )
+    dpdk_plan_parser.add_argument(
+        "--tx-offloads",
+        type=_dpdk_tx_offloads_arg,
+        default=0,
+        metavar="FLAGS",
+        help=(
+            "comma-separated TX offloads: "
+            + ", ".join(TX_OFFLOAD_NAMES)
+        ),
+    )
+    dpdk_plan_parser.add_argument(
+        "--rss",
+        action="store_true",
+        help="enable RSS with the given hash flags and key",
+    )
+    dpdk_plan_parser.add_argument(
+        "--rss-hash",
+        type=_dpdk_rss_hash_arg,
+        default=0,
+        metavar="FLAGS",
+        help=(
+            "comma-separated RSS hashes: "
+            + ", ".join(RSS_HASH_NAMES)
+        ),
+    )
+    dpdk_plan_parser.add_argument(
+        "--rss-key",
+        type=_dpdk_rss_key_arg,
+        default=DEFAULT_RSS_KEY,
+        metavar="HEX",
+        help="40-byte RSS hash key in hex (default: DPDK key)",
+    )
+    dpdk_plan_parser.add_argument(
+        "--port-socket",
+        type=int,
+        default=0,
+        metavar="ID",
+        help="port/queue socket id, -1 for any (default: 0)",
+    )
+    dpdk_plan_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="emit one JSON document with the bring-up plan",
+    )
+
     dpdk_parser = subparsers.add_parser(
         "dpdk-replay",
         help="replay a pcap through the modelled DPDK mbuf/burst path",
@@ -2139,6 +2393,55 @@ def format_bpf_exec_lines(document: dict[str, Any]) -> list[str]:
             f"  {index}. {call['name']} ({call['command']}): "
             f"{call['length']} bytes -> {call['result']}"
         )
+    return lines
+
+
+def format_dpdk_init_lines(document: dict[str, Any]) -> list[str]:
+    eal = document["eal"]
+    summary = document["summary"]
+    lines = [
+        f"DPDK bring-up plan: {summary['mempools']} mempool(s), "
+        f"{summary['ports']} port(s), {summary['steps']} steps",
+        f"EAL: lcores {eal['lcores']}, channels {eal['channels']}, "
+        f"{eal['memory_mb']} MB socket memory, prefix {eal['prefix']}, "
+        f"IOVA {eal['iova_mode']}",
+        "  argv: " + " ".join(eal["argv"]),
+    ]
+    for pool in document["mempools"]:
+        lines.append(
+            f"Mempool {pool['name']}: n={pool['num_mbufs']}, "
+            f"cache={pool['cache_size']}, "
+            f"data_room={pool['data_room_size']}, "
+            f"priv={pool['priv_size']}, socket={pool['socket_id']} "
+            f"(~{pool['estimated_bytes']} bytes, elt {pool['elt_size']})"
+        )
+    for port in document["ports"]:
+        rx = ",".join(port["rx_offload_names"]) or "none"
+        tx = ",".join(port["tx_offload_names"]) or "none"
+        promiscuous = "yes" if port["promiscuous"] else "no"
+        lines.append(
+            f"Port {port['port_id']}: mtu {port['mtu']}, "
+            f"{port['rx_queues']} RX / {port['tx_queues']} TX queues, "
+            f"rx desc {port['rx_desc']}, tx desc {port['tx_desc']}, "
+            f"promiscuous {promiscuous}, mempool {port['mempool']}"
+        )
+        lines.append(f"  rx offloads: {rx} (0x{port['rx_offloads']:x})")
+        lines.append(f"  tx offloads: {tx} (0x{port['tx_offloads']:x})")
+        if port["rss"]:
+            rss = ",".join(port["rss_hash_names"])
+            lines.append(
+                f"  rss: {rss} (0x{port['rss_hash_flags']:x}), "
+                f"key {port['rss_key_hex']}"
+            )
+        else:
+            lines.append("  rss: disabled")
+    lines.append("Steps:")
+    for index, step in enumerate(document["steps"], start=1):
+        args_text = ", ".join(
+            f"{key}={json.dumps(value)}"
+            for key, value in step["arguments"].items()
+        )
+        lines.append(f"  {index}. {step['function']}({args_text})")
     return lines
 
 
@@ -3867,6 +4170,60 @@ def _run_bpf_exec(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_dpdk_plan(args: argparse.Namespace) -> int:
+    try:
+        eal = DpdkEalConfig(
+            lcores=args.lcores,
+            channels=args.channels,
+            memory_mb=args.socket_mem,
+            prefix=args.prefix,
+            iova_mode=args.iova_mode,
+            hugepage_dir=args.hugepage_dir,
+            allow_devices=tuple(args.allow_device or ()),
+            block_devices=tuple(args.block_device or ()),
+            vdevs=tuple(args.vdev or ()),
+            no_huge=args.no_huge,
+            log_level=args.log_level,
+        )
+        mempool = DpdkMempoolConfig(
+            name=args.mempool_name,
+            num_mbufs=args.mbufs,
+            cache_size=args.mbuf_cache,
+            data_room_size=args.data_room,
+            priv_size=args.mbuf_priv,
+            socket_id=args.mempool_socket,
+        )
+        port = DpdkPortConfig(
+            port_id=args.port,
+            mtu=args.mtu,
+            promiscuous=args.promiscuous,
+            rx_offloads=args.rx_offloads,
+            tx_offloads=args.tx_offloads,
+            rss=args.rss,
+            rss_hash_flags=args.rss_hash,
+            rss_key=args.rss_key,
+            rx_queues=args.rx_queues,
+            tx_queues=args.tx_queues,
+            rx_desc=args.rx_desc,
+            tx_desc=args.tx_desc,
+            mempool=args.mempool_name,
+            socket_id=args.port_socket,
+        )
+        plan = DpdkInitPlan(eal=eal, mempools=[mempool], ports=[port])
+        document = describe_dpdk_init(plan)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        json.dump(document, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+    else:
+        for line in format_dpdk_init_lines(document):
+            print(line)
+    sys.stdout.flush()
+    return 0
+
+
 def format_dpdk_mq_line(metrics: dict[str, Any]) -> str:
     line = (
         f"DPDK-MQ: {metrics['dpdk_mq_frames_received']} received, "
@@ -4554,6 +4911,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_xdp_config(args)
     if args.command == "xdp-exec":
         return _run_xdp_exec(args)
+    if args.command == "dpdk-plan":
+        return _run_dpdk_plan(args)
     if args.command == "dpdk-replay":
         return _run_dpdk_replay(args)
     if args.command == "dpdk-mq-replay":

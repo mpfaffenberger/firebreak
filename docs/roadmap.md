@@ -119,8 +119,12 @@ setup executor is implemented in `firebreak.xdpexec` / `firebreak xdp-exec`
 none is supplied and patches its address into `xdp_umem_reg`, issues the
 ordered `setsockopt` calls, decodes the kernel's `XDP_MMAP_OFFSETS`, maps the
 four ring regions, and binds, rolling back on failure; `close()` unmaps the
-rings and closes the fd. Pumping packets on `poll()`/`sendto()`, the DPDK
-socket adapter, and the eBPF instruction model/interpreter (#80) remain open.
+rings and closes the fd. The DPDK EAL/mempool/port bring-up planner is
+implemented in `firebreak.dpdkinit` / `firebreak dpdk-plan` (see
+[dpdk-init.md](dpdk-init.md)): validated `rte_eal_init` argv, mempool sizing,
+port offload/RSS/queue configuration, and the ordered ethdev setup steps up to
+`rte_eth_dev_start`. Pumping packets on `poll()`/`sendto()`, the real DPDK
+adapter loop, and the eBPF instruction model/interpreter (#80) remain open.
 
 ## Phase 5 — Ecosystem
 
