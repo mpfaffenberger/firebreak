@@ -150,7 +150,9 @@ implemented in `firebreak.xdppump` (see [xdp-pump.md](xdp-pump.md)) over the
 `firebreak.xdpadapter` (see [xdp-adapter.md](xdp-adapter.md)) wires the pump
 into the ingest contract (`XdpPumpSource`/`XdpPumpSink`/
 `run_xdp_adapter`), tested against the `firebreak.xdp` reference model and
-on the RTX 3090. The eBPF instruction model for the verdict
+on the RTX 3090; `XdpPumpSink` can also route decisions through the kernel
+verdict shim (`verdict_path=...`, generation-tagged entries,
+`adapter_verdict_*` counters). The eBPF instruction model for the verdict
 program is implemented in `firebreak.xdpprogram` / `firebreak xdp-program`
 (see [xdp-program.md](xdp-program.md)): 8-byte rBPF/eBPF instruction codecs,
 a label-resolving assembler and disassembler, the 16-byte verdict map value,

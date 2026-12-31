@@ -129,8 +129,11 @@ Firebreak is an experimental GPU-accelerated packet classifier and intrusion-det
   recycling, FILL top-up, socket poll, RX consumption, per-frame chunk
   tracking), `XdpPumpSink` (`VerdictSink`: TX with one completion-recycle
   retry then fail-closed chunk release, drop release, unmatched-decision
-  counting), and `run_xdp_adapter` (drives `LivePath` with backpressure
-  retry and per-batch drain); see [xdp-adapter.md](xdp-adapter.md).
+  counting, and an optional `verdict_path` that publishes each decision
+  into the XDP verdict map stamped with its policy generation and applies
+  it through the kernel action shim), and `run_xdp_adapter` (drives
+  `LivePath` with backpressure retry and per-batch drain); see
+  [xdp-adapter.md](xdp-adapter.md).
 - A live Linux AF_XDP socket beyond that offline adapter, a real DPDK
   runtime, and running the verdict program loader against a real Linux
   kernel remain open.
@@ -1055,3 +1058,24 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     loaded session and matching the CPU reference, with stale-generation
     and two-slot collision fail-closed cases); full suite green. See
     [xdp-load.md](xdp-load.md).
+
+49. **Phase 4 AF_XDP pump adapter kernel verdict-shim path (`firebreak.xdpadapter`).**
+    `XdpPumpSink(source, verdict_path=None)` accepts the same
+    `xdpaction.VerdictShimPath` the AF_XDP model and DPDK sinks take. With it
+    set, each matched decision is published into the XDP verdict map and
+    applied through the kernel-side `XdpActionShim` before TX/release, and
+    enforcement follows the shim's `XDP_PASS`/`XDP_DROP` result; a shim
+    fail-closed result drops the frame, releases its UMEM chunk, keeps the
+    log flag (never mark), and is counted in `adapter_verdict_*`. Unmatched
+    decisions are counted and never published. `VerdictShimPath.apply` gains
+    an optional per-decision `generation` override, and the adapter sink
+    stamps each entry with `decision.generation` (falling back to the path's
+    configured generation), so entries track the policy generation across
+    `LivePath` stage/activate reloads. `metrics()` always includes the
+    `verdict_shim_metrics("adapter", ...)` counters (zeros when disabled).
+    Tested in `tests/test_xdpadapter.py` (21 tests, 10 new: direct-vs-shimmed
+    parity, small-map overwrite harmlessness, every fail-closed shim reason,
+    invalid and unmatched decisions, generation stamping, live policy reload)
+    and `tests/test_gpu_xdpadapter.py` (RTX 3090 `GpuBatchClassifier`
+    differential with the shim enabled); full suite green. See
+    [xdp-adapter.md](xdp-adapter.md).

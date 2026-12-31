@@ -21,6 +21,7 @@ from firebreak.livepath import (  # noqa: E402
     LivePath,
 )
 from firebreak.rules import parse_rules_text  # noqa: E402
+from firebreak.xdpaction import VerdictShimPath  # noqa: E402
 from firebreak.xdpadapter import run_xdp_adapter  # noqa: E402
 from tests.test_xdpadapter import (  # noqa: E402
     make_adapter,
@@ -79,6 +80,15 @@ def test_gpu_pump_adapter_matches_cpu_reference():
         "adapter_unmatched_decisions": 0,
         "adapter_logged": 2,
         "adapter_marked": 1,
+        "adapter_verdict_map_slots": 0,
+        "adapter_verdict_map_overwrites": 0,
+        "adapter_verdict_published": 0,
+        "adapter_verdict_invalid_decisions": 0,
+        "adapter_verdict_fail_closed_drops": 0,
+        "adapter_verdict_missing_verdicts": 0,
+        "adapter_verdict_stale_verdicts": 0,
+        "adapter_verdict_mismatched_verdicts": 0,
+        "adapter_verdict_invalid_actions": 0,
     }
     assert gpu_pump.rx_consumed == cpu_pump.rx_consumed == 5
     assert gpu_pump.tx_submitted == cpu_pump.tx_submitted == 3
@@ -100,3 +110,58 @@ def test_gpu_pump_adapter_matches_cpu_reference():
         assert gpu_path.metrics()[key] == cpu_path.metrics()[key], key
     assert gpu_path.metrics()["passed"] == 3
     assert gpu_path.metrics()["dropped"] == 2
+
+
+@requires_gpu
+def test_gpu_pump_adapter_verdict_shim_matches_cpu_reference():
+    device = gpu_device_name()
+    assert device
+    assert "RTX 3090" in device
+    payloads = sample_payloads()
+    ruleset = parse_rules_text(RULES)
+
+    def run_shimmed(classifier):
+        verdict_path = VerdictShimPath(slots=64)
+        source, sink, pump, kernel, _session = make_adapter(
+            payloads, idle_polls=1, verdict_path=verdict_path
+        )
+        path = LivePath(classifier, max_inflight_batches=2)
+        decisions = run_xdp_adapter(
+            source, sink, path, batch_size=4, max_polls=50
+        )
+        return decisions, sink, pump, kernel, path, source, verdict_path
+
+    cpu = run_shimmed(CpuBatchClassifier(ruleset))
+    gpu = run_shimmed(GpuBatchClassifier(ruleset))
+    cpu_decisions, cpu_sink, cpu_pump, cpu_kernel, cpu_live, _, cpu_shim = cpu
+    gpu_decisions, gpu_sink, gpu_pump, gpu_kernel, gpu_live, gpu_source, gpu_shim = gpu
+    assert [d.to_dict() for d in gpu_decisions] == [
+        d.to_dict() for d in cpu_decisions
+    ]
+    assert gpu_kernel.captured_tx == cpu_kernel.captured_tx
+    assert gpu_kernel.captured_tx == [
+        payloads[0],
+        payloads[2],
+        payloads[3],
+    ]
+    assert gpu_sink.metrics() == cpu_sink.metrics()
+    metrics = gpu_sink.metrics()
+    assert metrics["adapter_transmitted"] == 3
+    assert metrics["adapter_dropped_freed"] == 2
+    assert metrics["adapter_verdict_map_slots"] == 64
+    assert metrics["adapter_verdict_published"] == 5
+    assert metrics["adapter_verdict_fail_closed_drops"] == 0
+    assert metrics["adapter_verdict_stale_verdicts"] == 0
+    assert gpu_shim.stats() == cpu_shim.stats()
+    assert gpu_pump.free_chunks == cpu_pump.free_chunks == 4
+    assert gpu_pump.owned_chunks == cpu_pump.owned_chunks == 4
+    assert gpu_source.in_flight == 0
+    assert gpu_source.exhausted is True
+    generation = gpu_live.metrics()["policy_generation"]
+    assert cpu_live.metrics()["policy_generation"] == generation
+    for index in range(5):
+        entry = gpu_shim.verdict_map.get(index)
+        assert entry is not None
+        assert entry == cpu_shim.verdict_map.get(index)
+        assert entry.frame == index
+        assert entry.generation == generation

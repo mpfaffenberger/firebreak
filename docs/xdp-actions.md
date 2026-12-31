@@ -138,17 +138,20 @@ Consequences:
 `VerdictShimPath(verdict_map=None, shim=None, *, slots=None, generation=0)`
 in `firebreak.xdpaction` pairs an `XdpVerdictMap`, its `VerdictMapSink`
 publisher, and an `XdpActionShim` for per-decision use inside the live pumps.
-`apply(decision)` publishes the decision stamped with `generation` and
+`apply(decision, generation=None)` publishes the decision stamped with
+`generation` (or the per-decision override) and
 immediately applies that frame's entry through the shim, returning the
 `XdpActionResult`; because each decision is applied right after it is
 published, a later frame reusing a slot counts a map overwrite but never
 clobbers an unapplied verdict, so any slot count is safe. `stats()` exposes
 the unprefixed map/publisher/shim counters, and `verdict_shim_metrics(prefix,
-path)` prefixes them (`xdp_verdict_*` or `dpdk_verdict_*`) or returns zeros
-when the path is disabled.
+path)` prefixes them (`xdp_verdict_*`, `dpdk_verdict_*`, or
+`adapter_verdict_*`) or returns zeros when the path is disabled.
 
-`XdpVerdictSink(source, verdict_path=None)` and
-`DpdkVerdictSink(source, verdict_path=None)` accept an optional
+`XdpVerdictSink(source, verdict_path=None)`,
+`DpdkVerdictSink(source, verdict_path=None)` and
+`XdpPumpSink(source, verdict_path=None)` (`firebreak.xdpadapter`, which
+stamps each published entry with `decision.generation`) accept an optional
 `VerdictShimPath`. With it set, each matched decision is published into the
 map and applied through the shim, and enforcement follows the shim result
 (`XDP_PASS` -> TX reinjection, `XDP_DROP` -> free the UMEM chunk or mbuf
@@ -362,7 +365,10 @@ The kernel-shim path is covered by `tests/test_xdp.py`,
 sink, small-map overwrites, every shim fail-closed reason, invalid and
 unmatched decisions, generation validation, and CLI text/JSON/validation)
 plus RTX 3090 differential tests in `tests/test_gpu_xdp.py` and
-`tests/test_gpu_dpdk.py`.
+`tests/test_gpu_dpdk.py`. The pump adapter's shim path is covered by
+`tests/test_xdpadapter.py` (parity with direct enforcement, small-map
+overwrites, every fail-closed reason, generation stamping and live policy
+reload) and RTX 3090 `tests/test_gpu_xdpadapter.py`.
 
 Sharded per-RX-queue verdict maps are covered by `tests/test_xdpaction.py`
 (shard isolation, validation, missing-shard/stale/invalid-action

@@ -19,6 +19,13 @@ from firebreak.xdp import (
     XdpVerdictSink,
     pump_xdp,
 )
+from firebreak.xdpaction import (
+    VerdictShimPath,
+    XdpAction,
+    XdpActionShim,
+    XdpVerdictEntry,
+    XdpVerdictMap,
+)
 from firebreak.xdpadapter import (
     XdpAdapterError,
     XdpPumpSink,
@@ -56,6 +63,7 @@ def make_adapter(
     auto_service=True,
     idle_polls=1,
     poll_timeout_ms=0,
+    verdict_path=None,
     **plan_overrides,
 ):
     options = {
@@ -73,7 +81,7 @@ def make_adapter(
     source = XdpPumpSource(
         pump, idle_polls=idle_polls, poll_timeout_ms=poll_timeout_ms
     )
-    sink = XdpPumpSink(source)
+    sink = XdpPumpSink(source, verdict_path=verdict_path)
     return source, sink, pump, kernel, session
 
 
@@ -140,6 +148,15 @@ def test_adapter_loop_matches_xdp_model_reference():
         "adapter_unmatched_decisions": 0,
         "adapter_logged": 2,
         "adapter_marked": 1,
+        "adapter_verdict_map_slots": 0,
+        "adapter_verdict_map_overwrites": 0,
+        "adapter_verdict_published": 0,
+        "adapter_verdict_invalid_decisions": 0,
+        "adapter_verdict_fail_closed_drops": 0,
+        "adapter_verdict_missing_verdicts": 0,
+        "adapter_verdict_stale_verdicts": 0,
+        "adapter_verdict_mismatched_verdicts": 0,
+        "adapter_verdict_invalid_actions": 0,
     }
     stats = source.stats()
     assert stats["frames_received"] == 5
@@ -413,3 +430,213 @@ def test_adapter_argument_validation():
         )
     assert source.exhausted is False
     assert sink.metrics()["adapter_transmitted"] == 0
+
+
+def _run_shimmed_adapter(payloads, *, verdict_path=None):
+    ruleset = parse_rules_text(RULES)
+    source, sink, pump, kernel, _session = make_adapter(
+        payloads, verdict_path=verdict_path
+    )
+    path = LivePath(CpuBatchClassifier(ruleset), max_inflight_batches=2)
+    decisions = run_xdp_adapter(
+        source, sink, path, batch_size=4, max_polls=50
+    )
+    return decisions, sink, pump, kernel, source
+
+
+def test_adapter_verdict_path_matches_direct_enforcement():
+    payloads = sample_payloads()
+    direct = _run_shimmed_adapter(payloads)
+    shimmed = _run_shimmed_adapter(
+        payloads, verdict_path=VerdictShimPath(slots=64)
+    )
+    assert [d.to_dict() for d in shimmed[0]] == [
+        d.to_dict() for d in direct[0]
+    ]
+    assert shimmed[3].captured_tx == direct[3].captured_tx
+    direct_metrics, shim_metrics = direct[1].metrics(), shimmed[1].metrics()
+    for key in (
+        "adapter_transmitted",
+        "adapter_dropped_freed",
+        "adapter_tx_full_drops",
+        "adapter_unmatched_decisions",
+        "adapter_logged",
+        "adapter_marked",
+    ):
+        assert shim_metrics[key] == direct_metrics[key], key
+    assert direct_metrics["adapter_verdict_map_slots"] == 0
+    assert direct_metrics["adapter_verdict_published"] == 0
+    assert shim_metrics["adapter_verdict_map_slots"] == 64
+    assert shim_metrics["adapter_verdict_published"] == 5
+    assert shim_metrics["adapter_verdict_map_overwrites"] == 0
+    assert shim_metrics["adapter_verdict_invalid_decisions"] == 0
+    assert shim_metrics["adapter_verdict_fail_closed_drops"] == 0
+    assert shimmed[1].verdict_path.stats()["published"] == 5
+    assert shimmed[2].free_chunks == direct[2].free_chunks
+    assert shimmed[4].in_flight == 0
+
+
+def test_adapter_verdict_path_small_map_overwrites_are_harmless():
+    payloads = sample_payloads()
+    direct = _run_shimmed_adapter(payloads)
+    shimmed = _run_shimmed_adapter(
+        payloads, verdict_path=VerdictShimPath(slots=2)
+    )
+    metrics = shimmed[1].metrics()
+    assert shimmed[3].captured_tx == direct[3].captured_tx
+    assert metrics["adapter_transmitted"] == direct[1].metrics()[
+        "adapter_transmitted"
+    ]
+    assert metrics["adapter_dropped_freed"] == direct[1].metrics()[
+        "adapter_dropped_freed"
+    ]
+    assert metrics["adapter_verdict_map_slots"] == 2
+    assert metrics["adapter_verdict_published"] == 5
+    assert metrics["adapter_verdict_map_overwrites"] == 3
+    assert metrics["adapter_verdict_mismatched_verdicts"] == 0
+    assert metrics["adapter_verdict_fail_closed_drops"] == 0
+
+
+@pytest.mark.parametrize(
+    "entry,expected_key",
+    [
+        (None, "adapter_verdict_missing_verdicts"),
+        (
+            XdpVerdictEntry(
+                action=int(XdpAction.PASS), frame=0, generation=9
+            ),
+            "adapter_verdict_stale_verdicts",
+        ),
+        (
+            XdpVerdictEntry(
+                action=int(XdpAction.PASS), frame=4, generation=0
+            ),
+            "adapter_verdict_mismatched_verdicts",
+        ),
+        (
+            XdpVerdictEntry(
+                action=int(XdpAction.TX), frame=0, generation=0
+            ),
+            "adapter_verdict_invalid_actions",
+        ),
+    ],
+)
+def test_adapter_verdict_path_fails_closed_on_shim_result(
+    entry, expected_key
+):
+    payloads = sample_payloads()[:1]
+    publish_map = XdpVerdictMap(4)
+    shim_map = XdpVerdictMap(4)
+    if entry is not None:
+        shim_map.put(entry)
+    verdict_path = VerdictShimPath(
+        verdict_map=publish_map, shim=XdpActionShim(shim_map)
+    )
+    source, sink, pump, kernel, _session = make_adapter(
+        payloads, verdict_path=verdict_path
+    )
+    frames = source.receive(4)
+    assert [frame.index for frame in frames] == [0]
+    sink.emit(LiveDecision(index=0, action="pass", mark=True))
+    metrics = sink.metrics()
+    assert sink.transmitted == 0
+    assert sink.dropped_freed == 1
+    assert sink.logged == 1
+    assert sink.marked == 0
+    assert metrics["adapter_verdict_fail_closed_drops"] == 1
+    assert metrics[expected_key] == 1
+    assert metrics["adapter_verdict_published"] == 1
+    assert source.in_flight == 0
+    assert pump.chunks_freed == 1
+    assert kernel.captured_tx == []
+
+
+def test_adapter_verdict_path_invalid_decision_is_published_fail_closed():
+    source, sink, pump, kernel, _session = make_adapter(
+        sample_payloads()[:1], verdict_path=VerdictShimPath(slots=4)
+    )
+    frames = source.receive(4)
+    assert [frame.index for frame in frames] == [0]
+    sink.emit(LiveDecision(index=0, action="allow", verdict_action=None))
+    metrics = sink.metrics()
+    assert sink.transmitted == 0
+    assert sink.dropped_freed == 1
+    assert sink.logged == 1
+    assert sink.marked == 0
+    assert metrics["adapter_verdict_invalid_decisions"] == 1
+    assert metrics["adapter_verdict_published"] == 1
+    assert metrics["adapter_verdict_fail_closed_drops"] == 0
+    assert source.in_flight == 0
+    assert pump.chunks_freed == 1
+    assert kernel.captured_tx == []
+
+
+def test_adapter_verdict_path_unmatched_decision_not_published():
+    _source, sink, _pump, _kernel, _session = make_adapter(
+        (), verdict_path=VerdictShimPath(slots=8)
+    )
+    sink.emit(LiveDecision(index=7, action="drop"))
+    metrics = sink.metrics()
+    assert sink.unmatched_decisions == 1
+    assert metrics["adapter_verdict_map_slots"] == 8
+    assert metrics["adapter_verdict_published"] == 0
+    assert sink.verdict_path.shim.applied == 0
+
+
+def test_adapter_verdict_path_stamps_producing_generation():
+    payloads = sample_payloads()[:1]
+    verdict_path = VerdictShimPath(slots=8, generation=0)
+    source, sink, _pump, kernel, _session = make_adapter(
+        payloads, verdict_path=verdict_path
+    )
+    frames = source.receive(4)
+    assert [frame.index for frame in frames] == [0]
+    sink.emit(LiveDecision(index=0, action="pass", generation=3))
+    entry = verdict_path.verdict_map.get(0)
+    assert entry is not None
+    assert entry.frame == 0
+    assert entry.generation == 3
+    assert entry.action == int(XdpAction.PASS)
+    assert verdict_path.stats()["fail_closed_drops"] == 0
+    assert verdict_path.stats()["stale_verdicts"] == 0
+    assert sink.transmitted == 1
+    assert kernel.captured_tx == payloads
+
+
+def test_adapter_verdict_path_follows_live_policy_reload():
+    payloads = sample_payloads()
+    ruleset = parse_rules_text(RULES)
+    verdict_path = VerdictShimPath(slots=64)
+    source, sink, _pump, _kernel, _session = make_adapter(
+        payloads, verdict_path=verdict_path
+    )
+    path = LivePath(CpuBatchClassifier(ruleset), max_inflight_batches=2)
+    old_generation = path.metrics()["policy_generation"]
+    first = source.receive(2)
+    assert [frame.index for frame in first] == [0, 1]
+    first_decisions = path.process_batch(first)
+    for decision in first_decisions:
+        assert decision.generation == old_generation
+        sink.emit(decision)
+    path.stage(ruleset, source="reload")
+    snapshot = path.activate()
+    assert snapshot is not None
+    assert snapshot.generation == old_generation + 1
+    rest = source.receive(4)
+    assert [frame.index for frame in rest] == [2, 3, 4]
+    for decision in path.process_batch(rest):
+        assert decision.generation == snapshot.generation
+        sink.emit(decision)
+    assert verdict_path.verdict_map.get(0).generation == old_generation
+    assert verdict_path.verdict_map.get(1).generation == old_generation
+    for index in (2, 3, 4):
+        assert verdict_path.verdict_map.get(index).generation == (
+            snapshot.generation
+        )
+    metrics = sink.metrics()
+    assert metrics["adapter_verdict_published"] == 5
+    assert metrics["adapter_verdict_map_slots"] == 64
+    assert metrics["adapter_verdict_fail_closed_drops"] == 0
+    assert metrics["adapter_verdict_stale_verdicts"] == 0
+    assert sink.transmitted == 3
+    assert sink.dropped_freed == 2
