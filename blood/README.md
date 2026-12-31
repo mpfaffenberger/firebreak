@@ -13,8 +13,9 @@ This directory is the Blood workspace for the Firebreak rewrite. The Python pack
 | `firebreak.flow` | `flow.blood` | 64-bit FNV-1a 5-tuple flow hash |
 | `firebreak.flowtable` | `flowtable.blood` | bidirectional flow table, TCP state machine, idle-timeout expiry |
 | `firebreak.cli` (`flows` text mode) | `main.blood` | `flows PCAPFILE` text output (update lines, counters, active states, flows) |
+| `firebreak.signatures` | `signatures.blood` | signature YAML model/parser/validation, literal `content`/`hex` and byte-regex matching with `nocase`, header predicates, scanner counters and summary; verified against Python `firebreak.signatures` by unit + generated parity tests |
 
-Not ported yet: `--json` output, `--reload`, NAT, payload bytes/signatures, stream/live-path/GPU slices, `bench`, `doctor`, and the rest of the CLI. See [`docs/blood-rewrite.md`](../docs/blood-rewrite.md) for the phase plan and follow-ups.
+Not ported yet: `--json` output, `--reload`, NAT, payload capture and signature-scanner CLI/alert wiring, stream/live-path/GPU slices, `bench`, `doctor`, and the rest of the CLI. See [`docs/blood-rewrite.md`](../docs/blood-rewrite.md) for the phase plan and follow-ups.
 
 ## Run it
 
@@ -47,5 +48,7 @@ The `yaml` dependency is pinned to Blood `v0.0.28` in `package.lock`. On non-Win
 - `fixtures/*.flows.expected.txt` — exact Python `firebreak flows` text output (LF-normalized)
 
 With Blood installed, `python -m pytest tests/test_blood_port.py -q` runs `blood check`/`test`/`lint`, builds the binary, and compares its output against the Python oracle. Set `BLOOD_BIN` if `blood` is not on `PATH`.
+
+`signatures_parity_tests.blood` is generated from the Python reference (`firebreak.signatures`) by `blood/parity/check_signatures_parity.py`; regenerate with `python blood/parity/check_signatures_parity.py` from the repo root.
 
 Blood's `*_tests.blood` files are pure in-memory tests and embed the same golden fixture, so `blood test` passes without a filesystem or Python.

@@ -84,7 +84,7 @@ python -m firebreak gpu-bench --rules rules.yaml --batch-sizes 64,256,1024,4096 
 
 Firebreak is being rewritten from Python into [Blood](https://blood-lang.org) — a fast, memory-safe, effect-typed language with no GC. The Python implementation stays as the differential oracle while each slice gets ported, tested, and merged.
 
-**Landed:** the Phase 0 core path in [`blood/`](blood/) — v1 YAML rule model/parser, classic pcap reader, Ethernet/VLAN/IPv4/TCP/UDP/ICMP frame parser, CPU first-match classifier, and `firebreak pcap` text output — plus the Phase 1 flow table: FNV-1a flow hashing, TCP connection tracking with idle timeouts, and `firebreak flows` text output, both verified against the Python reference on the shared fixtures. See [docs/blood-rewrite.md](docs/blood-rewrite.md) for scope, parity notes and the next slices.
+**Landed:** the Phase 0 core path in [`blood/`](blood/) — v1 YAML rule model/parser, classic pcap reader, Ethernet/VLAN/IPv4/TCP/UDP/ICMP frame parser, CPU first-match classifier, and `firebreak pcap` text output — plus the Phase 1 flow table: FNV-1a flow hashing, TCP connection tracking with idle timeouts, and `firebreak flows` text output, both verified against the Python reference on the shared fixtures, and the Phase 3 CPU payload signature scanner (`blood/signatures.blood`) verified against `firebreak.signatures`. See [docs/blood-rewrite.md](docs/blood-rewrite.md) for scope, parity notes and the next slices.
 
 ## Docs
 
