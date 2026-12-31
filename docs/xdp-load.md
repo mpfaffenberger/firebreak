@@ -95,7 +95,8 @@ issuing syscalls: ifindex, generation, map/program/link attributes and
 the `map_fd_patch` record (`ld_map`/`BPF_PSEUDO_MAP_FD ldimm64`),
 the fd flow (including the patch step between `BPF_MAP_CREATE` and
 `BPF_PROG_LOAD`), and the ordered `MAP_CREATE`/`PROG_LOAD`/`LINK_CREATE`
-syscalls.
+syscalls. With `verify=True` the document also carries a `verification`
+key with the `firebreak.xdpverify` result for the template program.
 
 ## CLI: `firebreak xdp-load`
 
@@ -106,11 +107,17 @@ python -m firebreak xdp-load --ifindex 2 --map-slots 64 --generation 1 --json
 
 Options: `--ifindex N` (default 1), `--map-slots N` (power of two, default
 256), `--generation N` (default 0), `--map-flags FLAGS`, `--map-name NAME`,
-`--license TEXT`, `--prog-name NAME`, `--prog-flags FLAGS`, `--dry-run`, and
-`--json`.
+`--license TEXT`, `--prog-name NAME`, `--prog-flags FLAGS`, `--dry-run`,
+`--verify`, and `--json`.
 
 - `--dry-run` prints the resolved load, map-fd patch, fd flow, syscalls, and
   disassembly (or the JSON document); it works on any host.
+- `--verify` runs `firebreak.xdpverify.verify_verdict_program` on the
+  template (expecting placeholder map fd 0) before `BPF_MAP_CREATE` and on
+  the map-fd-patched program (expecting the returned map fd) before
+  `BPF_PROG_LOAD`; dry-run text output gains a `Verification: passed`
+  block and JSON gains a `verification` key. Verification failures exit `2`
+  with `error: pc N: ...` before any `bpf()` syscall.
 - Without `--dry-run`, the load runs with the real `bpf()` syscall, prints the
   loaded fds and patched disassembly, then closes the fds (detaching the
   link) so the CLI proves the load rather than holding the interface
@@ -136,9 +143,15 @@ map elements through the real key/value buffers.
   simulated map, evaluated through the patched instruction bytes, and
   matched against the CPU reference; stale generations and two-slot
   collisions fail closed.
+- `tests/test_gpu_xdpverify.py` runs 2 real RTX 3090 tests: the program
+  bytes loaded by a verified session are re-verified with the patched map
+  fd, GPU decisions for 10- and 40-frame batches are published and
+  evaluated to match the CPU reference, and a tampered exit action is
+  rejected as `disallowed_return`.
 
 ## Out of scope
 
 Real Linux kernel `bpf()` verification/attach results (no Linux kernel on the
-Windows host), kernel verifier behavior beyond the modelled subset, and a
+Windows host), kernel verifier behavior beyond the modelled subset (the
+offline pre-load model is [firebreak.xdpverify](xdp-verify.md)), and a
 live AF_XDP packet loop wired to the loaded program.

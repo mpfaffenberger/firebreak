@@ -172,9 +172,17 @@ instruction buffer before `BPF_PROG_LOAD` (via the new
 `execute_bpf_load(program_for_map_fd=...)` hook), and returns an
 `XdpProgramSession` that publishes/reads 16-byte verdict entries, clears
 slots fail-closed, and evaluates the loaded bytecode over the live map;
-tested with a simulated `bpf()` kernel and on the RTX 3090. A live Linux
-socket beyond that offline adapter, a Linux `libdpdk` runtime behind the
-DPDK executor, and running the loader against a real Linux kernel remain
+tested with a simulated `bpf()` kernel and on the RTX 3090. The pre-load
+verifier model is implemented in `firebreak.xdpverify` /
+`firebreak xdp-verify` (see [xdp-verify.md](xdp-verify.md)): it statically
+verifies the emitted verdict program over the interpreter's instruction
+subset (register kinds, stack initialization, context/map-value bounds and
+null checks, helper arguments, forward-only jump targets, map fd pinning)
+and proves every reachable exit returns `XDP_DROP` or `XDP_PASS`, with
+`xdp-load --verify` checking the template and map-fd-patched program
+before `BPF_PROG_LOAD`; tested on the RTX 3090. A live Linux socket beyond
+that offline adapter, a Linux `libdpdk` runtime behind the DPDK executor,
+and running the loader and its verifier against a real Linux kernel remain
 open.
 
 ## Phase 5 — Ecosystem

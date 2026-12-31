@@ -182,6 +182,10 @@ from .xdpprogram import (
 )
 from .xdppump import XdpRingPump
 from .xdpsim import SimulatedXdpKernel
+from .xdpverify import (
+    parse_xdp_action_list,
+    verify_xdp_program,
+)
 
 
 def _positive_int(value: str) -> int:
@@ -1789,6 +1793,14 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     xdp_load_parser.add_argument(
+        "--verify",
+        action="store_true",
+        help=(
+            "run the static eBPF verdict-program verifier on the template "
+            "and the map-fd-patched program before bpf() syscalls"
+        ),
+    )
+    xdp_load_parser.add_argument(
         "--dry-run",
         action="store_true",
         help=("resolve the load and map-fd patch without issuing bpf() syscalls"),
@@ -1797,6 +1809,76 @@ def build_parser() -> argparse.ArgumentParser:
         "--json",
         action="store_true",
         help="emit one JSON document with the loaded verdict program",
+    )
+
+    xdp_verify_parser = subparsers.add_parser(
+        "xdp-verify",
+        help="statically verify an eBPF XDP verdict program",
+    )
+    xdp_verify_parser.add_argument(
+        "--program",
+        metavar="FILE",
+        help=(
+            "raw eBPF instruction bytes to verify "
+            "(default: emit the standard verdict program)"
+        ),
+    )
+    xdp_verify_parser.add_argument(
+        "--map-fd",
+        type=_nonnegative_int,
+        default=0,
+        metavar="FD",
+        help=("verdict map fd used when emitting the standard program (default: 0)"),
+    )
+    xdp_verify_parser.add_argument(
+        "--map-slots",
+        type=_positive_int,
+        default=256,
+        metavar="N",
+        help="verdict map slots, a power of two (default: 256)",
+    )
+    xdp_verify_parser.add_argument(
+        "--generation",
+        type=_nonnegative_int,
+        default=0,
+        metavar="N",
+        help="policy generation the program accepts (default: 0)",
+    )
+    xdp_verify_parser.add_argument(
+        "--expect-map-fd",
+        type=_nonnegative_int,
+        default=None,
+        metavar="FD",
+        help="require every ld_map reference to use this map fd",
+    )
+    xdp_verify_parser.add_argument(
+        "--value-size",
+        type=_positive_int,
+        default=16,
+        metavar="N",
+        help="map value size used for map-value bounds checks (default: 16)",
+    )
+    xdp_verify_parser.add_argument(
+        "--max-insns",
+        type=_positive_int,
+        default=None,
+        metavar="N",
+        help="instruction-count limit (default: verifier default)",
+    )
+    xdp_verify_parser.add_argument(
+        "--allow-return",
+        default="pass,drop",
+        metavar="LIST",
+        help=(
+            "comma-separated XDP actions every exit may return: aborted, "
+            "drop, pass, tx, redirect, or integer codes, or 'any' "
+            "(default: pass,drop)"
+        ),
+    )
+    xdp_verify_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="emit one JSON document with the verification result",
     )
 
     dpdk_plan_parser = subparsers.add_parser(
@@ -4644,6 +4726,42 @@ def format_xdp_load_lines(document: dict[str, Any]) -> list[str]:
     lines.append("Disassembly (map_fd placeholder):")
     for line in prog["disassembly"]:
         lines.append(f"  {line}")
+    if "verification" in document:
+        lines.append("Verification: passed")
+        for line in format_xdp_verify_lines(document["verification"]):
+            lines.append(f"  {line}")
+    return lines
+
+
+def format_xdp_verify_lines(document: dict[str, Any]) -> list[str]:
+    lines = [
+        f"XDP program verified: {document['insn_count']} instructions "
+        f"({document['program_size']} bytes), map value "
+        f"{document['value_size']} bytes",
+    ]
+    if "source" in document:
+        lines.append(f"  source: {document['source']}")
+    lines.extend([
+        f"  reachable instructions: {document['reachable_insn_count']} "
+        f"of {document['insn_count']}",
+        f"  exits: {document['exit_count']}",
+    ])
+    names = document["exit_action_names"]
+    for pc, code, name in zip(
+        document["exit_pcs"], document["exit_actions"], names
+    ):
+        action = "unknown scalar" if code is None else f"{name} ({code})"
+        lines.append(f"    pc {pc:04d} -> {action}")
+    if document["helper_calls"]:
+        calls = ", ".join(
+            f"map_lookup at pc {pc:04d}" for pc in document["helper_calls"]
+        )
+        lines.append(f"  helper calls: {calls}")
+    else:
+        lines.append("  helper calls: none")
+    map_fds = ", ".join(str(fd) for fd in document["map_fds"]) or "none"
+    lines.append(f"  map fds: {map_fds}")
+    lines.append(f"  stack bytes initialized: {document['stack_bytes']}")
     return lines
 
 
@@ -4656,6 +4774,7 @@ def _run_xdp_load(args: argparse.Namespace) -> int:
         "license": args.license,
         "prog_name": args.prog_name,
         "prog_flags": 0 if args.prog_flags is None else args.prog_flags,
+        "verify": args.verify,
     }
     if args.dry_run:
         try:
@@ -4997,6 +5116,61 @@ def _run_xdp_program(args: argparse.Namespace) -> int:
         sys.stdout.write("\n")
     else:
         for line in format_xdp_program_lines(document):
+            print(line)
+    sys.stdout.flush()
+    return 0
+
+
+def _run_xdp_verify(args: argparse.Namespace) -> int:
+    try:
+        if args.allow_return.strip().lower() == "any":
+            allowed = None
+        else:
+            allowed = parse_xdp_action_list(args.allow_return)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    kwargs: dict[str, Any] = {"value_size": args.value_size}
+    if allowed is not None:
+        kwargs["allowed_returns"] = allowed
+    if args.expect_map_fd is not None:
+        kwargs["expect_map_fd"] = args.expect_map_fd
+    if args.max_insns is not None:
+        kwargs["max_insns"] = args.max_insns
+    if args.program is None:
+        try:
+            program: Any = build_verdict_program(
+                map_fd=args.map_fd,
+                map_slots=args.map_slots,
+                generation=args.generation,
+            )
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        source = "generated standard verdict program"
+    else:
+        try:
+            with open(args.program, "rb") as handle:
+                program = handle.read()
+        except OSError as exc:
+            print(
+                f"error: cannot read program file {args.program}: {exc}",
+                file=sys.stderr,
+            )
+            return 1
+        source = args.program
+    try:
+        result = verify_xdp_program(program, **kwargs)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    document = result.to_dict()
+    document["source"] = source
+    if args.json:
+        json.dump(document, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+    else:
+        for line in format_xdp_verify_lines(document):
             print(line)
     sys.stdout.flush()
     return 0
@@ -5901,6 +6075,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_xdp_program(args)
     if args.command == "xdp-load":
         return _run_xdp_load(args)
+    if args.command == "xdp-verify":
+        return _run_xdp_verify(args)
     if args.command == "xdp-config":
         return _run_xdp_config(args)
     if args.command == "xdp-exec":

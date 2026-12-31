@@ -202,4 +202,6 @@ $ firebreak bpf-plan --program verdict.bpf --map-slots 64
 
 Making `bpf()` syscalls, creating real maps, loading or attaching the program
 in a Linux kernel (that is `firebreak.bpfexec` on a Linux host), libbpf/BTF
-object generation, and kernel verifier behavior beyond this subset.
+object generation, and kernel verifier behavior beyond this subset. The
+static pre-load check modelled over this subset is
+[firebreak.xdpverify](xdp-verify.md) (`firebreak xdp-verify`).
