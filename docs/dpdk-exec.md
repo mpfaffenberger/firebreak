@@ -197,8 +197,11 @@ the suite runs on any host, including the Windows RTX 3090 host.
 
 - Linux `libdpdk` ctypes runtime implementing `DpdkRuntime`, wired to a real
 EAL/ethdev library (RSS key/hash flags applied via `rte_eth_dev_configure`).
-- The burst path (`rte_eth_rx_burst`/`rte_eth_tx_burst`) feeding
-`DpdkSource` / `DpdkVerdictSink` once a port is up.
+- The burst path (`rte_eth_rx_burst`/`rte_eth_tx_burst`) is now on the
+runtime boundary and wired in `firebreak.dpdkburst` / `firebreak dpdk-burst`
+over the simulated runtime; see [dpdk-burst.md](dpdk-burst.md). A real
+`libdpdk` runtime still needs to implement the same six burst methods on
+Linux.
 - `rte_eal_cleanup` and `rte_eth_dev_reset` in teardown, and per-port
 `rte_eth_dev_info` capability checks before configure.
 - Port statistics and link polling (`rte_eth_stats_get`,

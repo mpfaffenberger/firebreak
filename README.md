@@ -84,6 +84,14 @@ boundaries, submit with backpressure drain/retry, immediate drain to
 queue-affine TX, stall detection, `dpdk_adapter_*` counters and
 telemetry, tested on the CPU reference and the RTX 3090; see
 [docs/dpdk-adapter.md](docs/dpdk-adapter.md).
+The DPDK bring-up executor's runtime boundary also carries the post-bring-up
+burst path (`firebreak.dpdkburst`, `firebreak dpdk-burst`): after a port
+starts, `eth_rx_burst` / `eth_tx_burst` / `eth_tx_drain` / `pktmbuf_free`
+move opaque mbuf handles between the simulated runtime and a `FrameSource` /
+`VerdictSink` pair, replaying a pcap through `LivePath` with fail-closed TX
+drops, multi-segment jumbo frames, RSS steering, and pool-pressure
+backpressure; tested against the CPU reference and the RTX 3090; see
+[docs/dpdk-burst.md](docs/dpdk-burst.md).
 Threaded producer/consumer ingestion (`firebreak.threaded`, `firebreak ingest
 --pipeline threaded`) fills the bounded ingress ring on a producer thread and
 classifies/enforces batches on a consumer thread with condition wakeups,
@@ -104,7 +112,7 @@ shard its verdict map and action shim per RX queue
 (`ShardedVerdictMap`, `ShardedActionShim`,
 `dpdk-mq-replay --verdict-map-slots N`). `ingest`, `xdp-replay`,
 `xdp-apply`, `xdp-adapter`, `dpdk-replay`, `dpdk-mq-replay`, and
-`dpdk-adapter` can serve
+`dpdk-adapter`, and `dpdk-burst` can serve
 their combined metric families over HTTP with `--serve [HOST:]PORT` /
 `--serve-seconds N` (the same `/metrics`, `/`, and `/healthz` routes as
 `live-apply --serve`), and `flows`, `nat`, `scan`, and `stream-scan` do the
@@ -224,7 +232,9 @@ snapshots into a fail-closed `PortHealthMonitor`; see
 [docs/dpdk-stats.md](docs/dpdk-stats.md).
 A live Linux AF_XDP adapter loop wired to a real socket beyond the offline
 pump adapter, a real DPDK/EAL packet pump loop beyond the offline
-`dpdk-adapter` model, and loading the emitted eBPF
+`dpdk-adapter` model, a real Linux `libdpdk` runtime behind the DPDK
+bring-up and burst boundary (the simulated burst path and `firebreak
+dpdk-burst` are implemented offline), and loading the emitted eBPF
 verdict program into a real kernel from this host (beyond the injectable
 `firebreak.xdpload` boundary) remain open. See
 [docs/live-path.md](docs/live-path.md),
@@ -234,6 +244,7 @@ verdict program into a real kernel from this host (beyond the injectable
 [docs/bpf-exec.md](docs/bpf-exec.md), [docs/xdp-exec.md](docs/xdp-exec.md),
 [docs/xdp-io.md](docs/xdp-io.md), [docs/xdp-pump.md](docs/xdp-pump.md),
 [docs/dpdk-init.md](docs/dpdk-init.md), [docs/dpdk-exec.md](docs/dpdk-exec.md),
+[docs/dpdk-burst.md](docs/dpdk-burst.md),
 [docs/xdp-adapter.md](docs/xdp-adapter.md),
 [docs/dpdk-adapter.md](docs/dpdk-adapter.md),
 [docs/xdp-program.md](docs/xdp-program.md),
@@ -268,13 +279,13 @@ counter-match, throughput/latency, and signed change-fraction gauges labeled
 with the suite, check, and benchmark engine. Pipeline metric families
 (`ingest_metrics`, `xdp_model_metrics`, `xdp_action_model_metrics`,
 `xdp_adapter_metrics`, `dpdk_model_metrics`, `dpdk_queue_model_metrics`,
-`dpdk_adapter_metrics`) export the bounded ingress ring, threaded
-pipeline, AF_XDP, AF_XDP pump adapter, DPDK, DPDK multi-queue, DPDK
-multi-queue pump adapter, and XDP action shim counters through
-`firebreak ingest`, `firebreak xdp-replay`, `firebreak xdp-apply`,
-`firebreak xdp-adapter`, `firebreak dpdk-replay`, `firebreak
-dpdk-mq-replay`, and `firebreak dpdk-adapter`
-(`--prometheus`/`--dashboard`/`--otlp-file`/`--serve`),
+`dpdk_adapter_metrics`, `dpdk_burst_model_metrics`) export the bounded
+ingress ring, threaded pipeline, AF_XDP, AF_XDP pump adapter, DPDK, DPDK
+multi-queue, DPDK multi-queue pump adapter, DPDK runtime burst path, and XDP
+action shim counters through `firebreak ingest`, `firebreak xdp-replay`,
+`firebreak xdp-apply`, `firebreak xdp-adapter`, `firebreak dpdk-replay`,
+`firebreak dpdk-mq-replay`, `firebreak dpdk-adapter`, and `firebreak
+dpdk-burst` (`--prometheus`/`--dashboard`/`--otlp-file`/`--serve`),
 combining them with the live-path samples. Environment and packaging checks
 (`firebreak.setupcheck`, `firebreak doctor`) plus the RTX 3090 setup and
 packaging guide round out Phase 5. See [docs/setup.md](docs/setup.md).
@@ -368,7 +379,8 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
   table, NAT, payload signatures, TCP streams, and the benchmark suite, and
   `live-apply`/`flows`/`nat`/`scan`/`stream-scan`/`bench-suite` and the
   pipeline commands (`ingest`, `xdp-replay`, `xdp-apply`, `xdp-adapter`,
-  `dpdk-replay`, `dpdk-mq-replay`) `--prometheus`/`--dashboard`/`--serve`/
+  `dpdk-replay`, `dpdk-mq-replay`, `dpdk-burst`) `--prometheus`/
+  `--dashboard`/`--serve`/
   `--otlp-*`.
 - [Live path](docs/live-path.md) — Phase 4 fail-closed verdict application,
   action mapping, fail-closed drop rules, backpressure, live rule reload,
@@ -442,6 +454,11 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
   execution over an injectable ethdev runtime: ordered plan steps, rollback
   on failure, a teardown session with `firebreak.dpdkexec`, and
   `firebreak dpdk-exec`.
+- [DPDK runtime burst path](docs/dpdk-burst.md) — Phase 4 post-bring-up
+  `rte_eth_rx_burst`/`rte_eth_tx_burst`/TX-drain/mbuf-free runtime boundary,
+  the `DpdkBurstSource`/`DpdkBurstVerdictSink` adapters, fail-closed TX
+  drops, multi-segment jumbo frames, and `firebreak dpdk-burst` with
+  `dpdk_burst_*` telemetry.
 - [DPDK RETA plan](docs/dpdk-reta.md) — Phase 4 DPDK RSS redirection
   table builders, `rte_eth_rss_reta_entry64` codec, the
   `rte_eth_dev_rss_reta_update` step, and `firebreak dpdk-reta`.

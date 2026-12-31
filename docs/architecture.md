@@ -1290,3 +1290,25 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     JSON. No GPU code changed; `tests/test_dpdkstats.py` (38 tests) and the
     full suite including `tests/test_gpu_smoke.py` passed on the RTX 3090
     host. See [dpdk-stats.md](dpdk-stats.md).
+
+57. **Phase 4 DPDK runtime burst path (`rte_eth_rx_burst` /
+    `rte_eth_tx_burst`).** Extends `firebreak.dpdkexec.DpdkRuntime` and
+    `SimulatedDpdkRuntime` with the post-bring-up burst boundary:
+    `eth_rx_burst` returns `DpdkBurstPacket` handles carrying metadata and
+    payload bytes, `eth_tx_burst` accepts handles up to the TX ring and
+    consumes accepted ones, `eth_tx_drain` completes queued TX and frees its
+    mbufs, `pktmbuf_free` releases chains on drop/fail-closed paths, and
+    `eth_rx_pending`/`eth_burst_metrics` report replay state and counters.
+    `SimulatedDpdkRuntime` builds the burst data plane on `eth_dev_start`
+    from the plan's mempool and queue configuration (`mbuf_size =
+    data_room_size - 128`, per-queue descriptor sizes, RSS key, optional
+    `max_segments` jumbo chains) and invalidates in-flight handles on stop.
+    New `firebreak.dpdkburst` adds `DpdkBurstSource` (round-robin RX burst
+    polling), `DpdkBurstVerdictSink` (queue-affine TX burst with a single
+    drain-and-retry and fail-closed `tx_full_drops`/`tx_error_drops`/
+    `free_errors`), `pump_dpdk_burst` (pool-pressure restart plus final TX
+    drain), and `dpdk_burst_metrics`; `firebreak dpdk-burst` wires bring-up,
+    pcap replay, LivePath, telemetry (`dpdk_burst_model_metrics`), and fault
+    injection. Tested in `tests/test_dpdkburst.py` (9 tests) and on the RTX
+    3090 in `tests/test_gpu_dpdkburst.py` (5 tests); full suite green. See
+    [dpdk-burst.md](dpdk-burst.md).

@@ -76,8 +76,15 @@ from .dpdkexec import (
     DPDK_ERRNO_NAMES,
     DPDK_OPERATIONS,
     DpdkExecError,
+    DpdkRuntimeError,
     SimulatedDpdkRuntime,
     execute_dpdk_plan,
+)
+from .dpdkburst import (
+    DpdkBurstSource,
+    DpdkBurstVerdictSink,
+    dpdk_burst_metrics,
+    pump_dpdk_burst,
 )
 from .dpdkreta import DpdkRetaPlan, describe_dpdk_reta
 from .dpdkrss import (
@@ -137,6 +144,7 @@ from .telemetry import (
     OtlpExportError,
     OtlpHttpExporter,
     bench_suite_metrics,
+    dpdk_burst_model_metrics,
     dpdk_model_metrics,
     dpdk_adapter_metrics,
     dpdk_queue_model_metrics,
@@ -1977,6 +1985,103 @@ def build_parser() -> argparse.ArgumentParser:
         "--json",
         action="store_true",
         help="emit one JSON document with the executed bring-up",
+    )
+
+    dpdk_burst_parser = subparsers.add_parser(
+        "dpdk-burst",
+        help=(
+            "bring up a simulated DPDK port and replay a pcap through "
+            "runtime RX/TX bursts"
+        ),
+    )
+    _add_dpdk_bringup_arguments(dpdk_burst_parser)
+    dpdk_burst_parser.add_argument(
+        "--rules", "-r", required=True, metavar="FILE", help="YAML rules file"
+    )
+    dpdk_burst_parser.add_argument(
+        "--engine",
+        choices=("cpu", "gpu"),
+        default="cpu",
+        help="classification engine (default: cpu)",
+    )
+    dpdk_burst_parser.add_argument(
+        "--batch-size",
+        type=_positive_int,
+        default=256,
+        metavar="N",
+        help="frames per ring batch (default: 256)",
+    )
+    dpdk_burst_parser.add_argument(
+        "--ring-capacity",
+        type=_positive_int,
+        default=1024,
+        metavar="N",
+        help="bounded ingress ring capacity in frames (default: 1024)",
+    )
+    dpdk_burst_parser.add_argument(
+        "--max-inflight",
+        type=_positive_int,
+        default=4,
+        metavar="N",
+        help="maximum queued batches before backpressure (default: 4)",
+    )
+    dpdk_burst_parser.add_argument(
+        "--quarantine-after",
+        type=_positive_int,
+        default=None,
+        metavar="N",
+        help=(
+            "latch fail-closed quarantine after N consecutive classifier "
+            "faults (default: disabled)"
+        ),
+    )
+    dpdk_burst_parser.add_argument(
+        "--mbuf-segments",
+        type=_positive_int,
+        default=1,
+        metavar="N",
+        help=(
+            "maximum mbuf segments chained per frame for jumbo "
+            "frames (default: 1)"
+        ),
+    )
+    dpdk_burst_parser.add_argument(
+        "--threads",
+        type=_positive_int,
+        default=256,
+        metavar="N",
+        help="CUDA threads per block for --engine gpu (default: 256)",
+    )
+    dpdk_burst_parser.add_argument(
+        "--avail-ports",
+        type=_nonnegative_int,
+        default=None,
+        metavar="N",
+        help="simulated ethdev port count (default: derived from the plan)",
+    )
+    dpdk_burst_parser.add_argument(
+        "--fault",
+        action="append",
+        type=_dpdk_fault_arg,
+        default=[],
+        metavar="OP[:ERRNO]",
+        help=(
+            "inject a simulated runtime failure for OP with an optional "
+            "Linux errno name or nonzero integer (repeatable; default EIO)"
+        ),
+    )
+    dpdk_burst_parser.add_argument(
+        "--json",
+        action="store_true",
+        help=(
+            "emit one JSON document with decisions, dpdk_burst, ring, "
+            "and live metrics"
+        ),
+    )
+    _add_stage_export_arguments(dpdk_burst_parser)
+    _add_serve_arguments(dpdk_burst_parser)
+    dpdk_burst_parser.add_argument(
+        "pcap", metavar="PCAP", help="classic pcap file to replay"
     )
 
     dpdk_reta_parser = subparsers.add_parser(
@@ -5928,6 +6033,230 @@ def _run_dpdk_exec(args: argparse.Namespace) -> int:
     return 0
 
 
+def format_dpdk_burst_line(metrics: dict[str, Any]) -> str:
+    line = (
+        f"DPDK-BURST: port {metrics['dpdk_burst_port_id']}: "
+        f"{metrics['dpdk_burst_frames_received']} received, "
+        f"{metrics['dpdk_burst_enforced_passed']} transmitted, "
+        f"{metrics['dpdk_burst_enforced_dropped']} dropped, "
+        f"{metrics['dpdk_burst_tx_full_drops']} tx-full drops, "
+        f"{metrics['dpdk_burst_frames_in_flight']} in flight, "
+        f"{metrics['dpdk_burst_handles_in_flight']} handles in flight, "
+        f"{metrics['dpdk_burst_rx_queues']} RX / "
+        f"{metrics['dpdk_burst_tx_queues']} TX queues, "
+        f"{metrics['dpdk_burst_rss_fallbacks']} RSS fallbacks"
+    )
+    extras: list[str] = []
+    if metrics["dpdk_burst_tx_error_drops"]:
+        extras.append(
+            f"{metrics['dpdk_burst_tx_error_drops']} tx-error drops"
+        )
+    if metrics["dpdk_burst_runtime_errors"]:
+        extras.append(
+            f"{metrics['dpdk_burst_runtime_errors']} runtime errors"
+        )
+    if metrics["dpdk_burst_free_errors"]:
+        extras.append(
+            f"{metrics['dpdk_burst_free_errors']} free errors"
+        )
+    if metrics["dpdk_burst_segmented_frames"]:
+        extras.append(
+            f"{metrics['dpdk_burst_segmented_frames']} segmented"
+        )
+    for extra in extras:
+        line += ", " + extra
+    return line
+
+
+def _run_dpdk_burst(args: argparse.Namespace) -> int:
+    if _serve_seconds_requires_serve(args):
+        return 2
+    try:
+        ruleset = load_rules_file(args.rules)
+    except RuleError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(
+            f"error: cannot read rules file {args.rules}: {exc}",
+            file=sys.stderr,
+        )
+        return 1
+
+    gpu_name: str | None = None
+    if args.engine == "gpu":
+        try:
+            from .gpu import GpuUnavailableError, gpu_device_name
+
+            classifier: Any = GpuBatchClassifier(
+                ruleset, threads_per_block=args.threads
+            )
+        except ImportError as exc:
+            print(
+                f"error: GPU dependencies are not installed: {exc}",
+                file=sys.stderr,
+            )
+            return 2
+        except GpuUnavailableError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        gpu_name = gpu_device_name()
+        engine = "gpu-live"
+    else:
+        classifier = CpuBatchClassifier(ruleset)
+        engine = "cpu-live"
+
+    try:
+        plan = _build_dpdk_init_plan(args)
+        faults: dict[str, int] = {}
+        for operation, code in args.fault or ():
+            if operation in faults:
+                raise ValueError(f"duplicate fault for {operation}")
+            faults[operation] = code
+        nb_ports = args.avail_ports
+        if nb_ports is None:
+            required = max(port.port_id for port in plan.ports) + 1
+            nb_ports = max(2, required)
+        runtime = SimulatedDpdkRuntime(
+            nb_ports=nb_ports,
+            fail_on=faults,
+            max_segments=args.mbuf_segments,
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        frames = list(iter_pcap_frames_file(args.pcap))
+    except PcapError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(
+            f"error: cannot read pcap file {args.pcap}: {exc}",
+            file=sys.stderr,
+        )
+        return 1
+
+    try:
+        session = execute_dpdk_plan(plan, runtime=runtime)
+    except (DpdkExecError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    decisions: list[LiveDecision] = []
+    ingest_metrics: dict[str, Any] = {}
+    live_metrics: dict[str, Any] = {}
+    burst_doc: dict[str, Any] = {}
+    status = 0
+    try:
+        try:
+            for frame in frames:
+                runtime.offer_rx_frame(args.port, frame)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            status = 2
+        except DpdkRuntimeError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            status = 2
+        except DpdkExecError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            status = 1
+        if status == 0:
+            try:
+                source = DpdkBurstSource(
+                    runtime, args.port, rx_queues=args.rx_queues
+                )
+                sink = DpdkBurstVerdictSink(
+                    source, tx_queues=args.tx_queues
+                )
+            except ValueError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                status = 2
+        if status == 0:
+            path = LivePath(
+                classifier,
+                max_inflight_batches=args.max_inflight,
+                max_consecutive_faults=args.quarantine_after,
+            )
+            loop = IngestLoop(
+                source,
+                path,
+                ring_capacity=args.ring_capacity,
+                batch_size=args.batch_size,
+                sink=sink,
+            )
+            try:
+                decisions = pump_dpdk_burst(loop, source)
+            except DpdkExecError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                status = 1
+            else:
+                ingest_metrics = loop.metrics()
+                live_metrics = path.metrics()
+                burst_doc = dpdk_burst_metrics(runtime, source, sink)
+    finally:
+        try:
+            session.close()
+        except DpdkExecError as exc:
+            if status == 0:
+                print(f"error: {exc}", file=sys.stderr)
+                status = 1
+    if status != 0:
+        return status
+
+    samples: list[Any] = []
+    if (
+        args.prometheus
+        or args.dashboard
+        or args.otlp_file
+        or args.serve is not None
+    ):
+        samples = live_path_metrics(live_metrics, engine=engine, gpu=gpu_name)
+        samples.extend(
+            build_ingest_metrics(
+                ingest_metrics, engine=engine, include_build_info=False
+            )
+        )
+        samples.extend(
+            dpdk_burst_model_metrics(
+                burst_doc, engine=engine, include_build_info=False
+            )
+        )
+        if not _write_stage_exports(samples, args):
+            return 1
+    server, serving = _start_metrics_server(args, samples)
+    if not serving:
+        return 1
+
+    if args.json:
+        document = {
+            "engine": engine,
+            "gpu": gpu_name,
+            "pcap": args.pcap,
+            "rules": args.rules,
+            "batch_size": args.batch_size,
+            **burst_doc,
+            **ingest_metrics,
+            **live_metrics,
+            "decisions": [decision.to_dict() for decision in decisions],
+        }
+        json.dump(document, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+    else:
+        for decision in decisions:
+            print(format_live_decision_text(decision))
+        if decisions:
+            print()
+        for line in format_live_metrics_lines(live_metrics, gpu_name):
+            print(line)
+        print(format_ingest_ring_line(ingest_metrics))
+        print(format_dpdk_burst_line(burst_doc))
+    sys.stdout.flush()
+    _wait_on_metrics_server(server, args)
+    return 0
+
+
 def format_dpdk_mq_line(metrics: dict[str, Any]) -> str:
     line = (
         f"DPDK-MQ: {metrics['dpdk_mq_frames_received']} received, "
@@ -6847,6 +7176,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_dpdk_mq_replay(args)
     if args.command == "dpdk-adapter":
         return _run_dpdk_adapter(args)
+    if args.command == "dpdk-burst":
+        return _run_dpdk_burst(args)
     if args.command == "rulepack":
         return _run_rulepack(args)
     if args.command == "gpu-parse":

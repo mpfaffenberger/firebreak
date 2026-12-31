@@ -850,6 +850,9 @@ def test_dpdk_operations_cover_plan_and_teardown():
         "rte_eth_dev_stop",
         "rte_eth_dev_close",
         "rte_mempool_free",
+        "rte_eth_rx_burst",
+        "rte_eth_tx_burst",
+        "rte_pktmbuf_free",
     }
 
 
