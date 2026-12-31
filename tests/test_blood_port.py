@@ -1263,6 +1263,178 @@ def test_blood_cli_stream_scan_alerts_usage_errors_match_python_exit_code(
         assert result.stderr.strip() != b""
 
 
+STREAM_PROM_PCAPS = [
+    "stream-sample.pcap",
+    "scan-sample.pcap",
+    "sample-us.pcap",
+    "sample-ns-be.pcap",
+    "scan-empty.pcap",
+]
+
+
+def _expected_stream_prom(pcap_name: str) -> str:
+    name = pcap_name.replace(".pcap", ".stream.expected.prom")
+    return _normalize_newlines((FIXTURES / name).read_text(encoding="utf-8"))
+
+
+def _stream_prom_args(
+    pcap_name: str,
+    metrics_path: pathlib.Path,
+    extra: list[str] | None = None,
+):
+    args = [
+        "stream-scan",
+        "--signatures",
+        "blood/fixtures/signatures.yaml",
+        "--prometheus",
+        str(metrics_path),
+    ]
+    if extra:
+        args.extend(extra)
+    args.append(f"blood/fixtures/{pcap_name}")
+    return args
+
+
+@pytest.mark.parametrize("pcap_name", STREAM_PROM_PCAPS)
+def test_blood_cli_stream_scan_prometheus_matches_python_reference(
+    pcap_name, tmp_path, blood_exe
+):
+    blood_metrics = tmp_path / "blood.prom"
+    python_metrics = tmp_path / "python.prom"
+    blood_result = subprocess.run(
+        [str(blood_exe)] + _stream_prom_args(pcap_name, blood_metrics),
+        cwd=ROOT,
+        capture_output=True,
+    )
+    python_result = subprocess.run(
+        [sys.executable, "-m", "firebreak"]
+        + _stream_prom_args(pcap_name, python_metrics),
+        cwd=ROOT,
+        capture_output=True,
+    )
+    assert blood_result.returncode == 0, blood_result.stderr.decode(
+        "utf-8", errors="replace"
+    )
+    assert python_result.returncode == 0
+    assert _normalize_newlines(blood_metrics.read_text(encoding="utf-8")) == (
+        _expected_stream_prom(pcap_name)
+    )
+    assert _normalize_newlines(python_metrics.read_text(encoding="utf-8")) == (
+        _expected_stream_prom(pcap_name)
+    )
+    assert _normalize_newlines(blood_result.stdout.decode("utf-8")) == (
+        _normalize_newlines(python_result.stdout.decode("utf-8"))
+    )
+
+
+def test_blood_cli_stream_scan_prometheus_with_json_and_alerts_matches_python(
+    tmp_path, blood_exe
+):
+    blood_metrics = tmp_path / "blood.prom"
+    python_metrics = tmp_path / "python.prom"
+    blood_alerts = tmp_path / "blood.jsonl"
+    python_alerts = tmp_path / "python.jsonl"
+    blood_result = subprocess.run(
+        [str(blood_exe)]
+        + _stream_prom_args(
+            "stream-sample.pcap", blood_metrics, ["--json", "--alerts", str(blood_alerts)]
+        ),
+        cwd=ROOT,
+        capture_output=True,
+    )
+    python_result = subprocess.run(
+        [sys.executable, "-m", "firebreak"]
+        + _stream_prom_args(
+            "stream-sample.pcap",
+            python_metrics,
+            ["--json", "--alerts", str(python_alerts)],
+        ),
+        cwd=ROOT,
+        capture_output=True,
+    )
+    assert blood_result.returncode == 0, blood_result.stderr.decode(
+        "utf-8", errors="replace"
+    )
+    assert python_result.returncode == 0
+    assert _normalize_newlines(blood_metrics.read_text(encoding="utf-8")) == (
+        _expected_stream_prom("stream-sample.pcap")
+    )
+    assert _normalize_newlines(blood_result.stdout.decode("utf-8")) == (
+        _normalize_newlines(python_result.stdout.decode("utf-8"))
+    )
+    assert blood_alerts.read_bytes() == python_alerts.read_bytes()
+
+
+def test_blood_cli_stream_scan_prometheus_errors_match_python(tmp_path, blood_exe):
+    signatures = "blood/fixtures/signatures.yaml"
+    pcap = "blood/fixtures/stream-sample.pcap"
+    missing_dir = str(tmp_path / "missing" / "metrics.prom")
+    ok_metrics = tmp_path / "ok.prom"
+    cases = [
+        (
+            [
+                "stream-scan",
+                "--signatures",
+                signatures,
+                "--prometheus",
+                missing_dir,
+                pcap,
+            ],
+            1,
+            "cannot write metrics file",
+        ),
+        (["stream-scan", "--signatures", signatures, "--prometheus"], 2, "usage:"),
+        (
+            [
+                "stream-scan",
+                "--signatures",
+                signatures,
+                "--prometheus",
+                "--json",
+                pcap,
+            ],
+            2,
+            "usage:",
+        ),
+    ]
+    for args, expected_code, fragment in cases:
+        blood_result = subprocess.run(
+            [str(blood_exe)] + args, cwd=ROOT, capture_output=True
+        )
+        assert blood_result.returncode == expected_code, args
+        assert blood_result.stdout == b"", args
+        assert fragment in blood_result.stderr.decode("utf-8", errors="replace"), (
+            args,
+            blood_result.stderr,
+        )
+        reference = subprocess.run(
+            [sys.executable, "-m", "firebreak"] + args, cwd=ROOT, capture_output=True
+        )
+        assert reference.returncode == expected_code, args
+        assert reference.stdout == b"", args
+
+    alerts = tmp_path / "alerts.jsonl"
+    result = subprocess.run(
+        [
+            str(blood_exe),
+            "stream-scan",
+            "--signatures",
+            signatures,
+            "--alerts",
+            str(alerts),
+            "--prometheus",
+            str(ok_metrics),
+            pcap,
+        ],
+        cwd=ROOT,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+    assert _normalize_newlines(ok_metrics.read_text(encoding="utf-8")) == (
+        _expected_stream_prom("stream-sample.pcap")
+    )
+
+
 RULEPACK_FIXTURES = [
     ("rulepack-list.expected.txt", ["rulepack", "list", "--packs", "examples/rulepacks"]),
     (
