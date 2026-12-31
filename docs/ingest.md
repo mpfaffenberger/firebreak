@@ -95,11 +95,13 @@ backpressure counters described in [live-path.md](live-path.md).
 
 ```
 firebreak ingest --rules RULES.yaml [--engine cpu|gpu] [--batch-size N]
-    [--ring-capacity N] [--max-inflight N] [--threads N] [--json] PCAP
+    [--ring-capacity N] [--max-inflight N] [--quarantine-after N]
+    [--threads N] [--json] PCAP
 ```
 
 Defaults: `--engine cpu`, `--batch-size 256`, `--ring-capacity 1024`,
-`--max-inflight 4`, `--threads 256`. The CLI replays a pcap through
+`--max-inflight 4`, `--quarantine-after` disabled, `--threads 256`. The CLI
+replays a pcap through
 `PcapSource -> IngestRing -> LivePath` and prints one line per decision (same
 format as `live-apply`), the live metrics lines, then a ring line:
 

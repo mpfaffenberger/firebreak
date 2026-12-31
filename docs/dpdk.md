@@ -118,12 +118,14 @@ mbufs are free: `dpdk_mbufs_in_use == 0`, RX and TX rings are empty, and
 
 ```
 firebreak dpdk-replay --rules RULES.yaml [--engine cpu|gpu] [--batch-size N]
-    [--ring-capacity N] [--max-inflight N] [--mbuf-size N] [--pool-size N]
+    [--ring-capacity N] [--max-inflight N] [--quarantine-after N]
+    [--mbuf-size N] [--pool-size N]
     [--rx-desc-size N] [--tx-desc-size N] [--threads N] [--json] PCAP
 ```
 
 Defaults: `--engine cpu`, `--batch-size 256`, `--ring-capacity 1024`,
-`--max-inflight 4`, `--mbuf-size 2048`, `--pool-size 256`,
+`--max-inflight 4`, `--quarantine-after` disabled, `--mbuf-size 2048`,
+`--pool-size 256`,
 `--rx-desc-size 64`, `--tx-desc-size 64`, `--threads 256`. Descriptor sizes
 must be powers of two; all sizes/counts must be positive. The CLI loads the
 pcap into a `DpdkPeer`, runs `DpdkSource -> IngestRing -> LivePath ->

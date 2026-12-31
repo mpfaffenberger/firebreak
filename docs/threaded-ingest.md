@@ -83,7 +83,8 @@ backpressure counters described in [live-path.md](live-path.md).
 
 ```
 firebreak ingest --rules RULES.yaml --pipeline threaded [--engine cpu|gpu]
-    [--batch-size N] [--ring-capacity N] [--max-inflight N] [--threads N] [--json] PCAP
+    [--batch-size N] [--ring-capacity N] [--max-inflight N]
+    [--quarantine-after N] [--threads N] [--json] PCAP
 ```
 
 Text output adds a threaded summary line after the ring line:
