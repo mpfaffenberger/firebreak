@@ -107,3 +107,165 @@ test "alert log starts with zero counts for all severities" {
     assert severity_name(0u64) == "info"
     assert severity_name(4u64) == "critical"
 }
+
+
+const SCAN_JSON_EXPECTED: str = r#"{
+  "engine": "cpu-signatures",
+  "pcap": "scan-test.pcap",
+  "signature_file": "sigs.yaml",
+  "packets": 3,
+  "unparsed": 1,
+  "packets_with_matches": 2,
+  "total_matches": 2,
+  "total_alerts": 2,
+  "severity_counts": {
+    "info": 0,
+    "low": 1,
+    "medium": 0,
+    "high": 1,
+    "critical": 0
+  },
+  "signatures": [
+    {
+      "name": "admin-uri",
+      "kind": "content",
+      "pattern": "/admin",
+      "severity": "high",
+      "description": "Admin URI",
+      "matches": 1
+    },
+    {
+      "name": "area-nocase",
+      "kind": "content",
+      "pattern": "adminarea",
+      "severity": "low",
+      "description": "",
+      "matches": 1
+    },
+    {
+      "name": "never",
+      "kind": "content",
+      "pattern": "zzz",
+      "severity": "critical",
+      "description": "",
+      "matches": 0
+    }
+  ],
+  "matches": [
+    {
+      "index": 0,
+      "timestamp": "10.500000",
+      "protocol": "tcp",
+      "src": "10.0.0.1",
+      "src_port": 1234,
+      "dst": "10.0.0.2",
+      "dst_port": 80,
+      "signature": "admin-uri",
+      "kind": "content",
+      "offset": 4,
+      "length": 6
+    },
+    {
+      "index": 1,
+      "timestamp": "11.250000",
+      "protocol": "udp",
+      "src": "10.0.0.1",
+      "src_port": 53,
+      "dst": "10.0.0.2",
+      "dst_port": 5353,
+      "signature": "area-nocase",
+      "kind": "content",
+      "offset": 0,
+      "length": 9
+    }
+  ],
+  "alerts": [
+    {
+      "alert_id": 1,
+      "index": 0,
+      "timestamp": "10.500000",
+      "protocol": "tcp",
+      "src": "10.0.0.1",
+      "src_port": 1234,
+      "dst": "10.0.0.2",
+      "dst_port": 80,
+      "signature": "admin-uri",
+      "severity": "high",
+      "description": "Admin URI",
+      "kind": "content",
+      "pattern": "/admin",
+      "offset": 4,
+      "length": 6
+    },
+    {
+      "alert_id": 2,
+      "index": 1,
+      "timestamp": "11.250000",
+      "protocol": "udp",
+      "src": "10.0.0.1",
+      "src_port": 53,
+      "dst": "10.0.0.2",
+      "dst_port": 5353,
+      "signature": "area-nocase",
+      "severity": "low",
+      "description": "",
+      "kind": "content",
+      "pattern": "adminarea",
+      "offset": 0,
+      "length": 9
+    }
+  ]
+}
+"#
+const SCAN_JSONL_EXPECTED: str = "{\"alert_id\":1,\"index\":0,\"timestamp\":\"10.500000\",\"protocol\":\"tcp\",\"src\":\"10.0.0.1\",\"src_port\":1234,\"dst\":\"10.0.0.2\",\"dst_port\":80,\"signature\":\"admin-uri\",\"severity\":\"high\",\"description\":\"Admin URI\",\"kind\":\"content\",\"pattern\":\"/admin\",\"offset\":4,\"length\":6}\n{\"alert_id\":2,\"index\":1,\"timestamp\":\"11.250000\",\"protocol\":\"udp\",\"src\":\"10.0.0.1\",\"src_port\":53,\"dst\":\"10.0.0.2\",\"dst_port\":5353,\"signature\":\"area-nocase\",\"severity\":\"low\",\"description\":\"\",\"kind\":\"content\",\"pattern\":\"adminarea\",\"offset\":0,\"length\":9}\n"
+
+const SCAN_NOMATCH_JSON_EXPECTED: str = r#"{
+  "engine": "cpu-signatures",
+  "pcap": "scan-test.pcap",
+  "signature_file": "sigs.yaml",
+  "packets": 1,
+  "unparsed": 0,
+  "packets_with_matches": 0,
+  "total_matches": 0,
+  "total_alerts": 0,
+  "severity_counts": {
+    "info": 0,
+    "low": 0,
+    "medium": 0,
+    "high": 0,
+    "critical": 0
+  },
+  "signatures": [
+    {
+      "name": "never",
+      "kind": "content",
+      "pattern": "zzz",
+      "severity": "info",
+      "description": "",
+      "matches": 0
+    }
+  ],
+  "matches": [],
+  "alerts": []
+}
+"#
+
+test "scan json and alerts jsonl match python layout" {
+    let sigs = parse_signatures_text(SCAN_YAML, "<test>")?
+    let packets: Vec<Packet> = []
+    packets.push(scan_frame(TCP_OPTS_HEX, 0u64, 10u64, 500000u64))
+    packets.push(scan_frame(UDP_HEX, 1u64, 11u64, 250000u64))
+    packets.push(scan_frame(ARP_HEX, 2u64, 12u64, 0u64))
+    let run = scan_run(sigs, packets)
+    assert render_scan_json(run, "scan-test.pcap", "sigs.yaml") == SCAN_JSON_EXPECTED
+    assert format_alerts_jsonl(run.alerts.view_of()) == SCAN_JSONL_EXPECTED
+}
+
+test "scan json with no matches has empty arrays" {
+    let sigs = parse_signatures_text("signatures:\n  - name: never\n    content: \"zzz\"\n    severity: info\n", "<test>")?
+    let packets: Vec<Packet> = []
+    packets.push(scan_frame(TCP_EMPTY_HEX, 0u64, 1u64, 0u64))
+    let run = scan_run(sigs, packets)
+    assert render_scan_json(run, "scan-test.pcap", "sigs.yaml") == SCAN_NOMATCH_JSON_EXPECTED
+    assert format_alerts_jsonl(run.alerts.view_of()) == ""
+}

@@ -256,7 +256,7 @@ fn sort_reload_specs(mut specs: Vec<ReloadSpec>) {
 
 fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(
-        "usage: firebreak pcap --rules RULES.yaml [--json] [--reload INDEX=FILE]... PCAPFILE\n       firebreak flows [--json] PCAPFILE\n       firebreak nat --nat NAT.yaml [--json] PCAPFILE\n       firebreak scan --signatures SIG.yaml PCAPFILE"
+        "usage: firebreak pcap --rules RULES.yaml [--json] [--reload INDEX=FILE]... PCAPFILE\n       firebreak flows [--json] PCAPFILE\n       firebreak nat --nat NAT.yaml [--json] PCAPFILE\n       firebreak scan --signatures SIG.yaml [--json] [--alerts FILE] PCAPFILE"
     )
 }
 
@@ -626,42 +626,108 @@ fn run_flows(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { C
     0u8
 }
 
-/// Full text report for a CPU signature scan, matching `firebreak scan`.
-pub fn run_scan_text(move signatures: SignatureSet, move packets: Vec<Packet>) -> str {
+/// One match row of a scan JSON document, carrying the packet fields that
+/// `firebreak.signatures.signature_match_to_dict` needs.
+pub struct ScanMatchRow {
+    pub index: u64
+    pub timestamp: str
+    pub protocol: str
+    pub parsed: bool
+    pub src_ip: u32
+    pub src_port: Option<u16>
+    pub dst_ip: u32
+    pub dst_port: Option<u16>
+    pub signature: str
+    pub kind: str
+    pub offset: u64
+    pub length: u64
+}
+
+/// Result of one CPU signature scan run, shared by the text, `--json` and
+/// `--alerts` output modes.
+pub struct ScanRun {
+    pub summary: ScannerSummary
+    pub alerts: Vec<Alert>
+    pub severity_counts: Vec<u64>
+    pub matches: Vec<ScanMatchRow>
+}
+
+/// Run the CPU signature scanner once over parsed packets, collecting scanner
+/// counters, alert records and JSON match rows in match order.
+pub fn scan_run(move signatures: SignatureSet, move packets: Vec<Packet>) -> ScanRun {
     let scanner: SignatureScanner = new_scanner(signatures)
     let log: AlertLog = new_alert_log()
+    let rows: Vec<ScanMatchRow> = []
     let count: u64 = packets.len()
     for i in 0..count {
-        let probe: SignaturePacket = SignaturePacket.from_packet(packets[i])
+        let packet: Packet = packets[i]
+        let probe: SignaturePacket = SignaturePacket.from_packet(packet)
         let matches: Vec<SignatureMatch> = scan_packet(mut scanner, probe)
         for j in 0..matches.len() {
+            let proto: str = if packet.parsed {
+                protocol_name(packet.protocol)
+            } else {
+                "unparsed"
+            }
+            rows.push(ScanMatchRow {
+                index: packet.index,
+                timestamp: timestamp_text(packet),
+                protocol: proto,
+                parsed: packet.parsed,
+                src_ip: packet.src_ip,
+                src_port: packet.src_port,
+                dst_ip: packet.dst_ip,
+                dst_port: packet.dst_port,
+                signature: matches[j].signature.clone(),
+                kind: matches[j].kind.clone(),
+                offset: matches[j].offset,
+                length: matches[j].length,
+            })
             let _id: u64 = alert_log_record(
                 mut log,
                 scanner.signatures.view_of(),
                 matches[j],
-                packets[i],
+                packet,
             )
         }
     }
+    let total: ScannerSummary = summary(scanner)
+    let alerts: Vec<Alert> = log.alerts
+    let severity_counts: Vec<u64> = log.severity_counts
+    ScanRun {
+        summary: total,
+        alerts: alerts,
+        severity_counts: severity_counts,
+        matches: rows,
+    }
+}
+
+/// Full text report for a CPU signature scan, matching `firebreak scan`.
+pub fn run_scan_text(move signatures: SignatureSet, move packets: Vec<Packet>) -> str {
+    let run: ScanRun = scan_run(move signatures, move packets)
+    render_scan_text(run)
+}
+
+/// Render a scan result as the `firebreak scan` text report.
+pub fn render_scan_text(run: ScanRun) -> str {
     let out: str = ""
-    let alert_count: u64 = log.alerts.len()
+    let alert_count: u64 = run.alerts.len()
     for k in 0..alert_count {
-        out.push(format_alert_text(log.alerts[k]))
+        out.push(format_alert_text(run.alerts[k]))
         out.push("\n")
     }
     if alert_count > 0u64 {
         out.push("\n")
     }
-    let total: ScannerSummary = summary(scanner)
     out.push("Packets: ")
-    out.push_u64(total.packets)
+    out.push_u64(run.summary.packets)
     out.push(" (")
-    out.push_u64(total.packets_with_matches)
+    out.push_u64(run.summary.packets_with_matches)
     out.push(" with matches, ")
-    out.push_u64(total.unparsed)
+    out.push_u64(run.summary.unparsed)
     out.push(" unparsed)\n")
     out.push("Matches: ")
-    out.push_u64(total.total_matches)
+    out.push_u64(run.summary.total_matches)
     out.push("\n")
     out.push("Alerts: ")
     out.push_u64(alert_count)
@@ -672,27 +738,250 @@ pub fn run_scan_text(move signatures: SignatureSet, move packets: Vec<Packet>) -
         }
         out.push(severity_name(level))
         out.push(" ")
-        out.push_u64(log.severity_counts[level])
+        out.push_u64(run.severity_counts[level])
     }
     out.push(")\n")
-    let summary_count: u64 = total.signatures.len()
+    let summary_count: u64 = run.summary.signatures.len()
     for k in 0..summary_count {
         out.push("Signature ")
-        out.push(total.signatures[k].name)
+        out.push(run.summary.signatures[k].name)
         out.push(" (")
-        out.push(total.signatures[k].kind)
+        out.push(run.summary.signatures[k].kind)
         out.push(", severity=")
-        out.push(total.signatures[k].severity)
+        out.push(run.summary.signatures[k].severity)
         out.push("): ")
-        out.push_u64(total.signatures[k].matches)
+        out.push_u64(run.summary.signatures[k].matches)
         out.push(" matches\n")
     }
     out
 }
 
+fn push_json_scan_match(mut out: std.bytes.Bytes, m: ScanMatchRow) {
+    out.push_str("    {\n      \"index\": ")
+    out.push_u64(m.index)
+    out.push_str(",\n      \"timestamp\": ")
+    push_json_string(mut out, m.timestamp)
+    out.push_str(",\n      \"protocol\": ")
+    push_json_string(mut out, m.protocol)
+    out.push_str(",\n      \"src\": ")
+    if m.parsed {
+        push_json_string(mut out, ipv4_text(m.src_ip))
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\n      \"src_port\": ")
+    push_json_port(mut out, m.src_port)
+    out.push_str(",\n      \"dst\": ")
+    if m.parsed {
+        push_json_string(mut out, ipv4_text(m.dst_ip))
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\n      \"dst_port\": ")
+    push_json_port(mut out, m.dst_port)
+    out.push_str(",\n      \"signature\": ")
+    push_json_string(mut out, m.signature)
+    out.push_str(",\n      \"kind\": ")
+    push_json_string(mut out, m.kind)
+    out.push_str(",\n      \"offset\": ")
+    out.push_u64(m.offset)
+    out.push_str(",\n      \"length\": ")
+    out.push_u64(m.length)
+    out.push_str("\n    }")
+}
+
+fn push_json_alert(mut out: std.bytes.Bytes, a: Alert) {
+    out.push_str("    {\n      \"alert_id\": ")
+    out.push_u64(a.alert_id)
+    out.push_str(",\n      \"index\": ")
+    out.push_u64(a.packet_index)
+    out.push_str(",\n      \"timestamp\": ")
+    push_json_string(mut out, a.timestamp)
+    out.push_str(",\n      \"protocol\": ")
+    push_json_string(mut out, a.protocol)
+    out.push_str(",\n      \"src\": ")
+    if a.parsed {
+        push_json_string(mut out, ipv4_text(a.src_ip))
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\n      \"src_port\": ")
+    push_json_port(mut out, a.src_port)
+    out.push_str(",\n      \"dst\": ")
+    if a.parsed {
+        push_json_string(mut out, ipv4_text(a.dst_ip))
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\n      \"dst_port\": ")
+    push_json_port(mut out, a.dst_port)
+    out.push_str(",\n      \"signature\": ")
+    push_json_string(mut out, a.signature)
+    out.push_str(",\n      \"severity\": ")
+    push_json_string(mut out, a.severity)
+    out.push_str(",\n      \"description\": ")
+    push_json_string(mut out, a.description)
+    out.push_str(",\n      \"kind\": ")
+    push_json_string(mut out, a.kind)
+    out.push_str(",\n      \"pattern\": ")
+    push_json_string(mut out, a.pattern)
+    out.push_str(",\n      \"offset\": ")
+    out.push_u64(a.offset)
+    out.push_str(",\n      \"length\": ")
+    out.push_u64(a.length)
+    out.push_str("\n    }")
+}
+
+/// One compact JSON Lines alert object, matching `alert_to_dict` ordering and
+/// Python `json.dumps(..., separators=(",", ":"))`.
+fn push_json_alert_line(mut out: std.bytes.Bytes, a: Alert) {
+    out.push_str("{\"alert_id\":")
+    out.push_u64(a.alert_id)
+    out.push_str(",\"index\":")
+    out.push_u64(a.packet_index)
+    out.push_str(",\"timestamp\":")
+    push_json_string(mut out, a.timestamp)
+    out.push_str(",\"protocol\":")
+    push_json_string(mut out, a.protocol)
+    out.push_str(",\"src\":")
+    if a.parsed {
+        push_json_string(mut out, ipv4_text(a.src_ip))
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"src_port\":")
+    push_json_port(mut out, a.src_port)
+    out.push_str(",\"dst\":")
+    if a.parsed {
+        push_json_string(mut out, ipv4_text(a.dst_ip))
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"dst_port\":")
+    push_json_port(mut out, a.dst_port)
+    out.push_str(",\"signature\":")
+    push_json_string(mut out, a.signature)
+    out.push_str(",\"severity\":")
+    push_json_string(mut out, a.severity)
+    out.push_str(",\"description\":")
+    push_json_string(mut out, a.description)
+    out.push_str(",\"kind\":")
+    push_json_string(mut out, a.kind)
+    out.push_str(",\"pattern\":")
+    push_json_string(mut out, a.pattern)
+    out.push_str(",\"offset\":")
+    out.push_u64(a.offset)
+    out.push_str(",\"length\":")
+    out.push_u64(a.length)
+    out.push_str("}")
+}
+
+/// JSON Lines alert log text (`firebreak scan --alerts`): one compact object
+/// per line, each terminated by a newline; empty when there are no alerts.
+pub fn format_alerts_jsonl(alerts: [Alert]) -> str {
+    let buf = std.bytes.Bytes.new()
+    let n: u64 = alerts.len()
+    for i in 0..n {
+        push_json_alert_line(mut buf, alerts[i])
+        buf.push_byte(10u8)
+    }
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(buf))
+}
+
+/// Offline scan replay with the `--json` document shape of the Python reference
+/// (`firebreak scan --json`, pretty-printed with two-space indents).
+pub fn render_scan_json(run: ScanRun, pcap_path: str, signatures_path: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"engine\": \"cpu-signatures\",\n  \"pcap\": ")
+    push_json_string(mut out, pcap_path)
+    out.push_str(",\n  \"signature_file\": ")
+    push_json_string(mut out, signatures_path)
+    out.push_str(",\n  \"packets\": ")
+    out.push_u64(run.summary.packets)
+    out.push_str(",\n  \"unparsed\": ")
+    out.push_u64(run.summary.unparsed)
+    out.push_str(",\n  \"packets_with_matches\": ")
+    out.push_u64(run.summary.packets_with_matches)
+    out.push_str(",\n  \"total_matches\": ")
+    out.push_u64(run.summary.total_matches)
+    out.push_str(",\n  \"total_alerts\": ")
+    out.push_u64(run.alerts.len())
+    out.push_str(",\n  \"severity_counts\": {\n")
+    for level in 0..SEVERITY_COUNT {
+        if level > 0u64 {
+            out.push_str(",\n")
+        }
+        out.push_str("    ")
+        push_json_string(mut out, severity_name(level))
+        out.push_str(": ")
+        out.push_u64(run.severity_counts[level])
+    }
+    out.push_str("\n  },\n  \"signatures\": ")
+    let sig_count: u64 = run.summary.signatures.len()
+    if sig_count == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..sig_count {
+            out.push_str("    {\n      \"name\": ")
+            push_json_string(mut out, run.summary.signatures[i].name)
+            out.push_str(",\n      \"kind\": ")
+            push_json_string(mut out, run.summary.signatures[i].kind)
+            out.push_str(",\n      \"pattern\": ")
+            push_json_string(mut out, run.summary.signatures[i].pattern)
+            out.push_str(",\n      \"severity\": ")
+            push_json_string(mut out, run.summary.signatures[i].severity)
+            out.push_str(",\n      \"description\": ")
+            push_json_string(mut out, run.summary.signatures[i].description)
+            out.push_str(",\n      \"matches\": ")
+            out.push_u64(run.summary.signatures[i].matches)
+            out.push_str("\n    }")
+            if i + 1u64 < sig_count {
+                out.push_str(",")
+            }
+            out.push_str("\n")
+        }
+        out.push_str("  ]")
+    }
+    out.push_str(",\n  \"matches\": ")
+    let match_count: u64 = run.matches.len()
+    if match_count == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..match_count {
+            push_json_scan_match(mut out, run.matches[i])
+            if i + 1u64 < match_count {
+                out.push_str(",")
+            }
+            out.push_str("\n")
+        }
+        out.push_str("  ]")
+    }
+    out.push_str(",\n  \"alerts\": ")
+    let alert_count: u64 = run.alerts.len()
+    if alert_count == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..alert_count {
+            push_json_alert(mut out, run.alerts[i])
+            if i + 1u64 < alert_count {
+                out.push_str(",")
+            }
+            out.push_str("\n")
+        }
+        out.push_str("  ]")
+    }
+    out.push_str("\n}\n")
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}
+
 fn run_scan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
     let signatures_path: Option<str> = .None
     let pcap_path: Option<str> = .None
+    let alerts_path: Option<str> = .None
+    let want_json: bool = false
     let i: u64 = 1u64
     while i < args.len() {
         let arg: str = args[i]
@@ -701,8 +990,28 @@ fn run_scan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Cl
                 usage()
                 return 2u8
             }
-            signatures_path = .Some(args[i + 1u64].clone())
+            let sig_value: str = args[i + 1u64]
+            if sig_value.len() > 1u64 && sig_value.byte(0) == '-' {
+                usage()
+                return 2u8
+            }
+            signatures_path = .Some(sig_value.clone())
             i += 2u64
+        } else if arg == "--alerts" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            let alert_value: str = args[i + 1u64]
+            if alert_value.len() > 1u64 && alert_value.byte(0) == '-' {
+                usage()
+                return 2u8
+            }
+            alerts_path = .Some(alert_value.clone())
+            i += 2u64
+        } else if arg == "--json" {
+            want_json = true
+            i += 1u64
         } else if arg.len() > 1u64 && arg.byte(0) == '-' {
             usage()
             return 2u8
@@ -744,7 +1053,21 @@ fn run_scan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Cl
     let packets: Vec<Packet> = parse_pcap_bytes(data) catch {
         PcapError { msg } => fail CliError { msg: msg, code: 2u8 },
     }
-    let text: str = run_scan_text(move signatures, move packets)
+    let run: ScanRun = scan_run(move signatures, move packets)
+    if alerts_path is .Some(path) {
+        let jsonl: str = format_alerts_jsonl(run.alerts.view_of())
+        std.sys.write_text(path, jsonl) catch {
+            std.sys.IoError { .. } => fail CliError {
+                msg: "cannot write alerts file ${path}",
+                code: 1u8,
+            },
+        }
+    }
+    let text: str = if want_json {
+        render_scan_json(run, pcap_file, signatures_file)
+    } else {
+        render_scan_text(run)
+    }
     std.sys.Stdio.write_out(text) catch {
         std.sys.IoError { .. } => fail CliError {
             msg: "cannot write output",

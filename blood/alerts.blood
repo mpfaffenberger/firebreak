@@ -46,8 +46,11 @@ pub struct Alert {
     pub packet_index: u64
     pub timestamp: str
     pub protocol: str
-    pub src: str
-    pub dst: str
+    pub parsed: bool
+    pub src_ip: u32
+    pub src_port: Option<u16>
+    pub dst_ip: u32
+    pub dst_port: Option<u16>
 }
 
 /// Sequential alert records and per-severity counts, mirroring
@@ -96,8 +99,6 @@ pub fn alert_log_record(
     let pattern: str = signatures[index].pattern_text.clone()
     log.severity_counts[severity_level(severity)] += 1u64
     let proto: str = if packet.parsed { protocol_name(packet.protocol) } else { "unparsed" }
-    let src: str = if packet.parsed { alert_endpoint(packet.src_ip, packet.src_port) } else { "-" }
-    let dst: str = if packet.parsed { alert_endpoint(packet.dst_ip, packet.dst_port) } else { "-" }
     let alert_id: u64 = log.alerts.len() + 1u64
     log.alerts.push(Alert {
         alert_id: alert_id,
@@ -111,8 +112,11 @@ pub fn alert_log_record(
         packet_index: packet.index,
         timestamp: timestamp_text(packet),
         protocol: proto,
-        src: src,
-        dst: dst,
+        parsed: packet.parsed,
+        src_ip: packet.src_ip,
+        src_port: packet.src_port,
+        dst_ip: packet.dst_ip,
+        dst_port: packet.dst_port,
     })
     alert_id
 }
@@ -127,9 +131,17 @@ pub fn format_alert_text(alert: Alert) -> str {
     s.push(" ")
     s.push(alert.protocol)
     s.push(" ")
-    s.push(alert.src)
+    if alert.parsed {
+        s.push(alert_endpoint(alert.src_ip, alert.src_port))
+    } else {
+        s.push("-")
+    }
     s.push(" -> ")
-    s.push(alert.dst)
+    if alert.parsed {
+        s.push(alert_endpoint(alert.dst_ip, alert.dst_port))
+    } else {
+        s.push("-")
+    }
     s.push(" ")
     s.push(alert.signature)
     s.push(" ")
