@@ -9,17 +9,18 @@ This directory is the Blood workspace for the Firebreak rewrite. The Python pack
 | `firebreak.rules` | `rules.blood`, `rules_yaml.blood` | v1 YAML rule model, validation, CIDR / port-range / protocol / TCP-flag parsing |
 | `firebreak.pcap` | `pcap.blood` | classic pcap reader (all four magics, little/big endian, us/ns timestamps) + Ethernet / stacked VLAN / IPv4 / TCP / UDP / ICMP frame parser, including captured transport payload bytes on `Packet` |
 | `firebreak.classifier` | `classifier.blood` | CPU first-match classifier with per-rule and default counters |
-| `firebreak.cli` (`pcap`/`flows`/`nat`/`scan` text + `--json` modes, `scan --alerts` JSONL, `stream-scan` text) | `main.blood` | `pcap --rules RULES.yaml [--json] PCAPFILE` text output (verdict lines + counters) and JSON verdict document; `flows PCAPFILE [--json]` text output (update lines, counters, active states, flows) and JSON flow-table document (`engine`, `pcap`, counters, `active_states`, `updates`, `flows`); `nat --nat NAT.yaml [--json] PCAPFILE` text output (outcome lines, counters, rules, mappings) and JSON NAT document (`engine`, `pcap`, `nat`, counters, `rules`, `outcomes`, `mappings`); `scan --signatures SIG.yaml [--json] [--alerts FILE] PCAPFILE` text output (alert lines, packet/match/alert counters, per-signature summary), JSON scan document (`engine`, `pcap`, `signature_file`, counters, `severity_counts`, `signatures`, `matches`, `alerts`) and JSON Lines alert log; `stream-scan --signatures SIG.yaml PCAPFILE` text output (stream match lines, packet/stream/match/alert counters, per-signature summary) |
+| `firebreak.cli` (`pcap`/`flows`/`nat`/`scan` text + `--json` modes, `scan --alerts` JSONL, `scan --prometheus`, `stream-scan` text) | `main.blood` | `pcap --rules RULES.yaml [--json] PCAPFILE` text output (verdict lines + counters) and JSON verdict document; `flows PCAPFILE [--json]` text output (update lines, counters, active states, flows) and JSON flow-table document (`engine`, `pcap`, counters, `active_states`, `updates`, `flows`); `nat --nat NAT.yaml [--json] PCAPFILE` text output (outcome lines, counters, rules, mappings) and JSON NAT document (`engine`, `pcap`, `nat`, counters, `rules`, `outcomes`, `mappings`); `scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] PCAPFILE` text output (alert lines, packet/match/alert counters, per-signature summary), JSON scan document (`engine`, `pcap`, `signature_file`, counters, `severity_counts`, `signatures`, `matches`, `alerts`), JSON Lines alert log and Prometheus text metrics export; `stream-scan --signatures SIG.yaml PCAPFILE` text output (stream match lines, packet/stream/match/alert counters, per-signature summary) |
 | `firebreak.alerts` | `alerts.blood` | alert records for signature matches: sequential ids, copied signature metadata, per-severity counts over all five levels, parsed/src/dst/port fields for `alert_to_dict`, alert line formatting |
 | `firebreak.flow` | `flow.blood` | 64-bit FNV-1a 5-tuple flow hash |
 | `firebreak.flowtable` | `flowtable.blood` | bidirectional flow table, TCP state machine, idle-timeout expiry |
 | `firebreak.nat` | `nat.blood` | CPU reference SNAT/DNAT stage: YAML rule parsing/validation, ordered first-match rules, stateful mapping table with SNAT port pools and idle expiry, `nat` text/JSON report |
 | `firebreak.signatures` | `signatures.blood` | signature YAML model/parser/validation, literal `content`/`hex` and byte-regex matching with `nocase`, header predicates, scanner counters and summary; verified against Python `firebreak.signatures` by unit + generated parity tests |
 | `firebreak.streams` | `streams.blood` | CPU directional TCP stream reassembly (SYN anchor, 32-bit sequence wrap, out-of-order buffering, first-seen-wins overlap/retransmission trimming, gap/counter summary) and stream-level signature scanning (per-stream header eligibility, earliest match per signature, packet attribution) |
+| `firebreak.telemetry` (signature stage) | `telemetry.blood` | integer Prometheus metric model, value/label/HELP formatting, `signature_metrics` samples and `render_prometheus` family grouping for the CPU scan stage |
 | `firebreak.policy` | `policy.blood` | double-buffered policy: active/staging generations, `stage`/`activate`/`reload`/`rollback`, reload events, per-generation summaries and `ReloadableClassifier` counters |
 | `firebreak.cli` (`pcap --reload`, text + `--json`) | `main.blood` | `--reload INDEX=FILE` (repeatable) sorted by index, staged/activated at packet boundaries, ` generation=N` verdict suffix and per-generation summary block in text mode; reload JSON document (`generation`, `generations`, `reloads`, per-verdict `generation`) with `--json` |
 
-Not ported yet: the Python `prepare` reload hook, `scan --engine gpu` / `--batch-size` / `--threads` / metrics export, `stream-scan --json` / `--alerts` / metrics export, stream/live-path/GPU slices, `bench`, `doctor`, and the rest of the CLI. The Blood policy model is single-threaded. See [`docs/blood-rewrite.md`](../docs/blood-rewrite.md) for the phase plan and follow-ups.
+Not ported yet: the Python `prepare` reload hook, `scan --engine gpu` / `--batch-size` / `--threads`, the `--dashboard` / `--otlp-file` / `--serve` metrics exports, `stream-scan --json` / `--alerts` / metrics export, stream/live-path/GPU slices, `bench`, `doctor`, and the rest of the CLI. The Blood policy model is single-threaded. See [`docs/blood-rewrite.md`](../docs/blood-rewrite.md) for the phase plan and follow-ups.
 
 `blood-lint.json` allows `unwired_export`: the binary wires the `pcap --reload` path, while the rest of the ported `firebreak.policy` API (rollback, generation summaries, `reloadable_reload`) is exercised by `blood test`.
 
@@ -45,6 +46,7 @@ firebreak.exe scan --signatures fixtures/signatures.yaml fixtures/scan-sample.pc
 firebreak.exe scan --signatures fixtures/signatures.yaml --json fixtures/scan-sample.pcap
 firebreak.exe scan --signatures fixtures/signatures.yaml --alerts alerts.jsonl fixtures/scan-sample.pcap
 firebreak.exe stream-scan --signatures fixtures/signatures.yaml fixtures/stream-sample.pcap
+firebreak.exe scan --signatures fixtures/signatures.yaml --prometheus scan.prom fixtures/scan-sample.pcap
 ```
 
 The `yaml` dependency is pinned to Blood `v0.0.28` in `package.lock`. On non-Windows hosts install Blood from https://github.com/anomalyco/blood and the platform toolchain per its `docs/`.
@@ -72,6 +74,8 @@ The `yaml` dependency is pinned to Blood `v0.0.28` in `package.lock`. On non-Win
 - `fixtures/scan-sample.alerts.expected.jsonl` — exact Python `firebreak scan --alerts` JSON Lines alert log (LF-normalized)
 - `fixtures/stream-sample.pcap` — TCP stream reassembly fixture: in-order split request, reply direction, out-of-order + retransmission + partial overlap on :443, sequence wrap across 2^32, mid-stream anchor with a permanent gap, ignored UDP and unparsed ARP
 - `fixtures/*.stream.expected.txt` — exact Python `firebreak stream-scan --signatures fixtures/signatures.yaml` text output (LF-normalized)
+- `fixtures/scan-empty.pcap` — header-only pcap for zero-match scan fixtures
+- `fixtures/*.scan.expected.prom` — exact Python `firebreak scan --prometheus` Prometheus text metrics (LF-normalized)
 
 With Blood installed, `python -m pytest tests/test_blood_port.py -q` runs `blood check`/`test`/`lint`, builds the binary, and compares its output against the Python oracle. Set `BLOOD_BIN` if `blood` is not on `PATH`.
 
@@ -82,5 +86,7 @@ The NAT fixtures and expected outputs are generated from the Python reference (`
 `fixtures/scan-sample.pcap`, `fixtures/signatures.yaml`, the `*.scan.expected.txt` / `*.scan.expected.json` files and `fixtures/scan-sample.alerts.expected.jsonl` are generated by `blood/parity/make_scan_fixtures.py`; regenerate with `python blood/parity/make_scan_fixtures.py` from the repo root.
 
 `fixtures/stream-sample.pcap` and the `*.stream.expected.txt` files are generated from the Python reference (`firebreak stream-scan`) by `blood/parity/make_stream_fixtures.py`; regenerate with `python blood/parity/make_stream_fixtures.py` from the repo root.
+
+`fixtures/*.scan.expected.prom` are generated from the Python reference (`firebreak.telemetry`) by `blood/parity/make_scan_prom_fixtures.py`; regenerate with `python blood/parity/make_scan_prom_fixtures.py` from the repo root.
 
 Blood's `*_tests.blood` files are pure in-memory tests and embed the same golden fixture, so `blood test` passes without a filesystem or Python.

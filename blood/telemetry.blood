@@ -1,0 +1,263 @@
+namespace firebreak
+
+/// Prometheus metric kinds used by the Firebreak stage exporters.
+@derive(Copy, Eq)
+pub enum MetricKind {
+    Counter,
+    Gauge,
+}
+
+pub fn metric_kind_text(kind: MetricKind) -> str {
+    match kind {
+        .Counter => "counter",
+        .Gauge => "gauge",
+    }
+}
+
+/// One ordered Prometheus label pair.
+pub struct MetricLabel {
+    pub key: str
+    pub value: str
+}
+
+/// One exporter sample, mirroring `firebreak.telemetry.Metric` for integer
+/// counters and gauges.
+pub struct Metric {
+    pub name: str
+    pub kind: MetricKind
+    pub help_text: str
+    pub labels: Vec<MetricLabel>
+    pub value: u64
+}
+
+/// Builder engine label value for the CPU signature scan stage.
+pub const SIGNATURE_ENGINE: str = "cpu-signatures"
+
+pub const BUILD_INFO_NAME: str = "firebreak_build_info"
+pub const BUILD_INFO_HELP: str = "Firebreak build information."
+pub const FIREBREAK_VERSION: str = "0.1.0"
+
+pub const SIGNATURE_MATCH_METRIC_NAME: str = "firebreak_ids_signature_matches_total"
+pub const SIGNATURE_MATCH_HELP_TEXT: str = "Matches reported for each signature."
+pub const SIGNATURE_ALERT_METRIC_NAME: str = "firebreak_ids_alerts_total"
+pub const SIGNATURE_ALERT_HELP_TEXT: str = "Alert records emitted per severity."
+
+/// One row of `SIGNATURE_METRIC_SPECS` from the Python telemetry module.
+struct MetricSpec {
+    pub name: str
+    pub kind: MetricKind
+    pub help_text: str
+}
+
+/// `(summary key, metric name, kind, help text)` specs for the signature stage,
+/// in the same order as `firebreak.telemetry.SIGNATURE_METRIC_SPECS`.
+fn signature_metric_specs() -> Vec<MetricSpec> {
+    let specs: Vec<MetricSpec> = []
+    specs.push(MetricSpec {
+        name: "firebreak_ids_packets_total",
+        kind: .Counter,
+        help_text: "Packets scanned for payload signatures.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_ids_unparsed_total",
+        kind: .Counter,
+        help_text: "Packets the signature scanner could not parse.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_ids_packets_with_matches_total",
+        kind: .Counter,
+        help_text: "Packets with at least one signature match.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_ids_matches_total",
+        kind: .Counter,
+        help_text: "Signature matches across all packets.",
+    })
+    specs
+}
+
+/// Format an integer metric value for the Prometheus text exposition format.
+pub fn format_metric_value(value: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_u64(value)
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}
+
+/// Escape a label value per the Prometheus exposition format.
+pub fn escape_label_value(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n: u64 = value.len()
+    for i in 0..n {
+        let c: u8 = value.byte(i)
+        if c == 92u8 {
+            out.push_str("\\\\")
+        } else if c == 10u8 {
+            out.push_str("\\n")
+        } else if c == 34u8 {
+            out.push_str("\\\"")
+        } else {
+            out.push_byte(c)
+        }
+    }
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}
+
+/// Escape HELP text per the Prometheus exposition format.
+pub fn escape_help_text(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n: u64 = text.len()
+    for i in 0..n {
+        let c: u8 = text.byte(i)
+        if c == 92u8 {
+            out.push_str("\\\\")
+        } else if c == 10u8 {
+            out.push_str("\\n")
+        } else {
+            out.push_byte(c)
+        }
+    }
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}
+
+fn engine_label(engine: str) -> Vec<MetricLabel> {
+    let labels: Vec<MetricLabel> = []
+    labels.push(MetricLabel { key: "engine", value: engine.clone() })
+    labels
+}
+
+/// Build the exporter samples for a `SignatureScanner.summary()` + alert
+/// severity counts, matching `firebreak.telemetry.signature_metrics` in
+/// sample order: counter specs, per-signature matches, per-severity alerts,
+/// then `firebreak_build_info`.
+pub fn signature_metrics(
+    summary: ScannerSummary,
+    severity_counts: Vec<u64>,
+    engine: str,
+) -> Vec<Metric> {
+    let samples: Vec<Metric> = []
+    let specs: Vec<MetricSpec> = signature_metric_specs()
+    let spec_values: Vec<u64> = [
+        summary.packets,
+        summary.unparsed,
+        summary.packets_with_matches,
+        summary.total_matches,
+    ]
+    for i in 0..specs.len() {
+        samples.push(Metric {
+            name: specs[i].name.clone(),
+            kind: specs[i].kind,
+            help_text: specs[i].help_text.clone(),
+            labels: engine_label(engine),
+            value: spec_values[i],
+        })
+    }
+    let sig_count: u64 = summary.signatures.len()
+    for i in 0..sig_count {
+        let labels: Vec<MetricLabel> = engine_label(engine)
+        labels.push(MetricLabel {
+            key: "signature",
+            value: summary.signatures[i].name.clone(),
+        })
+        labels.push(MetricLabel {
+            key: "kind",
+            value: summary.signatures[i].kind.clone(),
+        })
+        labels.push(MetricLabel {
+            key: "severity",
+            value: summary.signatures[i].severity.clone(),
+        })
+        samples.push(Metric {
+            name: SIGNATURE_MATCH_METRIC_NAME.clone(),
+            kind: .Counter,
+            help_text: SIGNATURE_MATCH_HELP_TEXT.clone(),
+            labels: labels,
+            value: summary.signatures[i].matches,
+        })
+    }
+    for level in 0..SEVERITY_COUNT {
+        let labels: Vec<MetricLabel> = engine_label(engine)
+        labels.push(MetricLabel {
+            key: "severity",
+            value: severity_name(level),
+        })
+        samples.push(Metric {
+            name: SIGNATURE_ALERT_METRIC_NAME.clone(),
+            kind: .Counter,
+            help_text: SIGNATURE_ALERT_HELP_TEXT.clone(),
+            labels: labels,
+            value: severity_counts[level],
+        })
+    }
+    let build_labels: Vec<MetricLabel> = []
+    build_labels.push(MetricLabel {
+        key: "version",
+        value: FIREBREAK_VERSION.clone(),
+    })
+    samples.push(Metric {
+        name: BUILD_INFO_NAME.clone(),
+        kind: .Gauge,
+        help_text: BUILD_INFO_HELP.clone(),
+        labels: build_labels,
+        value: 1u64,
+    })
+    samples
+}
+
+/// Render metrics in the Prometheus text exposition format (0.0.4), matching
+/// `firebreak.telemetry.render_prometheus`: samples grouped by metric name in
+/// first-seen order, one `# HELP` and one `# TYPE` line per family.
+pub fn render_prometheus(metrics: Vec<Metric>) -> str {
+    let out = std.bytes.Bytes.new()
+    let count: u64 = metrics.len()
+    for i in 0..count {
+        let seen: bool = false
+        for j in 0..i {
+            if metrics[j].name == metrics[i].name {
+                seen = true
+            }
+        }
+        if seen {
+            continue
+        }
+        let name: str = metrics[i].name.clone()
+        out.push_str("# HELP ")
+        out.push_str(name)
+        out.push_str(" ")
+        out.push_str(escape_help_text(metrics[i].help_text))
+        out.push_str("\n# TYPE ")
+        out.push_str(name)
+        out.push_str(" ")
+        out.push_str(metric_kind_text(metrics[i].kind))
+        out.push_str("\n")
+        for k in 0..count {
+            if metrics[k].name != name {
+                continue
+            }
+            out.push_str(name)
+            let label_count: u64 = metrics[k].labels.len()
+            if label_count > 0u64 {
+                out.push_str("{")
+                for l in 0..label_count {
+                    if l > 0u64 {
+                        out.push_str(",")
+                    }
+                    out.push_str(metrics[k].labels[l].key)
+                    out.push_str("=\"")
+                    out.push_str(escape_label_value(metrics[k].labels[l].value))
+                    out.push_str("\"")
+                }
+                out.push_str("}")
+            }
+            out.push_str(" ")
+            out.push_u64(metrics[k].value)
+            out.push_str("\n")
+        }
+    }
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}
+
+/// Render the CPU signature-scan metrics document for one `ScanRun`.
+pub fn render_scan_prometheus(run: ScanRun, engine: str) -> str {
+    let samples: Vec<Metric> = signature_metrics(run.summary, run.severity_counts, engine)
+    render_prometheus(samples)
+}

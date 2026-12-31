@@ -256,7 +256,7 @@ fn sort_reload_specs(mut specs: Vec<ReloadSpec>) {
 
 fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(
-        "usage: firebreak pcap --rules RULES.yaml [--json] [--reload INDEX=FILE]... PCAPFILE\n       firebreak flows [--json] PCAPFILE\n       firebreak nat --nat NAT.yaml [--json] PCAPFILE\n       firebreak scan --signatures SIG.yaml [--json] [--alerts FILE] PCAPFILE\n       firebreak stream-scan --signatures SIG.yaml PCAPFILE"
+        "usage: firebreak pcap --rules RULES.yaml [--json] [--reload INDEX=FILE]... PCAPFILE\n       firebreak flows [--json] PCAPFILE\n       firebreak nat --nat NAT.yaml [--json] PCAPFILE\n       firebreak scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] PCAPFILE\n       firebreak stream-scan --signatures SIG.yaml PCAPFILE"
     )
 }
 
@@ -1137,6 +1137,7 @@ fn run_scan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Cl
     let signatures_path: Option<str> = .None
     let pcap_path: Option<str> = .None
     let alerts_path: Option<str> = .None
+    let prometheus_path: Option<str> = .None
     let want_json: bool = false
     let i: u64 = 1u64
     while i < args.len() {
@@ -1164,6 +1165,18 @@ fn run_scan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Cl
                 return 2u8
             }
             alerts_path = .Some(alert_value.clone())
+            i += 2u64
+        } else if arg == "--prometheus" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            let prom_value: str = args[i + 1u64]
+            if prom_value.len() > 1u64 && prom_value.byte(0) == '-' {
+                usage()
+                return 2u8
+            }
+            prometheus_path = .Some(prom_value.clone())
             i += 2u64
         } else if arg == "--json" {
             want_json = true
@@ -1217,6 +1230,17 @@ fn run_scan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Cl
                 msg: "cannot write alerts file ${path}",
                 code: 1u8,
             },
+        }
+    }
+    if prometheus_path is .Some(path) {
+        if path.len() > 0u64 {
+            let metrics: str = render_scan_prometheus(run, SIGNATURE_ENGINE)
+            std.sys.write_text(path, metrics) catch {
+                std.sys.IoError { .. } => fail CliError {
+                    msg: "cannot write metrics file ${path}",
+                    code: 1u8,
+                },
+            }
         }
     }
     let text: str = if want_json {
