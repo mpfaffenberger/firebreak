@@ -256,7 +256,7 @@ fn sort_reload_specs(mut specs: Vec<ReloadSpec>) {
 
 fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(
-        "usage: firebreak pcap --rules RULES.yaml [--json] [--reload INDEX=FILE]... PCAPFILE\n       firebreak flows [--json] PCAPFILE"
+        "usage: firebreak pcap --rules RULES.yaml [--json] [--reload INDEX=FILE]... PCAPFILE\n       firebreak flows [--json] PCAPFILE\n       firebreak scan --signatures SIG.yaml PCAPFILE"
     )
 }
 
@@ -579,6 +579,139 @@ pub fn run_flows_json(move packets: Vec<Packet>, pcap_path: str) -> str {
     std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
 }
 
+/// Full text report for a CPU signature scan: one alert line per match (with
+/// the alert severity suffix), blank line when there are alerts, then packet,
+/// match, alert and per-signature summary lines in signature file order.
+pub fn run_scan_text(move packets: Vec<Packet>, sigset: SignatureSet) -> str fails { NotFound } {
+    let scanner: SignatureScanner = new_scanner(sigset)
+    let log: AlertLog = new_alert_log(sigset)
+    let count: u64 = packets.len()
+    for i in 0..count {
+        let sp: SignaturePacket = signature_packet_from_packet(packets[i])
+        let matches: Vec<SignatureMatch> = scan_packet(mut scanner, sp)
+        for j in 0..matches.len() {
+            let _alert_id: u64 = record(mut log, matches[j], packets[i])?
+        }
+    }
+    let s: ScannerSummary = summary(scanner)
+    let out = ""
+    let alert_count: u64 = log.alerts.len()
+    for i in 0..alert_count {
+        out.push(format_alert_text(log.alerts[i]))
+        out.push("\n")
+    }
+    if alert_count > 0u64 {
+        out.push("\n")
+    }
+    out.push("Packets: ")
+    out.push_u64(s.packets)
+    out.push(" (")
+    out.push_u64(s.packets_with_matches)
+    out.push(" with matches, ")
+    out.push_u64(s.unparsed)
+    out.push(" unparsed)\n")
+    out.push("Matches: ")
+    out.push_u64(s.total_matches)
+    out.push("\n")
+    out.push("Alerts: ")
+    out.push_u64(alert_count)
+    out.push(" (info ")
+    out.push_u64(log.severity_counts.info)
+    out.push(", low ")
+    out.push_u64(log.severity_counts.low)
+    out.push(", medium ")
+    out.push_u64(log.severity_counts.medium)
+    out.push(", high ")
+    out.push_u64(log.severity_counts.high)
+    out.push(", critical ")
+    out.push_u64(log.severity_counts.critical)
+    out.push(")\n")
+    for i in 0..s.signatures.len() {
+        out.push("Signature ")
+        out.push(s.signatures[i].name)
+        out.push(" (")
+        out.push(s.signatures[i].kind)
+        out.push(", severity=")
+        out.push(s.signatures[i].severity)
+        out.push("): ")
+        out.push_u64(s.signatures[i].matches)
+        out.push(" matches\n")
+    }
+    out
+}
+
+fn run_scan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let sig_path: Option<str> = .None
+    let pcap_path: Option<str> = .None
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--signatures" || arg == "-s" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            sig_path = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if arg.len() > 1u64 && arg.byte(0) == '-' {
+            usage()
+            return 2u8
+        } else if pcap_path is .None {
+            pcap_path = .Some(arg.clone())
+            i += 1u64
+        } else {
+            usage()
+            return 2u8
+        }
+    }
+    let .Some(sig_file) = sig_path else {
+        usage()
+        return 2u8
+    }
+    let .Some(pcap_file) = pcap_path else {
+        usage()
+        return 2u8
+    }
+
+    let sig_text: str = std.sys.Fs.read_text(sig_file) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "cannot read signatures file ${sig_file}",
+            code: 1u8,
+        },
+        std.Malformed { .. } => fail CliError {
+            msg: "signatures file ${sig_file} is not valid UTF-8",
+            code: 1u8,
+        },
+    }
+    let sigset: SignatureSet = parse_signatures_text(sig_text, sig_file) catch {
+        SignatureError { message } => fail CliError { msg: message, code: 2u8 },
+    }
+
+    let data: Vec<u8> = std.sys.Fs.read(pcap_file) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "cannot read pcap file ${pcap_file}",
+            code: 1u8,
+        },
+    }
+    let packets: Vec<Packet> = parse_pcap_bytes(data) catch {
+        PcapError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+
+    let text: str = run_scan_text(move packets, sigset) catch {
+        NotFound { .. } => fail CliError {
+            msg: "signature match references an unknown signature",
+            code: 1u8,
+        },
+    }
+    std.sys.Stdio.write_out(text) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "cannot write output",
+            code: 1u8,
+        },
+    }
+    0u8
+}
+
 fn run_flows(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
     let pcap_path: Option<str> = .None
     let want_json: bool = false
@@ -633,6 +766,9 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CliErro
     }
     if args[0] == "flows" {
         return run_flows(args)?
+    }
+    if args[0] == "scan" {
+        return run_scan(args)?
     }
     if args[0] != "pcap" {
         usage()

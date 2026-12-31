@@ -1,0 +1,19 @@
+0 1700000000.000001 tcp 10.0.0.1:1234 -> 10.0.0.2:80 http-get content offset=3 len=5 severity=high
+0 1700000000.000001 tcp 10.0.0.1:1234 -> 10.0.0.2:80 http-get-any content offset=3 len=5 severity=info
+1 1700000000.000002 tcp 10.0.0.1:1234 -> 10.0.0.2:22 ssh-banner regex offset=0 len=8 severity=medium
+2 1700000000.000003 udp 10.0.0.1:5353 -> 10.0.0.2:53 magic-bytes hex offset=1 len=4 severity=low
+2 1700000000.000003 udp 10.0.0.1:5353 -> 10.0.0.2:53 dns-nocase content offset=5 len=3 severity=critical
+3 1700000000.000004 icmp 10.0.0.1 -> 10.0.0.2 http-get-any content offset=16 len=5 severity=info
+3 1700000000.000004 icmp 10.0.0.1 -> 10.0.0.2 icmp-ping content offset=11 len=4 severity=medium
+5 1700000000.000006 udp 10.0.0.1 -> 10.0.0.2 magic-bytes hex offset=0 len=4 severity=low
+7 1700000000.000008 udp 10.0.0.1:5353 -> 10.0.0.2:53 dns-nocase content offset=0 len=3 severity=critical
+
+Packets: 8 (6 with matches, 1 unparsed)
+Matches: 9
+Alerts: 9 (info 2, low 2, medium 2, high 1, critical 2)
+Signature http-get (content, severity=high): 1 matches
+Signature http-get-any (content, severity=info): 2 matches
+Signature ssh-banner (regex, severity=medium): 1 matches
+Signature magic-bytes (hex, severity=low): 2 matches
+Signature dns-nocase (content, severity=critical): 2 matches
+Signature icmp-ping (content, severity=medium): 1 matches

@@ -37,8 +37,8 @@ pub struct HeaderPredicate {
 }
 
 /// Parsed-packet fields needed by the signature scanner. This keeps the
-/// scanner independent of the in-flight core pcap/rules Blood packages; a
-/// thin adapter from `firebreak.packet.Packet` can follow once those land.
+/// scanner independent of the core pcap/rules package types; use
+/// `signature_packet_from_packet` to adapt a parsed `Packet`.
 pub struct SignaturePacket {
     pub parsed: bool,
     pub src_ip: u32,
@@ -48,6 +48,26 @@ pub struct SignaturePacket {
     pub dst_port: Option<u16>,
     pub tcp_flags: Option<u8>,
     pub payload: Vec<u8>,
+}
+
+/// Adapt a core pcap `Packet` to the scanner's packet view, mirroring the
+/// fields `firebreak.signatures` reads: parsed flag, header predicates and
+/// the captured transport payload.
+pub fn signature_packet_from_packet(pkt: Packet) -> SignaturePacket {
+    let protocol: Option<u8> = .None
+    if pkt.parsed {
+        protocol = .Some(pkt.protocol)
+    }
+    SignaturePacket {
+        parsed: pkt.parsed,
+        src_ip: pkt.src_ip,
+        dst_ip: pkt.dst_ip,
+        protocol: protocol,
+        src_port: pkt.src_port,
+        dst_port: pkt.dst_port,
+        tcp_flags: pkt.tcp_flags,
+        payload: pkt.payload.clone(),
+    }
 }
 
 /// One payload signature with optional packet header predicates.

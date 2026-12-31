@@ -52,6 +52,7 @@ fn p_packet(index: u64) -> Packet {
         dst_port: .Some(80u16),
         tcp_flags: .Some(2u8),
         tcp_seq: .None,
+        payload: [],
     }
 }
 

@@ -114,10 +114,9 @@ Known scope differences for this slice:
   rule-format semantics, and scanner counters/summary (`SignatureScanner`
   equivalent)
 - the scanner reuses the core rule-format CIDR/port types and matchers
-  (`rules.blood`, `classifier.blood`) but takes a standalone `SignaturePacket`
-  input struct because the core pcap `Packet` does not carry payload bytes yet;
-  adding payload capture to `Packet` and wiring the `scan` CLI/alert output and
-  stream-level scanning are follow-ups
+  (`rules.blood`, `classifier.blood`) and takes a `SignaturePacket` view;
+  `signature_packet_from_packet` adapts the core `Packet` (payload capture
+  landed in the scan slice below). Stream-level scanning is a follow-up
 - `tests/test_signatures.py` scenarios are mirrored in `signatures_tests.blood`;
   `blood/parity/check_signatures_parity.py` runs the Python reference
   parser/scanner over curated and generated signature docs + packets and writes
@@ -133,10 +132,60 @@ Parity verification:
   and regex matching uses Blood's byte-mode regex package with ASCII `(?i)`
   folding for `nocase`
 
+## Payload capture, alerts and the CPU `scan` CLI (done)
+
+- `pcap.blood` — `Packet` now carries the captured transport payload matching
+  `docs/signatures.md` and `firebreak.pcap`: TCP bytes after the data-offset
+  header, UDP bytes after the 8-byte header, all bytes after the IPv4 header
+  for ICMP/other protocols and non-first fragments, Ethernet padding trimmed
+  by the IPv4 total length, and an empty payload for unparsed packets, bare
+  SYNs or a TCP data offset past the captured bytes
+- `signatures.blood` — `signature_packet_from_packet` adapts the core `Packet`
+  to the scanner's `SignaturePacket` view (parsed flag, addresses, protocol,
+  ports, TCP flags, payload)
+- `alerts.blood` — `Alert`, `AlertLog`, `SeverityCounts` and
+  `format_alert_text` matching `firebreak.alerts`: sequential 1-based alert
+  ids in scan order, signature severity/description/pattern metadata, all-five
+  level severity counts, and the alert text line with the trailing
+  `severity=<level>` suffix
+- `main.blood` — `firebreak scan --signatures SIG.yaml PCAPFILE` (also `-s`)
+  text output matching `python -m firebreak scan`: alert lines, blank line
+  when non-empty, `Packets: N (M with matches, K unparsed)`, `Matches: N`,
+  `Alerts: N (info ..., low ..., medium ..., high ..., critical ...)` and one
+  `Signature <name> (<kind>, severity=<level>): N matches` line per signature
+  in file order; exit codes match Python (unreadable file 1, bad YAML/pcap or
+  usage 2, nothing on stdout)
+
+Parity verification:
+
+- `fixtures/signatures.yaml` (content, hex, regex, nocase, severities,
+  descriptions, header predicates) scanned against `fixtures/scan.pcap`
+  (TCP with payload and TCP options, UDP, ICMP, bare SYN, non-first fragment,
+  unparsed ARP frame, Ethernet-padded UDP with `GET /` in the padding to prove
+  total-length trimming) plus `sample-us.pcap` and `sample-ns-be.pcap` produce
+  byte-identical LF-normalized text from the Blood binary and
+  `python -m firebreak scan` (`fixtures/scan.expected.txt`,
+  `fixtures/sample-us.scan.expected.txt`, `fixtures/sample-ns-be.scan.expected.txt`)
+- `blood/scan_tests.blood` covers payload extraction per protocol, the packet
+  adapter, alert ids/metadata/severity counts, the exact text report layout and
+  the empty-signature summary
+- `tests/test_blood_port.py` checks the scan differential fixtures and error
+  exit codes (missing/unreadable files, bad YAML, bad pcap, usage) against the
+  Python CLI
+
+Known scope differences for this slice:
+
+- only `scan` text mode is ported; `--json`, `--alerts FILE` (JSON Lines alert
+  log), `--engine gpu`/`--batch-size`/`--threads`, and the metrics/serve export
+  flags are follow-ups (unknown flags exit 2)
+- alert/error wording omits Python's OS/argparse detail while exit codes and
+  stdout match; matches only occur on parsed packets, so the unparsed protocol
+  label is not exercised by the CLI
+
 ## Next Blood slices
 
-1. Payload capture, wiring the signature scanner to the core `Packet`/pcap/CLI and
-   alert output, and stream-level scanning (`firebreak.scanner`)
+1. `scan --json` and `--alerts` JSON Lines exports, stream-level scanning
+   (`firebreak.scanner`), and the GPU signature engine
 2. NAT and stream helpers on top of the flow table
 3. Live-path/executor models and the GPU batch path (`gpu-parse`, `gpu-classify`, `bench`)
 

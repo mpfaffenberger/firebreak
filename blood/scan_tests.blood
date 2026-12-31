@@ -1,0 +1,249 @@
+namespace firebreak
+
+fn scan_hex(hex_text: str) -> Vec<u8> {
+    std.enc.hex_decode_vec(hex_text) catch {
+        std.Malformed { .. } => [],
+    }
+}
+
+fn scan_frame(hex_text: str, index: u64) -> Packet {
+    let data: Vec<u8> = scan_hex(hex_text)
+    let length: u64 = data.len()
+    parse_frame(data, index, 1000u64, 0u64, TS_RES_MICROS, length)
+}
+
+fn scan_signatures_yaml() -> str {
+    r#"
+version: 1
+signatures:
+  - name: http-get
+    content: "GET /"
+    protocol: tcp
+    dst_port: 80
+    severity: high
+    description: HTTP request line
+  - name: http-get-any
+    content: "GET /"
+    severity: info
+  - name: ssh-banner
+    regex: '^SSH-2\.0-'
+    protocol: tcp
+    dst_port: 22
+  - name: magic-bytes
+    hex: "de ad be ef"
+    severity: low
+  - name: dns-nocase
+    content: "dns"
+    nocase: true
+    protocol: udp
+    dst_port: 53
+    severity: critical
+  - name: icmp-ping
+    content: "ping"
+    protocol: icmp
+"#
+}
+
+fn scan_alert_yaml() -> str {
+    r#"
+version: 1
+signatures:
+  - name: http-get
+    content: "GET /"
+    protocol: tcp
+    dst_port: 80
+    severity: high
+    description: HTTP request line
+  - name: ssh-banner
+    regex: '^SSH-2\.0-'
+    protocol: tcp
+    dst_port: 22
+  - name: magic-bytes
+    hex: "de ad be ef"
+    severity: low
+"#
+}
+
+// Frame fixtures (Ethernet / IPv4):
+// tcp_get: 10.0.0.1:1234 -> 10.0.0.2:80, payload "xx GET / HTTP/1.1\r\n"
+const SCAN_TCP_GET: str = "02000000000202000000000108004500003b00010000400600000a0000010a00000204d2005000000000000000005018000000000000787820474554202f20485454502f312e310d0a"
+// tcp_opts: 32-byte TCP header (12 option bytes), payload "SSH-2.0-OpenSSH\r\n"
+const SCAN_TCP_OPTS: str = "02000000000202000000000108004500004500010000400600000a0000010a00000204d20016000000000000000080180000000000000101010101010101010101015353482d322e302d4f70656e5353480d0a"
+// udp_dns: UDP payload \x00 de ad be ef + "DNS query\x00"
+const SCAN_UDP_DNS: str = "02000000000202000000000108004500002b00010000401100000a0000010a00000214e900350017000000deadbeef444e5320717565727900"
+// icmp: echo request header + "xx ping GET /"
+const SCAN_ICMP: str = "02000000000202000000000108004500002900010000400100000a0000010a000002080000000000000078782070696e6720474554202f"
+// frag: non-first IPv4 fragment carrying "de ad be ef" + "frag"
+const SCAN_FRAG: str = "02000000000202000000000108004500001c00010001401100000a0000010a000002deadbeef66726167"
+// arp: non-IPv4 Ethernet frame, unparsed
+const SCAN_ARP: str = "020000000002020000000001080600000000000000000000000000000000000000000000000000000000"
+// padded: UDP "DNS\x00" plus Ethernet padding that contains "GET /"
+const SCAN_PADDED: str = "02000000000202000000000108004500002000010000401100000a0000010a00000214e90035000c0000444e5300474554202f0000000000000000000000000000"
+// tcp_syn: bare SYN, parsed with empty payload
+const SCAN_TCP_SYN: str = "02000000000202000000000108004500002800010000400600000a0000010a00000204d201bb00000000000000005002000000000000"
+// tcp_big_off: data offset 60 matching a 60-byte header, empty payload
+const SCAN_TCP_BIG_OFF: str = "02000000000202000000000108004500005000010000400600000a0000010a00000204d200500000000000000000f01800000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+// tcp_trunc_off: data offset 60 on a 20-byte TCP header, empty payload
+const SCAN_TCP_TRUNC_OFF: str = "02000000000202000000000108004500002800010000400600000a0000010a00000204d200500000000000000000f018000000000000"
+
+test "payload capture per protocol" {
+    let tcp_get = scan_frame(SCAN_TCP_GET, 0u64)
+    assert tcp_get.parsed
+    assert tcp_get.protocol == 6u8
+    assert tcp_get.src_port == .Some(1234u16)
+    assert tcp_get.dst_port == .Some(80u16)
+    assert tcp_get.tcp_flags == .Some(0x18u8)
+    assert tcp_get.payload == b"xx GET / HTTP/1.1\r\n"
+
+    let tcp_opts = scan_frame(SCAN_TCP_OPTS, 1u64)
+    assert tcp_opts.parsed
+    assert tcp_opts.payload == b"SSH-2.0-OpenSSH\r\n"
+
+    let udp_dns = scan_frame(SCAN_UDP_DNS, 2u64)
+    assert udp_dns.parsed
+    assert udp_dns.protocol == 17u8
+    assert udp_dns.payload == b"\x00\xde\xad\xbe\xefDNS query\x00"
+
+    let icmp = scan_frame(SCAN_ICMP, 3u64)
+    assert icmp.parsed
+    assert icmp.protocol == 1u8
+    assert icmp.src_port == .None
+    assert icmp.payload == b"\x08\x00\x00\x00\x00\x00\x00\x00xx ping GET /"
+
+    let frag = scan_frame(SCAN_FRAG, 4u64)
+    assert frag.parsed
+    assert frag.protocol == 17u8
+    assert frag.src_port == .None
+    assert frag.dst_port == .None
+    assert frag.payload == b"\xde\xad\xbe\xeffrag"
+
+    let arp = scan_frame(SCAN_ARP, 5u64)
+    assert !arp.parsed
+    assert arp.payload.len() == 0u64
+
+    let padded = scan_frame(SCAN_PADDED, 6u64)
+    assert padded.parsed
+    assert padded.payload == b"DNS\x00"
+
+    let syn = scan_frame(SCAN_TCP_SYN, 7u64)
+    assert syn.parsed
+    assert syn.payload.len() == 0u64
+
+    let big_off = scan_frame(SCAN_TCP_BIG_OFF, 8u64)
+    assert big_off.parsed
+    assert big_off.payload.len() == 0u64
+
+    let trunc_off = scan_frame(SCAN_TCP_TRUNC_OFF, 9u64)
+    assert trunc_off.parsed
+    assert trunc_off.payload.len() == 0u64
+}
+
+test "signature packet adapter maps core packet fields" {
+    let packet = scan_frame(SCAN_TCP_GET, 7u64)
+    let view = signature_packet_from_packet(packet)
+    assert view.parsed
+    assert view.src_ip == packet.src_ip
+    assert view.dst_ip == packet.dst_ip
+    assert view.protocol == .Some(6u8)
+    assert view.src_port == .Some(1234u16)
+    assert view.dst_port == .Some(80u16)
+    assert view.tcp_flags == .Some(0x18u8)
+    assert view.payload == packet.payload
+
+    let unparsed = scan_frame(SCAN_ARP, 8u64)
+    let unparsed_view = signature_packet_from_packet(unparsed)
+    assert !unparsed_view.parsed
+    assert unparsed_view.protocol == .None
+    assert unparsed_view.payload.len() == 0u64
+}
+
+test "alert log records sequential ids and severity counts" {
+    let sigset = parse_signatures_text(scan_alert_yaml(), "<test>")?
+    let scanner = new_scanner(sigset)
+    let log = new_alert_log(sigset)
+
+    let p0 = scan_frame(SCAN_TCP_GET, 0u64)
+    let m0 = scan_packet(mut scanner, signature_packet_from_packet(p0))
+    assert m0.len() == 1u64
+    let id0 = record(mut log, m0[0], p0)?
+    assert id0 == 1u64
+
+    let p1 = scan_frame(SCAN_TCP_OPTS, 1u64)
+    let m1 = scan_packet(mut scanner, signature_packet_from_packet(p1))
+    let id1 = record(mut log, m1[0], p1)?
+    assert id1 == 2u64
+
+    let p2 = scan_frame(SCAN_UDP_DNS, 2u64)
+    let m2 = scan_packet(mut scanner, signature_packet_from_packet(p2))
+    let id2 = record(mut log, m2[0], p2)?
+    assert id2 == 3u64
+
+    assert log.alerts.len() == 3u64
+    assert log.alerts[0].alert_id == 1u64
+    assert log.alerts[0].signature == "http-get"
+    assert log.alerts[0].severity == "high"
+    assert log.alerts[0].description == "HTTP request line"
+    assert log.alerts[0].pattern == "GET /"
+    assert log.alerts[0].kind == "content"
+    assert log.alerts[0].offset == 3u64
+    assert log.alerts[0].length == 5u64
+    assert log.alerts[1].signature == "ssh-banner"
+    assert log.alerts[1].severity == "medium"
+    assert log.alerts[1].description == ""
+    assert log.alerts[2].signature == "magic-bytes"
+    assert log.alerts[2].severity == "low"
+    assert log.alerts[2].pattern == "de ad be ef"
+    assert log.alerts[2].offset == 1u64
+    let counts = log.severity_counts
+    assert counts.info == 0u64
+    assert counts.low == 1u64
+    assert counts.medium == 1u64
+    assert counts.high == 1u64
+    assert counts.critical == 0u64
+    assert format_alert_text(log.alerts[0]) == "0 1000.000000 tcp 10.0.0.1:1234 -> 10.0.0.2:80 http-get content offset=3 len=5 severity=high"
+    assert format_alert_text(log.alerts[2]) == "2 1000.000000 udp 10.0.0.1:5353 -> 10.0.0.2:53 magic-bytes hex offset=1 len=4 severity=low"
+}
+
+test "scan text report matches python reference layout" {
+    let sigset = parse_signatures_text(scan_signatures_yaml(), "<test>")?
+    let packets: Vec<Packet> = []
+    packets.push(scan_frame(SCAN_TCP_GET, 0u64))
+    packets.push(scan_frame(SCAN_TCP_OPTS, 1u64))
+    packets.push(scan_frame(SCAN_UDP_DNS, 2u64))
+    packets.push(scan_frame(SCAN_ICMP, 3u64))
+    packets.push(scan_frame(SCAN_TCP_SYN, 4u64))
+    packets.push(scan_frame(SCAN_ARP, 5u64))
+    packets.push(scan_frame(SCAN_PADDED, 6u64))
+    packets.push(scan_frame(SCAN_FRAG, 7u64))
+    let text = run_scan_text(move packets, sigset)?
+    let expected = ""
+    expected.push("0 1000.000000 tcp 10.0.0.1:1234 -> 10.0.0.2:80 http-get content offset=3 len=5 severity=high\n")
+    expected.push("0 1000.000000 tcp 10.0.0.1:1234 -> 10.0.0.2:80 http-get-any content offset=3 len=5 severity=info\n")
+    expected.push("1 1000.000000 tcp 10.0.0.1:1234 -> 10.0.0.2:22 ssh-banner regex offset=0 len=8 severity=medium\n")
+    expected.push("2 1000.000000 udp 10.0.0.1:5353 -> 10.0.0.2:53 magic-bytes hex offset=1 len=4 severity=low\n")
+    expected.push("2 1000.000000 udp 10.0.0.1:5353 -> 10.0.0.2:53 dns-nocase content offset=5 len=3 severity=critical\n")
+    expected.push("3 1000.000000 icmp 10.0.0.1 -> 10.0.0.2 http-get-any content offset=16 len=5 severity=info\n")
+    expected.push("3 1000.000000 icmp 10.0.0.1 -> 10.0.0.2 icmp-ping content offset=11 len=4 severity=medium\n")
+    expected.push("6 1000.000000 udp 10.0.0.1:5353 -> 10.0.0.2:53 dns-nocase content offset=0 len=3 severity=critical\n")
+    expected.push("7 1000.000000 udp 10.0.0.1 -> 10.0.0.2 magic-bytes hex offset=0 len=4 severity=low\n")
+    expected.push("\n")
+    expected.push("Packets: 8 (6 with matches, 1 unparsed)\n")
+    expected.push("Matches: 9\n")
+    expected.push("Alerts: 9 (info 2, low 2, medium 2, high 1, critical 2)\n")
+    expected.push("Signature http-get (content, severity=high): 1 matches\n")
+    expected.push("Signature http-get-any (content, severity=info): 2 matches\n")
+    expected.push("Signature ssh-banner (regex, severity=medium): 1 matches\n")
+    expected.push("Signature magic-bytes (hex, severity=low): 2 matches\n")
+    expected.push("Signature dns-nocase (content, severity=critical): 2 matches\n")
+    expected.push("Signature icmp-ping (content, severity=medium): 1 matches\n")
+    assert text == expected
+}
+
+test "scan text with no signatures reports zero counts" {
+    let sigset = parse_signatures_text("version: 1\n", "<test>")?
+    let packets: Vec<Packet> = []
+    packets.push(scan_frame(SCAN_TCP_GET, 0u64))
+    packets.push(scan_frame(SCAN_ARP, 1u64))
+    let text = run_scan_text(move packets, sigset)?
+    assert text == "Packets: 2 (0 with matches, 1 unparsed)\nMatches: 0\nAlerts: 0 (info 0, low 0, medium 0, high 0, critical 0)\n"
+}

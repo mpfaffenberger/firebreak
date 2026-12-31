@@ -1,0 +1,150 @@
+namespace firebreak
+
+/// Per-severity alert counts over all five levels (zero levels included).
+@derive(Copy, Eq)
+pub struct SeverityCounts {
+    pub info: u64
+    pub low: u64
+    pub medium: u64
+    pub high: u64
+    pub critical: u64
+}
+
+/// One alert record for a signature match, mirroring `firebreak.alerts.Alert`.
+/// `alert_id` is 1-based and assigned in scan order; `severity`, `description`
+/// and `pattern` are copied from the matching signature.
+pub struct Alert {
+    pub alert_id: u64
+    pub index: u64
+    pub timestamp: str
+    pub parsed: bool
+    pub protocol: str
+    pub src_ip: u32
+    pub src_port: Option<u16>
+    pub dst_ip: u32
+    pub dst_port: Option<u16>
+    pub signature: str
+    pub severity: str
+    pub description: str
+    pub kind: str
+    pub pattern: str
+    pub offset: u64
+    pub length: u64
+}
+
+/// Turn signature matches into sequential alert records.
+pub struct AlertLog {
+    pub signatures: Vec<Signature>
+    pub alerts: Vec<Alert>
+    pub severity_counts: SeverityCounts
+}
+
+pub fn new_alert_log(set: SignatureSet) -> AlertLog {
+    let sigs: Vec<Signature> = set.signatures.clone()
+    AlertLog {
+        signatures: sigs,
+        alerts: [],
+        severity_counts: SeverityCounts {
+            info: 0u64,
+            low: 0u64,
+            medium: 0u64,
+            high: 0u64,
+            critical: 0u64,
+        },
+    }
+}
+
+fn alert_signature_index(log: AlertLog, name: str) -> Option<u64> {
+    for i in 0..log.signatures.len() {
+        if log.signatures[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Create and store one alert record for a signature match, preserving match
+/// order. Returns the sequential 1-based alert id.
+pub fn record(mut log: AlertLog, m: SignatureMatch, packet: Packet) -> u64 fails { NotFound } {
+    let idx_opt = alert_signature_index(log, m.signature)
+    let .Some(idx) = idx_opt else {
+        fail NotFound {}
+    }
+    let severity: str = log.signatures[idx].severity.clone()
+    if severity == "info" {
+        log.severity_counts.info += 1u64
+    } else if severity == "low" {
+        log.severity_counts.low += 1u64
+    } else if severity == "medium" {
+        log.severity_counts.medium += 1u64
+    } else if severity == "high" {
+        log.severity_counts.high += 1u64
+    } else if severity == "critical" {
+        log.severity_counts.critical += 1u64
+    }
+    let alert_id: u64 = log.alerts.len() + 1u64
+    let proto: str = if packet.parsed {
+        protocol_name(packet.protocol)
+    } else {
+        "unknown"
+    }
+    let alert: Alert = Alert {
+        alert_id: alert_id,
+        index: packet.index,
+        timestamp: timestamp_text(packet),
+        parsed: packet.parsed,
+        protocol: proto,
+        src_ip: packet.src_ip,
+        src_port: packet.src_port,
+        dst_ip: packet.dst_ip,
+        dst_port: packet.dst_port,
+        signature: m.signature.clone(),
+        severity: severity,
+        description: log.signatures[idx].description.clone(),
+        kind: m.kind.clone(),
+        pattern: log.signatures[idx].pattern_text.clone(),
+        offset: m.offset,
+        length: m.length,
+    }
+    log.alerts.push(alert)
+    alert_id
+}
+
+fn alert_endpoint(parsed: bool, ip: u32, port: Option<u16>) -> str {
+    if !parsed {
+        return "-"
+    }
+    let s = ""
+    s.push(ipv4_text(ip))
+    if port is .Some(p) {
+        s.push(":")
+        s.push_u64(p.to_u64())
+    }
+    s
+}
+
+/// One alert text line matching Python's `format_signature_match_text` with
+/// the alert severity suffix.
+pub fn format_alert_text(alert: Alert) -> str {
+    let s = ""
+    s.push_u64(alert.index)
+    s.push(" ")
+    s.push(alert.timestamp)
+    s.push(" ")
+    s.push(alert.protocol)
+    s.push(" ")
+    s.push(alert_endpoint(alert.parsed, alert.src_ip, alert.src_port))
+    s.push(" -> ")
+    s.push(alert_endpoint(alert.parsed, alert.dst_ip, alert.dst_port))
+    s.push(" ")
+    s.push(alert.signature)
+    s.push(" ")
+    s.push(alert.kind)
+    s.push(" offset=")
+    s.push_u64(alert.offset)
+    s.push(" len=")
+    s.push_u64(alert.length)
+    s.push(" severity=")
+    s.push(alert.severity)
+    s
+}

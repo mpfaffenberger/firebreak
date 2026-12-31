@@ -7,16 +7,17 @@ This directory is the Blood workspace for the Firebreak rewrite. The Python pack
 | Python module | Blood file | Status |
 | --- | --- | --- |
 | `firebreak.rules` | `rules.blood`, `rules_yaml.blood` | v1 YAML rule model, validation, CIDR / port-range / protocol / TCP-flag parsing |
-| `firebreak.pcap` | `pcap.blood` | classic pcap reader (all four magics, little/big endian, us/ns timestamps) + Ethernet / stacked VLAN / IPv4 / TCP / UDP / ICMP frame parser |
+| `firebreak.pcap` | `pcap.blood` | classic pcap reader (all four magics, little/big endian, us/ns timestamps) + Ethernet / stacked VLAN / IPv4 / TCP / UDP / ICMP frame parser + captured transport payload (TCP after data offset, UDP after header, ICMP/other/fragments after IPv4 header, total-length padding trim) |
 | `firebreak.classifier` | `classifier.blood` | CPU first-match classifier with per-rule and default counters |
-| `firebreak.cli` (`pcap` text + `--json` mode, `flows` text + `--json` mode) | `main.blood` | `pcap --rules RULES.yaml [--json] PCAPFILE` text output (verdict lines + counters) and JSON verdict document; `flows PCAPFILE [--json]` text output (update lines, counters, active states, flows) and JSON flow-table document (`engine`, `pcap`, counters, `active_states`, `updates`, `flows`) |
+| `firebreak.cli` (`pcap` text + `--json` mode, `flows` text + `--json` mode, `scan` text mode) | `main.blood` | `pcap --rules RULES.yaml [--json] PCAPFILE` text output (verdict lines + counters) and JSON verdict document; `flows PCAPFILE [--json]` text output (update lines, counters, active states, flows) and JSON flow-table document (`engine`, `pcap`, counters, `active_states`, `updates`, `flows`); `scan --signatures SIG.yaml PCAPFILE` text output (alert lines, counters, per-signature summary) |
 | `firebreak.flow` | `flow.blood` | 64-bit FNV-1a 5-tuple flow hash |
 | `firebreak.flowtable` | `flowtable.blood` | bidirectional flow table, TCP state machine, idle-timeout expiry |
-| `firebreak.signatures` | `signatures.blood` | signature YAML model/parser/validation, literal `content`/`hex` and byte-regex matching with `nocase`, header predicates, scanner counters and summary; verified against Python `firebreak.signatures` by unit + generated parity tests |
+| `firebreak.signatures` | `signatures.blood` | signature YAML model/parser/validation, literal `content`/`hex` and byte-regex matching with `nocase`, header predicates, scanner counters and summary, plus `signature_packet_from_packet` adapter from the core `Packet`; verified against Python `firebreak.signatures` by unit + generated parity tests |
+| `firebreak.alerts` | `alerts.blood` | sequential 1-based alert records with signature severity/description/pattern, five-level severity counts and the alert text line |
 | `firebreak.policy` | `policy.blood` | double-buffered policy: active/staging generations, `stage`/`activate`/`reload`/`rollback`, reload events, per-generation summaries and `ReloadableClassifier` counters |
 | `firebreak.cli` (`pcap --reload`, text + `--json`) | `main.blood` | `--reload INDEX=FILE` (repeatable) sorted by index, staged/activated at packet boundaries, ` generation=N` verdict suffix and per-generation summary block in text mode; reload JSON document (`generation`, `generations`, `reloads`, per-verdict `generation`) with `--json` |
 
-Not ported yet: the Python `prepare` reload hook, NAT, payload capture and signature-scanner CLI/alert wiring, stream/live-path/GPU slices, `bench`, `doctor`, and the rest of the CLI. The Blood policy model is single-threaded. See [`docs/blood-rewrite.md`](../docs/blood-rewrite.md) for the phase plan and follow-ups.
+Not ported yet: the Python `prepare` reload hook, NAT, stream/live-path/GPU slices, `scan --json`/`--alerts`/GPU engine, `bench`, `doctor`, and the rest of the CLI. The Blood policy model is single-threaded. See [`docs/blood-rewrite.md`](../docs/blood-rewrite.md) for the phase plan and follow-ups.
 
 `blood-lint.json` allows `unwired_export`: the binary wires the `pcap --reload` path, while the rest of the ported `firebreak.policy` API (rollback, generation summaries, `reloadable_reload`) is exercised by `blood test`.
 
@@ -37,6 +38,7 @@ blood build firebreak.main -o firebreak.exe
 firebreak.exe pcap --rules fixtures/rules.yaml fixtures/sample-us.pcap
 firebreak.exe flows fixtures/sample-us.pcap
 firebreak.exe flows --json fixtures/sample-us.pcap
+firebreak.exe scan --signatures fixtures/signatures.yaml fixtures/scan.pcap
 ```
 
 The `yaml` dependency is pinned to Blood `v0.0.28` in `package.lock`. On non-Windows hosts install Blood from https://github.com/anomalyco/blood and the platform toolchain per its `docs/`.
@@ -52,6 +54,9 @@ The `yaml` dependency is pinned to Blood `v0.0.28` in `package.lock`. On non-Win
 - `fixtures/*.flows.expected.txt` — exact Python `firebreak flows` text output (LF-normalized)
 - `fixtures/*.flows.expected.json` — exact Python `firebreak flows --json` output (LF-normalized)
 - `fixtures/*.expected.json` — exact Python `firebreak pcap --json` output (LF-normalized)
+- `fixtures/signatures.yaml` — content/hex/regex/nocase signatures with severities, descriptions and header predicates
+- `fixtures/scan.pcap` — payload-capture pcap: TCP payload and TCP options, UDP, ICMP, bare SYN, non-first fragment, unparsed ARP frame, Ethernet-padded UDP
+- `fixtures/scan.expected.txt`, `fixtures/sample-us.scan.expected.txt`, `fixtures/sample-ns-be.scan.expected.txt` — exact Python `firebreak scan` text output (LF-normalized)
 - `fixtures/reload-rules-a.yaml`, `fixtures/reload-rules-b.yaml` — alternate rule sets for `--reload` runs
 - `fixtures/*.reload*.expected.txt` / `*.reload*.expected.json` — exact Python `firebreak pcap --reload` text and `--json` output (out-of-order reloads, reload at packet 0, big-endian ns pcap)
 

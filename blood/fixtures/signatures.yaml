@@ -1,0 +1,27 @@
+version: 1
+signatures:
+  - name: http-get
+    content: "GET /"
+    protocol: tcp
+    dst_port: 80
+    severity: high
+    description: HTTP request line
+  - name: http-get-any
+    content: "GET /"
+    severity: info
+  - name: ssh-banner
+    regex: '^SSH-2\.0-'
+    protocol: tcp
+    dst_port: 22
+  - name: magic-bytes
+    hex: "de ad be ef"
+    severity: low
+  - name: dns-nocase
+    content: "dns"
+    nocase: true
+    protocol: udp
+    dst_port: 53
+    severity: critical
+  - name: icmp-ping
+    content: "ping"
+    protocol: icmp
