@@ -3,6 +3,7 @@ import pathlib
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -449,6 +450,7 @@ def test_blood_nat_cli_errors_match_python_reference(tmp_path, blood_exe):
             reference.stderr,
         )
 
+
 SCAN_PCAPS = ["scan-sample.pcap", "sample-us.pcap", "sample-ns-be.pcap"]
 
 
@@ -665,7 +667,8 @@ def test_blood_cli_scan_empty_alerts_file_matches_python_reference(
 ):
     sigs = tmp_path / "never.yaml"
     sigs.write_text(
-        "signatures:\n  - name: never-match\n    content: \"NO_MATCH_EVER_7f3a9\"\n    severity: info\n",
+        "signatures:\n  - name: never-match\n"
+        "    content: \"NO_MATCH_EVER_7f3a9\"\n    severity: info\n",
         encoding="utf-8",
     )
     py_path = tmp_path / "py.jsonl"
@@ -1257,3 +1260,233 @@ def test_blood_cli_stream_scan_alerts_usage_errors_match_python_exit_code(
         assert result.returncode == 2
         assert result.stdout == b""
         assert result.stderr.strip() != b""
+
+
+RULEPACK_FIXTURES = [
+    ("rulepack-list.expected.txt", ["rulepack", "list", "--packs", "examples/rulepacks"]),
+    (
+        "rulepack-list.expected.json",
+        ["rulepack", "list", "--packs", "examples/rulepacks", "--json"],
+    ),
+    (
+        "rulepack-validate.expected.txt",
+        ["rulepack", "validate", "--packs", "examples/rulepacks"],
+    ),
+    (
+        "rulepack-validate.expected.json",
+        ["rulepack", "validate", "--packs", "examples/rulepacks", "--json"],
+    ),
+    (
+        "rulepack-show-dns-guard.expected.txt",
+        ["rulepack", "show", "dns-guard", "--packs", "examples/rulepacks"],
+    ),
+    (
+        "rulepack-show-dns-guard.expected.json",
+        ["rulepack", "show", "dns-guard", "--packs", "examples/rulepacks", "--json"],
+    ),
+    (
+        "rulepack-show-web-baseline.expected.txt",
+        ["rulepack", "show", "web-baseline", "--packs", "examples/rulepacks"],
+    ),
+    (
+        "rulepack-show-web-baseline.expected.json",
+        ["rulepack", "show", "web-baseline", "--packs", "examples/rulepacks", "--json"],
+    ),
+]
+
+
+def _normalize_rulepack_text(text: str, tmp_path=None) -> str:
+    text = _normalize_newlines(text)
+    if tmp_path is not None:
+        spellings = set()
+        for candidate in (tmp_path, tmp_path.resolve(), Path(os.path.realpath(tmp_path))):
+            spellings.add(str(candidate))
+            spellings.add(candidate.as_posix())
+        for spelling in sorted(spellings, key=len, reverse=True):
+            text = text.replace(spelling, "<TMP>")
+    return text.replace("\\", "/")
+
+
+def _expected_rulepack_fixture(name: str) -> str:
+    return _normalize_newlines((FIXTURES / name).read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("fixture_name,args", RULEPACK_FIXTURES)
+def test_rulepack_fixtures_match_python_and_blood(fixture_name, args, blood_exe):
+    expected = _expected_rulepack_fixture(fixture_name)
+    for cmd in (
+        [sys.executable, "-m", "firebreak"] + args,
+        [str(blood_exe)] + args,
+    ):
+        result = subprocess.run(cmd, cwd=ROOT, capture_output=True)
+        assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+        assert _normalize_rulepack_text(result.stdout.decode("utf-8")) == expected
+
+
+RULEPACK_RULES_YAML = (
+    "default_action: accept\n"
+    "rules:\n"
+    "  - name: allow-dns\n"
+    "    action: accept\n"
+)
+
+RULEPACK_SIGS_YAML = (
+    "signatures:\n"
+    "  - name: sig-one\n"
+    "    content: \"abc\"\n"
+    "    severity: low\n"
+)
+
+
+def _write_rulepack(root: Path, dirname: str, manifest: str, files=None) -> Path:
+    pack = root / dirname
+    pack.mkdir(parents=True, exist_ok=True)
+    (pack / "pack.yaml").write_bytes(manifest.encode("utf-8"))
+    for name, text in (files or {}).items():
+        (pack / name).write_bytes(text.encode("utf-8"))
+    return pack
+
+
+def _make_rulepack_tree(base: Path) -> tuple[Path, Path]:
+    packs = base / "packs"
+    packs.mkdir()
+    _write_rulepack(
+        packs,
+        "ok-one",
+        "name: ok-one\ndescription: First pack\nrules: rules.yaml\nsignatures: sigs.yaml\n",
+        {"rules.yaml": RULEPACK_RULES_YAML, "sigs.yaml": RULEPACK_SIGS_YAML},
+    )
+    two = packs / "ok-two"
+    two.mkdir()
+    (two / "pack.yml").write_bytes(
+        b"name: ok-two\nsignatures: sigs.yaml\n"
+    )
+    (two / "sigs.yaml").write_bytes(RULEPACK_SIGS_YAML.encode("utf-8"))
+    _write_rulepack(packs, "notapack", "name: nope\n")
+    bad = packs / "bad"
+    bad.mkdir()
+    (bad / "pack.yaml").write_bytes(b"name: bad\nrules: rules.yaml\n")
+    (bad / "rules.yaml").write_bytes(b"rules: nope\n")
+    valid = base / "valid"
+    valid.mkdir()
+    _write_rulepack(
+        valid,
+        "ok-one",
+        "name: ok-one\ndescription: First pack\nrules: rules.yaml\nsignatures: sigs.yaml\n",
+        {"rules.yaml": RULEPACK_RULES_YAML, "sigs.yaml": RULEPACK_SIGS_YAML},
+    )
+    return packs, valid
+
+
+def test_rulepack_commands_match_python_reference(tmp_path, blood_exe):
+    packs, valid = _make_rulepack_tree(tmp_path)
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    cases = [
+        ["rulepack", "show", "ok-one", "--packs", str(packs)],
+        ["rulepack", "show", "ok-one", "--packs", str(packs), "--json"],
+        ["rulepack", "show", "ok-two", "--packs", str(packs)],
+        ["rulepack", "show", "ok-two", "--packs", str(packs), "--json"],
+        ["rulepack", "show", "missing", "--packs", str(packs)],
+        ["rulepack", "list", "--packs", str(valid)],
+        ["rulepack", "list", "--packs", str(valid), "--json"],
+        ["rulepack", "validate", "--packs", str(valid)],
+        ["rulepack", "validate", "--packs", str(valid), "--json"],
+        ["rulepack", "list", "--packs", str(empty)],
+        ["rulepack", "list", "--packs", str(empty), "--json"],
+        ["rulepack", "validate", "--packs", str(empty)],
+        ["rulepack", "validate", "--packs", str(empty), "--json"],
+        ["rulepack", "list", "--packs", str(packs)],
+        ["rulepack", "list", "--packs", str(packs), "--json"],
+        ["rulepack", "validate", "--packs", str(packs)],
+        ["rulepack", "validate", "--packs", str(packs), "--json"],
+        ["rulepack", "list", "--packs", str(tmp_path / "nope")],
+    ]
+    for args in cases:
+        py = subprocess.run(
+            [sys.executable, "-m", "firebreak"] + args, cwd=ROOT, capture_output=True
+        )
+        bl = subprocess.run([str(blood_exe)] + args, cwd=ROOT, capture_output=True)
+        py_out = _normalize_rulepack_text(py.stdout.decode("utf-8"), tmp_path)
+        bl_out = _normalize_rulepack_text(bl.stdout.decode("utf-8"), tmp_path)
+        py_err = _normalize_rulepack_text(py.stderr.decode("utf-8"), tmp_path)
+        bl_err = _normalize_rulepack_text(bl.stderr.decode("utf-8"), tmp_path)
+        if py.returncode == 1 and "cannot read rule packs directory" in py_err:
+            assert bl.returncode == py.returncode == 1
+            assert py_out == bl_out == ""
+            assert bl_err.startswith("error: cannot read rule packs directory")
+            continue
+        assert bl.returncode == py.returncode, args
+        assert bl_out == py_out, args
+        assert bl_err == py_err, args
+
+
+RULEPACK_BAD_MANIFESTS = {
+    "badyaml": "name: [broken\n",
+    "toplist": "- a\n- b\n",
+    "empty": "",
+    "unknown": "name: unk\nrules: r.yaml\nzeta: 1\nalpha: 2\n",
+    "version2": "name: v2\nversion: 2\nrules: r.yaml\n",
+    "versiontrue": "name: vt\nversion: true\nrules: r.yaml\n",
+    "versionstr": "name: vs\nversion: \"1\"\nrules: r.yaml\n",
+    "versionfloat": "name: vf\nversion: 1.0\nrules: r.yaml\n",
+    "noname": "rules: r.yaml\n",
+    "badname": "name: Bad Name\nrules: r.yaml\n",
+    "emptyname": "name: \"  \"\nrules: r.yaml\n",
+    "namelist": "name: [a, b]\nrules: r.yaml\n",
+    "baddesc": "name: bd\ndescription: 3\nrules: r.yaml\n",
+    "norules": "name: nr\n",
+    "emptyrules": "name: er\nrules: \"\"\n",
+    "dotdot": "name: dd\nrules: ../x.yaml\n",
+    "abs": "name: ab\nrules: /etc/passwd\n",
+    "missingfile": "name: mf\nrules: r.yaml\n",
+}
+
+
+def test_rulepack_manifest_errors_match_python_reference(tmp_path, blood_exe):
+    for dirname, manifest in RULEPACK_BAD_MANIFESTS.items():
+        base = tmp_path / dirname
+        _write_rulepack(base, "p", manifest)
+        args = ["rulepack", "show", "p", "--packs", str(base)]
+        py = subprocess.run(
+            [sys.executable, "-m", "firebreak"] + args, cwd=ROOT, capture_output=True
+        )
+        bl = subprocess.run([str(blood_exe)] + args, cwd=ROOT, capture_output=True)
+        py_err = _normalize_rulepack_text(py.stderr.decode("utf-8"), tmp_path)
+        bl_err = _normalize_rulepack_text(bl.stderr.decode("utf-8"), tmp_path)
+        assert bl.returncode == py.returncode == 2, dirname
+        assert py.stdout == bl.stdout == b"", dirname
+        if dirname == "missingfile":
+            assert bl_err.startswith(
+                "error: <TMP>/missingfile/p/pack.yaml: cannot read rules file 'r.yaml'"
+            ), bl_err
+            assert "cannot read rules file" in py_err
+        elif dirname == "badyaml":
+            assert bl_err.startswith(
+                "error: <TMP>/badyaml/p/pack.yaml: invalid YAML: "
+            ), bl_err
+            assert py_err.startswith(
+                "error: <TMP>/badyaml/p/pack.yaml: invalid YAML: "
+            ), py_err
+        else:
+            assert bl_err == py_err, dirname
+
+
+def test_rulepack_usage_errors_match_python_exit_code(blood_exe):
+    cases = [
+        ["rulepack"],
+        ["rulepack", "bogus"],
+        ["rulepack", "show"],
+        ["rulepack", "show", "--packs", "examples/rulepacks"],
+        ["rulepack", "list", "--bogus"],
+        ["rulepack", "list", "extra-positional"],
+        ["rulepack", "list", "--packs"],
+    ]
+    for args in cases:
+        py = subprocess.run(
+            [sys.executable, "-m", "firebreak"] + args, cwd=ROOT, capture_output=True
+        )
+        bl = subprocess.run([str(blood_exe)] + args, cwd=ROOT, capture_output=True)
+        assert py.returncode == bl.returncode == 2, args
+        assert py.stdout == bl.stdout == b"", args
+        assert py.stderr.strip() != b"" and bl.stderr.strip() != b"", args

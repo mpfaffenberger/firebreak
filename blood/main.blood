@@ -256,7 +256,7 @@ fn sort_reload_specs(mut specs: Vec<ReloadSpec>) {
 
 fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(
-        "usage: firebreak pcap --rules RULES.yaml [--json] [--reload INDEX=FILE]... PCAPFILE\n       firebreak flows [--json] PCAPFILE\n       firebreak nat --nat NAT.yaml [--json] PCAPFILE\n       firebreak scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] PCAPFILE\n       firebreak stream-scan --signatures SIG.yaml [--json] [--alerts FILE] PCAPFILE"
+        "usage: firebreak pcap --rules RULES.yaml [--json] [--reload INDEX=FILE]... PCAPFILE\n       firebreak flows [--json] PCAPFILE\n       firebreak nat --nat NAT.yaml [--json] PCAPFILE\n       firebreak scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] PCAPFILE\n       firebreak stream-scan --signatures SIG.yaml [--json] [--alerts FILE] PCAPFILE\n       firebreak rulepack list|show|validate [--packs DIR] [--json] [NAME]"
     )
 }
 
@@ -1494,6 +1494,418 @@ fn run_scan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Cl
     0u8
 }
 
+fn push_spaces(mut out: std.bytes.Bytes, count: u64) {
+    for _ in 0..count {
+        out.push_byte(32u8)
+    }
+}
+
+fn format_rulepack_summary_line(pack: RulePack) -> str {
+    let s: str = ""
+    s.push(pack.name)
+    s.push(" v")
+    s.push_u64(pack.version)
+    s.push(": ")
+    s.push_u64(rp_pack_rule_count(pack))
+    s.push(" rules, ")
+    s.push_u64(rp_pack_signature_count(pack))
+    s.push(" signatures")
+    if pack.description.len() > 0u64 {
+        s.push(" - ")
+        s.push(pack.description)
+    }
+    s
+}
+
+fn format_rulepack_list(packs: Vec<RulePack>, packs_dir: str) -> str {
+    let s: str = "Rule packs: "
+    s.push(packs_dir)
+    s.push(" (")
+    s.push_u64(packs.len())
+    s.push(" found)\n")
+    for i in 0..packs.len() {
+        s.push("  ")
+        s.push(format_rulepack_summary_line(packs[i]))
+        s.push("\n")
+    }
+    s
+}
+
+fn format_rulepack_show(pack: RulePack) -> str {
+    let s: str = "Pack: "
+    s.push(pack.name)
+    s.push(" v")
+    s.push_u64(pack.version)
+    s.push("\n")
+    if pack.description.len() > 0u64 {
+        s.push("Description: ")
+        s.push(pack.description)
+        s.push("\n")
+    }
+    s.push("Path: ")
+    s.push(pack.path)
+    s.push("\n")
+    if pack.rules_file is .Some(rules_file) {
+        s.push("Rules: ")
+        s.push(rules_file)
+        s.push(" (")
+        s.push_u64(rp_pack_rule_count(pack))
+        s.push(" rules, default ")
+        s.push(action_name(rp_pack_default_action(pack) ?? ACTION_ACCEPT))
+        s.push(")\n")
+        if pack.ruleset.clone() is .Some(ruleset) {
+            for i in 0..ruleset.rules.len() {
+                s.push("  ")
+                s.push(ruleset.rules[i].name)
+                s.push(" (")
+                s.push(action_name(ruleset.rules[i].action))
+                s.push(")\n")
+            }
+        }
+    } else {
+        s.push("Rules: none\n")
+    }
+    if pack.signatures_file is .Some(signatures_file) {
+        s.push("Signatures: ")
+        s.push(signatures_file)
+        s.push(" (")
+        s.push_u64(rp_pack_signature_count(pack))
+        s.push(" signatures)\n")
+        if pack.signatures.clone() is .Some(signatures) {
+            for i in 0..signatures.signatures.len() {
+                s.push("  ")
+                s.push(signatures.signatures[i].name)
+                s.push(" (")
+                s.push(kind_name(signatures.signatures[i].kind))
+                s.push(", severity=")
+                s.push(signatures.signatures[i].severity)
+                s.push(")\n")
+            }
+        }
+    } else {
+        s.push("Signatures: none\n")
+    }
+    s
+}
+
+fn format_rulepack_validate(results: Vec<RulePackValidation>, packs_dir: str) -> str {
+    let s: str = "Validated "
+    s.push_u64(results.len())
+    s.push(" rule packs in ")
+    s.push(packs_dir)
+    s.push("\n")
+    for i in 0..results.len() {
+        if results[i].pack.clone() is .Some(pack) {
+            s.push("  ")
+            s.push(pack.name)
+            s.push(" v")
+            s.push_u64(pack.version)
+            s.push(": ")
+            s.push_u64(rp_pack_rule_count(pack))
+            s.push(" rules, ")
+            s.push_u64(rp_pack_signature_count(pack))
+            s.push(" signatures\n")
+        }
+    }
+    s
+}
+
+fn push_json_rulepack(mut out: std.bytes.Bytes, pack: RulePack, base: u64) {
+    let field_pad: u64 = base + 2u64
+    let item_pad: u64 = base + 4u64
+    let item_field_pad: u64 = base + 6u64
+    push_spaces(mut out, base)
+    out.push_str("{\n")
+    push_spaces(mut out, field_pad)
+    out.push_str("\"name\": ")
+    push_json_string(mut out, pack.name)
+    out.push_str(",\n")
+    push_spaces(mut out, field_pad)
+    out.push_str("\"version\": ")
+    out.push_u64(pack.version)
+    out.push_str(",\n")
+    push_spaces(mut out, field_pad)
+    out.push_str("\"description\": ")
+    push_json_string(mut out, pack.description)
+    out.push_str(",\n")
+    push_spaces(mut out, field_pad)
+    out.push_str("\"path\": ")
+    push_json_string(mut out, pack.path)
+    out.push_str(",\n")
+    push_spaces(mut out, field_pad)
+    out.push_str("\"rules_file\": ")
+    if pack.rules_file is .Some(rules_file) {
+        push_json_string(mut out, rules_file)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\n")
+    push_spaces(mut out, field_pad)
+    out.push_str("\"signatures_file\": ")
+    if pack.signatures_file is .Some(signatures_file) {
+        push_json_string(mut out, signatures_file)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\n")
+    push_spaces(mut out, field_pad)
+    out.push_str("\"rule_count\": ")
+    out.push_u64(rp_pack_rule_count(pack))
+    out.push_str(",\n")
+    push_spaces(mut out, field_pad)
+    out.push_str("\"signature_count\": ")
+    out.push_u64(rp_pack_signature_count(pack))
+    out.push_str(",\n")
+    push_spaces(mut out, field_pad)
+    out.push_str("\"default_action\": ")
+    if rp_pack_default_action(pack) is .Some(action) {
+        push_json_string(mut out, action_name(action))
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\n")
+    push_spaces(mut out, field_pad)
+    out.push_str("\"rules\": ")
+    let rule_count: u64 = rp_pack_rule_count(pack)
+    if rule_count == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        if pack.ruleset.clone() is .Some(ruleset) {
+            for i in 0..ruleset.rules.len() {
+                push_spaces(mut out, item_pad)
+                out.push_str("{\n")
+                push_spaces(mut out, item_field_pad)
+                out.push_str("\"name\": ")
+                push_json_string(mut out, ruleset.rules[i].name)
+                out.push_str(",\n")
+                push_spaces(mut out, item_field_pad)
+                out.push_str("\"action\": ")
+                push_json_string(mut out, action_name(ruleset.rules[i].action))
+                out.push_str("\n")
+                push_spaces(mut out, item_pad)
+                out.push_str("}")
+                if i + 1u64 < ruleset.rules.len() {
+                    out.push_str(",")
+                }
+                out.push_str("\n")
+            }
+        }
+        push_spaces(mut out, field_pad)
+        out.push_str("]")
+    }
+    out.push_str(",\n")
+    push_spaces(mut out, field_pad)
+    out.push_str("\"signatures\": ")
+    let signature_count: u64 = rp_pack_signature_count(pack)
+    if signature_count == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        if pack.signatures.clone() is .Some(signatures) {
+            for i in 0..signatures.signatures.len() {
+                push_spaces(mut out, item_pad)
+                out.push_str("{\n")
+                push_spaces(mut out, item_field_pad)
+                out.push_str("\"name\": ")
+                push_json_string(mut out, signatures.signatures[i].name)
+                out.push_str(",\n")
+                push_spaces(mut out, item_field_pad)
+                out.push_str("\"kind\": ")
+                push_json_string(mut out, kind_name(signatures.signatures[i].kind))
+                out.push_str(",\n")
+                push_spaces(mut out, item_field_pad)
+                out.push_str("\"severity\": ")
+                push_json_string(mut out, signatures.signatures[i].severity)
+                out.push_str("\n")
+                push_spaces(mut out, item_pad)
+                out.push_str("}")
+                if i + 1u64 < signatures.signatures.len() {
+                    out.push_str(",")
+                }
+                out.push_str("\n")
+            }
+        }
+        push_spaces(mut out, field_pad)
+        out.push_str("]")
+    }
+    out.push_str("\n")
+    push_spaces(mut out, base)
+    out.push_str("}")
+}
+
+fn render_rulepack_show_json(pack: RulePack) -> str {
+    let out = std.bytes.Bytes.new()
+    push_json_rulepack(mut out, pack, 0u64)
+    out.push_str("\n")
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}
+
+fn render_rulepack_list_json(packs: Vec<RulePack>, packs_dir: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"packs_dir\": ")
+    push_json_string(mut out, packs_dir)
+    out.push_str(",\n  \"count\": ")
+    out.push_u64(packs.len())
+    out.push_str(",\n  \"packs\": ")
+    if packs.len() == 0u64 {
+        out.push_str("[]\n}\n")
+    } else {
+        out.push_str("[\n")
+        for i in 0..packs.len() {
+            push_json_rulepack(mut out, packs[i].clone(), 4u64)
+            if i + 1u64 < packs.len() {
+                out.push_str(",")
+            }
+            out.push_str("\n")
+        }
+        out.push_str("  ]\n}\n")
+    }
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}
+
+fn render_rulepack_validate_json(
+    results: Vec<RulePackValidation>,
+    packs_dir: str,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"packs_dir\": ")
+    push_json_string(mut out, packs_dir)
+    out.push_str(",\n  \"valid\": true,\n  \"validated\": ")
+    out.push_u64(results.len())
+    out.push_str(",\n  \"packs\": ")
+    let count: u64 = results.len()
+    if count == 0u64 {
+        out.push_str("[]\n}\n")
+    } else {
+        out.push_str("[\n")
+        for i in 0..count {
+            if results[i].pack.clone() is .Some(pack) {
+                push_json_rulepack(mut out, pack, 4u64)
+            } else {
+                push_spaces(mut out, 4u64)
+                out.push_str("{}")
+            }
+            if i + 1u64 < count {
+                out.push_str(",")
+            }
+            out.push_str("\n")
+        }
+        out.push_str("  ]\n}\n")
+    }
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}
+
+fn write_stdout(text: str) needs { std.sys.Stdio } fails { CliError } {
+    std.sys.Stdio.write_out(text) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "cannot write output",
+            code: 1u8,
+        },
+    }
+}
+
+fn run_rulepack(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    if args.len() < 2u64 {
+        usage()
+        return 2u8
+    }
+    let command: str = args[1]
+    if command != "list" && command != "show" && command != "validate" {
+        usage()
+        return 2u8
+    }
+    let packs_dir: str = "examples/rulepacks"
+    let want_json: bool = false
+    let name: Option<str> = .None
+    let i: u64 = 2u64
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--packs" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            packs_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if arg == "--json" {
+            want_json = true
+            i += 1u64
+        } else if arg.len() > 1u64 && arg.byte(0) == '-' {
+            usage()
+            return 2u8
+        } else if command == "show" && name is .None {
+            name = .Some(arg.clone())
+            i += 1u64
+        } else {
+            usage()
+            return 2u8
+        }
+    }
+    if command == "list" {
+        let packs: Vec<RulePack> = rp_discover_rule_packs(packs_dir) catch {
+            NotFound { .. } => fail CliError {
+                msg: "cannot read rule packs directory ${packs_dir}: rule packs directory not found: ${rp_host_norm(packs_dir)}",
+                code: 1u8,
+            },
+            RulePackError { msg } => fail CliError { msg: msg, code: 2u8 },
+        }
+        let text: str = if want_json {
+            render_rulepack_list_json(packs, packs_dir)
+        } else {
+            format_rulepack_list(packs, packs_dir)
+        }
+        write_stdout(text)?
+        return 0u8
+    }
+    if command == "show" {
+        let pack_name: str = name ?? {
+            usage()
+            return 2u8
+        }
+        let pack: RulePack = rp_find_rule_pack(packs_dir, pack_name) catch {
+            NotFound { .. } => fail CliError {
+                msg: "cannot read rule packs directory ${packs_dir}: rule packs directory not found: ${rp_host_norm(packs_dir)}",
+                code: 1u8,
+            },
+            RulePackError { msg } => fail CliError { msg: msg, code: 2u8 },
+        }
+        let text: str = if want_json {
+            render_rulepack_show_json(pack)
+        } else {
+            format_rulepack_show(pack)
+        }
+        write_stdout(text)?
+        return 0u8
+    }
+    let results: Vec<RulePackValidation> = rp_validate_rule_packs(packs_dir) catch {
+        NotFound { .. } => fail CliError {
+            msg: "cannot read rule packs directory ${packs_dir}: rule packs directory not found: ${rp_host_norm(packs_dir)}",
+            code: 1u8,
+        },
+        RulePackError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    let failures: Vec<str> = []
+    for i in 0..results.len() {
+        if results[i].error.clone() is .Some(message) {
+            failures.push(message)
+        }
+    }
+    if failures.len() > 0u64 {
+        for i in 0..failures.len() {
+            std.sys.Stdio.eprintln("error: ${failures[i]}")
+        }
+        return 2u8
+    }
+    let text: str = if want_json {
+        render_rulepack_validate_json(results, packs_dir)
+    } else {
+        format_rulepack_validate(results, packs_dir)
+    }
+    write_stdout(text)?
+    0u8
+}
+
 fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
     if args.len() < 1u64 {
         usage()
@@ -1510,6 +1922,9 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CliErro
     }
     if args[0] == "stream-scan" {
         return run_stream_scan(args)?
+    }
+    if args[0] == "rulepack" {
+        return run_rulepack(args)?
     }
     if args[0] != "pcap" {
         usage()

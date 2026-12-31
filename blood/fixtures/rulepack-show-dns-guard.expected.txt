@@ -1,0 +1,10 @@
+Pack: dns-guard v1
+Description: Allow DNS queries and answers, log DNS over TCP, and flag DNS abuse patterns.
+Path: examples/rulepacks/dns-guard
+Rules: rules.yaml (3 rules, default drop)
+  allow-dns-queries (accept)
+  allow-dns-answers (accept)
+  log-dns-tcp (log)
+Signatures: signatures.yaml (2 signatures)
+  dns-long-label (regex, severity=medium)
+  dns-version-bind (hex, severity=low)

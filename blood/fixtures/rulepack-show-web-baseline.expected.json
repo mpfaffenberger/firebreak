@@ -1,0 +1,42 @@
+{
+  "name": "web-baseline",
+  "version": 1,
+  "description": "Allow HTTP/HTTPS web traffic, log ICMP, and flag common web exploits.",
+  "path": "examples//rulepacks//web-baseline",
+  "rules_file": "rules.yaml",
+  "signatures_file": "signatures.yaml",
+  "rule_count": 3,
+  "signature_count": 3,
+  "default_action": "drop",
+  "rules": [
+    {
+      "name": "allow-http",
+      "action": "accept"
+    },
+    {
+      "name": "allow-https",
+      "action": "accept"
+    },
+    {
+      "name": "log-icmp",
+      "action": "log"
+    }
+  ],
+  "signatures": [
+    {
+      "name": "http-get-request",
+      "kind": "content",
+      "severity": "info"
+    },
+    {
+      "name": "sql-injection-union-select",
+      "kind": "content",
+      "severity": "high"
+    },
+    {
+      "name": "path-traversal",
+      "kind": "content",
+      "severity": "medium"
+    }
+  ]
+}

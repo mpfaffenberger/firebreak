@@ -1,0 +1,3 @@
+Rule packs: examples/rulepacks (2 found)
+  dns-guard v1: 3 rules, 2 signatures - Allow DNS queries and answers, log DNS over TCP, and flag DNS abuse patterns.
+  web-baseline v1: 3 rules, 3 signatures - Allow HTTP/HTTPS web traffic, log ICMP, and flag common web exploits.

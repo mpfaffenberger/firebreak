@@ -109,7 +109,7 @@ pub fn parse_rules_text(text: str, source: str) -> RuleSet fails { RuleError } {
 
     let da_opt: Option<yaml.NodeId> = doc.get(root, "default_action")
     let .Some(da_id) = da_opt else {
-        fail RuleError { msg: "${source}: missing required key 'default_action'" }
+        fail RuleError { msg: "${source}: missing required top-level key 'default_action'" }
     }
     let da_raw: Option<str> = scalar_string(doc, da_id)
     let .Some(da_str) = da_raw else {
