@@ -79,6 +79,7 @@ from .telemetry import (
     MetricsHttpServer,
     OtlpExportError,
     OtlpHttpExporter,
+    bench_suite_metrics,
     flow_table_metrics,
     live_path_metrics,
     nat_metrics,
@@ -280,6 +281,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="emit one JSON document with check results",
     )
+    _add_stage_export_arguments(bench_suite_parser)
 
     flows_parser = subparsers.add_parser(
         "flows",
@@ -1521,6 +1523,9 @@ def _run_bench_suite(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
+
+    if not _write_stage_exports(bench_suite_metrics(result), args):
+        return 1
 
     if args.json:
         json.dump(suite_result_to_dict(result), sys.stdout, indent=2)

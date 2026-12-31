@@ -918,6 +918,267 @@ def stream_metrics(
     return samples
 
 
+# Benchmark-suite metric families -------------------------------------------
+#
+# The benchmark-suite gate compares baseline and candidate benchmark reports
+# and produces a ``SuiteResult``.  These families expose the gate outcome as
+# gauges so CI can scrape or ship regression results next to the stage
+# telemetry.  Every sample carries ``engine="bench-suite"`` and a ``suite``
+# label; per-check samples add ``check`` and ``benchmark_engine`` labels.
+
+DEFAULT_BENCH_SUITE_ENGINE = "bench-suite"
+
+BENCH_SUITE_METRIC_SPECS: tuple[tuple[str, str, str, str], ...] = (
+    (
+        "passed",
+        "firebreak_bench_suite_passed",
+        GAUGE,
+        "Whether every check in the benchmark suite passed (1) or not (0).",
+    ),
+    (
+        "checks",
+        "firebreak_bench_suite_checks",
+        GAUGE,
+        "Checks evaluated in the benchmark suite.",
+    ),
+    (
+        "failed",
+        "firebreak_bench_suite_failed",
+        GAUGE,
+        "Checks that failed in the benchmark suite.",
+    ),
+)
+
+BENCH_SUITE_CHECK_VALUE_SPECS: tuple[tuple[str, str, str], ...] = (
+    (
+        "baseline.packets_per_second",
+        "firebreak_bench_suite_check_baseline_packets_per_second",
+        "Baseline throughput in packets per second for the check.",
+    ),
+    (
+        "candidate.packets_per_second",
+        "firebreak_bench_suite_check_candidate_packets_per_second",
+        "Candidate throughput in packets per second for the check.",
+    ),
+    (
+        "baseline.mean_total_seconds",
+        "firebreak_bench_suite_check_baseline_mean_total_seconds",
+        "Baseline mean total replay time in seconds for the check.",
+    ),
+    (
+        "candidate.mean_total_seconds",
+        "firebreak_bench_suite_check_candidate_mean_total_seconds",
+        "Candidate mean total replay time in seconds for the check.",
+    ),
+)
+
+BENCH_SUITE_CHECK_PASSED_NAME = "firebreak_bench_suite_check_passed"
+BENCH_SUITE_CHECK_PASSED_HELP = (
+    "Whether the benchmark suite check passed (1) or not (0)."
+)
+BENCH_SUITE_CHECK_FAILURES_NAME = "firebreak_bench_suite_check_failures"
+BENCH_SUITE_CHECK_FAILURES_HELP = (
+    "Failure reasons recorded for the benchmark suite check."
+)
+BENCH_SUITE_CHECK_COUNTERS_MATCH_NAME = (
+    "firebreak_bench_suite_check_counters_match"
+)
+BENCH_SUITE_CHECK_COUNTERS_MATCH_HELP = (
+    "Whether the candidate counters match the baseline (1) or not (0)."
+)
+BENCH_SUITE_CHECK_THROUGHPUT_CHANGE_NAME = (
+    "firebreak_bench_suite_check_throughput_change_fraction"
+)
+BENCH_SUITE_CHECK_THROUGHPUT_CHANGE_HELP = (
+    "Signed candidate throughput change as a fraction of the baseline "
+    "(negative means slower)."
+)
+BENCH_SUITE_CHECK_LATENCY_CHANGE_NAME = (
+    "firebreak_bench_suite_check_latency_change_fraction"
+)
+BENCH_SUITE_CHECK_LATENCY_CHANGE_HELP = (
+    "Signed candidate mean latency change as a fraction of the baseline "
+    "(positive means slower)."
+)
+
+_BENCH_SUITE_RESULT_KEYS = ("suite", "passed", "checks", "failed", "results")
+_BENCH_SUITE_CHECK_KEYS = (
+    "name",
+    "passed",
+    "failures",
+    "counters_match",
+    "baseline",
+    "candidate",
+)
+
+
+def _boolean_flag(value: Any, field: str) -> int:
+    if isinstance(value, bool):
+        return 1 if value else 0
+    if isinstance(value, int) and value in (0, 1):
+        return value
+    raise ValueError(
+        f"bench-suite metric {field!r} must be a boolean, got {value!r}"
+    )
+
+
+def bench_suite_metrics(
+    result: Any,
+    *,
+    engine: str = DEFAULT_BENCH_SUITE_ENGINE,
+    version: str | None = None,
+    include_build_info: bool = True,
+) -> list[Metric]:
+    """Build exporter metrics from a ``SuiteResult`` or its mapping form.
+
+    Suite-level gauges report whether the gate passed plus the check and
+    failure counts.  Each check adds gauges labeled with ``check`` and
+    ``benchmark_engine`` (the candidate report's engine): pass flag, failure
+    count, counter match flag, baseline/candidate throughput and mean total
+    seconds, and the signed throughput/latency change fractions (omitted when
+    the baseline value was zero and the fraction is ``None``).  Pass
+    ``include_build_info=False`` when combining families into one scrape.
+    """
+    from .benchsuite import SuiteResult, suite_result_to_dict
+
+    document = (
+        suite_result_to_dict(result)
+        if isinstance(result, SuiteResult)
+        else result
+    )
+    if not isinstance(document, Mapping):
+        raise ValueError(
+            "benchmark suite result must be a SuiteResult or a mapping"
+        )
+    missing = [key for key in _BENCH_SUITE_RESULT_KEYS if key not in document]
+    if missing:
+        raise ValueError("missing bench-suite metrics: " + ", ".join(missing))
+    suite_name = document["suite"]
+    if not isinstance(suite_name, str) or not suite_name.strip():
+        raise ValueError("bench-suite suite name must be a non-empty string")
+    labels = (("engine", engine), ("suite", suite_name))
+    values = {
+        "passed": _boolean_flag(document["passed"], "passed"),
+        "checks": _check_number("bench-suite", "checks", document["checks"]),
+        "failed": _check_number("bench-suite", "failed", document["failed"]),
+    }
+    samples = [
+        Metric(
+            name=name,
+            value=values[key],
+            kind=kind,
+            help_text=help_text,
+            labels=labels,
+        )
+        for key, name, kind, help_text in BENCH_SUITE_METRIC_SPECS
+    ]
+    results = document["results"]
+    if isinstance(results, (str, bytes)) or not isinstance(results, Iterable):
+        raise ValueError("bench-suite results must be a list of check results")
+    for index, entry in enumerate(results):
+        source = f"bench-suite check {index}"
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"{source} must be a mapping")
+        missing = [key for key in _BENCH_SUITE_CHECK_KEYS if key not in entry]
+        if missing:
+            raise ValueError(
+                f"{source} is missing "
+                + ", ".join(repr(key) for key in missing)
+            )
+        check_name = entry["name"]
+        if not isinstance(check_name, str) or not check_name.strip():
+            raise ValueError(f"{source} name must be a non-empty string")
+        source = f"bench-suite check {check_name!r}"
+        failures = entry["failures"]
+        if isinstance(failures, (str, bytes)) or not isinstance(
+            failures, Iterable
+        ):
+            raise ValueError(f"{source} failures must be a list")
+        failures = list(failures)
+        for side in ("baseline", "candidate"):
+            if not isinstance(entry[side], Mapping):
+                raise ValueError(f"{source} {side} must be a mapping")
+        benchmark_engine = entry["candidate"].get("engine")
+        if not isinstance(benchmark_engine, str) or not benchmark_engine:
+            raise ValueError(f"{source} candidate is missing an engine")
+        check_labels = labels + (
+            ("check", check_name),
+            ("benchmark_engine", benchmark_engine),
+        )
+        samples.append(
+            Metric(
+                name=BENCH_SUITE_CHECK_PASSED_NAME,
+                value=_boolean_flag(entry["passed"], f"{source} passed"),
+                kind=GAUGE,
+                help_text=BENCH_SUITE_CHECK_PASSED_HELP,
+                labels=check_labels,
+            )
+        )
+        samples.append(
+            Metric(
+                name=BENCH_SUITE_CHECK_FAILURES_NAME,
+                value=len(failures),
+                kind=GAUGE,
+                help_text=BENCH_SUITE_CHECK_FAILURES_HELP,
+                labels=check_labels,
+            )
+        )
+        samples.append(
+            Metric(
+                name=BENCH_SUITE_CHECK_COUNTERS_MATCH_NAME,
+                value=_boolean_flag(
+                    entry["counters_match"], f"{source} counters_match"
+                ),
+                kind=GAUGE,
+                help_text=BENCH_SUITE_CHECK_COUNTERS_MATCH_HELP,
+                labels=check_labels,
+            )
+        )
+        for key, name, help_text in BENCH_SUITE_CHECK_VALUE_SPECS:
+            raw = _lookup_summary(entry, key)
+            if raw is _MISSING:
+                raise ValueError(f"{source} is missing {key!r}")
+            value = _check_number(source, key, raw)
+            samples.append(
+                Metric(
+                    name=name,
+                    value=value,
+                    kind=GAUGE,
+                    help_text=help_text,
+                    labels=check_labels,
+                )
+            )
+        changes = (
+            (
+                "throughput_change_fraction",
+                BENCH_SUITE_CHECK_THROUGHPUT_CHANGE_NAME,
+                BENCH_SUITE_CHECK_THROUGHPUT_CHANGE_HELP,
+            ),
+            (
+                "latency_change_fraction",
+                BENCH_SUITE_CHECK_LATENCY_CHANGE_NAME,
+                BENCH_SUITE_CHECK_LATENCY_CHANGE_HELP,
+            ),
+        )
+        for key, name, help_text in changes:
+            value = entry.get(key)
+            if value is None:
+                continue
+            value = _check_number(source, key, value)
+            samples.append(
+                Metric(
+                    name=name,
+                    value=value,
+                    kind=GAUGE,
+                    help_text=help_text,
+                    labels=check_labels,
+                )
+            )
+    if include_build_info:
+        samples.append(_build_info_sample(version))
+    return samples
+
+
 def render_prometheus(
     metrics: Iterable[Metric], *, timestamp_ms: int | None = None
 ) -> str:

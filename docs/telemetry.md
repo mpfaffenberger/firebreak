@@ -175,6 +175,43 @@ version=None, include_build_info=True)` builds samples from
 An `AlertLog.summary()` mapping adds
 `firebreak_stream_alerts_total{engine=...,severity=...}` counters.
 
+### Benchmark suite
+
+`bench_suite_metrics(result, *, engine="bench-suite", version=None,
+include_build_info=True)` builds samples from a `SuiteResult` (as returned by
+evaluate_suite) or its `suite_result_to_dict` mapping. Every sample carries
+`engine="bench-suite"` and a `suite` label, and `firebreak_build_info` is
+included unless `include_build_info=False`.
+
+Suite-level gauges:
+
+| Result field | Prometheus metric | Type |
+| --- | --- | --- |
+| `passed` | `firebreak_bench_suite_passed` (1/0) | gauge |
+| `checks` | `firebreak_bench_suite_checks` | gauge |
+| `failed` | `firebreak_bench_suite_failed` | gauge |
+
+Per-check gauges (labels `engine`, `suite`, `check`, `benchmark_engine`, where
+`benchmark_engine` is the candidate report's engine, `cpu-reference` or
+`gpu-classifier`):
+
+| Check field | Prometheus metric | Type |
+| --- | --- | --- |
+| `passed` | `firebreak_bench_suite_check_passed` (1/0) | gauge |
+| `failures` | `firebreak_bench_suite_check_failures` (count) | gauge |
+| `counters_match` | `firebreak_bench_suite_check_counters_match` (1/0) | gauge |
+| `baseline.packets_per_second` | `firebreak_bench_suite_check_baseline_packets_per_second` | gauge |
+| `candidate.packets_per_second` | `firebreak_bench_suite_check_candidate_packets_per_second` | gauge |
+| `baseline.mean_total_seconds` | `firebreak_bench_suite_check_baseline_mean_total_seconds` | gauge |
+| `candidate.mean_total_seconds` | `firebreak_bench_suite_check_candidate_mean_total_seconds` | gauge |
+| `throughput_change_fraction` | `firebreak_bench_suite_check_throughput_change_fraction` | gauge |
+| `latency_change_fraction` | `firebreak_bench_suite_check_latency_change_fraction` | gauge |
+
+Change fractions are signed (negative means slower throughput, positive means
+slower latency) and omitted when the baseline was zero and the fraction is
+`null` in the JSON result. Non-mapping results, missing fields, non-boolean
+flags, and non-numeric values raise `ValueError`.
+
 ### Stage CLI exports
 
 `firebreak flows`, `firebreak nat`, `firebreak scan`, and `firebreak
@@ -185,7 +222,12 @@ firebreak flows [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FIL
 firebreak nat --nat FILE [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAP
 firebreak scan --signatures FILE [--alerts FILE] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAP
 firebreak stream-scan --signatures FILE [--alerts FILE] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAP
+firebreak bench-suite --suite FILE [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE]
 ```
+
+`firebreak bench-suite` writes the `bench_suite_metrics` samples for the
+gate result with the same flags. A failed suite still writes its exports
+(with `firebreak_bench_suite_passed` at `0`) before exiting `1`.
 
 Exports are written before the normal text or `--json` output. The error
 messages and exit codes match `live-apply`: an unwritable `--prometheus`,
@@ -443,5 +485,4 @@ server.stop()
 - A background exporter process that scrapes a running pipeline without a
   replay run, and per-stage HTTP endpoints.
 - StatsD shipping and multi-run time-series history.
-- Metric families for the benchmark suite following the same exporter model.
 - Grafana dashboard JSON built on the metric names above.

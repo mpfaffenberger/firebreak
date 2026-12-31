@@ -102,6 +102,9 @@ python -m firebreak bench --rules rules.yaml --json trace.pcap > cpu-baseline.js
 python -m firebreak bench --rules rules.yaml --json trace.pcap > cpu-candidate.json
 python -m firebreak bench-suite --suite bench-suite.yaml
 python -m firebreak bench-suite --suite bench-suite.yaml --json
+python -m firebreak bench-suite --suite bench-suite.yaml --prometheus bench-suite.prom
+python -m firebreak bench-suite --suite bench-suite.yaml --dashboard bench-suite.html
+python -m firebreak bench-suite --suite bench-suite.yaml --otlp-file bench-suite.otlp.json
 ```
 
 Exit codes:
@@ -182,6 +185,30 @@ With `--json`, one JSON document is printed:
 }
 ```
 
+## Telemetry export
+
+`firebreak bench-suite` accepts the same export flags as the stage commands:
+
+- `--prometheus FILE` writes the gate metrics in Prometheus text format;
+- `--dashboard FILE` writes the self-contained HTML dashboard;
+- `--otlp-file FILE` writes the OTLP/HTTP JSON metrics request body.
+
+The metrics come from `firebreak.telemetry.bench_suite_metrics(result)` and are
+labeled `engine="bench-suite"` and `suite="<suite name>"`: suite-level
+`firebreak_bench_suite_passed` (1/0), `firebreak_bench_suite_checks`, and
+`firebreak_bench_suite_failed`; per-check gauges (also labeled `check` and
+`benchmark_engine`, the candidate report's engine) for passed (1/0), failure
+count, counters match (1/0), baseline/candidate throughput and mean total
+seconds, and the signed `throughput_change_fraction`/`latency_change_fraction`
+(omitted when the baseline was zero). See [telemetry.md](telemetry.md) for the
+full metric table.
+
+Exports are written before the text or `--json` output, and a failing suite
+still writes its metrics (`firebreak_bench_suite_passed 0`) before exiting `1`.
+An unwritable export path prints `error: cannot write metrics file ...`,
+`error: cannot write dashboard file ...`, or `error: cannot write OTLP file
+...` to stderr, prints nothing to stdout, and exits `1`.
+
 ## Scope and next steps
 
 - The suite compares reports; it does not run benchmarks itself. Generate both
@@ -190,5 +217,7 @@ With `--json`, one JSON document is printed:
 - Timings are host- and load-dependent, so baseline and candidate reports
   should come from the same machine and comparable runs; thresholds exist to
   absorb normal jitter.
-- Possible follow-ups: a command to record baselines, repeated-run aggregation
-  with variance, and telemetry export of the gate result.
+- Possible follow-ups: a command to record baselines and repeated-run
+  aggregation with variance. Gate results can already be exported as
+  Prometheus/dashboard/OTLP metrics with `--prometheus`, `--dashboard`, and
+  `--otlp-file` (see [telemetry.md](telemetry.md)).

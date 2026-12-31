@@ -144,3 +144,21 @@ python -m pytest tests/test_gpu_ingest.py -v
 Verified on 2026-12-30 on the RTX 3090: `tests/test_gpu_ingest.py` 4 passed
 (GPU vs CPU ingest decisions and ring counters, GPU/CPU CLI JSON parity,
 GPU text output naming the RTX 3090, GPU-unavailable guard).
+
+The Phase 5 benchmark-suite metric families (`firebreak.telemetry.bench_suite_metrics`,
+`firebreak bench-suite --prometheus/--dashboard/--otlp-file`) are verified with a
+real RTX 3090 `firebreak gpu-bench --json` report through
+`tests/test_gpu_benchsuite_export.py`. Verify on the RTX 3090 with:
+
+```powershell
+python -m pytest tests/test_telemetry_benchsuite.py tests/test_gpu_benchsuite_export.py -v
+# 10 passed + 1 passed
+```
+
+Verified on 2026-12-30 on the RTX 3090: `tests/test_telemetry_benchsuite.py` 10
+passed (suite/check labels, pass and fail gates, omitted null change fractions,
+validation errors, CLI `--prometheus`/`--dashboard`/`--otlp-file` exports and
+error exits) and `tests/test_gpu_benchsuite_export.py` 1 passed (`gpu-bench
+--json` on the RTX 3090 feeding a `gpu-classifier` check through `bench-suite
+--prometheus/--otlp-file`, with the check's candidate packets/s matching the
+GPU sweep) and the full suite 634 passed.
