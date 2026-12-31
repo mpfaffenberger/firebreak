@@ -1,0 +1,7 @@
+BPF plan: ifindex 1, map slots 256 (slot mask 0xff), key size 4, value size 16
+Map: firebreak_vmap, type BPF_MAP_TYPE_ARRAY (2), max entries 256, flags none (0x0), bpf_attr 72 bytes
+Program: firebreak_xdp, type BPF_PROG_TYPE_XDP (6), 1 instructions (8 bytes), attach type BPF_XDP (37), license GPL, flags none (0x0), bpf_attr 72 bytes
+Syscalls:
+  1. BPF_MAP_CREATE (0): 72 bytes
+  2. BPF_PROG_LOAD (5): 72 bytes
+  3. BPF_LINK_CREATE (28): 16 bytes

@@ -1,0 +1,633 @@
+namespace firebreak
+
+fn bpf_test_map_attr(
+    map_type: u64,
+    key_size: u64,
+    value_size: u64,
+    max_entries: u64,
+    map_flags: u64,
+    map_name: str,
+    map_extra: u64,
+) -> BpfMapCreateAttr {
+    BpfMapCreateAttr {
+        map_type: map_type,
+        key_size: key_size,
+        value_size: value_size,
+        max_entries: max_entries,
+        map_flags: map_flags,
+        inner_map_fd: 0u64,
+        numa_node: 0u64,
+        map_name: map_name.clone(),
+        map_ifindex: 0u64,
+        btf_fd: 0u64,
+        btf_key_type_id: 0u64,
+        btf_value_type_id: 0u64,
+        btf_vmlinux_value_type_id: 0u64,
+        map_extra: map_extra,
+    }
+}
+
+fn bpf_test_map_simple() -> BpfMapCreateAttr {
+    bpf_test_map_attr(BPF_MAP_TYPE_ARRAY, 4u64, 16u64, 8u64, 0u64, "", 0u64)
+}
+
+fn bpf_test_map_error(
+    map_type: u64,
+    key_size: u64,
+    value_size: u64,
+    max_entries: u64,
+    map_flags: u64,
+    map_name: str,
+    map_extra: u64,
+) -> str {
+    let attr: BpfMapCreateAttr = bpf_test_map_attr(
+        map_type, key_size, value_size, max_entries, map_flags,
+        map_name, map_extra,
+    )
+    try {
+        bpf_validate_map_create(attr)?
+    } catch {
+        BpfAbiError { msg } => return msg,
+    }
+    ""
+}
+
+fn bpf_test_elem_error(map_fd: u64, key: u64, value: u64, flags: u64) -> str {
+    let attr: BpfMapElemAttr = BpfMapElemAttr {
+        map_fd: map_fd,
+        key: key,
+        value: value,
+        flags: flags,
+    }
+    try {
+        bpf_validate_map_elem(attr)?
+    } catch {
+        BpfAbiError { msg } => return msg,
+    }
+    ""
+}
+
+fn bpf_test_prog_attr(
+    insn_cnt: u64,
+    prog_flags: u64,
+    prog_name: str,
+    license: u64,
+    expected_attach_type: u64,
+) -> BpfProgLoadAttr {
+    BpfProgLoadAttr {
+        prog_type: BPF_PROG_TYPE_XDP,
+        insn_cnt: insn_cnt,
+        insns: 0u64,
+        license: license,
+        log_level: 0u64,
+        log_size: 0u64,
+        log_buf: 0u64,
+        kern_version: 0u64,
+        prog_flags: prog_flags,
+        prog_name: prog_name.clone(),
+        prog_ifindex: 0u64,
+        expected_attach_type: expected_attach_type,
+    }
+}
+
+fn bpf_test_prog_error(
+    insn_cnt: u64,
+    prog_flags: u64,
+    prog_name: str,
+    license: u64,
+    expected_attach_type: u64,
+) -> str {
+    let attr: BpfProgLoadAttr = bpf_test_prog_attr(
+        insn_cnt, prog_flags, prog_name, license, expected_attach_type,
+    )
+    try {
+        bpf_validate_prog_load(attr)?
+    } catch {
+        BpfAbiError { msg } => return msg,
+    }
+    ""
+}
+
+fn bpf_test_link_error(prog_fd: u64, ifindex: u64, attach: u64, flags: u64) -> str {
+    let attr: BpfLinkCreateAttr = BpfLinkCreateAttr {
+        prog_fd: prog_fd,
+        target_ifindex: ifindex,
+        attach_type: attach,
+        flags: flags,
+    }
+    try {
+        bpf_validate_link_create(attr)?
+    } catch {
+        BpfAbiError { msg } => return msg,
+    }
+    ""
+}
+
+fn bpf_test_call_error(command: u64, payload: [u8]) -> str {
+    let call: BpfSyscallCall = try {
+        bpf_syscall_call(command, payload)?
+    } catch {
+        BpfAbiError { msg } => return msg,
+    }
+    let _: BpfSyscallCall = call
+    ""
+}
+
+fn bpf_test_parse_error(label: str, value: str) -> str {
+    try {
+        if label == "map" {
+            let _: u64 = bpf_parse_map_flags(value)?
+        } else {
+            let _: u64 = bpf_parse_prog_flags(value)?
+        }
+    } catch {
+        BpfAbiError { msg } => return msg,
+    }
+    ""
+}
+
+fn bpf_test_plan(
+    map_slots: u64,
+    value_size: u64,
+    map_flags: u64,
+    map_name: str,
+    has_program: bool,
+    program: [u8],
+    insn_count: Option<u64>,
+    license: str,
+    prog_name: str,
+    prog_flags: u64,
+    insns_addr: u64,
+    license_addr: u64,
+    ifindex: u64,
+) -> BpfXdpLoadPlan fails { BpfAbiError } {
+    bpf_xdp_load_plan(
+        map_slots, value_size, map_flags, map_name, has_program,
+        program, insn_count, license, prog_name, prog_flags,
+        insns_addr, license_addr, ifindex,
+    )?
+}
+
+fn bpf_test_plan_default() -> BpfXdpLoadPlan fails { BpfAbiError } {
+    let empty: Vec<u8> = []
+    bpf_test_plan(
+        256u64, 16u64, 0u64, "firebreak_vmap", false, empty.view_of(),
+        .None, "GPL", "firebreak_xdp", 0u64, 0u64, 0u64, 1u64,
+    )?
+}
+
+fn bpf_test_plan_error(
+    map_slots: u64,
+    value_size: u64,
+    map_flags: u64,
+    map_name: str,
+    has_program: bool,
+    program: [u8],
+    insn_count: Option<u64>,
+    license: str,
+    prog_name: str,
+    prog_flags: u64,
+    ifindex: u64,
+) -> str {
+    let _plan: BpfXdpLoadPlan = try {
+        bpf_test_plan(
+            map_slots, value_size, map_flags, map_name, has_program,
+            program, insn_count, license, prog_name, prog_flags,
+            0u64, 0u64, ifindex,
+        )?
+    } catch {
+        BpfAbiError { msg } => return msg,
+    }
+    ""
+}
+
+fn bpf_test_program(insns: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..insns {
+        out.push(0x95u8)
+        out.push(0u8)
+        out.push(0u8)
+        out.push(0u8)
+        out.push(0u8)
+        out.push(0u8)
+        out.push(0u8)
+        out.push(0u8)
+    }
+    out
+}
+
+test "bpf: uapi constants and attr sizes" {
+    assert BPF_SYSCALL_X86_64 == 321u64
+    assert BPF_SYSCALL_AARCH64 == 280u64
+    assert BPF_MAP_CREATE == 0u64
+    assert BPF_MAP_LOOKUP_ELEM == 1u64
+    assert BPF_MAP_UPDATE_ELEM == 2u64
+    assert BPF_MAP_DELETE_ELEM == 3u64
+    assert BPF_MAP_GET_NEXT_KEY == 4u64
+    assert BPF_PROG_LOAD == 5u64
+    assert BPF_LINK_CREATE == 28u64
+    assert BPF_MAP_TYPE_ARRAY == 2u64
+    assert BPF_PROG_TYPE_XDP == 6u64
+    assert BPF_XDP == 37u64
+    assert BPF_ANY == 0u64
+    assert BPF_NOEXIST == 1u64
+    assert BPF_EXIST == 2u64
+    assert BPF_F_LOCK == 4u64
+    assert BPF_OBJ_NAME_LEN == 16u64
+    assert BPF_INSN_SIZE == 8u64
+    assert BPF_MAXINSNS == 1000000u64
+    assert BPF_LICENSE_MAX_LEN == 127u64
+    assert BPF_MAP_CREATE_ATTR_SIZE == 72u64
+    assert BPF_MAP_ELEM_ATTR_SIZE == 32u64
+    assert BPF_PROG_LOAD_ATTR_SIZE == 72u64
+    assert BPF_LINK_CREATE_ATTR_SIZE == 16u64
+    assert bpf_command_name(BPF_LINK_CREATE) is .Some("BPF_LINK_CREATE")
+    assert bpf_map_type_name(BPF_MAP_TYPE_ARRAY) == "BPF_MAP_TYPE_ARRAY"
+    assert bpf_prog_type_name(BPF_PROG_TYPE_XDP) == "BPF_PROG_TYPE_XDP"
+    assert bpf_map_type_name(99u64) == "UNKNOWN(99)"
+}
+
+test "bpf: map_create pack layout and roundtrip" {
+    let attr: BpfMapCreateAttr = bpf_test_map_attr(
+        BPF_MAP_TYPE_ARRAY, 4u64, 16u64, 256u64, BPF_MAP_FLAG_MMAPABLE,
+        "verdict", 0x1122334455667788u64,
+    )
+    let data: Vec<u8> = bpf_pack_map_create(attr)?
+    assert data.len() == 72u64
+    assert bpf_read_u32(data.view_of(), 0u64) == 2u64
+    assert bpf_read_u32(data.view_of(), 4u64) == 4u64
+    assert bpf_read_u32(data.view_of(), 8u64) == 16u64
+    assert bpf_read_u32(data.view_of(), 12u64) == 256u64
+    assert bpf_read_u32(data.view_of(), 16u64) == 1024u64
+    assert data[28u64] == 118u8
+    assert data[34u64] == 116u8
+    assert data[35u64] == 0u8
+    assert data[43u64] == 0u8
+    assert bpf_read_u64(data.view_of(), 64u64) == 0x1122334455667788u64
+    let decoded: BpfMapCreateAttr = bpf_unpack_map_create(data.view_of())?
+    assert decoded.map_type == attr.map_type
+    assert decoded.key_size == attr.key_size
+    assert decoded.value_size == attr.value_size
+    assert decoded.max_entries == attr.max_entries
+    assert decoded.map_flags == attr.map_flags
+    assert decoded.map_name == "verdict"
+    assert decoded.map_extra == attr.map_extra
+}
+
+test "bpf: map_create unpack tail and short-data rules" {
+    let attr: BpfMapCreateAttr = bpf_test_map_simple()
+    let mut_data: Vec<u8> = bpf_pack_map_create(attr)?
+    for _ in 0..8u64 {
+        mut_data.push(0u8)
+    }
+    let decoded: BpfMapCreateAttr = bpf_unpack_map_create(mut_data.view_of())?
+    assert decoded.max_entries == 8u64
+    let with_tail: Vec<u8> = bpf_pack_map_create(attr)?
+    with_tail.push(1u8)
+    let err: str = try {
+        let _: BpfMapCreateAttr = bpf_unpack_map_create(with_tail.view_of())?
+        ""
+    } catch {
+        BpfAbiError { msg } => msg,
+    }
+    assert err.contains("trailing byte")
+    let full: Vec<u8> = bpf_pack_map_create(attr)?
+    let short: Vec<u8> = full[0u64..71u64].to_vec()
+    let err2: str = try {
+        let _: BpfMapCreateAttr = bpf_unpack_map_create(short.view_of())?
+        ""
+    } catch {
+        BpfAbiError { msg } => msg,
+    }
+    assert err2.contains("at least 72 bytes")
+}
+
+test "bpf: map_create validation" {
+    assert bpf_test_map_error(2u64, 0u64, 16u64, 8u64, 0u64, "", 0u64).contains("key_size must be at least 1")
+    assert bpf_test_map_error(2u64, 4u64, 0u64, 8u64, 0u64, "", 0u64).contains("value_size must be at least 1")
+    assert bpf_test_map_error(2u64, 4u64, 16u64, 0u64, 0u64, "", 0u64).contains("max_entries must be at least 1")
+    assert bpf_test_map_error(2u64, 4u64, 16u64, 8u64, 128u64, "", 0u64).contains("unknown bits")
+    assert bpf_test_map_error(2u64, 4u64, 16u64, 8u64, 0u64, "sixteen_chars_xx", 0u64).contains("at most 15")
+    assert bpf_test_map_error(2u64, 4u64, 16u64, 8u64, 0u64, "café", 0u64).contains("must be ASCII")
+    assert bpf_test_map_error(4294967296u64, 4u64, 16u64, 8u64, 0u64, "", 0u64).contains("must fit in 32 bits")
+    assert bpf_test_map_error(2u64, 4u64, 16u64, 8u64, 0u64, "bad name", 0u64).contains("letters, digits")
+}
+
+test "bpf: map_elem pack layout and roundtrip" {
+    let attr: BpfMapElemAttr = BpfMapElemAttr {
+        map_fd: 3u64,
+        key: 0x1000u64,
+        value: 0x2000u64,
+        flags: BPF_EXIST,
+    }
+    let data: Vec<u8> = bpf_pack_map_elem(attr)?
+    assert data.len() == 32u64
+    assert bpf_read_u32(data.view_of(), 0u64) == 3u64
+    assert bpf_read_u64(data.view_of(), 8u64) == 0x1000u64
+    assert bpf_read_u64(data.view_of(), 16u64) == 0x2000u64
+    assert bpf_read_u64(data.view_of(), 24u64) == 2u64
+    let decoded: BpfMapElemAttr = bpf_unpack_map_elem(data.view_of())?
+    assert decoded.map_fd == 3u64
+    assert decoded.key == 0x1000u64
+    assert decoded.value == 0x2000u64
+    assert decoded.flags == 2u64
+}
+
+test "bpf: map_elem validation and short data" {
+    assert bpf_test_elem_error(1u64, 0u64, 0u64, BPF_NOEXIST | BPF_EXIST).contains("cannot combine")
+    assert bpf_test_elem_error(1u64, 0u64, 0u64, 64u64).contains("unknown bits")
+    assert bpf_test_elem_error(4294967296u64, 0u64, 0u64, 0u64).contains("must fit in 32 bits")
+    let attr: BpfMapElemAttr = BpfMapElemAttr {
+        map_fd: 1u64, key: 0u64, value: 0u64, flags: BPF_F_LOCK,
+    }
+    let payload: Vec<u8> = bpf_pack_map_elem(attr)?
+    let decoded: BpfMapElemAttr = bpf_unpack_map_elem(payload.view_of())?
+    assert decoded.flags == 4u64
+    let short: Vec<u8> = payload[0u64..31u64].to_vec()
+    let err: str = try {
+        let _: BpfMapElemAttr = bpf_unpack_map_elem(short.view_of())?
+        ""
+    } catch {
+        BpfAbiError { msg } => msg,
+    }
+    assert err.contains("at least 32 bytes")
+}
+
+test "bpf: map element call helpers" {
+    let update: BpfSyscallCall = bpf_map_update_call(4u64, 0x10u64, 0x20u64, BPF_NOEXIST)?
+    assert update.command == BPF_MAP_UPDATE_ELEM
+    assert update.name == "BPF_MAP_UPDATE_ELEM"
+    assert update.payload.len() == 32u64
+    let d1: BpfMapElemAttr = bpf_unpack_map_elem(update.payload.view_of())?
+    assert d1.map_fd == 4u64
+    assert d1.key == 0x10u64
+    assert d1.value == 0x20u64
+    assert d1.flags == BPF_NOEXIST
+    let lookup: BpfSyscallCall = bpf_map_lookup_call(4u64, 0x10u64, 0x30u64)?
+    assert lookup.command == BPF_MAP_LOOKUP_ELEM
+    let d2: BpfMapElemAttr = bpf_unpack_map_elem(lookup.payload.view_of())?
+    assert d2.value == 0x30u64
+    let delete: BpfSyscallCall = bpf_map_delete_call(4u64, 0x10u64)?
+    assert delete.command == BPF_MAP_DELETE_ELEM
+    let d3: BpfMapElemAttr = bpf_unpack_map_elem(delete.payload.view_of())?
+    assert d3.map_fd == 4u64
+    assert d3.key == 0x10u64
+    assert d3.value == 0u64
+    assert d3.flags == 0u64
+}
+
+test "bpf: prog_load pack layout and roundtrip" {
+    let attr: BpfProgLoadAttr = BpfProgLoadAttr {
+        prog_type: BPF_PROG_TYPE_XDP,
+        insn_cnt: 3u64,
+        insns: 0x7F0000001000u64,
+        license: 0x7F0000002000u64,
+        log_level: 1u64,
+        log_size: 4096u64,
+        log_buf: 0x7F0000003000u64,
+        kern_version: 0u64,
+        prog_flags: BPF_PROG_FLAG_STRICT_ALIGNMENT,
+        prog_name: "fb_xdp",
+        prog_ifindex: 0u64,
+        expected_attach_type: BPF_XDP,
+    }
+    let data: Vec<u8> = bpf_pack_prog_load(attr)?
+    assert data.len() == 72u64
+    assert bpf_read_u32(data.view_of(), 0u64) == 6u64
+    assert bpf_read_u32(data.view_of(), 4u64) == 3u64
+    assert bpf_read_u64(data.view_of(), 8u64) == 0x7F0000001000u64
+    assert bpf_read_u64(data.view_of(), 16u64) == 0x7F0000002000u64
+    assert bpf_read_u32(data.view_of(), 24u64) == 1u64
+    assert bpf_read_u32(data.view_of(), 28u64) == 4096u64
+    assert bpf_read_u64(data.view_of(), 32u64) == 0x7F0000003000u64
+    assert bpf_read_u32(data.view_of(), 44u64) == 1u64
+    assert data[48u64] == 102u8
+    assert data[54u64] == 0u8
+    assert bpf_read_u32(data.view_of(), 68u64) == 37u64
+    let decoded: BpfProgLoadAttr = bpf_unpack_prog_load(data.view_of())?
+    assert decoded.prog_type == attr.prog_type
+    assert decoded.insn_cnt == attr.insn_cnt
+    assert decoded.insns == attr.insns
+    assert decoded.license == attr.license
+    assert decoded.log_level == attr.log_level
+    assert decoded.log_size == attr.log_size
+    assert decoded.log_buf == attr.log_buf
+    assert decoded.prog_flags == attr.prog_flags
+    assert decoded.prog_name == "fb_xdp"
+    assert decoded.expected_attach_type == BPF_XDP
+    let short: Vec<u8> = data[0u64..71u64].to_vec()
+    let err: str = try {
+        let _: BpfProgLoadAttr = bpf_unpack_prog_load(short.view_of())?
+        ""
+    } catch {
+        BpfAbiError { msg } => msg,
+    }
+    assert err.contains("at least 72 bytes")
+}
+
+test "bpf: prog_load validation" {
+    assert bpf_test_prog_error(0u64, 0u64, "", 0u64, 37u64).contains("must be 1..")
+    assert bpf_test_prog_error(1000001u64, 0u64, "", 0u64, 37u64).contains("must be 1..")
+    assert bpf_test_prog_error(1u64, 32u64, "", 0u64, 37u64).contains("unknown bits")
+    assert bpf_test_prog_error(1u64, 0u64, "xxxxxxxxxxxxxxxx", 0u64, 37u64).contains("at most 15")
+    assert bpf_test_prog_error(1u64, 0u64, "", 0u64, 4294967296u64).contains("must fit in 32 bits")
+}
+
+test "bpf: link_create pack layout and roundtrip" {
+    let attr: BpfLinkCreateAttr = BpfLinkCreateAttr {
+        prog_fd: 9u64,
+        target_ifindex: 5u64,
+        attach_type: BPF_XDP,
+        flags: 0u64,
+    }
+    let data: Vec<u8> = bpf_pack_link_create(attr)?
+    assert data.len() == 16u64
+    assert bpf_read_u32(data.view_of(), 0u64) == 9u64
+    assert bpf_read_u32(data.view_of(), 4u64) == 5u64
+    assert bpf_read_u32(data.view_of(), 8u64) == 37u64
+    assert bpf_read_u32(data.view_of(), 12u64) == 0u64
+    let decoded: BpfLinkCreateAttr = bpf_unpack_link_create(data.view_of())?
+    assert decoded.prog_fd == 9u64
+    assert decoded.target_ifindex == 5u64
+    assert decoded.attach_type == 37u64
+    assert decoded.flags == 0u64
+    let short: Vec<u8> = data[0u64..15u64].to_vec()
+    let err: str = try {
+        let _: BpfLinkCreateAttr = bpf_unpack_link_create(short.view_of())?
+        ""
+    } catch {
+        BpfAbiError { msg } => msg,
+    }
+    assert err.contains("at least 16 bytes")
+    assert bpf_test_link_error(4294967296u64, 1u64, 37u64, 0u64).contains("must fit in 32 bits")
+}
+
+test "bpf: syscall call validation" {
+    let two: Vec<u8> = [1u8, 2u8]
+    let call: BpfSyscallCall = bpf_syscall_call(BPF_MAP_CREATE, two.view_of())?
+    assert call.name == "BPF_MAP_CREATE"
+    assert call.payload.len() == 2u64
+    assert call.payload[0u64] == 1u8
+    assert bpf_test_call_error(99u64, two.view_of()).contains("unknown bpf command")
+    let empty: Vec<u8> = []
+    assert bpf_test_call_error(BPF_MAP_CREATE, empty.view_of()).contains("must not be empty")
+}
+
+test "bpf: flag parsers and formatting" {
+    assert bpf_parse_map_flags("none")? == 0u64
+    assert bpf_parse_map_flags("")? == 0u64
+    assert bpf_parse_map_flags("mmapable,rdonly")? == (BPF_MAP_FLAG_MMAPABLE | BPF_MAP_FLAG_RDONLY)
+    assert bpf_parse_map_flags(" MmapAble + RDONLY ")? == (BPF_MAP_FLAG_MMAPABLE | BPF_MAP_FLAG_RDONLY)
+    assert bpf_parse_prog_flags("strict-alignment")? == 1u64
+    assert bpf_test_parse_error("map", "bogus").contains("unknown map flag")
+    assert bpf_test_parse_error("program", "bogus").contains("unknown program flag")
+    assert bpf_test_parse_error("map", "bogus").contains("expected none or: mmapable, no-prealloc, numa-node, rdonly, wronly")
+    assert bpf_format_flag_names(bpf_map_flag_names(1025u64)) == "no-prealloc,mmapable"
+    assert bpf_format_flag_names(bpf_map_flag_names(0u64)) == "none"
+    assert bpf_format_flag_names(bpf_prog_flag_names(2u64)) == "any-alignment"
+}
+
+test "bpf: plan defaults and syscalls" {
+    let plan: BpfXdpLoadPlan = bpf_test_plan_default()?
+    assert plan.map_slots == 256u64
+    assert bpf_plan_slot_mask(plan) == 255u64
+    assert plan.value_size == 16u64
+    assert plan.map_name == "firebreak_vmap"
+    assert plan.insn_count == 1u64
+    assert plan.program_size == 8u64
+    assert plan.license == "GPL"
+    assert plan.prog_name == "firebreak_xdp"
+    assert plan.ifindex == 1u64
+    let map_attr: BpfMapCreateAttr = bpf_plan_map_create_attr(plan)
+    assert map_attr.map_type == BPF_MAP_TYPE_ARRAY
+    assert map_attr.key_size == 4u64
+    assert map_attr.value_size == 16u64
+    assert map_attr.max_entries == 256u64
+    assert map_attr.map_name == "firebreak_vmap"
+    let prog_attr: BpfProgLoadAttr = bpf_plan_prog_load_attr(plan)
+    assert prog_attr.prog_type == BPF_PROG_TYPE_XDP
+    assert prog_attr.insn_cnt == 1u64
+    assert prog_attr.expected_attach_type == BPF_XDP
+    let link_attr: BpfLinkCreateAttr = bpf_plan_link_create_attr(plan, 0u64)?
+    assert link_attr.target_ifindex == 1u64
+    assert link_attr.attach_type == BPF_XDP
+    let calls: Vec<BpfSyscallCall> = bpf_plan_syscalls(plan, 0u64)?
+    assert calls.len() == 3u64
+    assert calls[0].command == BPF_MAP_CREATE
+    assert calls[1].command == BPF_PROG_LOAD
+    assert calls[2].command == BPF_LINK_CREATE
+    assert calls[0].name == "BPF_MAP_CREATE"
+    assert calls[1].name == "BPF_PROG_LOAD"
+    assert calls[2].name == "BPF_LINK_CREATE"
+    assert calls[0].payload.len() == 72u64
+    assert calls[1].payload.len() == 72u64
+    assert calls[2].payload.len() == 16u64
+    let d_map: BpfMapCreateAttr = bpf_unpack_map_create(calls[0].payload.view_of())?
+    assert d_map.max_entries == 256u64
+    let d_prog: BpfProgLoadAttr = bpf_unpack_prog_load(calls[1].payload.view_of())?
+    assert d_prog.insn_cnt == 1u64
+    assert d_prog.expected_attach_type == BPF_XDP
+    let d_link: BpfLinkCreateAttr = bpf_unpack_link_create(calls[2].payload.view_of())?
+    assert d_link.target_ifindex == 1u64
+}
+
+test "bpf: plan overrides and program bytes" {
+    let empty: Vec<u8> = []
+    let plan: BpfXdpLoadPlan = bpf_test_plan(
+        64u64, 8u64, BPF_MAP_FLAG_NO_PREALLOC, "fb_map", false,
+        empty.view_of(), .Some(5u64), "Dual BSD/GPL", "fb_prog",
+        BPF_PROG_FLAG_ANY_ALIGNMENT, 0x7F1234000u64, 0x7F1235000u64, 4u64,
+    )?
+    assert bpf_plan_slot_mask(plan) == 63u64
+    assert plan.program_size == 40u64
+    let calls: Vec<BpfSyscallCall> = bpf_plan_syscalls(plan, 11u64)?
+    let d_map: BpfMapCreateAttr = bpf_unpack_map_create(calls[0].payload.view_of())?
+    assert d_map.max_entries == 64u64
+    assert d_map.value_size == 8u64
+    assert d_map.map_flags == 1u64
+    assert d_map.map_name == "fb_map"
+    let d_prog: BpfProgLoadAttr = bpf_unpack_prog_load(calls[1].payload.view_of())?
+    assert d_prog.insns == 0x7F1234000u64
+    assert d_prog.license == 0x7F1235000u64
+    assert d_prog.insn_cnt == 5u64
+    assert d_prog.prog_flags == 2u64
+    assert d_prog.prog_name == "fb_prog"
+    let d_link: BpfLinkCreateAttr = bpf_unpack_link_create(calls[2].payload.view_of())?
+    assert d_link.prog_fd == 11u64
+    assert d_link.target_ifindex == 4u64
+
+    let program: Vec<u8> = bpf_test_program(3u64)
+    let from_prog: BpfXdpLoadPlan = bpf_test_plan(
+        256u64, 16u64, 0u64, "firebreak_vmap", true,
+        program.view_of(), .None, "GPL", "firebreak_xdp", 0u64,
+        0u64, 0u64, 1u64,
+    )?
+    assert from_prog.insn_count == 3u64
+    assert from_prog.program_size == 24u64
+    assert bpf_plan_prog_load_attr(from_prog).insn_cnt == 3u64
+}
+
+test "bpf: plan validation errors" {
+    let empty: Vec<u8> = []
+    let e = empty.view_of()
+    assert bpf_test_plan_error(256u64, 16u64, 0u64, "firebreak_vmap", false, e, .None, "GPL", "firebreak_xdp", 0u64, 0u64).contains("ifindex must be at least 1")
+    assert bpf_test_plan_error(0u64, 16u64, 0u64, "firebreak_vmap", false, e, .None, "GPL", "firebreak_xdp", 0u64, 1u64).contains("power of two")
+    assert bpf_test_plan_error(3u64, 16u64, 0u64, "firebreak_vmap", false, e, .None, "GPL", "firebreak_xdp", 0u64, 1u64).contains("power of two")
+    assert bpf_test_plan_error(4294967296u64, 16u64, 0u64, "firebreak_vmap", false, e, .None, "GPL", "firebreak_xdp", 0u64, 1u64).contains("must fit in 32 bits")
+    assert bpf_test_plan_error(256u64, 0u64, 0u64, "firebreak_vmap", false, e, .None, "GPL", "firebreak_xdp", 0u64, 1u64).contains("value_size must be at least 1")
+    assert bpf_test_plan_error(256u64, 16u64, 1u64 << 30u64, "firebreak_vmap", false, e, .None, "GPL", "firebreak_xdp", 0u64, 1u64).contains("unknown bits")
+    assert bpf_test_plan_error(256u64, 16u64, 0u64, "xxxxxxxxxxxxxxxx", false, e, .None, "GPL", "firebreak_xdp", 0u64, 1u64).contains("at most 15")
+    assert bpf_test_plan_error(256u64, 16u64, 0u64, "", false, e, .None, "GPL", "firebreak_xdp", 0u64, 1u64).contains("must not be empty")
+    assert bpf_test_plan_error(256u64, 16u64, 0u64, "firebreak_vmap", false, e, .Some(0u64), "GPL", "firebreak_xdp", 0u64, 1u64).contains("must be 1..")
+    assert bpf_test_plan_error(256u64, 16u64, 0u64, "firebreak_vmap", false, e, .Some(1000001u64), "GPL", "firebreak_xdp", 0u64, 1u64).contains("must be 1..")
+    assert bpf_test_plan_error(256u64, 16u64, 0u64, "firebreak_vmap", false, e, .None, "", "firebreak_xdp", 0u64, 1u64).contains("license must not be empty")
+    assert bpf_test_plan_error(256u64, 16u64, 0u64, "firebreak_vmap", false, e, .None, "GÜPL", "firebreak_xdp", 0u64, 1u64).contains("must be ASCII")
+    let long_license: str = ""
+    for _ in 0..128u64 {
+        long_license.push("x")
+    }
+    assert bpf_test_plan_error(256u64, 16u64, 0u64, "firebreak_vmap", false, e, .None, long_license, "firebreak_xdp", 0u64, 1u64).contains("at most 127")
+    assert bpf_test_plan_error(256u64, 16u64, 0u64, "firebreak_vmap", false, e, .None, "GPL", "xxxxxxxxxxxxxxxx", 0u64, 1u64).contains("at most 15")
+    assert bpf_test_plan_error(256u64, 16u64, 0u64, "firebreak_vmap", false, e, .None, "GPL", "firebreak_xdp", 1u64 << 20u64, 1u64).contains("unknown bits")
+
+    let program: Vec<u8> = bpf_test_program(3u64)
+    assert bpf_test_plan_error(256u64, 16u64, 0u64, "firebreak_vmap", true, program.view_of(), .Some(4u64), "GPL", "firebreak_xdp", 0u64, 1u64).contains("does not match")
+    let odd: Vec<u8> = program[0u64..7u64].to_vec()
+    assert bpf_test_plan_error(256u64, 16u64, 0u64, "firebreak_vmap", true, odd.view_of(), .None, "GPL", "firebreak_xdp", 0u64, 1u64).contains("multiple of 8")
+    assert bpf_test_plan_error(256u64, 16u64, 0u64, "firebreak_vmap", true, e, .None, "GPL", "firebreak_xdp", 0u64, 1u64).contains("at least one instruction")
+
+    let plan: BpfXdpLoadPlan = bpf_test_plan_default()?
+    let fd_err: str = try {
+        let _: BpfLinkCreateAttr = bpf_plan_link_create_attr(plan, 4294967296u64)?
+        ""
+    } catch {
+        BpfAbiError { msg } => msg,
+    }
+    assert fd_err.contains("must fit in 32 bits")
+}
+
+test "bpf: plan text and json rendering" {
+    let plan: BpfXdpLoadPlan = bpf_test_plan_default()?
+    let text: str = bpf_format_plan_text(plan)?
+    assert text == "BPF plan: ifindex 1, map slots 256 (slot mask 0xff), key size 4, value size 16\nMap: firebreak_vmap, type BPF_MAP_TYPE_ARRAY (2), max entries 256, flags none (0x0), bpf_attr 72 bytes\nProgram: firebreak_xdp, type BPF_PROG_TYPE_XDP (6), 1 instructions (8 bytes), attach type BPF_XDP (37), license GPL, flags none (0x0), bpf_attr 72 bytes\nSyscalls:\n  1. BPF_MAP_CREATE (0): 72 bytes\n  2. BPF_PROG_LOAD (5): 72 bytes\n  3. BPF_LINK_CREATE (28): 16 bytes\n"
+    let doc: str = bpf_render_plan_json(plan)?
+    assert doc.contains("\"ifindex\": 1,")
+    assert doc.contains("\"slot_mask\": 255,")
+    assert doc.contains("\"flag_names\": [],")
+    assert doc.contains("\"name\": \"BPF_MAP_CREATE\"")
+    assert doc.contains("\"length\": 16")
+    assert doc.ends_with("  ]\n}\n")
+
+    let empty: Vec<u8> = []
+    let custom: BpfXdpLoadPlan = bpf_test_plan(
+        32u64, 8u64, BPF_MAP_FLAG_MMAPABLE, "fb_map", false,
+        empty.view_of(), .Some(2u64), "BSD", "fb_prog",
+        BPF_PROG_FLAG_SLEEPABLE, 0u64, 0u64, 2u64,
+    )?
+    let doc2: str = bpf_render_plan_json(custom)?
+    assert doc2.contains("\"flag_names\": [\n      \"mmapable\"\n    ],")
+    assert doc2.contains("\"flag_names\": [\n      \"sleepable\"\n    ],")
+    let text2: str = bpf_format_plan_text(custom)?
+    assert text2.contains("flags mmapable (0x400)")
+    assert text2.contains("flags sleepable (0x10)")
+}

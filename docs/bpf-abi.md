@@ -112,6 +112,15 @@ a BPF plan summary, the map and program lines with their types and
 `bpf_attr` sizes, and the ordered syscall list. Validation errors exit `2`
 with `error: ...` on stderr; an unreadable `--program` file exits `1`.
 
+## Blood port
+
+The codecs and XDP load plan are ported to the Blood workspace in
+`blood/bpfabi.blood`, with the `firebreak bpf-plan` CLI wired in
+`blood/main.blood`. Text output, pretty `--json` output, validation errors
+and exit codes match `python -m firebreak bpf-plan` (verified by
+`blood/parity/make_bpf_plan_fixtures.py` and `tests/test_blood_bpf.py`).
+Like the Python model it makes no syscalls.
+
 ## Out of scope
 
 Making `bpf()` syscalls, creating real maps, and generating libbpf object

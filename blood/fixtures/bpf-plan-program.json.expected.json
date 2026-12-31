@@ -1,0 +1,59 @@
+{
+  "ifindex": 1,
+  "map": {
+    "name": "firebreak_vmap",
+    "type": 2,
+    "type_name": "BPF_MAP_TYPE_ARRAY",
+    "slots": 256,
+    "slot_mask": 255,
+    "key_size": 4,
+    "value_size": 16,
+    "max_entries": 256,
+    "flags": 0,
+    "flag_names": [],
+    "attr_size": 72
+  },
+  "program": {
+    "name": "firebreak_xdp",
+    "type": 6,
+    "type_name": "BPF_PROG_TYPE_XDP",
+    "insn_count": 3,
+    "program_size": 24,
+    "insns_addr": 0,
+    "license": "GPL",
+    "license_addr": 0,
+    "expected_attach_type": 37,
+    "attach_type_name": "BPF_XDP",
+    "flags": 0,
+    "flag_names": [],
+    "attr_size": 72
+  },
+  "link": {
+    "prog_fd": 0,
+    "target_ifindex": 1,
+    "attach_type": 37,
+    "attach_type_name": "BPF_XDP",
+    "flags": 0,
+    "attr_size": 16
+  },
+  "syscalls": [
+    {
+      "command": 0,
+      "name": "BPF_MAP_CREATE",
+      "length": 72,
+      "payload_hex": "0200000004000000100000000001000000000000000000000000000066697265627265616b5f766d6170000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "command": 5,
+      "name": "BPF_PROG_LOAD",
+      "length": 72,
+      "payload_hex": "06000000030000000000000000000000000000000000000000000000000000000000000000000000000000000000000066697265627265616b5f7864700000000000000025000000"
+    },
+    {
+      "command": 28,
+      "name": "BPF_LINK_CREATE",
+      "length": 16,
+      "payload_hex": "00000000010000002500000000000000"
+    }
+  ]
+}
