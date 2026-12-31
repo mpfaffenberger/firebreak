@@ -2,7 +2,7 @@
 
 This directory is the Blood workspace for the Firebreak rewrite. The Python package at the repository root remains the **reference oracle** until the Blood port reaches parity; do not add new Python features here.
 
-## What is ported (Phases 0–3)
+## What is ported (Phases 0–4)
 
 | Python module | Blood file | Status |
 | --- | --- | --- |
@@ -21,8 +21,9 @@ This directory is the Blood workspace for the Firebreak rewrite. The Python pack
 | `firebreak.policy` | `policy.blood` | double-buffered policy: active/staging generations, `stage`/`activate`/`reload`/`rollback`, reload events, per-generation summaries and `ReloadableClassifier` counters |
 | `firebreak.cli` (`rulepack list` / `show` / `validate`, text + `--json`) | `main.blood` | `rulepack list [--packs DIR] [--json]`, `rulepack show NAME [--packs DIR] [--json]` and `rulepack validate [--packs DIR] [--json]` text output and JSON documents (`packs_dir`, `count` / `valid` / `validated`, `packs` with `rule_pack_to_dict` fields) |
 | `firebreak.cli` (`pcap --reload`, text + `--json`) | `main.blood` | `--reload INDEX=FILE` (repeatable) sorted by index, staged/activated at packet boundaries, ` generation=N` verdict suffix and per-generation summary block in text mode; reload JSON document (`generation`, `generations`, `reloads`, per-verdict `generation`) with `--json` |
+| `firebreak.benchsuite` | `benchsuite.blood` | `bench-suite --suite FILE [--json]`: YAML suite manifest validation (version, defaults, per-check thresholds, unknown/duplicate keys, `batch_size`), `cpu-reference` and `gpu-classifier` report parsing with sweep selection, engine/batch/counter checks, throughput and latency regression limits, `min_packets_per_second` floor, text summary and `--json` document, Python parity |
 
-Not ported yet: the Python `prepare` reload hook, `scan --engine gpu` / `--batch-size` / `--threads`, the `--serve` metrics export and `--otlp-endpoint` / `--otlp-header` exporters, stream `--dashboard` / `--otlp-file`, stream/live-path/GPU slices, `bench`, `doctor`, and the rest of the CLI. The Blood policy model is single-threaded. See [`docs/blood-rewrite.md`](../docs/blood-rewrite.md) for the phase plan and follow-ups.
+Not ported yet: the Python `prepare` reload hook, `scan --engine gpu` / `--batch-size` / `--threads`, the `--serve` metrics export and `--otlp-endpoint` / `--otlp-header` exporters, stream `--dashboard` / `--otlp-file`, stream/live-path/GPU slices, `bench`, `gpu-bench`, `bench-suite` telemetry exports (`--prometheus` / `--dashboard` / `--otlp-file`), `doctor`, and the rest of the CLI. The Blood policy model is single-threaded. See [`docs/blood-rewrite.md`](../docs/blood-rewrite.md) for the phase plan and follow-ups.
 
 `blood-lint.json` allows `unwired_export`: the binary wires the `pcap --reload` path, while the rest of the ported `firebreak.policy` API (rollback, generation summaries, `reloadable_reload`) is exercised by `blood test`.
 
@@ -49,6 +50,7 @@ firebreak.exe scan --signatures fixtures/signatures.yaml --json fixtures/scan-sa
 firebreak.exe scan --signatures fixtures/signatures.yaml --alerts alerts.jsonl fixtures/scan-sample.pcap
 firebreak.exe stream-scan --signatures fixtures/signatures.yaml fixtures/stream-sample.pcap
 firebreak.exe stream-scan --signatures fixtures/signatures.yaml --prometheus stream.prom fixtures/stream-sample.pcap
+firebreak.exe bench-suite --suite fixtures/bench-suite.yaml
 firebreak.exe scan --signatures fixtures/signatures.yaml --prometheus scan.prom fixtures/scan-sample.pcap
 firebreak.exe scan --signatures fixtures/signatures.yaml --dashboard dashboard.html --otlp-file scan.otlp.json fixtures/scan-sample.pcap
 firebreak.exe flows --prometheus flows.prom --dashboard flows.html --otlp-file flows.otlp.json fixtures/sample-us.pcap
@@ -95,6 +97,8 @@ The `yaml` dependency is pinned to Blood `v0.0.28` in `package.lock`. On non-Win
 - `fixtures/*.scan.expected.html` — exact Python `firebreak scan --dashboard` HTML dashboard output with the wall-clock stamp replaced by `at __GENERATED_AT__` (LF-normalized)
 - `fixtures/*.scan.expected.otlp.json` — exact Python `firebreak scan --otlp-file` OTLP JSON body with nanosecond timestamps replaced by `__TIME_UNIX_NANO__` (LF-normalized)
 - `fixtures/rulepack-*.expected.txt` / `fixtures/rulepack-*.expected.json` — exact Python `firebreak rulepack list|show|validate [--json]` output on `examples/rulepacks` (LF-normalized, path separators folded to `/`)
+- `fixtures/bench-suite.yaml`, `fixtures/bench-cpu-*.json`, `fixtures/bench-gpu-*.json` — bench-suite manifest and `cpu-reference` / `gpu-classifier` report fixtures (passing, regressing, floor, explicit-batch, auto-batch and engine-swap checks)
+- `fixtures/bench-suite.text.expected.txt` / `fixtures/bench-suite.json.expected.json` — exact Python `firebreak bench-suite` text and `--json` output (LF-normalized)
 
 With Blood installed, `python -m pytest tests/test_blood_port.py -q` runs `blood check`/`test`/`lint`, builds the binary, and compares its output against the Python oracle. Set `BLOOD_BIN` if `blood` is not on `PATH`.
 
@@ -113,5 +117,7 @@ The NAT fixtures and expected outputs are generated from the Python reference (`
 `fixtures/*.nat.expected.prom`, `*.nat.expected.html` and `*.nat.expected.otlp.json` are generated from the Python reference CLI by `blood/parity/make_nat_telemetry_fixtures.py`; regenerate with `python blood/parity/make_nat_telemetry_fixtures.py` from the repo root.
 `fixtures/*.scan.expected.html` and `fixtures/*.scan.expected.otlp.json` are generated from the Python reference CLI by `blood/parity/make_scan_dashboard_fixtures.py`; regenerate with `python blood/parity/make_scan_dashboard_fixtures.py` from the repo root.
 `fixtures/rulepack-*.expected.txt` / `fixtures/rulepack-*.expected.json` are generated by `blood/parity/make_rulepack_fixtures.py`; regenerate with `python blood/parity/make_rulepack_fixtures.py` from the repo root.
+
+`fixtures/bench-suite.*.expected.*` are generated from the Python reference (`firebreak bench-suite`) by `blood/parity/make_bench_suite_fixtures.py`; regenerate with `python blood/parity/make_bench_suite_fixtures.py` from the repo root.
 
 Blood's `*_tests.blood` files are pure in-memory tests and embed the same golden fixture, so `blood test` passes without a filesystem or Python.

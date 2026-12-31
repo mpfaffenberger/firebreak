@@ -1,0 +1,1539 @@
+namespace firebreak
+
+/// Raised when a benchmark suite manifest or report is invalid, mirroring
+/// `firebreak.benchsuite.BenchSuiteError`.
+pub struct BenchSuiteError {
+    pub msg: str
+}
+
+const BENCH_SUITE_VERSION: i64 = 1i64
+const BENCH_EPSILON: f64 = 1e-12
+
+/// Regression limits applied to one baseline/candidate report pair.
+@derive(Copy)
+pub struct BenchThresholds {
+    pub max_throughput_regression: f64
+    pub max_latency_regression: f64
+    pub min_packets_per_second: f64
+}
+
+/// The fields extracted from one benchmark JSON report.
+pub struct BenchReport {
+    pub engine: str
+    pub pcap: Option<str>
+    pub rules: Option<str>
+    pub packets: u64
+    pub rules_count: Option<i64>
+    pub packets_per_second: f64
+    pub mean_total_seconds: f64
+    pub counters_json: str
+    pub batch_size: Option<u64>
+    pub gpu: Option<str>
+}
+
+/// One baseline/candidate comparison from a suite manifest.
+pub struct BenchCheck {
+    pub name: str
+    pub baseline: str
+    pub candidate: str
+    pub thresholds: BenchThresholds
+    pub batch_size: Option<u64>
+}
+
+/// A validated benchmark suite manifest.
+pub struct BenchSuite {
+    pub name: str
+    pub description: str
+    pub path: str
+    pub checks: Vec<BenchCheck>
+}
+
+/// Evaluation outcome for one suite check.
+pub struct BenchCheckResult {
+    pub check: BenchCheck
+    pub baseline: BenchReport
+    pub candidate: BenchReport
+    pub counters_match: bool
+    pub throughput_change: Option<f64>
+    pub latency_change: Option<f64>
+    pub failures: Vec<str>
+}
+
+/// Evaluation outcome for every check in a suite.
+pub struct BenchSuiteResult {
+    pub suite: BenchSuite
+    pub results: Vec<BenchCheckResult>
+}
+
+/// One sweep row of a `gpu-classifier` benchmark report.
+@derive(Copy)
+struct BenchSweep {
+    batch_size: u64,
+    packets_per_second: f64,
+    mean_total_seconds: f64,
+}
+
+fn bench_default_thresholds() -> BenchThresholds {
+    BenchThresholds {
+        max_throughput_regression: 0.10,
+        max_latency_regression: 0.10,
+        min_packets_per_second: 0.0,
+    }
+}
+
+/// Path text as Python `str(Path(raw))` renders it on this host.
+fn bench_host_path(raw: str) -> str {
+    std.path.OsPath.from_str(raw).normalize().to_str_lossy()
+}
+
+/// Resolve a manifest report path the way `Path(value)` plus `suite_path.parent / value` does.
+fn bench_resolve_report_path(suite_display: str, value: str) -> str {
+    let child: std.path.OsPath = std.path.OsPath.from_str(value).normalize()
+    if child.is_absolute() {
+        return child.to_str_lossy()
+    }
+    let base_opt: Option<[u8]> = std.path.OsPath.from_str(suite_display).parent()
+    match base_opt {
+        .Some(base_bytes) => {
+            if base_bytes.len == 0u64 {
+                return child.to_str_lossy()
+            }
+            let base: std.path.OsPath = std.path.OsPath.from_bytes(base_bytes)
+            base.join_path(child).normalize().to_str_lossy()
+        },
+        .None => child.to_str_lossy(),
+    }
+}
+
+fn bench_yaml_repr(doc: yaml.Doc, id: yaml.NodeId) -> str {
+    let nid = deref(doc, id)
+    let kind = doc.kind(nid)
+    if kind != .Scalar {
+        if kind == .Seq {
+            return "[...]"
+        }
+        return "{...}"
+    }
+    if doc.scalar_style(nid) == .Plain {
+        if doc.is_null(nid) {
+            return "None"
+        }
+        if doc.as_bool(nid) is .Some(b) {
+            if b { return "True" }
+            return "False"
+        }
+        if doc.as_i64(nid) is .Some(v) {
+            return "${v}"
+        }
+        if doc.as_u64(nid) is .Some(v) {
+            return "${v}"
+        }
+        if doc.as_f64(nid) is .Some(v) {
+            return std.text.show(v)
+        }
+    }
+    let s = doc.as_str(nid) ?? ""
+    "'${s}'"
+}
+
+fn bench_yaml_number(doc: yaml.Doc, id: yaml.NodeId, field: str, source: str) -> f64 fails { BenchSuiteError } {
+    let nid = deref(doc, id)
+    let shown: str = bench_yaml_repr(doc, id)
+    if doc.kind(nid) != .Scalar {
+        fail BenchSuiteError { msg: "${source}: ${field} must be a number, got ${shown}" }
+    }
+    if doc.scalar_style(nid) == .Plain {
+        if doc.is_null(nid) {
+            fail BenchSuiteError { msg: "${source}: ${field} must be a number, got None" }
+        }
+        if doc.as_bool(nid) is .Some(_) {
+            fail BenchSuiteError { msg: "${source}: ${field} must be a number, got ${shown}" }
+        }
+        if doc.as_i64(nid) is .Some(v) {
+            if v < 0i64 {
+                fail BenchSuiteError { msg: "${source}: ${field} must be a finite non-negative number, got ${shown}" }
+            }
+            return v.to_f64()
+        }
+        if doc.as_u64(nid) is .Some(v) {
+            return v.to_f64()
+        }
+        if doc.as_f64(nid) is .Some(v) {
+            if !std.f64.is_finite(v) || v < 0.0 {
+                fail BenchSuiteError { msg: "${source}: ${field} must be a finite non-negative number, got ${shown}" }
+            }
+            return v
+        }
+    }
+    fail BenchSuiteError { msg: "${source}: ${field} must be a number, got ${shown}" }
+}
+
+/// Unknown map keys, deduplicated and sorted like Python's `sorted(set(raw) - allowed)`.
+fn bench_sorted_unknown(doc: yaml.Doc, map_id: yaml.NodeId, allowed: Vec<str>) -> Vec<str> {
+    let unknown: Vec<str> = []
+    for i in 0..doc.pair_count(map_id) {
+        if doc.at(map_id, i * 2u64) is .Some(kid) {
+            let key = doc.as_str(kid) ?? ""
+            if !key_allowed(key, allowed) {
+                let seen: bool = false
+                for j in 0..unknown.len() {
+                    if unknown[j] == key {
+                        seen = true
+                    }
+                }
+                if !seen {
+                    unknown.push(key.clone())
+                }
+            }
+        }
+    }
+    let n: u64 = unknown.len()
+    for i in 1..n {
+        let j: u64 = i
+        while j > 0u64 && std.text.cmp(unknown[j - 1u64], unknown[j]) is .Greater {
+            unknown.swap(j - 1u64, j)
+            j -= 1u64
+        }
+    }
+    unknown
+}
+
+/// Read the three threshold fields from `map_id`, falling back to `base` when absent.
+fn bench_read_thresholds(
+    doc: yaml.Doc,
+    map_id: yaml.NodeId,
+    source: str,
+    context: str,
+    base: BenchThresholds,
+) -> BenchThresholds fails { BenchSuiteError } {
+    let mt: f64 = base.max_throughput_regression
+    let ml: f64 = base.max_latency_regression
+    let mp: f64 = base.min_packets_per_second
+    match doc.get(map_id, "max_throughput_regression") {
+        .Some(vid) => { mt = bench_yaml_number(doc, vid, "${context}.max_throughput_regression", source)? },
+        .None => {},
+    }
+    match doc.get(map_id, "max_latency_regression") {
+        .Some(vid) => { ml = bench_yaml_number(doc, vid, "${context}.max_latency_regression", source)? },
+        .None => {},
+    }
+    match doc.get(map_id, "min_packets_per_second") {
+        .Some(vid) => { mp = bench_yaml_number(doc, vid, "${context}.min_packets_per_second", source)? },
+        .None => {},
+    }
+    BenchThresholds {
+        max_throughput_regression: mt,
+        max_latency_regression: ml,
+        min_packets_per_second: mp,
+    }
+}
+
+/// Parse and validate a benchmark suite YAML manifest.
+pub fn bench_parse_suite_text(text: str, suite_path: str) -> BenchSuite fails { BenchSuiteError } {
+    let doc: yaml.Doc = try {
+        yaml.parse(text)?
+    } catch {
+        yaml.Error { msg, .. } => fail BenchSuiteError { msg: "${suite_path}: invalid YAML: ${msg}" },
+    }
+    let root_opt = doc.root_id()
+    let .Some(root) = root_opt else {
+        fail BenchSuiteError { msg: "${suite_path}: top level must be a mapping" }
+    }
+    if doc.is_null(root) || doc.kind(root) != .Map {
+        fail BenchSuiteError { msg: "${suite_path}: top level must be a mapping" }
+    }
+
+    let top_allowed: Vec<str> = ["version", "name", "description", "defaults", "checks"]
+    let top_unknown = bench_sorted_unknown(doc, root, top_allowed)
+    if top_unknown.len() > 0u64 {
+        fail BenchSuiteError {
+            msg: "${suite_path}: unknown top-level key(s): ${join_comma(top_unknown)}"
+        }
+    }
+
+    match doc.get(root, "version") {
+        .Some(vid) => {
+            let vnid = deref(doc, vid)
+            let ok: bool = false
+            if doc.kind(vnid) == .Scalar && !doc.is_null(vnid) {
+                if yaml_bool(doc, vnid) is .None {
+                    if doc.as_i64(vnid) is .Some(v) {
+                        ok = v == BENCH_SUITE_VERSION
+                    }
+                }
+            }
+            if !ok {
+                let shown = bench_yaml_repr(doc, vid)
+                fail BenchSuiteError {
+                    msg: "${suite_path}: unsupported suite version ${shown} (expected 1)"
+                }
+            }
+        },
+        .None => {},
+    }
+
+    let name_raw: Option<str> = .None
+    match doc.get(root, "name") {
+        .Some(nid) => { name_raw = yaml_str(doc, nid) },
+        .None => {},
+    }
+    let name_value: str = ""
+    let name_ok: bool = false
+    match name_raw {
+        .Some(s) => {
+            name_value = s.trim().clone()
+            if name_value.len() > 0u64 {
+                name_ok = true
+            }
+        },
+        .None => {},
+    }
+    if !name_ok {
+        let shown: str = match doc.get(root, "name") {
+            .Some(nid) => bench_yaml_repr(doc, nid),
+            .None => "None",
+        }
+        fail BenchSuiteError { msg: "${suite_path}: name must be a non-empty string, got ${shown}" }
+    }
+
+    let description: str = ""
+    match doc.get(root, "description") {
+        .Some(did) => {
+            match yaml_str(doc, did) {
+                .Some(s) => { description = s.trim() },
+                .None => {
+                    let shown = bench_yaml_repr(doc, did)
+                    fail BenchSuiteError { msg: "${suite_path}: description must be a string, got ${shown}" }
+                },
+            }
+        },
+        .None => {},
+    }
+
+    let defaults: BenchThresholds = bench_default_thresholds()
+    match doc.get(root, "defaults") {
+        .Some(did) => {
+            let dnid = deref(doc, did)
+            if !doc.is_null(dnid) {
+                if doc.kind(dnid) != .Map {
+                    fail BenchSuiteError { msg: "${suite_path}: defaults must be a mapping" }
+                }
+                let allowed: Vec<str> = ["max_throughput_regression", "max_latency_regression", "min_packets_per_second"]
+                let unknown = bench_sorted_unknown(doc, dnid, allowed)
+                if unknown.len() > 0u64 {
+                    fail BenchSuiteError {
+                        msg: "${suite_path}: defaults: unknown key(s): ${join_comma(unknown)}"
+                    }
+                }
+                defaults = bench_read_thresholds(doc, dnid, suite_path, "defaults", defaults)?
+            }
+        },
+        .None => {},
+    }
+
+    let checks_id: yaml.NodeId = root
+    let has_checks: bool = false
+    match doc.get(root, "checks") {
+        .Some(cid) => {
+            let cnid = deref(doc, cid)
+            if doc.kind(cnid) == .Seq && doc.child_count(cnid) > 0u64 {
+                checks_id = cnid
+                has_checks = true
+            }
+        },
+        .None => {},
+    }
+    if !has_checks {
+        fail BenchSuiteError { msg: "${suite_path}: checks must be a non-empty list" }
+    }
+
+    let checks: Vec<BenchCheck> = []
+    let names: Vec<str> = []
+    let check_count: u64 = doc.child_count(checks_id)
+    for index in 0..check_count {
+        let source: str = "${suite_path}: checks[${index}]"
+        let item_opt = doc.at(checks_id, index)
+        let .Some(item_id) = item_opt else {
+            fail BenchSuiteError { msg: "${suite_path}: checks[${index}] must be a mapping" }
+        }
+        let item_nid = deref(doc, item_id)
+        if doc.is_null(item_nid) || doc.kind(item_nid) != .Map {
+            fail BenchSuiteError { msg: "${suite_path}: checks[${index}] must be a mapping" }
+        }
+        let check_allowed: Vec<str> = [
+            "max_throughput_regression",
+            "max_latency_regression",
+            "min_packets_per_second",
+            "name",
+            "baseline",
+            "candidate",
+            "batch_size",
+        ]
+        let unknown = bench_sorted_unknown(doc, item_nid, check_allowed)
+        if unknown.len() > 0u64 {
+            fail BenchSuiteError { msg: "${source}: unknown key(s): ${join_comma(unknown)}" }
+        }
+        let cname_raw: Option<str> = .None
+        match doc.get(item_nid, "name") {
+            .Some(nid) => { cname_raw = yaml_str(doc, nid) },
+            .None => {},
+        }
+        let check_name: str = ""
+        let cname_ok: bool = false
+        match cname_raw {
+            .Some(s) => {
+                check_name = s.trim().clone()
+                if check_name.len() > 0u64 {
+                    cname_ok = true
+                }
+            },
+            .None => {},
+        }
+        if !cname_ok {
+            let shown: str = match doc.get(item_nid, "name") {
+                .Some(nid) => bench_yaml_repr(doc, nid),
+                .None => "None",
+            }
+            fail BenchSuiteError { msg: "${source}: name must be a non-empty string, got ${shown}" }
+        }
+        let dup: bool = false
+        for ni in 0..names.len() {
+            if names[ni] == check_name {
+                dup = true
+            }
+        }
+        if dup {
+            fail BenchSuiteError { msg: "${source}: duplicate check name '${check_name}'" }
+        }
+        names.push(check_name.clone())
+
+        let base_path: str = ""
+        let cand_path: str = ""
+        let field_names: Vec<str> = ["baseline", "candidate"]
+        for fi in 0..2u64 {
+            let field: str = field_names[fi]
+            let value_raw: Option<str> = .None
+            match doc.get(item_nid, field) {
+                .Some(pid) => { value_raw = yaml_str(doc, pid) },
+                .None => {},
+            }
+            let valid: bool = false
+            let value: str = match value_raw {
+                .Some(s) => {
+                    if s.trim().len() > 0u64 {
+                        valid = true
+                    }
+                    s
+                },
+                .None => "",
+            }
+            if !valid {
+                let shown: str = match doc.get(item_nid, field) {
+                    .Some(pid) => bench_yaml_repr(doc, pid),
+                    .None => "None",
+                }
+                fail BenchSuiteError {
+                    msg: "${source}: ${field} must be a non-empty path string, got ${shown}"
+                }
+            }
+            let resolved: str = bench_resolve_report_path(suite_path, value)
+            if fi == 0u64 {
+                base_path = resolved
+            } else {
+                cand_path = resolved
+            }
+        }
+
+        let thresholds: BenchThresholds = bench_read_thresholds(doc, item_nid, source, check_name, defaults)?
+        let batch_size: Option<u64> = .None
+        match doc.get(item_nid, "batch_size") {
+            .Some(bid) => {
+                let bnid = deref(doc, bid)
+                if !doc.is_null(bnid) {
+                    let batch_ok: bool = false
+                    let batch_val: u64 = 0u64
+                    if doc.kind(bnid) == .Scalar && yaml_bool(doc, bnid) is .None {
+                        if doc.as_i64(bnid) is .Some(v) {
+                            if v >= 1i64 {
+                                batch_ok = true
+                                batch_val = v.to_u64()
+                            }
+                        }
+                    }
+                    if !batch_ok {
+                        let shown = bench_yaml_repr(doc, bid)
+                        fail BenchSuiteError {
+                            msg: "${source}: batch_size must be a positive integer, got ${shown}"
+                        }
+                    }
+                    batch_size = .Some(batch_val)
+                }
+            },
+            .None => {},
+        }
+        checks.push(BenchCheck {
+            name: check_name,
+            baseline: base_path,
+            candidate: cand_path,
+            thresholds: thresholds,
+            batch_size: batch_size,
+        })
+    }
+
+    BenchSuite {
+        name: name_value.trim(),
+        description: description,
+        path: suite_path.clone(),
+        checks: checks,
+    }
+}
+
+fn bench_json_repr(node: std.json.DocNode) -> str {
+    let k = node.kind()
+    if k == .Null {
+        return "None"
+    }
+    if k == .Bool {
+        match node.as_bool() {
+            .Some(b) => {
+                if b { return "True" }
+                return "False"
+            },
+            .None => {},
+        }
+    }
+    if k == .Str {
+        let s = node.as_str() ?? ""
+        return "'${s}'"
+    }
+    if k == .Number {
+        return std.text.from_utf8_lossy(node.raw_bytes())
+    }
+    if k == .Array {
+        return "[...]"
+    }
+    "{...}"
+}
+
+fn bench_json_repr_opt(node: Option<std.json.DocNode>) -> str {
+    match node {
+        .Some(n) => bench_json_repr(n),
+        .None => "None",
+    }
+}
+
+fn bench_json_str(node: Option<std.json.DocNode>) -> Option<str> {
+    match node {
+        .Some(n) => {
+            if n.kind() == .Str {
+                return .Some(n.as_str() ?? "")
+            }
+            .None
+        },
+        .None => .None,
+    }
+}
+
+/// Mirror `str(value)` coercion used for `pcap`, `rules` and `gpu` fields.
+fn bench_json_opt_str(node: Option<std.json.DocNode>) -> Option<str> {
+    match node {
+        .Some(n) => {
+            let k = n.kind()
+            if k == .Null {
+                return .None
+            }
+            if k == .Str {
+                return .Some(n.as_str() ?? "")
+            }
+            if k == .Bool {
+                match n.as_bool() {
+                    .Some(b) => {
+                        if b { return .Some("True") }
+                        return .Some("False")
+                    },
+                    .None => {},
+                }
+            }
+            .Some(std.text.from_utf8_lossy(n.raw_bytes()))
+        },
+        .None => .None,
+    }
+}
+
+/// Integer value when the JSON node is an integer lexeme (not a float, bool or string).
+fn bench_json_int_of(node: std.json.DocNode) -> Option<i64> {
+    if node.kind() != .Number {
+        return .None
+    }
+    let raw: str = std.text.from_utf8_lossy(node.raw_bytes())
+    if raw.contains(".") || raw.contains("e") || raw.contains("E") {
+        return .None
+    }
+    node.as_i64()
+}
+
+fn bench_json_number(node: Option<std.json.DocNode>, field: str, source: str) -> f64 fails { BenchSuiteError } {
+    match node {
+        .Some(n) => {
+            if n.kind() != .Number {
+                let shown = bench_json_repr(n)
+                fail BenchSuiteError { msg: "${source}: ${field} must be a number, got ${shown}" }
+            }
+            match n.as_f64() {
+                .Some(v) => {
+                    if !std.f64.is_finite(v) || v < 0.0 {
+                        let shown = bench_json_repr(n)
+                        fail BenchSuiteError {
+                            msg: "${source}: ${field} must be a finite non-negative number, got ${shown}"
+                        }
+                    }
+                    v
+                },
+                .None => {
+                    let shown = bench_json_repr(n)
+                    fail BenchSuiteError {
+                        msg: "${source}: ${field} must be a finite non-negative number, got ${shown}"
+                    }
+                },
+            }
+        },
+        .None => fail BenchSuiteError { msg: "${source}: ${field} must be a number, got None" },
+    }
+}
+
+fn bench_json_uint(node: Option<std.json.DocNode>, field: str, source: str) -> u64 fails { BenchSuiteError } {
+    match node {
+        .Some(n) => {
+            match bench_json_int_of(n) {
+                .Some(v) => {
+                    if v < 0i64 {
+                        let shown = bench_json_repr(n)
+                        fail BenchSuiteError {
+                            msg: "${source}: ${field} must be a non-negative integer, got ${shown}"
+                        }
+                    }
+                    v.to_u64()
+                },
+                .None => {
+                    let shown = bench_json_repr(n)
+                    fail BenchSuiteError {
+                        msg: "${source}: ${field} must be a non-negative integer, got ${shown}"
+                    }
+                },
+            }
+        },
+        .None => fail BenchSuiteError {
+            msg: "${source}: ${field} must be a non-negative integer, got None"
+        },
+    }
+}
+
+fn bench_json_opt_int(node: Option<std.json.DocNode>, field: str, source: str) -> Option<i64> fails { BenchSuiteError } {
+    match node {
+        .Some(n) => {
+            if n.kind() == .Null {
+                return .None
+            }
+            match bench_json_int_of(n) {
+                .Some(v) => .Some(v),
+                .None => {
+                    let shown = bench_json_repr(n)
+                    fail BenchSuiteError { msg: "${source}: ${field} must be an integer, got ${shown}" }
+                },
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// `best_batch_size` is only used when it is an int (bool excluded); anything else is ignored.
+fn bench_json_best_batch(node: Option<std.json.DocNode>) -> Option<i64> {
+    match node {
+        .Some(n) => bench_json_int_of(n),
+        .None => .None,
+    }
+}
+
+fn bench_parse_sweep(sweep: std.json.DocNode, index: u64, source: str) -> BenchSweep fails { BenchSuiteError } {
+    if sweep.kind() != .Object {
+        fail BenchSuiteError { msg: "${source}: sweeps[${index}] must be a mapping" }
+    }
+    let bs: u64 = bench_json_uint(sweep.get("batch_size"), "sweeps[${index}].batch_size", source)?
+    if bs == 0u64 {
+        fail BenchSuiteError { msg: "${source}: sweeps[${index}].batch_size must be a positive integer, got 0" }
+    }
+    let t_opt: Option<std.json.DocNode> = sweep.get("throughput")
+    let .Some(throughput) = t_opt else {
+        fail BenchSuiteError { msg: "${source}: sweeps[${index}].throughput must be a mapping" }
+    }
+    if throughput.kind() != .Object {
+        fail BenchSuiteError { msg: "${source}: sweeps[${index}].throughput must be a mapping" }
+    }
+    let pps: f64 = bench_json_number(
+        throughput.get("packets_per_second"),
+        "sweeps[${index}].throughput.packets_per_second",
+        source,
+    )?
+    let times_opt: Option<std.json.DocNode> = sweep.get("timings_seconds")
+    let .Some(timings) = times_opt else {
+        fail BenchSuiteError { msg: "${source}: sweeps[${index}].timings_seconds must be a mapping" }
+    }
+    if timings.kind() != .Object {
+        fail BenchSuiteError { msg: "${source}: sweeps[${index}].timings_seconds must be a mapping" }
+    }
+    let total_opt: Option<std.json.DocNode> = timings.get("total")
+    let .Some(total) = total_opt else {
+        fail BenchSuiteError { msg: "${source}: sweeps[${index}].timings_seconds.total must be a mapping" }
+    }
+    if total.kind() != .Object {
+        fail BenchSuiteError { msg: "${source}: sweeps[${index}].timings_seconds.total must be a mapping" }
+    }
+    let latency: f64 = bench_json_number(
+        total.get("mean"),
+        "sweeps[${index}].timings_seconds.total.mean",
+        source,
+    )?
+    BenchSweep {
+        batch_size: bs,
+        packets_per_second: pps,
+        mean_total_seconds: latency,
+    }
+}
+
+/// Parse and validate one benchmark report JSON document.
+pub fn bench_parse_report_text(
+    text: str,
+    source: str,
+    batch_size: Option<u64>,
+) -> BenchReport fails { BenchSuiteError } {
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse(text)?
+    } catch {
+        std.json.Bad { .. } => fail BenchSuiteError { msg: "${source}: invalid JSON" },
+    }
+    let root: std.json.DocNode = doc.root()
+    if root.kind() != .Object {
+        fail BenchSuiteError { msg: "${source}: report must be a mapping" }
+    }
+
+    let engine: str = bench_json_str(root.get("engine")) ?? ""
+    if engine != "cpu-reference" && engine != "gpu-classifier" {
+        let shown: str = bench_json_repr_opt(root.get("engine"))
+        fail BenchSuiteError {
+            msg: "${source}: unsupported engine ${shown} (expected one of cpu-reference, gpu-classifier)"
+        }
+    }
+
+    let packets: u64 = bench_json_uint(root.get("packets"), "packets", source)?
+    let rules_count: Option<i64> = bench_json_opt_int(root.get("rules_count"), "rules_count", source)?
+
+    let c_opt: Option<std.json.DocNode> = root.get("counters")
+    let .Some(counters_node) = c_opt else {
+        fail BenchSuiteError { msg: "${source}: counters must be a mapping" }
+    }
+    if counters_node.kind() != .Object {
+        fail BenchSuiteError { msg: "${source}: counters must be a mapping" }
+    }
+    let counters_json: str = std.text.from_utf8_lossy(counters_node.raw_bytes())
+
+    let pcap: Option<str> = bench_json_opt_str(root.get("pcap"))
+    let rules: Option<str> = bench_json_opt_str(root.get("rules"))
+
+    if engine == "cpu-reference" {
+        let t_opt: Option<std.json.DocNode> = root.get("throughput")
+        let .Some(throughput) = t_opt else {
+            fail BenchSuiteError { msg: "${source}: throughput must be a mapping" }
+        }
+        if throughput.kind() != .Object {
+            fail BenchSuiteError { msg: "${source}: throughput must be a mapping" }
+        }
+        let pps: f64 = bench_json_number(
+            throughput.get("packets_per_second"),
+            "throughput.packets_per_second",
+            source,
+        )?
+        let ts_opt: Option<std.json.DocNode> = root.get("timings_seconds")
+        let .Some(timings) = ts_opt else {
+            fail BenchSuiteError { msg: "${source}: timings_seconds must be a mapping" }
+        }
+        if timings.kind() != .Object {
+            fail BenchSuiteError { msg: "${source}: timings_seconds must be a mapping" }
+        }
+        let total_opt: Option<std.json.DocNode> = timings.get("total")
+        let .Some(total) = total_opt else {
+            fail BenchSuiteError { msg: "${source}: timings_seconds.total must be a mapping" }
+        }
+        if total.kind() != .Object {
+            fail BenchSuiteError { msg: "${source}: timings_seconds.total must be a mapping" }
+        }
+        let latency: f64 = bench_json_number(total.get("mean"), "timings_seconds.total.mean", source)?
+        return BenchReport {
+            engine: engine,
+            pcap: pcap,
+            rules: rules,
+            packets: packets,
+            rules_count: rules_count,
+            packets_per_second: pps,
+            mean_total_seconds: latency,
+            counters_json: counters_json,
+            batch_size: .None,
+            gpu: .None,
+        }
+    }
+
+    // gpu-classifier report
+    let gpu: Option<str> = bench_json_opt_str(root.get("gpu"))
+    let sw_opt: Option<std.json.DocNode> = root.get("sweeps")
+    let .Some(sweeps_node) = sw_opt else {
+        fail BenchSuiteError { msg: "${source}: sweeps must be a non-empty list" }
+    }
+    if sweeps_node.kind() != .Array || sweeps_node.len() == 0u64 {
+        fail BenchSuiteError { msg: "${source}: sweeps must be a non-empty list" }
+    }
+    let sweeps: Vec<BenchSweep> = []
+    let eit: std.json.DocElems = sweeps_node.elems()
+    let index: u64 = 0u64
+    while eit.next(sweeps_node) is .Some(sweep_node) {
+        sweeps.push(bench_parse_sweep(sweep_node, index, source)?)
+        index += 1u64
+    }
+
+    let chosen: BenchSweep = sweeps[0]
+    let has_chosen: bool = false
+    let .Some(want) = batch_size else {
+        // no explicit batch size: prefer best_batch_size, else best throughput
+        let best_opt: Option<i64> = bench_json_best_batch(root.get("best_batch_size"))
+        if best_opt is .Some(best) {
+            for i in 0..sweeps.len() {
+                if !has_chosen && best >= 0i64 {
+                    if sweeps[i].batch_size == best.to_u64() {
+                        chosen = sweeps[i]
+                        has_chosen = true
+                    }
+                }
+            }
+        }
+        if !has_chosen {
+            for i in 1..sweeps.len() {
+                let item: BenchSweep = sweeps[i]
+                let better: bool = if item.packets_per_second > chosen.packets_per_second {
+                    true
+                } else if item.packets_per_second < chosen.packets_per_second {
+                    false
+                } else {
+                    item.batch_size < chosen.batch_size
+                }
+                if better {
+                    chosen = item
+                }
+            }
+        }
+        // fall through with chosen set
+        let chosen_bs: u64 = chosen.batch_size
+        let f: f64 = chosen.packets_per_second
+        let l: f64 = chosen.mean_total_seconds
+        return BenchReport {
+            engine: engine,
+            pcap: pcap,
+            rules: rules,
+            packets: packets,
+            rules_count: rules_count,
+            packets_per_second: f,
+            mean_total_seconds: l,
+            counters_json: counters_json,
+            batch_size: .Some(chosen_bs),
+            gpu: gpu,
+        }
+    }
+    for i in 0..sweeps.len() {
+        if !has_chosen && sweeps[i].batch_size == want {
+            chosen = sweeps[i]
+            has_chosen = true
+        }
+    }
+    if !has_chosen {
+        fail BenchSuiteError { msg: "${source}: batch_size ${want} not present in sweeps" }
+    }
+    let chosen_bs: u64 = chosen.batch_size
+    let f: f64 = chosen.packets_per_second
+    let l: f64 = chosen.mean_total_seconds
+    BenchReport {
+        engine: engine,
+        pcap: pcap,
+        rules: rules,
+        packets: packets,
+        rules_count: rules_count,
+        packets_per_second: f,
+        mean_total_seconds: l,
+        counters_json: counters_json,
+        batch_size: .Some(chosen_bs),
+        gpu: gpu,
+    }
+}
+
+fn bench_json_numeric(node: std.json.DocNode) -> Option<f64> {
+    let k = node.kind()
+    if k == .Bool {
+        match node.as_bool() {
+            .Some(b) => {
+                if b { return .Some(1.0) }
+                return .Some(0.0)
+            },
+            .None => return .None,
+        }
+    }
+    if k == .Number {
+        return node.as_f64()
+    }
+    .None
+}
+
+/// Deep JSON equality with Python `==` semantics: object key order is ignored and
+/// booleans compare numerically with numbers (`true == 1`).
+fn bench_json_nodes_equal(a: std.json.DocNode, b: std.json.DocNode) -> bool {
+    let ka = a.kind()
+    let kb = b.kind()
+    if ka == .Null || kb == .Null {
+        return ka == .Null && kb == .Null
+    }
+    let a_num: bool = ka == .Bool || ka == .Number
+    let b_num: bool = kb == .Bool || kb == .Number
+    if a_num && b_num {
+        match bench_json_numeric(a) {
+            .Some(x) => match bench_json_numeric(b) {
+                .Some(y) => return x == y,
+                .None => return false,
+            },
+            .None => return false,
+        }
+    }
+    if ka != kb {
+        return false
+    }
+    if ka == .Str {
+        let as_: str = a.as_str() ?? ""
+        let bs_: str = b.as_str() ?? ""
+        return as_ == bs_
+    }
+    if ka == .Array {
+        let n: u64 = a.len()
+        if n != b.len() {
+            return false
+        }
+        for i in 0..n {
+            let an_opt: Option<std.json.DocNode> = a.at(i)
+            let bn_opt: Option<std.json.DocNode> = b.at(i)
+            let .Some(an) = an_opt else { return false }
+            let .Some(bn) = bn_opt else { return false }
+            if !bench_json_nodes_equal(an, bn) {
+                return false
+            }
+        }
+        return true
+    }
+    if ka == .Object {
+        if a.len() != b.len() {
+            return false
+        }
+        let fit: std.json.DocFields = a.fields()
+        while fit.next(a) is .Some(field) {
+            let key: str = field.key_str()
+            let bv_opt: Option<std.json.DocNode> = b.get(key)
+            let .Some(bv) = bv_opt else { return false }
+            if !bench_json_nodes_equal(field.value, bv) {
+                return false
+            }
+        }
+        return true
+    }
+    true
+}
+
+fn bench_counters_equal(a_json: str, b_json: str) -> bool {
+    let da: std.json.Doc = try {
+        std.json.Doc.parse(a_json)?
+    } catch {
+        std.json.Bad { .. } => return false,
+    }
+    let db: std.json.Doc = try {
+        std.json.Doc.parse(b_json)?
+    } catch {
+        std.json.Bad { .. } => return false,
+    }
+    bench_json_nodes_equal(da.root(), db.root())
+}
+
+fn bench_opt_u64_text(value: Option<u64>) -> str {
+    match value {
+        .Some(v) => "${v}",
+        .None => "None",
+    }
+}
+
+/// Compare a baseline and candidate report and collect every regression failure.
+pub fn bench_evaluate_reports(
+    check: BenchCheck,
+    baseline: BenchReport,
+    candidate: BenchReport,
+) -> BenchCheckResult {
+    let failures: Vec<str> = []
+    if baseline.engine != candidate.engine {
+        failures.push("engine changed from ${baseline.engine} to ${candidate.engine}")
+    }
+    let same_batch: bool = match baseline.batch_size {
+        .Some(a) => match candidate.batch_size {
+            .Some(b) => a == b,
+            .None => false,
+        },
+        .None => match candidate.batch_size {
+            .Some(_) => false,
+            .None => true,
+        },
+    }
+    if !same_batch {
+        let a_text: str = bench_opt_u64_text(baseline.batch_size)
+        let b_text: str = bench_opt_u64_text(candidate.batch_size)
+        failures.push("batch size changed from ${a_text} to ${b_text}")
+    }
+    let counters_match: bool = bench_counters_equal(baseline.counters_json, candidate.counters_json)
+    if !counters_match {
+        failures.push("classification counters differ from the baseline")
+    }
+    let throughput_change: Option<f64> = .None
+    if baseline.packets_per_second > 0.0 {
+        let change: f64 = (candidate.packets_per_second - baseline.packets_per_second) / baseline.packets_per_second
+        throughput_change = .Some(change)
+        let limit: f64 = check.thresholds.max_throughput_regression
+        if -change > limit + BENCH_EPSILON {
+            let pct: str = ""
+            pct.push_f64_ties_even(-change * 100.0, 1u8)
+            let lim: str = ""
+            lim.push_f64_ties_even(limit * 100.0, 1u8)
+            failures.push("throughput regression ${pct}% exceeds limit ${lim}%")
+        }
+    }
+    let latency_change: Option<f64> = .None
+    if baseline.mean_total_seconds > 0.0 {
+        let change: f64 = (candidate.mean_total_seconds - baseline.mean_total_seconds) / baseline.mean_total_seconds
+        latency_change = .Some(change)
+        let limit: f64 = check.thresholds.max_latency_regression
+        if change > limit + BENCH_EPSILON {
+            let pct: str = ""
+            pct.push_f64_ties_even(change * 100.0, 1u8)
+            let lim: str = ""
+            lim.push_f64_ties_even(limit * 100.0, 1u8)
+            failures.push("mean latency regression ${pct}% exceeds limit ${lim}%")
+        }
+    }
+    let floor: f64 = check.thresholds.min_packets_per_second
+    if floor > 0.0 && candidate.packets_per_second < floor - BENCH_EPSILON {
+        let pps_text: str = ""
+        pps_text.push_f64_ties_even(candidate.packets_per_second, 1u8)
+        let floor_text: str = bench_format_g(floor)
+        failures.push("throughput ${pps_text} packets/s is below minimum ${floor_text}")
+    }
+    BenchCheckResult {
+        check: check.clone(),
+        baseline: baseline.clone(),
+        candidate: candidate.clone(),
+        counters_match: counters_match,
+        throughput_change: throughput_change,
+        latency_change: latency_change,
+        failures: failures,
+    }
+}
+
+fn bench_load_report_file(
+    path: str,
+    batch_size: Option<u64>,
+    suite_arg: str,
+) -> BenchReport needs { std.sys.Fs } fails { CliError } {
+    let text: str = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "cannot read benchmark suite ${suite_arg}",
+            code: 2u8,
+        },
+        std.Malformed { .. } => fail CliError {
+            msg: "cannot read benchmark suite ${suite_arg}",
+            code: 2u8,
+        },
+    }
+    bench_parse_report_text(text, path, batch_size) catch {
+        BenchSuiteError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+}
+
+/// Load both report files for a check and evaluate it.
+pub fn bench_evaluate_check(check: BenchCheck, suite_arg: str) -> BenchCheckResult needs { std.sys.Fs } fails { CliError } {
+    let base_path: str = check.baseline.clone()
+    let cand_path: str = check.candidate.clone()
+    let batch_size: Option<u64> = check.batch_size
+    let baseline: BenchReport = bench_load_report_file(base_path, batch_size, suite_arg)?
+    let candidate: BenchReport = bench_load_report_file(cand_path, batch_size, suite_arg)?
+    bench_evaluate_reports(check, baseline, candidate)
+}
+
+fn bench_trim_decimal_zeros(text: str) -> str {
+    if !text.contains(".") {
+        return text.clone()
+    }
+    let end: u64 = text.len()
+    while end > 0u64 && text.byte(end - 1u64) == 48u8 {
+        end -= 1u64
+    }
+    if end > 0u64 && text.byte(end - 1u64) == 46u8 {
+        end -= 1u64
+    }
+    text[0u64..end].clone()
+}
+
+fn bench_format_g_sci(ax: f64) -> str {
+    let raw: str = ""
+    raw.push_f64_sci(ax, 5u8)
+    let epos: u64 = std.text.find(raw, "e") ?? raw.len()
+    let mant: str = raw[0u64..epos].clone()
+    let exp: str = raw[epos..raw.len()].clone()
+    let mant_trimmed: str = bench_trim_decimal_zeros(mant)
+    "${mant_trimmed}${exp}"
+}
+
+/// Python `format(value, "g")` (6 significant digits) for non-negative finite values.
+fn bench_format_g(x: f64) -> str {
+    if x == 0.0 {
+        return "0"
+    }
+    let neg: bool = x < 0.0
+    let ax: f64 = if neg { -x } else { x }
+    let e: i64 = 0i64
+    let s: f64 = ax
+    while s >= 10.0 {
+        s = s / 10.0
+        e += 1i64
+    }
+    while s < 1.0 {
+        s = s * 10.0
+        e -= 1i64
+    }
+    let out: str = ""
+    if neg {
+        out.push("-")
+    }
+    if e >= -4i64 && e < 6i64 {
+        let decimals: u8 = (5i64 - e).to_u8()
+        let fixed: str = ""
+        fixed.push_f64_ties_even(ax, decimals)
+        let trimmed: str = bench_trim_decimal_zeros(fixed)
+        let overflow: bool = false
+        if e == 5i64 {
+            let int_part: u64 = 0u64
+            let dots: u64 = std.text.find(trimmed, ".") ?? trimmed.len()
+            int_part = dots
+            if int_part > 6u64 {
+                overflow = true
+            }
+        }
+        if overflow {
+            out.push(bench_format_g_sci(ax))
+        } else {
+            out.push(trimmed)
+        }
+        return out
+    }
+    out.push(bench_format_g_sci(ax))
+    out
+}
+
+fn bench_format_signed_pct(fraction: f64) -> str {
+    let out: str = ""
+    let scaled: f64 = fraction * 100.0
+    if (scaled.to_bits() >> 63u64) == 0u64 {
+        out.push("+")
+    }
+    out.push_f64_ties_even(scaled, 1u8)
+    out.push("%")
+    out
+}
+
+fn bench_push_bool(mut out: std.bytes.Bytes, value: bool) {
+    if value {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+}
+
+fn bench_push_opt_str(mut out: std.bytes.Bytes, value: Option<str>) {
+    match value {
+        .Some(s) => push_json_string(mut out, s),
+        .None => out.push_str("null"),
+    }
+}
+
+fn bench_push_opt_u64(mut out: std.bytes.Bytes, value: Option<u64>) {
+    match value {
+        .Some(v) => out.push_u64(v),
+        .None => out.push_str("null"),
+    }
+}
+
+fn bench_push_opt_i64(mut out: std.bytes.Bytes, value: Option<i64>) {
+    match value {
+        .Some(v) => out.push_i64(v),
+        .None => out.push_str("null"),
+    }
+}
+
+fn bench_push_opt_f64(mut out: std.bytes.Bytes, value: Option<f64>) {
+    match value {
+        .Some(v) => push_json_f64(mut out, v),
+        .None => out.push_str("null"),
+    }
+}
+
+fn bench_push_indent(mut out: std.bytes.Bytes, level: u64) {
+    for _ in 0..level * 2u64 {
+        out.push_byte(32u8)
+    }
+}
+
+/// Pretty-print a parsed JSON value with Python `json.dump(indent=2)` layout.
+fn bench_push_json_node(mut out: std.bytes.Bytes, node: std.json.DocNode, indent: u64) {
+    let k = node.kind()
+    if k == .Null {
+        out.push_str("null")
+        return
+    }
+    if k == .Bool {
+        let b: bool = node.as_bool() ?? false
+        bench_push_bool(mut out, b)
+        return
+    }
+    if k == .Number {
+        let raw: str = std.text.from_utf8_lossy(node.raw_bytes())
+        if raw.contains(".") || raw.contains("e") || raw.contains("E") {
+            match node.as_f64() {
+                .Some(v) => push_json_f64(mut out, v),
+                .None => out.push_str(raw),
+            }
+        } else if raw == "-0" {
+            out.push_str("0")
+        } else {
+            out.push_str(raw)
+        }
+        return
+    }
+    if k == .Str {
+        let s: str = node.as_str() ?? ""
+        push_json_string(mut out, s)
+        return
+    }
+    if k == .Array {
+        let n: u64 = node.len()
+        if n == 0u64 {
+            out.push_str("[]")
+            return
+        }
+        out.push_str("[\n")
+        let eit: std.json.DocElems = node.elems()
+        let idx: u64 = 0u64
+        while eit.next(node) is .Some(child) {
+            bench_push_indent(mut out, indent + 1u64)
+            bench_push_json_node(mut out, child, indent + 1u64)
+            if idx + 1u64 < n {
+                out.push_str(",")
+            }
+            out.push_str("\n")
+            idx += 1u64
+        }
+        bench_push_indent(mut out, indent)
+        out.push_str("]")
+        return
+    }
+    let n: u64 = node.len()
+    if n == 0u64 {
+        out.push_str("{}")
+        return
+    }
+    out.push_str("{\n")
+    let fit: std.json.DocFields = node.fields()
+    let idx: u64 = 0u64
+    while fit.next(node) is .Some(field) {
+        bench_push_indent(mut out, indent + 1u64)
+        push_json_string(mut out, field.key_str())
+        out.push_str(": ")
+        bench_push_json_node(mut out, field.value, indent + 1u64)
+        if idx + 1u64 < n {
+            out.push_str(",")
+        }
+        out.push_str("\n")
+        idx += 1u64
+    }
+    bench_push_indent(mut out, indent)
+    out.push_str("}")
+}
+
+fn bench_push_counters(mut out: std.bytes.Bytes, counters_json: str) {
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse(counters_json)?
+    } catch {
+        std.json.Bad { .. } => {
+            out.push_str("{}")
+            return
+        },
+    }
+    bench_push_json_node(mut out, doc.root(), 4u64)
+}
+
+fn bench_push_report_json(mut out: std.bytes.Bytes, report: BenchReport) {
+    out.push_str("{\n        \"engine\": ")
+    push_json_string(mut out, report.engine)
+    out.push_str(",\n        \"pcap\": ")
+    bench_push_opt_str(mut out, report.pcap)
+    out.push_str(",\n        \"rules\": ")
+    bench_push_opt_str(mut out, report.rules)
+    out.push_str(",\n        \"packets\": ")
+    out.push_u64(report.packets)
+    out.push_str(",\n        \"rules_count\": ")
+    bench_push_opt_i64(mut out, report.rules_count)
+    out.push_str(",\n        \"batch_size\": ")
+    bench_push_opt_u64(mut out, report.batch_size)
+    out.push_str(",\n        \"gpu\": ")
+    bench_push_opt_str(mut out, report.gpu)
+    out.push_str(",\n        \"packets_per_second\": ")
+    push_json_f64(mut out, report.packets_per_second)
+    out.push_str(",\n        \"mean_total_seconds\": ")
+    push_json_f64(mut out, report.mean_total_seconds)
+    out.push_str(",\n        \"counters\": ")
+    bench_push_counters(mut out, report.counters_json)
+    out.push_str("\n      }")
+}
+
+fn bench_push_result_json(mut out: std.bytes.Bytes, result: BenchCheckResult) {
+    out.push_str("    {\n      \"name\": ")
+    push_json_string(mut out, result.check.name)
+    out.push_str(",\n      \"passed\": ")
+    bench_push_bool(mut out, result.failures.len() == 0u64)
+    out.push_str(",\n      \"baseline_path\": ")
+    push_json_string(mut out, result.check.baseline)
+    out.push_str(",\n      \"candidate_path\": ")
+    push_json_string(mut out, result.check.candidate)
+    out.push_str(",\n      \"batch_size\": ")
+    bench_push_opt_u64(mut out, result.check.batch_size)
+    out.push_str(",\n      \"thresholds\": {\n        \"max_throughput_regression\": ")
+    push_json_f64(mut out, result.check.thresholds.max_throughput_regression)
+    out.push_str(",\n        \"max_latency_regression\": ")
+    push_json_f64(mut out, result.check.thresholds.max_latency_regression)
+    out.push_str(",\n        \"min_packets_per_second\": ")
+    push_json_f64(mut out, result.check.thresholds.min_packets_per_second)
+    out.push_str("\n      },\n      \"baseline\": ")
+    bench_push_report_json(mut out, result.baseline)
+    out.push_str(",\n      \"candidate\": ")
+    bench_push_report_json(mut out, result.candidate)
+    out.push_str(",\n      \"throughput_change_fraction\": ")
+    bench_push_opt_f64(mut out, result.throughput_change)
+    out.push_str(",\n      \"latency_change_fraction\": ")
+    bench_push_opt_f64(mut out, result.latency_change)
+    out.push_str(",\n      \"counters_match\": ")
+    bench_push_bool(mut out, result.counters_match)
+    out.push_str(",\n      \"failures\": ")
+    let nf: u64 = result.failures.len()
+    if nf == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..nf {
+            out.push_str("        ")
+            push_json_string(mut out, result.failures[i].clone())
+            if i + 1u64 < nf {
+                out.push_str(",")
+            }
+            out.push_str("\n")
+        }
+        out.push_str("      ]")
+    }
+    out.push_str("\n    }")
+}
+
+/// Render the `--json` evaluation document.
+pub fn bench_suite_result_json(result: BenchSuiteResult) -> str {
+    let out = std.bytes.Bytes.new()
+    let n: u64 = result.results.len()
+    let failed: u64 = 0u64
+    for i in 0..n {
+        if result.results[i].failures.len() > 0u64 {
+            failed += 1u64
+        }
+    }
+    out.push_str("{\n  \"suite\": ")
+    push_json_string(mut out, result.suite.name)
+    out.push_str(",\n  \"description\": ")
+    push_json_string(mut out, result.suite.description)
+    out.push_str(",\n  \"path\": ")
+    push_json_string(mut out, result.suite.path)
+    out.push_str(",\n  \"passed\": ")
+    bench_push_bool(mut out, failed == 0u64)
+    out.push_str(",\n  \"checks\": ")
+    out.push_u64(n)
+    out.push_str(",\n  \"failed\": ")
+    out.push_u64(failed)
+    out.push_str(",\n  \"results\": ")
+    if n == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..n {
+            bench_push_result_json(mut out, result.results[i])
+            if i + 1u64 < n {
+                out.push_str(",")
+            }
+            out.push_str("\n")
+        }
+        out.push_str("  ]")
+    }
+    out.push_str("\n}")
+    out.into_str_lossy()
+}
+
+/// Render the human-readable `bench-suite` summary.
+pub fn bench_format_suite_text(result: BenchSuiteResult) -> str {
+    let n: u64 = result.results.len()
+    let lines: Vec<str> = []
+    lines.push("Suite: ${result.suite.name} (${n} checks)")
+    if result.suite.description.len() > 0u64 {
+        lines.push("Description: ${result.suite.description}")
+    }
+    let passed: u64 = 0u64
+    for i in 0..n {
+        let item: BenchCheckResult = result.results[i]
+        let ok: bool = item.failures.len() == 0u64
+        if ok {
+            passed += 1u64
+        }
+        let status: str = if ok { "PASS" } else { "FAIL" }
+        let report: BenchReport = item.candidate
+        let label: str = report.engine.clone()
+        if report.batch_size is .Some(bs) {
+            label = "${label}, batch ${bs}"
+        }
+        match report.gpu {
+            .Some(g) => {
+                if g.len() > 0u64 {
+                    label = "${label}, ${g}"
+                }
+            },
+            .None => {},
+        }
+        let base_pps: str = ""
+        base_pps.push_f64_ties_even(item.baseline.packets_per_second, 0u8)
+        let cand_pps: str = ""
+        cand_pps.push_f64_ties_even(report.packets_per_second, 0u8)
+        let throughput: str = "throughput ${base_pps} -> ${cand_pps} packets/s"
+        match item.throughput_change {
+            .Some(change) => {
+                throughput = "${throughput} (${bench_format_signed_pct(change)})"
+            },
+            .None => {},
+        }
+        let base_ms: str = ""
+        base_ms.push_f64_ties_even(item.baseline.mean_total_seconds * 1000.0, 3u8)
+        let cand_ms: str = ""
+        cand_ms.push_f64_ties_even(report.mean_total_seconds * 1000.0, 3u8)
+        let latency: str = "latency ${base_ms} -> ${cand_ms} ms"
+        match item.latency_change {
+            .Some(change) => {
+                latency = "${latency} (${bench_format_signed_pct(change)})"
+            },
+            .None => {},
+        }
+        let counters: str = if item.counters_match {
+            "counters match"
+        } else {
+            "counters differ"
+        }
+        lines.push("${status} ${item.check.name.clone()} (${label}): ${throughput}, ${latency}, ${counters}")
+        for j in 0..item.failures.len() {
+            lines.push("  - ${item.failures[j].clone()}")
+        }
+    }
+    let verdict: str = if passed == n { "passed" } else { "failed" }
+    lines.push("")
+    lines.push("Suite ${verdict}: ${passed}/${n} checks passed")
+    std.text.join(lines, "\n")
+}
+
+/// `firebreak bench-suite --suite FILE [--json]`.
+pub fn run_bench_suite(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let suite_arg: Option<str> = .None
+    let want_json: bool = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--suite" || arg == "-s" {
+            if i + 1u64 >= args.len() {
+                return 2u8
+            }
+            suite_arg = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if arg.starts_with("--suite=") {
+            let value: str = arg[8u64..arg.len()].clone()
+            if value.len() == 0u64 {
+                return 2u8
+            }
+            suite_arg = .Some(value)
+            i += 1u64
+        } else if arg == "--json" {
+            want_json = true
+            i += 1u64
+        } else {
+            return 2u8
+        }
+    }
+    let .Some(suite_raw) = suite_arg else {
+        return 2u8
+    }
+    let suite_display: str = bench_host_path(suite_raw)
+    let suite_text: str = std.sys.Fs.read_text(suite_raw) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "cannot read benchmark suite ${suite_raw}",
+            code: 2u8,
+        },
+        std.Malformed { .. } => fail CliError {
+            msg: "cannot read benchmark suite ${suite_raw}",
+            code: 2u8,
+        },
+    }
+    let suite: BenchSuite = bench_parse_suite_text(suite_text, suite_display) catch {
+        BenchSuiteError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    let results: Vec<BenchCheckResult> = []
+    for ci in 0..suite.checks.len() {
+        results.push(bench_evaluate_check(suite.checks[ci], suite_raw)?)
+    }
+    let result = BenchSuiteResult {
+        suite: suite,
+        results: results,
+    }
+    let all_passed: bool = true
+    for ri in 0..result.results.len() {
+        if result.results[ri].failures.len() > 0u64 {
+            all_passed = false
+        }
+    }
+    let text: str = if want_json {
+        bench_suite_result_json(result)
+    } else {
+        bench_format_suite_text(result)
+    }
+    let out: str = "${text}\n"
+    std.sys.Stdio.write_out(out) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "cannot write output",
+            code: 1u8,
+        },
+    }
+    if all_passed {
+        0u8
+    } else {
+        1u8
+    }
+}

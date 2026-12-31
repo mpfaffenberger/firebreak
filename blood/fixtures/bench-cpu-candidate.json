@@ -1,0 +1,18 @@
+{
+  "engine": "cpu-reference",
+  "pcap": "sample-us.pcap",
+  "rules": "rules.yaml",
+  "packets": 4,
+  "rules_count": 3,
+  "throughput": {"packets_per_second": 126000},
+  "timings_seconds": {"total": {"mean": 0.00042}},
+  "counters": {
+    "rules": [
+      {"hits": 2, "action": "allow", "name": "tcp-syn"},
+      {"name": "udp-dns", "action": "allow", "hits": 1}
+    ],
+    "default_hits": 1,
+    "default_action": "drop",
+    "packets": 4
+  }
+}

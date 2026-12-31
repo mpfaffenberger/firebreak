@@ -1,0 +1,488 @@
+{
+  "suite": "golden gate",
+  "description": "CPU and GPU benchmark regression suite",
+  "path": "bench-suite.yaml",
+  "passed": false,
+  "checks": 7,
+  "failed": 5,
+  "results": [
+    {
+      "name": "cpu pass",
+      "passed": true,
+      "baseline_path": "bench-cpu-baseline.json",
+      "candidate_path": "bench-cpu-candidate.json",
+      "batch_size": null,
+      "thresholds": {
+        "max_throughput_regression": 0.05,
+        "max_latency_regression": 0.1,
+        "min_packets_per_second": 0.0
+      },
+      "baseline": {
+        "engine": "cpu-reference",
+        "pcap": "sample-us.pcap",
+        "rules": "rules.yaml",
+        "packets": 4,
+        "rules_count": 3,
+        "batch_size": null,
+        "gpu": null,
+        "packets_per_second": 120000.0,
+        "mean_total_seconds": 0.00045,
+        "counters": {
+          "packets": 4,
+          "default_action": "drop",
+          "default_hits": 1,
+          "rules": [
+            {
+              "name": "tcp-syn",
+              "action": "allow",
+              "hits": 2
+            },
+            {
+              "name": "udp-dns",
+              "action": "allow",
+              "hits": 1
+            }
+          ]
+        }
+      },
+      "candidate": {
+        "engine": "cpu-reference",
+        "pcap": "sample-us.pcap",
+        "rules": "rules.yaml",
+        "packets": 4,
+        "rules_count": 3,
+        "batch_size": null,
+        "gpu": null,
+        "packets_per_second": 126000.0,
+        "mean_total_seconds": 0.00042,
+        "counters": {
+          "rules": [
+            {
+              "hits": 2,
+              "action": "allow",
+              "name": "tcp-syn"
+            },
+            {
+              "name": "udp-dns",
+              "action": "allow",
+              "hits": 1
+            }
+          ],
+          "default_hits": 1,
+          "default_action": "drop",
+          "packets": 4
+        }
+      },
+      "throughput_change_fraction": 0.05,
+      "latency_change_fraction": -0.0666666666666666,
+      "counters_match": true,
+      "failures": []
+    },
+    {
+      "name": "cpu regress",
+      "passed": false,
+      "baseline_path": "bench-cpu-baseline.json",
+      "candidate_path": "bench-cpu-slow.json",
+      "batch_size": null,
+      "thresholds": {
+        "max_throughput_regression": 0.1,
+        "max_latency_regression": 0.1,
+        "min_packets_per_second": 95000.0
+      },
+      "baseline": {
+        "engine": "cpu-reference",
+        "pcap": "sample-us.pcap",
+        "rules": "rules.yaml",
+        "packets": 4,
+        "rules_count": 3,
+        "batch_size": null,
+        "gpu": null,
+        "packets_per_second": 120000.0,
+        "mean_total_seconds": 0.00045,
+        "counters": {
+          "packets": 4,
+          "default_action": "drop",
+          "default_hits": 1,
+          "rules": [
+            {
+              "name": "tcp-syn",
+              "action": "allow",
+              "hits": 2
+            },
+            {
+              "name": "udp-dns",
+              "action": "allow",
+              "hits": 1
+            }
+          ]
+        }
+      },
+      "candidate": {
+        "engine": "cpu-reference",
+        "pcap": "sample-us.pcap",
+        "rules": "rules.yaml",
+        "packets": 4,
+        "rules_count": 3,
+        "batch_size": null,
+        "gpu": null,
+        "packets_per_second": 90000.0,
+        "mean_total_seconds": 0.0006,
+        "counters": {
+          "packets": 4,
+          "default_action": "drop",
+          "default_hits": 2,
+          "rules": [
+            {
+              "name": "tcp-syn",
+              "action": "allow",
+              "hits": 2
+            },
+            {
+              "name": "udp-dns",
+              "action": "allow",
+              "hits": 0
+            }
+          ]
+        }
+      },
+      "throughput_change_fraction": -0.25,
+      "latency_change_fraction": 0.33333333333333326,
+      "counters_match": false,
+      "failures": [
+        "classification counters differ from the baseline",
+        "throughput regression 25.0% exceeds limit 10.0%",
+        "mean latency regression 33.3% exceeds limit 10.0%",
+        "throughput 90000.0 packets/s is below minimum 95000"
+      ]
+    },
+    {
+      "name": "cpu floor",
+      "passed": false,
+      "baseline_path": "bench-cpu-baseline.json",
+      "candidate_path": "bench-cpu-candidate.json",
+      "batch_size": null,
+      "thresholds": {
+        "max_throughput_regression": 0.5,
+        "max_latency_regression": 0.5,
+        "min_packets_per_second": 200000.0
+      },
+      "baseline": {
+        "engine": "cpu-reference",
+        "pcap": "sample-us.pcap",
+        "rules": "rules.yaml",
+        "packets": 4,
+        "rules_count": 3,
+        "batch_size": null,
+        "gpu": null,
+        "packets_per_second": 120000.0,
+        "mean_total_seconds": 0.00045,
+        "counters": {
+          "packets": 4,
+          "default_action": "drop",
+          "default_hits": 1,
+          "rules": [
+            {
+              "name": "tcp-syn",
+              "action": "allow",
+              "hits": 2
+            },
+            {
+              "name": "udp-dns",
+              "action": "allow",
+              "hits": 1
+            }
+          ]
+        }
+      },
+      "candidate": {
+        "engine": "cpu-reference",
+        "pcap": "sample-us.pcap",
+        "rules": "rules.yaml",
+        "packets": 4,
+        "rules_count": 3,
+        "batch_size": null,
+        "gpu": null,
+        "packets_per_second": 126000.0,
+        "mean_total_seconds": 0.00042,
+        "counters": {
+          "rules": [
+            {
+              "hits": 2,
+              "action": "allow",
+              "name": "tcp-syn"
+            },
+            {
+              "name": "udp-dns",
+              "action": "allow",
+              "hits": 1
+            }
+          ],
+          "default_hits": 1,
+          "default_action": "drop",
+          "packets": 4
+        }
+      },
+      "throughput_change_fraction": 0.05,
+      "latency_change_fraction": -0.0666666666666666,
+      "counters_match": true,
+      "failures": [
+        "throughput 126000.0 packets/s is below minimum 200000"
+      ]
+    },
+    {
+      "name": "gpu best",
+      "passed": true,
+      "baseline_path": "bench-gpu-baseline.json",
+      "candidate_path": "bench-gpu-candidate.json",
+      "batch_size": null,
+      "thresholds": {
+        "max_throughput_regression": 0.1,
+        "max_latency_regression": 0.1,
+        "min_packets_per_second": 0.0
+      },
+      "baseline": {
+        "engine": "gpu-classifier",
+        "pcap": null,
+        "rules": null,
+        "packets": 20000,
+        "rules_count": 120,
+        "batch_size": 128,
+        "gpu": "NVIDIA GeForce RTX 3090",
+        "packets_per_second": 52000000.0,
+        "mean_total_seconds": 0.00385,
+        "counters": {
+          "packets": 20000,
+          "default_hits": 7,
+          "rules": [
+            {
+              "name": "tcp-syn",
+              "hits": 19000
+            }
+          ],
+          "batch_size_selected": 128
+        }
+      },
+      "candidate": {
+        "engine": "gpu-classifier",
+        "pcap": null,
+        "rules": null,
+        "packets": 20000,
+        "rules_count": 120,
+        "batch_size": 128,
+        "gpu": "NVIDIA GeForce RTX 3090",
+        "packets_per_second": 54000000.0,
+        "mean_total_seconds": 0.0037,
+        "counters": {
+          "rules": [
+            {
+              "hits": 19000,
+              "name": "tcp-syn"
+            }
+          ],
+          "batch_size_selected": 128,
+          "default_hits": 7,
+          "packets": 20000
+        }
+      },
+      "throughput_change_fraction": 0.038461538461538464,
+      "latency_change_fraction": -0.038961038961038946,
+      "counters_match": true,
+      "failures": []
+    },
+    {
+      "name": "gpu batch 64",
+      "passed": false,
+      "baseline_path": "bench-gpu-baseline.json",
+      "candidate_path": "bench-gpu-candidate.json",
+      "batch_size": 64,
+      "thresholds": {
+        "max_throughput_regression": 0.01,
+        "max_latency_regression": 0.1,
+        "min_packets_per_second": 0.0
+      },
+      "baseline": {
+        "engine": "gpu-classifier",
+        "pcap": null,
+        "rules": null,
+        "packets": 20000,
+        "rules_count": 120,
+        "batch_size": 64,
+        "gpu": "NVIDIA GeForce RTX 3090",
+        "packets_per_second": 50000000.0,
+        "mean_total_seconds": 0.004,
+        "counters": {
+          "packets": 20000,
+          "default_hits": 7,
+          "rules": [
+            {
+              "name": "tcp-syn",
+              "hits": 19000
+            }
+          ],
+          "batch_size_selected": 128
+        }
+      },
+      "candidate": {
+        "engine": "gpu-classifier",
+        "pcap": null,
+        "rules": null,
+        "packets": 20000,
+        "rules_count": 120,
+        "batch_size": 64,
+        "gpu": "NVIDIA GeForce RTX 3090",
+        "packets_per_second": 49000000.0,
+        "mean_total_seconds": 0.0041,
+        "counters": {
+          "rules": [
+            {
+              "hits": 19000,
+              "name": "tcp-syn"
+            }
+          ],
+          "batch_size_selected": 128,
+          "default_hits": 7,
+          "packets": 20000
+        }
+      },
+      "throughput_change_fraction": -0.02,
+      "latency_change_fraction": 0.025000000000000064,
+      "counters_match": true,
+      "failures": [
+        "throughput regression 2.0% exceeds limit 1.0%"
+      ]
+    },
+    {
+      "name": "gpu auto",
+      "passed": false,
+      "baseline_path": "bench-gpu-baseline.json",
+      "candidate_path": "bench-gpu-candidate-auto.json",
+      "batch_size": null,
+      "thresholds": {
+        "max_throughput_regression": 0.1,
+        "max_latency_regression": 0.1,
+        "min_packets_per_second": 0.0
+      },
+      "baseline": {
+        "engine": "gpu-classifier",
+        "pcap": null,
+        "rules": null,
+        "packets": 20000,
+        "rules_count": 120,
+        "batch_size": 128,
+        "gpu": "NVIDIA GeForce RTX 3090",
+        "packets_per_second": 52000000.0,
+        "mean_total_seconds": 0.00385,
+        "counters": {
+          "packets": 20000,
+          "default_hits": 7,
+          "rules": [
+            {
+              "name": "tcp-syn",
+              "hits": 19000
+            }
+          ],
+          "batch_size_selected": 128
+        }
+      },
+      "candidate": {
+        "engine": "gpu-classifier",
+        "pcap": null,
+        "rules": null,
+        "packets": 20000,
+        "rules_count": 120,
+        "batch_size": 256,
+        "gpu": "NVIDIA GeForce RTX 3090",
+        "packets_per_second": 53000000.0,
+        "mean_total_seconds": 0.00365,
+        "counters": {
+          "packets": 20000,
+          "default_hits": 7,
+          "rules": [
+            {
+              "name": "tcp-syn",
+              "hits": 19000
+            }
+          ],
+          "batch_size_selected": 128
+        }
+      },
+      "throughput_change_fraction": 0.019230769230769232,
+      "latency_change_fraction": -0.05194805194805197,
+      "counters_match": true,
+      "failures": [
+        "batch size changed from 128 to 256"
+      ]
+    },
+    {
+      "name": "engine swap",
+      "passed": false,
+      "baseline_path": "bench-cpu-baseline.json",
+      "candidate_path": "bench-gpu-baseline.json",
+      "batch_size": null,
+      "thresholds": {
+        "max_throughput_regression": 0.1,
+        "max_latency_regression": 0.1,
+        "min_packets_per_second": 0.0
+      },
+      "baseline": {
+        "engine": "cpu-reference",
+        "pcap": "sample-us.pcap",
+        "rules": "rules.yaml",
+        "packets": 4,
+        "rules_count": 3,
+        "batch_size": null,
+        "gpu": null,
+        "packets_per_second": 120000.0,
+        "mean_total_seconds": 0.00045,
+        "counters": {
+          "packets": 4,
+          "default_action": "drop",
+          "default_hits": 1,
+          "rules": [
+            {
+              "name": "tcp-syn",
+              "action": "allow",
+              "hits": 2
+            },
+            {
+              "name": "udp-dns",
+              "action": "allow",
+              "hits": 1
+            }
+          ]
+        }
+      },
+      "candidate": {
+        "engine": "gpu-classifier",
+        "pcap": null,
+        "rules": null,
+        "packets": 20000,
+        "rules_count": 120,
+        "batch_size": 128,
+        "gpu": "NVIDIA GeForce RTX 3090",
+        "packets_per_second": 52000000.0,
+        "mean_total_seconds": 0.00385,
+        "counters": {
+          "packets": 20000,
+          "default_hits": 7,
+          "rules": [
+            {
+              "name": "tcp-syn",
+              "hits": 19000
+            }
+          ],
+          "batch_size_selected": 128
+        }
+      },
+      "throughput_change_fraction": 432.3333333333333,
+      "latency_change_fraction": 7.555555555555556,
+      "counters_match": false,
+      "failures": [
+        "engine changed from cpu-reference to gpu-classifier",
+        "batch size changed from None to 128",
+        "classification counters differ from the baseline",
+        "mean latency regression 755.6% exceeds limit 10.0%"
+      ]
+    }
+  ]
+}

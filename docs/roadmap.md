@@ -306,6 +306,11 @@ follow-ups.
 - [x] `flows --prometheus` / `--dashboard` / `--otlp-file` telemetry exports
       (`blood/telemetry.blood`, Python-oracle parity fixtures and in-memory
       Blood tests).
+- [x] `firebreak bench-suite` benchmark regression gate in
+      `blood/benchsuite.blood` (YAML suite manifests, `cpu-reference` /
+      `gpu-classifier` report parsing, sweep selection, threshold and
+      counter evaluation, text and `--json` output) with Python differential
+      fixtures and in-memory Blood tests.
 - [ ] `scan --engine gpu`, `--serve` / `--otlp-endpoint` exporter modes and the
       stream telemetry exports.
 - [x] `nat --prometheus` / `--dashboard` / `--otlp-file` telemetry exports

@@ -1,0 +1,36 @@
+version: 1
+name: golden gate
+description: CPU and GPU benchmark regression suite
+defaults:
+  max_throughput_regression: 0.1
+  max_latency_regression: 0.1
+  min_packets_per_second: 0
+checks:
+  - name: cpu pass
+    baseline: bench-cpu-baseline.json
+    candidate: bench-cpu-candidate.json
+    max_throughput_regression: 0.05
+  - name: cpu regress
+    baseline: bench-cpu-baseline.json
+    candidate: bench-cpu-slow.json
+    min_packets_per_second: 95000
+  - name: cpu floor
+    baseline: bench-cpu-baseline.json
+    candidate: bench-cpu-candidate.json
+    max_throughput_regression: 0.5
+    max_latency_regression: 0.5
+    min_packets_per_second: 200000
+  - name: gpu best
+    baseline: bench-gpu-baseline.json
+    candidate: bench-gpu-candidate.json
+  - name: gpu batch 64
+    baseline: bench-gpu-baseline.json
+    candidate: bench-gpu-candidate.json
+    batch_size: 64
+    max_throughput_regression: 0.01
+  - name: gpu auto
+    baseline: bench-gpu-baseline.json
+    candidate: bench-gpu-candidate-auto.json
+  - name: engine swap
+    baseline: bench-cpu-baseline.json
+    candidate: bench-gpu-baseline.json
