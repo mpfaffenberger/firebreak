@@ -1,0 +1,25 @@
+0 drop drop block-admin generation=2
+1 drop drop block-admin generation=2
+2 drop drop block-admin generation=2
+3 drop drop block-admin generation=2
+4 drop drop block-admin generation=2
+5 pass accept - generation=2
+6 drop accept - log reason=unparsed-frame generation=2
+7 drop drop block-admin generation=2
+8 pass accept allow-tcp generation=3
+9 pass accept allow-tcp generation=3
+10 drop log - log reason=unparsed-frame generation=3
+11 pass log - log generation=3
+12 pass log - log generation=4
+13 pass log - log generation=4
+14 pass accept allow-tcp generation=4
+15 drop log - log reason=unparsed-frame generation=4
+16 drop log - log reason=unparsed-frame generation=4
+17 pass accept allow-tcp generation=4
+
+Packets: 18 (8 passed, 10 dropped; 7 logged, 0 marked)
+Batches: 5 (queue limit 1, backpressure events 2)
+Faults: 0 batches, 0 packets dropped (0 batches processed after faults)
+Quarantine: clear (threshold 0, consecutive faults 0, events 0, 0 batches / 0 packets dropped, 0 resets)
+Fail-closed: 0 invalid actions, 4 unparsed frames, 0 missing verdicts, 0 mismatched verdicts
+Policy: generation 4 (reloads 3, rollbacks 0, staged no)

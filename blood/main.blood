@@ -256,7 +256,7 @@ fn sort_reload_specs(mut specs: Vec<ReloadSpec>) {
 
 fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(
-        "usage: firebreak pcap --rules RULES.yaml [--json] [--reload INDEX=FILE]... PCAPFILE\n       firebreak flows [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak nat --nat NAT.yaml [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak stream-scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak rulepack list|show|validate [--packs DIR] [--json] [NAME]\n       firebreak bench-suite --suite SUITE.yaml [--json]\n       firebreak bench --rules RULES.yaml [--repeat N] [--warmup N] [--json] PCAPFILE"
+        "usage: firebreak pcap --rules RULES.yaml [--json] [--reload INDEX=FILE]... PCAPFILE\n       firebreak flows [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak nat --nat NAT.yaml [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak stream-scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak rulepack list|show|validate [--packs DIR] [--json] [NAME]\n       firebreak bench-suite --suite SUITE.yaml [--json]\n       firebreak bench --rules RULES.yaml [--repeat N] [--warmup N] [--json] PCAPFILE\n       firebreak live-apply --rules RULES.yaml [--engine cpu] [--batch-size N] [--max-inflight N] [--quarantine-after N] [--reload INDEX=FILE]... [--json] PCAPFILE"
     )
 }
 
@@ -2210,6 +2210,9 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, s
     if args[0] == "rulepack" {
         return run_rulepack(args)?
     }
+    if args[0] == "live-apply" {
+        return run_live_apply(args)?
+    }
     if args[0] != "pcap" {
         usage()
         return 2u8
@@ -3077,4 +3080,236 @@ pub fn run_json_reload(
     }
     out.push_str("\n}\n")
     std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}
+
+fn parse_live_positive(raw: str, flag: str) -> u64 fails { CliError } {
+    let value: u64 = std.text.parse_u64(raw) catch {
+        std.Malformed { .. } => fail CliError {
+            msg: "argument ${flag}: expected a positive integer, got '${raw}'",
+            code: 2u8,
+        },
+        std.Overflow { .. } => fail CliError {
+            msg: "argument ${flag}: expected a positive integer, got '${raw}'",
+            code: 2u8,
+        },
+    }
+    if value == 0u64 {
+        fail CliError {
+            msg: "argument ${flag}: expected a positive integer, got '${raw}'",
+            code: 2u8,
+        }
+    }
+    value
+}
+
+/// CPU fail-closed live path: feed pcap frames through the bounded live path
+/// in batches and print decisions plus metrics, or a `--json` document.
+fn run_live_apply(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let rules_path: Option<str> = .None
+    let pcap_path: Option<str> = .None
+    let specs: Vec<ReloadSpec> = []
+    let want_json: bool = false
+    let batch_size: u64 = 256u64
+    let max_inflight: u64 = 4u64
+    let quarantine_after: Option<u64> = .None
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--rules" || arg == "-r" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            let value: str = args[i + 1u64]
+            if value.len() > 1u64 && value.byte(0) == '-' {
+                usage()
+                return 2u8
+            }
+            rules_path = .Some(value.clone())
+            i += 2u64
+        } else if arg == "--engine" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            let value: str = args[i + 1u64]
+            if value.len() > 1u64 && value.byte(0) == '-' {
+                usage()
+                return 2u8
+            }
+            if value == "gpu" {
+                fail CliError {
+                    msg: "GPU engine is not available in the Blood port; use --engine cpu",
+                    code: 2u8,
+                }
+            }
+            if value != "cpu" {
+                fail CliError {
+                    msg: "argument --engine: invalid choice: '${value}' (choose from 'cpu', 'gpu')",
+                    code: 2u8,
+                }
+            }
+            i += 2u64
+        } else if arg == "--batch-size" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            let value: str = args[i + 1u64]
+            if value.len() > 1u64 && value.byte(0) == '-' {
+                usage()
+                return 2u8
+            }
+            batch_size = parse_live_positive(value, "--batch-size")?
+            i += 2u64
+        } else if arg == "--max-inflight" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            let value: str = args[i + 1u64]
+            if value.len() > 1u64 && value.byte(0) == '-' {
+                usage()
+                return 2u8
+            }
+            max_inflight = parse_live_positive(value, "--max-inflight")?
+            i += 2u64
+        } else if arg == "--quarantine-after" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            let value: str = args[i + 1u64]
+            if value.len() > 1u64 && value.byte(0) == '-' {
+                usage()
+                return 2u8
+            }
+            quarantine_after = .Some(parse_live_positive(value, "--quarantine-after")?)
+            i += 2u64
+        } else if arg == "--threads" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            let value: str = args[i + 1u64]
+            if value.len() > 1u64 && value.byte(0) == '-' {
+                usage()
+                return 2u8
+            }
+            let _threads: u64 = parse_live_positive(value, "--threads")?
+            i += 2u64
+        } else if arg == "--reload" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            let value: str = args[i + 1u64]
+            if value.len() > 1u64 && value.byte(0) == '-' {
+                usage()
+                return 2u8
+            }
+            let spec: ReloadSpec = parse_reload_spec(value)?
+            specs.push(spec)
+            i += 2u64
+        } else if arg == "--json" {
+            want_json = true
+            i += 1u64
+        } else if arg.len() > 1u64 && arg.byte(0) == '-' {
+            usage()
+            return 2u8
+        } else if pcap_path is .None {
+            pcap_path = .Some(arg.clone())
+            i += 1u64
+        } else {
+            usage()
+            return 2u8
+        }
+    }
+
+    let .Some(rules_file) = rules_path else {
+        usage()
+        return 2u8
+    }
+    let .Some(pcap_file) = pcap_path else {
+        usage()
+        return 2u8
+    }
+
+    let rules_text: str = std.sys.Fs.read_text(rules_file) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "cannot read rules file ${rules_file}",
+            code: 1u8,
+        },
+        std.Malformed { .. } => fail CliError {
+            msg: "rules file ${rules_file} is not valid UTF-8",
+            code: 1u8,
+        },
+    }
+    let ruleset: RuleSet = parse_rules_text(rules_text, rules_file) catch {
+        RuleError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+
+    sort_reload_specs(mut specs)
+    let reloads: Vec<LiveReload> = []
+    let spec_count: u64 = specs.len()
+    for k in 0..spec_count {
+        let reload_text: str = std.sys.Fs.read_text(specs[k].path) catch {
+            std.sys.IoError { .. } => fail CliError {
+                msg: "cannot read rules file ${specs[k].path}",
+                code: 1u8,
+            },
+            std.Malformed { .. } => fail CliError {
+                msg: "rules file ${specs[k].path} is not valid UTF-8",
+                code: 1u8,
+            },
+        }
+        let reload_ruleset: RuleSet = parse_rules_text(reload_text, specs[k].path) catch {
+            RuleError { msg } => fail CliError { msg: msg, code: 2u8 },
+        }
+        reloads.push(LiveReload {
+            index: specs[k].index,
+            source: .Some(specs[k].path.clone()),
+            ruleset: reload_ruleset,
+        })
+    }
+
+    let data: Vec<u8> = std.sys.Fs.read(pcap_file) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "cannot read pcap file ${pcap_file}",
+            code: 1u8,
+        },
+    }
+    let packets: Vec<Packet> = parse_pcap_bytes(data) catch {
+        PcapError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+
+    let packet_count: u64 = packets.len()
+    for k in 0..spec_count {
+        if specs[k].index >= packet_count {
+            fail CliError {
+                msg: "reload index ${specs[k].index} is out of range for ${packet_count} packets",
+                code: 2u8,
+            }
+        }
+    }
+
+    let path: LivePath = new_live_path(move ruleset, max_inflight, quarantine_after)
+    let decisions: Vec<LiveDecision> = live_run(
+        mut path,
+        move packets,
+        batch_size,
+        move reloads,
+    )
+    let text: str = if want_json {
+        render_live_json(path, pcap_file, rules_file, batch_size, decisions)
+    } else {
+        render_live_text(path, decisions, spec_count > 0u64)
+    }
+    std.sys.Stdio.write_out(text) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "failed to write output",
+            code: 1u8,
+        },
+    }
+    0u8
 }

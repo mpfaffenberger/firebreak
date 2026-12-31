@@ -329,7 +329,12 @@ follow-ups.
       throughput, counter-stability check, environment fingerprint, text and
       `--json` reports) with Python-oracle parity tests in
       `tests/test_blood_bench.py` and `blood/bench_tests.blood`.
-- [ ] Live-path/executor models and GPU batch path.
+- [x] Live path (fail-closed decisions, bounded batch queue with
+      backpressure, fault quarantine/reset, batch-boundary reloads) and the
+      CPU `firebreak live-apply` text/`--json` CLI in `blood/livepath.blood`
+      with Python-oracle parity fixtures and in-memory Blood tests.
+- [ ] Live-path telemetry exports (`--prometheus`/`--dashboard`/`--otlp-file`/
+      `--serve`), `ingest` ingress ring, executor models and the GPU batch path.
 
 ## First three tasks
 

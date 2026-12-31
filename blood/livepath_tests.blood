@@ -1,0 +1,401 @@
+namespace firebreak
+
+fn lp_packet(index: u64, dport: u16) -> Packet {
+    Packet {
+        index: index,
+        ts_sec: index,
+        ts_frac: 0u64,
+        ts_resolution: TS_RES_MICROS,
+        parsed: true,
+        orig_len: 60u64,
+        src_ip: 0x0A00_0001u32,
+        dst_ip: 0x0A00_0002u32,
+        protocol: 6u8,
+        src_port: .Some(40000u16),
+        dst_port: .Some(dport),
+        tcp_flags: .Some(2u8),
+        tcp_seq: .None,
+        payload: [],
+    }
+}
+
+fn lp_unparsed(index: u64) -> Packet {
+    let packet: Packet = lp_packet(index, 80u16)
+    packet.parsed = false
+    packet
+}
+
+fn lp_rules_allow_web() -> RuleSet fails { RuleError } {
+    parse_rules_text(std.text.join([
+        "default_action: drop",
+        "rules:",
+        "  - name: allow-web",
+        "    action: accept",
+        "    protocol: tcp",
+        "    dst_port: 80",
+    ], "\n"), "rules.yaml")?
+}
+
+fn lp_rules_accept_web_v2() -> RuleSet fails { RuleError } {
+    parse_rules_text(std.text.join([
+        "default_action: drop",
+        "rules:",
+        "  - name: allow-web-v2",
+        "    action: accept",
+        "    protocol: tcp",
+        "    dst_port: 80",
+    ], "\n"), "early.yaml")?
+}
+
+fn lp_rules_reload_deny_web() -> RuleSet fails { RuleError } {
+    parse_rules_text(std.text.join([
+        "default_action: accept",
+        "rules:",
+        "  - name: deny-web",
+        "    action: drop",
+        "    protocol: tcp",
+        "    dst_port: 80",
+    ], "\n"), "reload.yaml")?
+}
+
+fn lp_rules_rollback() -> RuleSet fails { RuleError } {
+    parse_rules_text(std.text.join([
+        "default_action: log",
+        "rules:",
+        "  - name: mark-dns",
+        "    action: mark",
+        "    protocol: udp",
+        "    dst_port: 53",
+    ], "\n"), "rollback.yaml")?
+}
+
+fn lp_rule_is(rule: Option<str>, expected: str) -> bool {
+    if rule is .Some(s) {
+        s == expected
+    } else {
+        false
+    }
+}
+
+fn lp_reason_is(decision: LiveDecision, expected: u8) -> bool {
+    decision.reason == expected
+}
+
+test "livepath decide_verdict maps actions and fails closed" {
+    let accept: LiveDecision = live_decide_verdict(EngineVerdict {
+        index: 0u64,
+        action: .Some(ACTION_ACCEPT),
+        rule: .Some("allow-web"),
+        generation: .Some(1u64),
+        parsed: true,
+    })
+    assert accept.action == LIVE_PASS
+    assert !accept.log && !accept.mark
+    assert lp_reason_is(accept, REASON_RULE)
+    assert lp_rule_is(accept.rule, "allow-web")
+    assert accept.generation is .Some(1u64)
+    match accept.verdict_action {
+        .Some(a) => assert a == ACTION_ACCEPT,
+        .None => assert false,
+    }
+
+    let drop: LiveDecision = live_decide_verdict(EngineVerdict {
+        index: 1u64,
+        action: .Some(ACTION_DROP),
+        rule: .None,
+        generation: .Some(1u64),
+        parsed: true,
+    })
+    assert drop.action == LIVE_DROP
+    assert lp_reason_is(drop, REASON_DEFAULT)
+    assert drop.rule is .None
+
+    let mark: LiveDecision = live_decide_verdict(EngineVerdict {
+        index: 2u64,
+        action: .Some(ACTION_MARK),
+        rule: .Some("mark-admin"),
+        generation: .Some(1u64),
+        parsed: true,
+    })
+    assert mark.action == LIVE_PASS && mark.mark && !mark.log
+
+    let log: LiveDecision = live_decide_verdict(EngineVerdict {
+        index: 3u64,
+        action: .Some(ACTION_LOG),
+        rule: .Some("log-ack"),
+        generation: .Some(1u64),
+        parsed: true,
+    })
+    assert log.action == LIVE_PASS && log.log && !log.mark
+
+    let unparsed: LiveDecision = live_decide_verdict(EngineVerdict {
+        index: 4u64,
+        action: .Some(ACTION_ACCEPT),
+        rule: .None,
+        generation: .Some(2u64),
+        parsed: false,
+    })
+    assert unparsed.action == LIVE_DROP && unparsed.log
+    assert lp_reason_is(unparsed, REASON_UNPARSED)
+    assert unparsed.generation is .Some(2u64)
+    match unparsed.verdict_action {
+        .Some(a) => assert a == ACTION_ACCEPT,
+        .None => assert false,
+    }
+
+    let invalid: LiveDecision = live_decide_verdict(EngineVerdict {
+        index: 5u64,
+        action: .Some(9u8),
+        rule: .Some("broken"),
+        generation: .Some(1u64),
+        parsed: true,
+    })
+    assert invalid.action == LIVE_DROP && invalid.log
+    assert lp_reason_is(invalid, REASON_INVALID_ACTION)
+    match invalid.verdict_action {
+        .Some(a) => assert a == 9u8,
+        .None => assert false,
+    }
+
+    let missing_action: LiveDecision = live_decide_verdict(EngineVerdict {
+        index: 6u64,
+        action: .None,
+        rule: .None,
+        generation: .None,
+        parsed: true,
+    })
+    assert missing_action.action == LIVE_DROP
+    assert lp_reason_is(missing_action, REASON_INVALID_ACTION)
+    assert missing_action.verdict_action is .None
+    assert missing_action.generation is .None
+}
+
+test "livepath apply_batch aligns verdicts and counts failures" {
+    let path: LivePath = new_live_path(move lp_rules_allow_web()?, 2u64, .None)
+    let frames: Vec<Packet> = [lp_packet(10u64, 80u16), lp_packet(11u64, 81u16), lp_packet(12u64, 80u16)]
+    let verdicts: Vec<EngineVerdict> = [
+        EngineVerdict {
+            index: 10u64,
+            action: .Some(ACTION_ACCEPT),
+            rule: .Some("allow-web"),
+            generation: .Some(1u64),
+            parsed: true,
+        },
+        EngineVerdict {
+            index: 99u64,
+            action: .Some(ACTION_ACCEPT),
+            rule: .Some("other"),
+            generation: .Some(1u64),
+            parsed: true,
+        },
+    ]
+    let decisions: Vec<LiveDecision> = live_apply_batch(mut path, frames, verdicts)
+    assert decisions.len() == 3u64
+    assert decisions[0].action == LIVE_PASS
+    assert decisions[1].index == 11u64
+    assert lp_reason_is(decisions[1], REASON_MISMATCHED_VERDICT)
+    assert decisions[1].action == LIVE_DROP
+    assert lp_rule_is(decisions[1].rule, "other")
+    assert lp_reason_is(decisions[2], REASON_MISSING_VERDICT)
+    assert decisions[2].action == LIVE_DROP
+    assert path.mismatched_verdict_packets == 1u64
+    assert path.missing_verdict_packets == 1u64
+
+    let extra_frames: Vec<Packet> = [lp_unparsed(20u64)]
+    let extra_verdicts: Vec<EngineVerdict> = [
+        EngineVerdict {
+            index: 20u64,
+            action: .Some(ACTION_ACCEPT),
+            rule: .None,
+            generation: .Some(1u64),
+            parsed: false,
+        },
+        EngineVerdict {
+            index: 21u64,
+            action: .Some(ACTION_DROP),
+            rule: .None,
+            generation: .Some(1u64),
+            parsed: true,
+        },
+    ]
+    let extra: Vec<LiveDecision> = live_apply_batch(mut path, extra_frames, extra_verdicts)
+    assert extra.len() == 1u64
+    assert extra[0].action == LIVE_DROP
+    assert lp_reason_is(extra[0], REASON_UNPARSED)
+    assert path.unparsed_frames == 1u64
+    assert path.extra_verdicts == 1u64
+
+    let invalid_frames: Vec<Packet> = [lp_packet(30u64, 80u16)]
+    let invalid_verdicts: Vec<EngineVerdict> = [EngineVerdict {
+        index: 30u64,
+        action: .Some(7u8),
+        rule: .None,
+        generation: .Some(1u64),
+        parsed: true,
+    }]
+    let invalid: Vec<LiveDecision> = live_apply_batch(mut path, invalid_frames, invalid_verdicts)
+    assert lp_reason_is(invalid[0], REASON_INVALID_ACTION)
+    assert path.invalid_action_packets == 1u64
+}
+
+test "livepath bounded queue backpressure and drain" {
+    let path: LivePath = new_live_path(move lp_rules_allow_web()?, 1u64, .None)
+    let first: Vec<Packet> = [lp_packet(0u64, 80u16), lp_packet(1u64, 81u16)]
+    assert live_submit(mut path, first) is .None
+    assert path.queue.len() == 1u64
+    let rejected: Option<Vec<Packet>> = live_submit(mut path, [lp_packet(2u64, 80u16)])
+    assert rejected is .Some(_)
+    assert path.backpressure_events == 1u64
+    assert path.queue.len() == 1u64
+
+    let decisions: Vec<LiveDecision> = live_drain(mut path)
+    assert decisions.len() == 2u64
+    assert path.queue.len() == 0u64
+    assert path.batches == 1u64
+    assert path.packets == 2u64
+    assert path.passed == 1u64
+    assert path.dropped == 1u64
+    assert decisions[0].action == LIVE_PASS
+    assert lp_rule_is(decisions[0].rule, "allow-web")
+    assert decisions[1].action == LIVE_DROP
+
+    let empty: Vec<LiveDecision> = live_process_batch(mut path, [])
+    assert empty.len() == 0u64
+    assert path.batches == 1u64
+    assert path.packets == 2u64
+}
+
+test "livepath fault containment quarantine and reset" {
+    let path: LivePath = new_live_path(move lp_rules_allow_web()?, 2u64, .Some(2u64))
+    let first: Vec<LiveDecision> = live_process_batch_fault(
+        mut path,
+        [lp_packet(0u64, 80u16), lp_packet(1u64, 80u16)],
+        "StubError",
+        "boom",
+    )
+    assert first.len() == 2u64
+    assert !path.quarantined
+    assert path.fault_batches == 1u64
+    assert path.fault_packets == 2u64
+    assert path.consecutive_faults == 1u64
+    assert path.faults.len() == 1u64
+    assert path.faults[0].batch == 0u64
+    assert path.faults[0].error == "StubError"
+    assert path.faults[0].message == "boom"
+    assert first[0].action == LIVE_DROP && first[0].log
+    assert lp_reason_is(first[0], REASON_FAULT)
+    assert first[0].verdict_action is .None
+    assert first[0].rule is .None
+    assert first[0].generation is .None
+    assert path.dropped == 2u64
+    assert path.logged == 2u64
+
+    let second: Vec<LiveDecision> = live_process_batch_fault(
+        mut path,
+        [lp_packet(2u64, 80u16)],
+        "StubError",
+        "again",
+    )
+    assert second.len() == 1u64
+    assert path.quarantined
+    assert path.quarantine_events == 1u64
+    assert path.fault_batches == 2u64
+    assert path.fault_packets == 3u64
+    assert path.consecutive_faults == 2u64
+    assert path.batches == 2u64
+
+    let third: Vec<LiveDecision> = live_process_batch(
+        mut path,
+        [lp_packet(3u64, 80u16), lp_packet(4u64, 80u16)],
+    )
+    assert third.len() == 2u64
+    assert lp_reason_is(third[0], REASON_QUARANTINE)
+    assert third[0].action == LIVE_DROP && third[0].log
+    assert third[0].verdict_action is .None
+    assert path.quarantine_batches == 1u64
+    assert path.quarantine_packets == 2u64
+    assert path.batches == 3u64
+    assert path.packets == 5u64
+    assert path.dropped == 5u64
+
+    assert live_reset(mut path)
+    assert !path.quarantined
+    assert path.consecutive_faults == 0u64
+    assert path.quarantine_resets == 1u64
+    assert !live_reset(mut path)
+    assert path.quarantine_resets == 1u64
+
+    let recovered: Vec<LiveDecision> = live_process_batch(mut path, [lp_packet(5u64, 80u16)])
+    assert recovered.len() == 1u64
+    assert recovered[0].action == LIVE_PASS
+    assert path.recovered_batches == 1u64
+    assert path.consecutive_faults == 0u64
+    assert path.passed == 1u64
+}
+
+test "livepath run_live reloads at batch boundaries and rolls back" {
+    let path: LivePath = new_live_path(move lp_rules_allow_web()?, 1u64, .None)
+    let frames: Vec<Packet> = [
+        lp_packet(0u64, 80u16),
+        lp_packet(1u64, 80u16),
+        lp_packet(2u64, 80u16),
+        lp_packet(3u64, 80u16),
+    ]
+    let reloads: Vec<LiveReload> = [
+        LiveReload {
+            index: 0u64,
+            source: .Some("early.yaml"),
+            ruleset: lp_rules_accept_web_v2()?,
+        },
+        LiveReload {
+            index: 2u64,
+            source: .Some("reload.yaml"),
+            ruleset: lp_rules_reload_deny_web()?,
+        },
+    ]
+    let decisions: Vec<LiveDecision> = live_run(mut path, move frames, 2u64, move reloads)
+    assert decisions.len() == 4u64
+    assert decisions[0].action == LIVE_PASS
+    assert lp_rule_is(decisions[0].rule, "allow-web-v2")
+    assert decisions[0].generation is .Some(2u64)
+    assert decisions[1].generation is .Some(2u64)
+    assert decisions[2].action == LIVE_DROP
+    assert decisions[2].generation is .Some(3u64)
+    assert lp_rule_is(decisions[2].rule, "deny-web")
+    assert decisions[3].generation is .Some(3u64)
+    assert path.batches == 2u64
+    assert path.packets == 4u64
+    assert path.passed == 2u64
+    assert path.dropped == 2u64
+    assert path.policy_reloads == 2u64
+    assert path.policy_rollbacks == 0u64
+    assert policy_generation(path.engine.policy) == 3u64
+    assert path.engine.policy.reloads.len() == 2u64
+    assert path.engine.policy.reloads[0].generation == 2u64
+    assert lp_rule_is(path.engine.policy.reloads[0].source, "early.yaml")
+    assert path.engine.policy.reloads[0].activated_at is .Some(0u64)
+    assert path.engine.policy.reloads[1].generation == 3u64
+    assert lp_rule_is(path.engine.policy.reloads[1].source, "reload.yaml")
+    assert path.engine.policy.reloads[1].activated_at is .Some(1u64)
+
+    let staged: u64 = live_stage(mut path, move lp_rules_rollback()?, .Some("staged.yaml"))
+    assert staged == 4u64
+    assert path.engine.policy.staged is .Some(_)
+    let activated: Option<u64> = live_activate(mut path)
+    match activated {
+        .Some(generation) => assert generation == 4u64,
+        .None => assert false,
+    }
+    assert path.engine.policy.staged is .None
+    assert path.policy_reloads == 3u64
+    assert path.engine.policy.reloads[2].activated_at is .Some(2u64)
+
+    let rolled: Option<u64> = live_rollback(mut path)
+    match rolled {
+        .Some(generation) => assert generation == 5u64,
+        .None => assert false,
+    }
+    assert path.policy_rollbacks == 1u64
+    assert policy_generation(path.engine.policy) == 5u64
+    assert path.engine.policy.reloads[3].activated_at is .Some(2u64)
+}

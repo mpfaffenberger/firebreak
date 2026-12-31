@@ -1,0 +1,892 @@
+namespace firebreak
+
+// Fail-closed live path: enforcement actions, failure reasons, and the
+// bounded decision queue that applies engine verdicts to frame batches.
+// Ported from `firebreak.livepath`; the CPU reloadable classifier is the
+// engine for `firebreak live-apply`.
+
+pub const LIVE_PASS: u8 = 0u8
+pub const LIVE_DROP: u8 = 1u8
+
+pub const REASON_RULE: u8 = 0u8
+pub const REASON_DEFAULT: u8 = 1u8
+pub const REASON_INVALID_ACTION: u8 = 2u8
+pub const REASON_UNPARSED: u8 = 3u8
+pub const REASON_MISSING_VERDICT: u8 = 4u8
+pub const REASON_MISMATCHED_VERDICT: u8 = 5u8
+pub const REASON_FAULT: u8 = 6u8
+pub const REASON_QUARANTINE: u8 = 7u8
+
+/// One verdict emitted by an engine for a single frame.
+pub struct EngineVerdict {
+    pub index: u64
+    pub action: Option<u8>
+    pub rule: Option<str>
+    pub generation: Option<u64>
+    pub parsed: bool
+}
+
+/// One fail-closed enforcement decision for a frame.
+pub struct LiveDecision {
+    pub index: u64
+    pub action: u8
+    pub verdict_action: Option<u8>
+    pub rule: Option<str>
+    pub generation: Option<u64>
+    pub log: bool
+    pub mark: bool
+    pub reason: u8
+}
+
+/// One classifier fault record stored on the live path.
+pub struct LiveFault {
+    pub batch: u64
+    pub error: str
+    pub message: str
+}
+
+/// One scheduled policy reload: activates when the queue reaches
+/// `index`, with the reload's source label for the policy history.
+pub struct LiveReload {
+    pub index: u64
+    pub source: Option<str>
+    pub ruleset: RuleSet
+}
+
+/// Fail-closed live path state: a reloadable CPU engine, a bounded FIFO
+/// batch queue and the counters of every fault/quarantine/reload path.
+pub struct LivePath {
+    pub engine: ReloadableClassifier
+    pub max_inflight_batches: u64
+    pub max_consecutive_faults: Option<u64>
+    pub queue: Vec<Vec<Packet>>
+    pub batches: u64
+    pub packets: u64
+    pub passed: u64
+    pub dropped: u64
+    pub logged: u64
+    pub marked: u64
+    pub fault_batches: u64
+    pub fault_packets: u64
+    pub recovered_batches: u64
+    pub consecutive_faults: u64
+    pub quarantined: bool
+    pub quarantine_events: u64
+    pub quarantine_batches: u64
+    pub quarantine_packets: u64
+    pub quarantine_resets: u64
+    pub invalid_action_packets: u64
+    pub unparsed_frames: u64
+    pub missing_verdict_packets: u64
+    pub mismatched_verdict_packets: u64
+    pub extra_verdicts: u64
+    pub backpressure_events: u64
+    pub policy_reloads: u64
+    pub policy_rollbacks: u64
+    pub faults: Vec<LiveFault>
+}
+
+/// Enforcement action name emitted by the live path.
+pub fn live_enforcement_name(action: u8) -> str {
+    if action == LIVE_PASS {
+        "pass"
+    } else {
+        "drop"
+    }
+}
+
+/// Failure reason name used in text and JSON decisions.
+pub fn live_reason_name(reason: u8) -> str {
+    if reason == REASON_RULE {
+        "rule"
+    } else if reason == REASON_DEFAULT {
+        "default"
+    } else if reason == REASON_INVALID_ACTION {
+        "invalid-action"
+    } else if reason == REASON_UNPARSED {
+        "unparsed-frame"
+    } else if reason == REASON_MISSING_VERDICT {
+        "missing-verdict"
+    } else if reason == REASON_MISMATCHED_VERDICT {
+        "mismatched-verdict"
+    } else if reason == REASON_FAULT {
+        "fault"
+    } else if reason == REASON_QUARANTINE {
+        "quarantined"
+    } else {
+        "unknown"
+    }
+}
+
+fn live_ok_reason(rule: Option<str>) -> u8 {
+    if rule is .Some(_) {
+        REASON_RULE
+    } else {
+        REASON_DEFAULT
+    }
+}
+
+fn live_fail_closed(
+    index: u64,
+    reason: u8,
+    verdict_action: Option<u8>,
+    rule: Option<str>,
+    generation: Option<u64>,
+) -> LiveDecision {
+    LiveDecision {
+        index: index,
+        action: LIVE_DROP,
+        verdict_action: verdict_action,
+        rule: clone_opt_str(rule),
+        generation: generation,
+        log: true,
+        mark: false,
+        reason: reason,
+    }
+}
+
+/// Map one engine verdict to a fail-closed live decision.
+///
+/// Unparsed frames are always dropped even when the verdict says accept;
+/// accept/log/mark pass, drop drops, and an unknown action fails closed.
+pub fn live_decide_verdict(verdict: EngineVerdict) -> LiveDecision {
+    let rule: Option<str> = clone_opt_str(verdict.rule)
+    if !verdict.parsed {
+        return live_fail_closed(
+            verdict.index,
+            REASON_UNPARSED,
+            verdict.action,
+            rule,
+            verdict.generation,
+        )
+    }
+    if verdict.action is .Some(a) {
+        if a == ACTION_ACCEPT {
+            let reason: u8 = live_ok_reason(rule)
+            return LiveDecision {
+                index: verdict.index,
+                action: LIVE_PASS,
+                verdict_action: .Some(a),
+                rule: rule,
+                generation: verdict.generation,
+                log: false,
+                mark: false,
+                reason: reason,
+            }
+        }
+        if a == ACTION_DROP {
+            let reason: u8 = live_ok_reason(rule)
+            return LiveDecision {
+                index: verdict.index,
+                action: LIVE_DROP,
+                verdict_action: .Some(a),
+                rule: rule,
+                generation: verdict.generation,
+                log: false,
+                mark: false,
+                reason: reason,
+            }
+        }
+        if a == ACTION_MARK {
+            let reason: u8 = live_ok_reason(rule)
+            return LiveDecision {
+                index: verdict.index,
+                action: LIVE_PASS,
+                verdict_action: .Some(a),
+                rule: rule,
+                generation: verdict.generation,
+                log: false,
+                mark: true,
+                reason: reason,
+            }
+        }
+        if a == ACTION_LOG {
+            let reason: u8 = live_ok_reason(rule)
+            return LiveDecision {
+                index: verdict.index,
+                action: LIVE_PASS,
+                verdict_action: .Some(a),
+                rule: rule,
+                generation: verdict.generation,
+                log: true,
+                mark: false,
+                reason: reason,
+            }
+        }
+    }
+    live_fail_closed(
+        verdict.index,
+        REASON_INVALID_ACTION,
+        verdict.action,
+        rule,
+        verdict.generation,
+    )
+}
+
+/// Align verdicts positionally with frames, failing closed on missing or
+/// mismatched verdicts; extra verdicts are counted and ignored.
+fn live_apply_batch(
+    mut path: LivePath,
+    frames: Vec<Packet>,
+    verdicts: Vec<EngineVerdict>,
+) -> Vec<LiveDecision> {
+    let decisions: Vec<LiveDecision> = []
+    let n: u64 = frames.len()
+    let vn: u64 = verdicts.len()
+    for pos in 0..n {
+        let frame_index: u64 = frames[pos].index
+        if pos >= vn {
+            path.missing_verdict_packets += 1u64
+            decisions.push(live_fail_closed(
+                frame_index,
+                REASON_MISSING_VERDICT,
+                .None,
+                .None,
+                .None,
+            ))
+        } else if verdicts[pos].index != frame_index {
+            path.mismatched_verdict_packets += 1u64
+            decisions.push(live_fail_closed(
+                frame_index,
+                REASON_MISMATCHED_VERDICT,
+                verdicts[pos].action,
+                clone_opt_str(verdicts[pos].rule),
+                verdicts[pos].generation,
+            ))
+        } else {
+            let decision: LiveDecision = live_decide_verdict(verdicts[pos])
+            if decision.reason == REASON_INVALID_ACTION {
+                path.invalid_action_packets += 1u64
+            }
+            if decision.reason == REASON_UNPARSED {
+                path.unparsed_frames += 1u64
+            }
+            decisions.push(decision)
+        }
+    }
+    if vn > n {
+        path.extra_verdicts += vn - n
+    }
+    decisions
+}
+
+fn live_fault_decisions(frames: Vec<Packet>) -> Vec<LiveDecision> {
+    let decisions: Vec<LiveDecision> = []
+    let n: u64 = frames.len()
+    for i in 0..n {
+        decisions.push(live_fail_closed(
+            frames[i].index,
+            REASON_FAULT,
+            .None,
+            .None,
+            .None,
+        ))
+    }
+    decisions
+}
+
+fn live_quarantine_decisions(frames: Vec<Packet>) -> Vec<LiveDecision> {
+    let decisions: Vec<LiveDecision> = []
+    let n: u64 = frames.len()
+    for i in 0..n {
+        decisions.push(live_fail_closed(
+            frames[i].index,
+            REASON_QUARANTINE,
+            .None,
+            .None,
+            .None,
+        ))
+    }
+    decisions
+}
+
+fn live_record_decisions(mut path: LivePath, decisions: Vec<LiveDecision>) {
+    let n: u64 = decisions.len()
+    for i in 0..n {
+        if decisions[i].action == LIVE_PASS {
+            path.passed += 1u64
+        } else {
+            path.dropped += 1u64
+        }
+        if decisions[i].log {
+            path.logged += 1u64
+        }
+        if decisions[i].mark {
+            path.marked += 1u64
+        }
+    }
+}
+
+/// Record a quarantined batch (already counted in `batches`/`packets`).
+fn live_process_quarantine_batch(
+    mut path: LivePath,
+    frames: Vec<Packet>,
+) -> Vec<LiveDecision> {
+    path.quarantine_batches += 1u64
+    path.quarantine_packets += frames.len()
+    let decisions: Vec<LiveDecision> = live_quarantine_decisions(frames)
+    live_record_decisions(mut path, decisions)
+    decisions
+}
+
+/// Build a CPU live path from an initial rule set.
+pub fn new_live_path(
+    move ruleset: RuleSet,
+    max_inflight_batches: u64,
+    max_consecutive_faults: Option<u64>,
+) -> LivePath {
+    let policy: DoubleBufferedPolicy = new_policy(move ruleset, .None)
+    LivePath {
+        engine: new_reloadable(move policy),
+        max_inflight_batches: max_inflight_batches,
+        max_consecutive_faults: max_consecutive_faults,
+        queue: [],
+        batches: 0u64,
+        packets: 0u64,
+        passed: 0u64,
+        dropped: 0u64,
+        logged: 0u64,
+        marked: 0u64,
+        fault_batches: 0u64,
+        fault_packets: 0u64,
+        recovered_batches: 0u64,
+        consecutive_faults: 0u64,
+        quarantined: false,
+        quarantine_events: 0u64,
+        quarantine_batches: 0u64,
+        quarantine_packets: 0u64,
+        quarantine_resets: 0u64,
+        invalid_action_packets: 0u64,
+        unparsed_frames: 0u64,
+        missing_verdict_packets: 0u64,
+        mismatched_verdict_packets: 0u64,
+        extra_verdicts: 0u64,
+        backpressure_events: 0u64,
+        policy_reloads: 0u64,
+        policy_rollbacks: 0u64,
+        faults: [],
+    }
+}
+
+/// Stage a rule set on the live path's policy; activated on the next
+/// `live_activate` at the current batch boundary.
+pub fn live_stage(mut path: LivePath, move ruleset: RuleSet, source: Option<str>) -> u64 {
+    reloadable_stage(mut path.engine, move ruleset, source)
+}
+
+/// Activate the staged policy at the current processed-batch boundary.
+pub fn live_activate(mut path: LivePath) -> Option<u64> {
+    let activated: Option<u64> = reloadable_activate(mut path.engine, .Some(path.batches))
+    if activated is .Some(_) {
+        path.policy_reloads += 1u64
+    }
+    activated
+}
+
+/// Re-activate the previous generation as a fresh generation.
+pub fn live_rollback(mut path: LivePath) -> Option<u64> {
+    let activated: Option<u64> = reloadable_rollback(mut path.engine, .Some(path.batches))
+    if activated is .Some(_) {
+        path.policy_rollbacks += 1u64
+    }
+    activated
+}
+
+/// Clear the quarantine latch and consecutive-fault counter. Returns
+/// whether the path was quarantined.
+pub fn live_reset(mut path: LivePath) -> bool {
+    let was_quarantined: bool = path.quarantined
+    path.quarantined = false
+    path.consecutive_faults = 0u64
+    if was_quarantined {
+        path.quarantine_resets += 1u64
+    }
+    was_quarantined
+}
+
+/// Classify a batch against the active CPU policy generation.
+fn live_classify_batch(mut path: LivePath, frames: Vec<Packet>) -> Vec<EngineVerdict> {
+    let verdicts: Vec<EngineVerdict> = []
+    let n: u64 = frames.len()
+    for i in 0..n {
+        let verdict: ReloadableVerdict = classify_reloadable(mut path.engine, frames[i])
+        let rule: Option<str> = verdict.rule_name
+        let generation: Option<u64> = .Some(verdict.generation)
+        verdicts.push(EngineVerdict {
+            index: frames[i].index,
+            action: .Some(verdict.action),
+            rule: rule,
+            generation: generation,
+            parsed: frames[i].parsed,
+        })
+    }
+    verdicts
+}
+
+/// Process one frame batch through the live path. The batch is dropped as a
+/// unit if the quarantine latch is set; otherwise it is classified, applied
+/// and recorded.
+pub fn live_process_batch(mut path: LivePath, move frames: Vec<Packet>) -> Vec<LiveDecision> {
+    if frames.len() == 0u64 {
+        return []
+    }
+    path.batches += 1u64
+    path.packets += frames.len()
+    if path.quarantined {
+        return live_process_quarantine_batch(mut path, frames)
+    }
+    let verdicts: Vec<EngineVerdict> = live_classify_batch(mut path, frames)
+    path.consecutive_faults = 0u64
+    if path.fault_batches > 0u64 {
+        path.recovered_batches += 1u64
+    }
+    let decisions: Vec<LiveDecision> = live_apply_batch(mut path, frames, verdicts)
+    live_record_decisions(mut path, decisions)
+    decisions
+}
+
+/// Fault branch of `live_process_batch` for an engine that failed while
+/// classifying a batch: every frame in the batch is dropped with
+/// `reason=fault`, the fault is recorded, and repeated consecutive faults
+/// latch quarantine at the configured threshold. The CPU engine does not
+/// fail; tests call this directly to exercise containment and recovery.
+pub fn live_process_batch_fault(
+    mut path: LivePath,
+    move frames: Vec<Packet>,
+    error: str,
+    message: str,
+) -> Vec<LiveDecision> {
+    if frames.len() == 0u64 {
+        return []
+    }
+    let batch_number: u64 = path.batches
+    path.batches += 1u64
+    path.packets += frames.len()
+    if path.quarantined {
+        return live_process_quarantine_batch(mut path, frames)
+    }
+    path.fault_batches += 1u64
+    path.fault_packets += frames.len()
+    path.consecutive_faults += 1u64
+    path.faults.push(LiveFault {
+        batch: batch_number,
+        error: error.clone(),
+        message: message.clone(),
+    })
+    if path.max_consecutive_faults is .Some(limit) {
+        if path.consecutive_faults >= limit {
+            path.quarantined = true
+            path.quarantine_events += 1u64
+        }
+    }
+    let decisions: Vec<LiveDecision> = live_fault_decisions(frames)
+    live_record_decisions(mut path, decisions)
+    decisions
+}
+
+/// Try to enqueue a batch. Returns `.Some(batch)` when the bounded queue is
+/// full (the caller drains and retries); `.None` when queued.
+pub fn live_submit(mut path: LivePath, move batch: Vec<Packet>) -> Option<Vec<Packet>> {
+    if path.queue.len() >= path.max_inflight_batches {
+        path.backpressure_events += 1u64
+        return .Some(batch)
+    }
+    path.queue.push(batch)
+    .None
+}
+
+/// Process every queued batch in FIFO order, returning their decisions.
+pub fn live_drain(mut path: LivePath) -> Vec<LiveDecision> {
+    let decisions: Vec<LiveDecision> = []
+    while path.queue.len() > 0u64 {
+        let front: Option<Vec<Packet>> = std.Vec.try_remove(mut path.queue, 0u64)
+        if front is .Some(batch) {
+            let produced: Vec<LiveDecision> = live_process_batch(mut path, move batch)
+            std.Vec.append_move(mut decisions, move produced)
+        }
+    }
+    decisions
+}
+
+fn live_sort_reloads(mut reloads: Vec<LiveReload>) {
+    let n: u64 = reloads.len()
+    for i in 1..n {
+        let j: u64 = i
+        while j > 0u64 && reloads[j].index < reloads[j - 1u64].index {
+            std.Vec.swap(mut reloads, j - 1u64, j)
+            j -= 1u64
+        }
+    }
+}
+
+/// Feed frames through the live path in batches, honoring backpressure and
+/// applying reloads at batch boundaries: queued batches drain first, then
+/// every reload due at or before the batch's last frame activates, so the
+/// whole batch sees the newest policy.
+pub fn live_run(
+    mut path: LivePath,
+    move frames: Vec<Packet>,
+    batch_size: u64,
+    move reloads: Vec<LiveReload>,
+) -> Vec<LiveDecision> {
+    live_sort_reloads(mut reloads)
+    let decisions: Vec<LiveDecision> = []
+    let total: u64 = frames.len()
+    if total == 0u64 {
+        return decisions
+    }
+    let last_indexes: Vec<u64> = []
+    let start: u64 = 0u64
+    while start < total {
+        let end: u64 = total
+        if batch_size <= total - start {
+            end = start + batch_size
+        }
+        last_indexes.push(frames[end - 1u64].index)
+        start += batch_size
+    }
+    std.Vec.reverse(mut frames)
+    let batch_count: u64 = last_indexes.len()
+    for bi in 0..batch_count {
+        let batch: Vec<Packet> = []
+        while batch.len() < batch_size && frames.len() > 0u64 {
+            let popped: Option<Packet> = std.Vec.try_pop(mut frames)
+            if popped is .Some(packet) {
+                batch.push(packet)
+            }
+        }
+        let last_index: u64 = last_indexes[bi]
+        let due: Vec<LiveReload> = []
+        while reloads.len() > 0u64 && reloads[0].index <= last_index {
+            let item: Option<LiveReload> = std.Vec.try_remove(mut reloads, 0u64)
+            if item is .Some(loaded) {
+                due.push(loaded)
+            }
+        }
+        if due.len() > 0u64 {
+            let flushed: Vec<LiveDecision> = live_drain(mut path)
+            std.Vec.append_move(mut decisions, move flushed)
+            while due.len() > 0u64 {
+                let next: Option<LiveReload> = std.Vec.try_remove(mut due, 0u64)
+                if next is .Some(loaded) {
+                    let _staged: u64 = live_stage(
+                        mut path,
+                        move loaded.ruleset,
+                        clone_opt_str(loaded.source),
+                    )
+                    let _activated: Option<u64> = live_activate(mut path)
+                }
+            }
+        }
+        let rejected: Option<Vec<Packet>> = live_submit(mut path, batch)
+        if rejected is .Some(returned) {
+            let flushed: Vec<LiveDecision> = live_drain(mut path)
+            std.Vec.append_move(mut decisions, move flushed)
+            let _retried: Option<Vec<Packet>> = live_submit(mut path, returned)
+        }
+    }
+    let final_flush: Vec<LiveDecision> = live_drain(mut path)
+    std.Vec.append_move(mut decisions, move final_flush)
+    decisions
+}
+
+/// One text decision line of `firebreak live-apply`; when reloads were
+/// requested, decisions carry the ` generation=N` suffix.
+pub fn live_format_decision_text(decision: LiveDecision, show_generation: bool) -> str {
+    let line = ""
+    line.push_u64(decision.index)
+    line.push(" ")
+    line.push(live_enforcement_name(decision.action))
+    line.push(" ")
+    if decision.verdict_action is .Some(a) {
+        line.push(action_name(a))
+    } else if decision.reason == REASON_QUARANTINE {
+        line.push("quarantined")
+    } else {
+        line.push("fault")
+    }
+    line.push(" ")
+    if decision.rule is .Some(rule) {
+        line.push(rule)
+    } else {
+        line.push("-")
+    }
+    if decision.log {
+        line.push(" log")
+    }
+    if decision.mark {
+        line.push(" mark")
+    }
+    if decision.reason != REASON_RULE && decision.reason != REASON_DEFAULT {
+        line.push(" reason=")
+        line.push(live_reason_name(decision.reason))
+    }
+    if show_generation {
+        if decision.generation is .Some(generation) {
+            line.push(" generation=")
+            line.push_u64(generation)
+        }
+    }
+    line
+}
+
+/// Text output of `firebreak live-apply`: decision lines, a blank separator
+/// when there are decisions, then the live-path metrics block.
+pub fn render_live_text(
+    path: LivePath,
+    decisions: Vec<LiveDecision>,
+    show_generation: bool,
+) -> str {
+    let out = ""
+    let count: u64 = decisions.len()
+    for i in 0..count {
+        out.push(live_format_decision_text(decisions[i], show_generation))
+        out.push("\n")
+    }
+    if count > 0u64 {
+        out.push("\n")
+    }
+    out.push("Packets: ")
+    out.push_u64(path.packets)
+    out.push(" (")
+    out.push_u64(path.passed)
+    out.push(" passed, ")
+    out.push_u64(path.dropped)
+    out.push(" dropped; ")
+    out.push_u64(path.logged)
+    out.push(" logged, ")
+    out.push_u64(path.marked)
+    out.push(" marked)\n")
+    out.push("Batches: ")
+    out.push_u64(path.batches)
+    out.push(" (queue limit ")
+    out.push_u64(path.max_inflight_batches)
+    out.push(", backpressure events ")
+    out.push_u64(path.backpressure_events)
+    out.push(")\n")
+    out.push("Faults: ")
+    out.push_u64(path.fault_batches)
+    out.push(" batches, ")
+    out.push_u64(path.fault_packets)
+    out.push(" packets dropped (")
+    out.push_u64(path.recovered_batches)
+    out.push(" batches processed after faults)\n")
+    out.push("Quarantine: ")
+    if path.quarantined {
+        out.push("latched")
+    } else {
+        out.push("clear")
+    }
+    out.push(" (threshold ")
+    if path.max_consecutive_faults is .Some(limit) {
+        out.push_u64(limit)
+    } else {
+        out.push("0")
+    }
+    out.push(", consecutive faults ")
+    out.push_u64(path.consecutive_faults)
+    out.push(", events ")
+    out.push_u64(path.quarantine_events)
+    out.push(", ")
+    out.push_u64(path.quarantine_batches)
+    out.push(" batches / ")
+    out.push_u64(path.quarantine_packets)
+    out.push(" packets dropped, ")
+    out.push_u64(path.quarantine_resets)
+    out.push(" resets)\n")
+    out.push("Fail-closed: ")
+    out.push_u64(path.invalid_action_packets)
+    out.push(" invalid actions, ")
+    out.push_u64(path.unparsed_frames)
+    out.push(" unparsed frames, ")
+    out.push_u64(path.missing_verdict_packets)
+    out.push(" missing verdicts, ")
+    out.push_u64(path.mismatched_verdict_packets)
+    out.push(" mismatched verdicts\n")
+    out.push("Policy: generation ")
+    out.push_u64(policy_generation(path.engine.policy))
+    out.push(" (reloads ")
+    out.push_u64(path.policy_reloads)
+    out.push(", rollbacks ")
+    out.push_u64(path.policy_rollbacks)
+    out.push(", staged ")
+    if path.engine.policy.staged is .Some(_) {
+        out.push("yes")
+    } else {
+        out.push("no")
+    }
+    out.push(")\n")
+    out
+}
+
+fn push_json_live_decision(mut out: std.bytes.Bytes, decision: LiveDecision) {
+    out.push_str("    {\n      \"index\": ")
+    out.push_u64(decision.index)
+    out.push_str(",\n      \"action\": ")
+    push_json_string(mut out, live_enforcement_name(decision.action))
+    out.push_str(",\n      \"verdict_action\": ")
+    if decision.verdict_action is .Some(a) {
+        push_json_string(mut out, action_name(a))
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\n      \"rule\": ")
+    push_json_opt_string(mut out, decision.rule)
+    out.push_str(",\n      \"generation\": ")
+    if decision.generation is .Some(generation) {
+        out.push_u64(generation)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\n      \"log\": ")
+    if decision.log {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+    out.push_str(",\n      \"mark\": ")
+    if decision.mark {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+    out.push_str(",\n      \"reason\": ")
+    push_json_string(mut out, live_reason_name(decision.reason))
+    out.push_str("\n    }")
+}
+
+fn push_json_live_fault(mut out: std.bytes.Bytes, fault: LiveFault) {
+    out.push_str("    {\n      \"batch\": ")
+    out.push_u64(fault.batch)
+    out.push_str(",\n      \"error\": ")
+    push_json_string(mut out, fault.error)
+    out.push_str(",\n      \"message\": ")
+    push_json_string(mut out, fault.message)
+    out.push_str("\n    }")
+}
+
+/// Pretty `--json` output of `firebreak live-apply`, matching the Python
+/// document key order and formatting.
+pub fn render_live_json(
+    path: LivePath,
+    pcap_path: str,
+    rules_path: str,
+    batch_size: u64,
+    decisions: Vec<LiveDecision>,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"engine\": \"cpu-live\",\n  \"gpu\": null,\n  \"pcap\": ")
+    push_json_string(mut out, pcap_path)
+    out.push_str(",\n  \"rules\": ")
+    push_json_string(mut out, rules_path)
+    out.push_str(",\n  \"batch_size\": ")
+    out.push_u64(batch_size)
+    out.push_str(",\n  \"max_inflight_batches\": ")
+    out.push_u64(path.max_inflight_batches)
+    out.push_str(",\n  \"quarantine_after\": ")
+    if path.max_consecutive_faults is .Some(limit) {
+        out.push_u64(limit)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\n  \"batches\": ")
+    out.push_u64(path.batches)
+    out.push_str(",\n  \"packets\": ")
+    out.push_u64(path.packets)
+    out.push_str(",\n  \"passed\": ")
+    out.push_u64(path.passed)
+    out.push_str(",\n  \"dropped\": ")
+    out.push_u64(path.dropped)
+    out.push_str(",\n  \"logged\": ")
+    out.push_u64(path.logged)
+    out.push_str(",\n  \"marked\": ")
+    out.push_u64(path.marked)
+    out.push_str(",\n  \"fault_batches\": ")
+    out.push_u64(path.fault_batches)
+    out.push_str(",\n  \"fault_packets\": ")
+    out.push_u64(path.fault_packets)
+    out.push_str(",\n  \"recovered_batches\": ")
+    out.push_u64(path.recovered_batches)
+    out.push_str(",\n  \"consecutive_faults\": ")
+    out.push_u64(path.consecutive_faults)
+    out.push_str(",\n  \"max_consecutive_faults\": ")
+    if path.max_consecutive_faults is .Some(limit) {
+        out.push_u64(limit)
+    } else {
+        out.push_str("0")
+    }
+    out.push_str(",\n  \"quarantined\": ")
+    if path.quarantined {
+        out.push_str("1")
+    } else {
+        out.push_str("0")
+    }
+    out.push_str(",\n  \"quarantine_events\": ")
+    out.push_u64(path.quarantine_events)
+    out.push_str(",\n  \"quarantine_batches\": ")
+    out.push_u64(path.quarantine_batches)
+    out.push_str(",\n  \"quarantine_packets\": ")
+    out.push_u64(path.quarantine_packets)
+    out.push_str(",\n  \"quarantine_resets\": ")
+    out.push_u64(path.quarantine_resets)
+    out.push_str(",\n  \"invalid_action_packets\": ")
+    out.push_u64(path.invalid_action_packets)
+    out.push_str(",\n  \"unparsed_frames\": ")
+    out.push_u64(path.unparsed_frames)
+    out.push_str(",\n  \"missing_verdict_packets\": ")
+    out.push_u64(path.missing_verdict_packets)
+    out.push_str(",\n  \"mismatched_verdict_packets\": ")
+    out.push_u64(path.mismatched_verdict_packets)
+    out.push_str(",\n  \"extra_verdicts\": ")
+    out.push_u64(path.extra_verdicts)
+    out.push_str(",\n  \"backpressure_events\": ")
+    out.push_u64(path.backpressure_events)
+    out.push_str(",\n  \"pending_batches\": ")
+    out.push_u64(path.queue.len())
+    out.push_str(",\n  \"policy_generation\": ")
+    out.push_u64(policy_generation(path.engine.policy))
+    out.push_str(",\n  \"policy_reloads\": ")
+    out.push_u64(path.policy_reloads)
+    out.push_str(",\n  \"policy_rollbacks\": ")
+    out.push_u64(path.policy_rollbacks)
+    out.push_str(",\n  \"staged_policy\": ")
+    if path.engine.policy.staged is .Some(_) {
+        out.push_str("1")
+    } else {
+        out.push_str("0")
+    }
+    out.push_str(",\n  \"faults\": ")
+    let fault_count: u64 = path.faults.len()
+    if fault_count == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..fault_count {
+            push_json_live_fault(mut out, path.faults[i])
+            if i + 1u64 < fault_count {
+                out.push_str(",")
+            }
+            out.push_byte(10u8)
+        }
+        out.push_str("  ]")
+    }
+    out.push_str(",\n  \"reloads\": ")
+    push_json_reloads(mut out, path.engine.policy.reloads)
+    out.push_str(",\n  \"decisions\": ")
+    let count: u64 = decisions.len()
+    if count == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..count {
+            push_json_live_decision(mut out, decisions[i])
+            if i + 1u64 < count {
+                out.push_str(",")
+            }
+            out.push_byte(10u8)
+        }
+        out.push_str("  ]")
+    }
+    out.push_str("\n}\n")
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}

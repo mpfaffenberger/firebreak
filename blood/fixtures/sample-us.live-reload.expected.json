@@ -1,0 +1,245 @@
+{
+  "engine": "cpu-live",
+  "gpu": null,
+  "pcap": "blood/fixtures/sample-us.pcap",
+  "rules": "blood/fixtures/rules.yaml",
+  "batch_size": 4,
+  "max_inflight_batches": 1,
+  "quarantine_after": null,
+  "batches": 5,
+  "packets": 18,
+  "passed": 8,
+  "dropped": 10,
+  "logged": 7,
+  "marked": 0,
+  "fault_batches": 0,
+  "fault_packets": 0,
+  "recovered_batches": 0,
+  "consecutive_faults": 0,
+  "max_consecutive_faults": 0,
+  "quarantined": 0,
+  "quarantine_events": 0,
+  "quarantine_batches": 0,
+  "quarantine_packets": 0,
+  "quarantine_resets": 0,
+  "invalid_action_packets": 0,
+  "unparsed_frames": 4,
+  "missing_verdict_packets": 0,
+  "mismatched_verdict_packets": 0,
+  "extra_verdicts": 0,
+  "backpressure_events": 2,
+  "pending_batches": 0,
+  "policy_generation": 4,
+  "policy_reloads": 3,
+  "policy_rollbacks": 0,
+  "staged_policy": 0,
+  "faults": [],
+  "reloads": [
+    {
+      "generation": 2,
+      "previous_generation": 1,
+      "rule_count": 2,
+      "default_action": "accept",
+      "source": "blood/fixtures/reload-rules-a.yaml",
+      "activated_at": 0
+    },
+    {
+      "generation": 3,
+      "previous_generation": 2,
+      "rule_count": 1,
+      "default_action": "log",
+      "source": "blood/fixtures/reload-rules-b.yaml",
+      "activated_at": 2
+    },
+    {
+      "generation": 4,
+      "previous_generation": 3,
+      "rule_count": 1,
+      "default_action": "log",
+      "source": "blood/fixtures/reload-rules-b.yaml",
+      "activated_at": 3
+    }
+  ],
+  "decisions": [
+    {
+      "index": 0,
+      "action": "drop",
+      "verdict_action": "drop",
+      "rule": "block-admin",
+      "generation": 2,
+      "log": false,
+      "mark": false,
+      "reason": "rule"
+    },
+    {
+      "index": 1,
+      "action": "drop",
+      "verdict_action": "drop",
+      "rule": "block-admin",
+      "generation": 2,
+      "log": false,
+      "mark": false,
+      "reason": "rule"
+    },
+    {
+      "index": 2,
+      "action": "drop",
+      "verdict_action": "drop",
+      "rule": "block-admin",
+      "generation": 2,
+      "log": false,
+      "mark": false,
+      "reason": "rule"
+    },
+    {
+      "index": 3,
+      "action": "drop",
+      "verdict_action": "drop",
+      "rule": "block-admin",
+      "generation": 2,
+      "log": false,
+      "mark": false,
+      "reason": "rule"
+    },
+    {
+      "index": 4,
+      "action": "drop",
+      "verdict_action": "drop",
+      "rule": "block-admin",
+      "generation": 2,
+      "log": false,
+      "mark": false,
+      "reason": "rule"
+    },
+    {
+      "index": 5,
+      "action": "pass",
+      "verdict_action": "accept",
+      "rule": null,
+      "generation": 2,
+      "log": false,
+      "mark": false,
+      "reason": "default"
+    },
+    {
+      "index": 6,
+      "action": "drop",
+      "verdict_action": "accept",
+      "rule": null,
+      "generation": 2,
+      "log": true,
+      "mark": false,
+      "reason": "unparsed-frame"
+    },
+    {
+      "index": 7,
+      "action": "drop",
+      "verdict_action": "drop",
+      "rule": "block-admin",
+      "generation": 2,
+      "log": false,
+      "mark": false,
+      "reason": "rule"
+    },
+    {
+      "index": 8,
+      "action": "pass",
+      "verdict_action": "accept",
+      "rule": "allow-tcp",
+      "generation": 3,
+      "log": false,
+      "mark": false,
+      "reason": "rule"
+    },
+    {
+      "index": 9,
+      "action": "pass",
+      "verdict_action": "accept",
+      "rule": "allow-tcp",
+      "generation": 3,
+      "log": false,
+      "mark": false,
+      "reason": "rule"
+    },
+    {
+      "index": 10,
+      "action": "drop",
+      "verdict_action": "log",
+      "rule": null,
+      "generation": 3,
+      "log": true,
+      "mark": false,
+      "reason": "unparsed-frame"
+    },
+    {
+      "index": 11,
+      "action": "pass",
+      "verdict_action": "log",
+      "rule": null,
+      "generation": 3,
+      "log": true,
+      "mark": false,
+      "reason": "default"
+    },
+    {
+      "index": 12,
+      "action": "pass",
+      "verdict_action": "log",
+      "rule": null,
+      "generation": 4,
+      "log": true,
+      "mark": false,
+      "reason": "default"
+    },
+    {
+      "index": 13,
+      "action": "pass",
+      "verdict_action": "log",
+      "rule": null,
+      "generation": 4,
+      "log": true,
+      "mark": false,
+      "reason": "default"
+    },
+    {
+      "index": 14,
+      "action": "pass",
+      "verdict_action": "accept",
+      "rule": "allow-tcp",
+      "generation": 4,
+      "log": false,
+      "mark": false,
+      "reason": "rule"
+    },
+    {
+      "index": 15,
+      "action": "drop",
+      "verdict_action": "log",
+      "rule": null,
+      "generation": 4,
+      "log": true,
+      "mark": false,
+      "reason": "unparsed-frame"
+    },
+    {
+      "index": 16,
+      "action": "drop",
+      "verdict_action": "log",
+      "rule": null,
+      "generation": 4,
+      "log": true,
+      "mark": false,
+      "reason": "unparsed-frame"
+    },
+    {
+      "index": 17,
+      "action": "pass",
+      "verdict_action": "accept",
+      "rule": "allow-tcp",
+      "generation": 4,
+      "log": false,
+      "mark": false,
+      "reason": "rule"
+    }
+  ]
+}
