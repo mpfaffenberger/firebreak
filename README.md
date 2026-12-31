@@ -96,7 +96,10 @@ same samples to an OpenTelemetry collector; see
 export the flow table, NAT, payload signature, and TCP stream stage summaries
 with the same writers from `firebreak flows`, `firebreak nat`, `firebreak
 scan`, and `firebreak stream-scan` (`--prometheus`/`--dashboard`/`--otlp-file`).
-Environment and packaging checks
+Benchmark-suite metric families (`bench_suite_metrics`, `firebreak bench-suite
+--prometheus/--dashboard/--otlp-file`) export the regression gate's pass/fail,
+counter-match, throughput/latency, and signed change-fraction gauges labeled
+with the suite, check, and benchmark engine. Environment and packaging checks
 (`firebreak.setupcheck`, `firebreak doctor`) plus the RTX 3090 setup and
 packaging guide round out Phase 5. See [docs/setup.md](docs/setup.md).
 
@@ -134,6 +137,7 @@ python -m firebreak gpu-parse path\to\trace.pcap
 python -m firebreak gpu-classify --rules path\to\rules.yaml path\to\trace.pcap
 python -m firebreak gpu-bench --rules path\to\rules.yaml --batch-sizes 64,256,1024,4096 path\to\trace.pcap
 python -m firebreak bench-suite --suite path\to\bench-suite.yaml
+python -m firebreak bench-suite --suite path\to\bench-suite.yaml --prometheus bench-suite.prom
 ```
 
 Optional editable install: `python -m pip install -e .[dev]` (provides the `firebreak` console script); add the `gpu` extra (`.[dev,gpu]`, NumPy + Numba) for the GPU path.
@@ -155,8 +159,8 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
 - [Telemetry](docs/telemetry.md) — Phase 5 live-path Prometheus text exporter,
   static HTML dashboard, HTTP `/metrics` scrape endpoint, OTLP/HTTP JSON
   metrics export, metric names/labels, stage metric families for the flow
-  table, NAT, payload signatures, and TCP streams, and
-  `live-apply`/`flows`/`nat`/`scan`/`stream-scan`
+  table, NAT, payload signatures, TCP streams, and the benchmark suite, and
+  `live-apply`/`flows`/`nat`/`scan`/`stream-scan`/`bench-suite`
   `--prometheus`/`--dashboard`/`--serve`/`--otlp-*`.
 - [Live path](docs/live-path.md) — Phase 4 fail-closed verdict application,
   action mapping, fail-closed drop rules, backpressure, live rule reload,

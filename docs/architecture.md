@@ -96,7 +96,11 @@ Firebreak is an experimental GPU-accelerated packet classifier and intrusion-det
   (`flow_table_metrics`, `nat_metrics`, `signature_metrics`, `stream_metrics`)
   export through the same writers from `firebreak flows`/`nat`/`scan`/
   `stream-scan` (`--prometheus`/`--dashboard`/`--otlp-file`); see
-  [telemetry.md](telemetry.md). Benchmark-suite metric families remain open.
+  [telemetry.md](telemetry.md). Benchmark-suite metric families add
+  `bench_suite_metrics` and `firebreak bench-suite
+  --prometheus/--dashboard/--otlp-file` treating the suite, check, and
+  benchmark-engine labels as first-class exporter series (decision 27); see
+  [telemetry.md](telemetry.md) and [bench-suite.md](bench-suite.md).
 
 ### IDS path
 
@@ -503,4 +507,17 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     `firebreak stream-scan` gain `--prometheus`, `--dashboard`, and
     `--otlp-file` exports with the same error/exit-code behavior as
     `live-apply`. Exact semantics are in [telemetry.md](telemetry.md).
-    Benchmark-suite metric families remain open.
+    Benchmark-suite metric families are covered by decision 27.
+
+27. **Phase 5 telemetry: benchmark-suite metric families (`firebreak.telemetry`,
+    `firebreak bench-suite`).** `bench_suite_metrics(result)` turns a
+    `SuiteResult` (or its `suite_result_to_dict` mapping) into gauge samples
+    labeled `engine="bench-suite"` and `suite`: suite-level passed (1/0), check
+    count, and failed count; per-check samples add `check` and
+    `benchmark_engine` labels for passed (1/0), failure count, counters match
+    (1/0), baseline/candidate throughput and mean total seconds, and signed
+    throughput/latency change fractions (omitted when the baseline was zero).
+    `firebreak bench-suite` gains `--prometheus`, `--dashboard`, and
+    `--otlp-file` exports with the same error/exit-code behavior as the stage
+    commands; a failed suite still writes its metrics before exiting `1`. See
+    [telemetry.md](telemetry.md) and [bench-suite.md](bench-suite.md).
