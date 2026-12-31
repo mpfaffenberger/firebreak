@@ -1,0 +1,175 @@
+namespace firebreak
+
+// Scenarios mirrored from the Python oracle (`firebreak flows --json`).
+
+fn flows_json_small_expected() -> str {
+    r#"{
+  "engine": "cpu-flow-table",
+  "pcap": "small.pcap",
+  "packets": 3,
+  "unparsed": 0,
+  "flows_created": 2,
+  "flows_expired": 1,
+  "flows_closed": 0,
+  "flows_active": 1,
+  "active_states": {
+    "new": 0,
+    "established": 1,
+    "closing": 0,
+    "closed": 0
+  },
+  "updates": [
+    {
+      "index": 0,
+      "timestamp": "1000.500000",
+      "protocol": "udp",
+      "src": "10.0.0.1",
+      "src_port": 1111,
+      "dst": "8.8.8.8",
+      "dst_port": 53,
+      "direction": "reverse",
+      "created": true,
+      "state": "new",
+      "tcp_state": null,
+      "flow_hash": "0xcf1d098049d14639",
+      "expired": []
+    },
+    {
+      "index": 1,
+      "timestamp": "1031.000000",
+      "protocol": "udp",
+      "src": "10.0.0.3",
+      "src_port": 2222,
+      "dst": "8.8.4.4",
+      "dst_port": 53,
+      "direction": "reverse",
+      "created": true,
+      "state": "new",
+      "tcp_state": null,
+      "flow_hash": "0x25c7bc7be29f5bf4",
+      "expired": [
+        "udp 8.8.8.8:53 <-> 10.0.0.1:1111"
+      ]
+    },
+    {
+      "index": 2,
+      "timestamp": "1031.500000",
+      "protocol": "udp",
+      "src": "8.8.4.4",
+      "src_port": 53,
+      "dst": "10.0.0.3",
+      "dst_port": 2222,
+      "direction": "forward",
+      "created": false,
+      "state": "established",
+      "tcp_state": null,
+      "flow_hash": "0x25c7bc7be29f5bf4",
+      "expired": []
+    }
+  ],
+  "flows": [
+    {
+      "protocol": "udp",
+      "a": {
+        "ip": "8.8.8.8",
+        "port": 53
+      },
+      "b": {
+        "ip": "10.0.0.1",
+        "port": 1111
+      },
+      "initiator": "b",
+      "state": "expired",
+      "tcp_state": null,
+      "packets": 1,
+      "forward_packets": 0,
+      "reverse_packets": 1,
+      "bytes": 44,
+      "forward_bytes": 0,
+      "reverse_bytes": 44,
+      "flow_hash": "0xcf1d098049d14639",
+      "first_seen": 1000.5,
+      "last_seen": 1000.5
+    },
+    {
+      "protocol": "udp",
+      "a": {
+        "ip": "8.8.4.4",
+        "port": 53
+      },
+      "b": {
+        "ip": "10.0.0.3",
+        "port": 2222
+      },
+      "initiator": "b",
+      "state": "established",
+      "tcp_state": null,
+      "packets": 2,
+      "forward_packets": 1,
+      "reverse_packets": 1,
+      "bytes": 88,
+      "forward_bytes": 44,
+      "reverse_bytes": 44,
+      "flow_hash": "0x25c7bc7be29f5bf4",
+      "first_seen": 1031.0,
+      "last_seen": 1031.5
+    }
+  ]
+}
+"#
+}
+
+fn flows_json_empty_expected() -> str {
+    r#"{
+  "engine": "cpu-flow-table",
+  "pcap": "empty.pcap",
+  "packets": 0,
+  "unparsed": 0,
+  "flows_created": 0,
+  "flows_expired": 0,
+  "flows_closed": 0,
+  "flows_active": 0,
+  "active_states": {
+    "new": 0,
+    "established": 0,
+    "closing": 0,
+    "closed": 0
+  },
+  "updates": [],
+  "flows": []
+}
+"#
+}
+
+fn flows_json_f64_text(value: f64) -> str {
+    let out = std.bytes.Bytes.new()
+    push_json_f64(mut out, value)
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}
+
+test "run_flows_json matches the Python reference small document" {
+    let pcap_data = std.enc.hex_decode_vec("d4c3b2a1020004000000000000000000ffff000001000000e803000020a107002c0000002c00000002000000000202000000000108004500001e00010000401100000a0000010808080804570035000a0000686907040000000000002c0000002c00000002000000000202000000000108004500001e00010000401100000a0000030808040408ae0035000a000068690704000020a107002c0000002c00000002000000000202000000000108004500001e0001000040110000080804040a000003003508ae000a00006869")?
+    let packets = parse_pcap_bytes(pcap_data)?
+    let doc = run_flows_json(move packets, "small.pcap")
+    assert doc == flows_json_small_expected()
+}
+
+test "run_flows_json renders empty updates and flows arrays" {
+    let pcap_data = std.enc.hex_decode_vec("d4c3b2a1020004000000000000000000ffff000001000000")?
+    let packets = parse_pcap_bytes(pcap_data)?
+    let doc = run_flows_json(move packets, "empty.pcap")
+    assert doc == flows_json_empty_expected()
+}
+
+test "push_json_f64 matches Python repr formatting" {
+    assert flows_json_f64_text(0.0) == "0.0"
+    assert flows_json_f64_text(1000.5) == "1000.5"
+    assert flows_json_f64_text(1700000000.0) == "1700000000.0"
+    assert flows_json_f64_text(1700000017.00011) == "1700000017.00011"
+    assert flows_json_f64_text(1.0e16) == "1e+16"
+    assert flows_json_f64_text(1.0e-5) == "1e-05"
+    assert flows_json_f64_text(1.5e-5) == "1.5e-05"
+    assert flows_json_f64_text(1.0e100) == "1e+100"
+    assert flows_json_f64_text(1.0e-100) == "1e-100"
+    assert flows_json_f64_text(1.25e-7) == "1.25e-07"
+}

@@ -266,3 +266,95 @@ def test_blood_cli_reload_json_matches_python_reference(
     assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
     actual = _normalize_newlines(result.stdout.decode("utf-8"))
     assert actual == _expected_text(expected_name)
+
+
+def _expected_flows_json(pcap_name: str) -> str:
+    name = pcap_name.replace(".pcap", ".flows.expected.json")
+    return _normalize_newlines((FIXTURES / name).read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("pcap_name", PCAPS)
+def test_flows_json_fixture_matches_python_reference(pcap_name):
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "firebreak",
+            "flows",
+            "--json",
+            f"blood/fixtures/{pcap_name}",
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+    assert _normalize_newlines(result.stdout.decode("utf-8")) == _expected_flows_json(
+        pcap_name
+    )
+
+
+@pytest.mark.parametrize("pcap_name", PCAPS)
+def test_blood_cli_flows_json_matches_python_reference(pcap_name, blood_exe):
+    result = subprocess.run(
+        [
+            str(blood_exe),
+            "flows",
+            "--json",
+            f"blood/fixtures/{pcap_name}",
+        ],
+        cwd=ROOT,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+    assert _normalize_newlines(result.stdout.decode("utf-8")) == _expected_flows_json(
+        pcap_name
+    )
+
+
+def test_blood_cli_flows_json_empty_pcap_matches_python_reference(tmp_path, blood_exe):
+    empty = tmp_path / "empty.pcap"
+    empty.write_bytes(
+        bytes.fromhex("d4c3b2a1020004000000000000000000ffff000001000000")
+    )
+    outputs = []
+    for cmd in (
+        [sys.executable, "-m", "firebreak", "flows", "--json", str(empty)],
+        [str(blood_exe), "flows", "--json", str(empty)],
+    ):
+        result = subprocess.run(cmd, cwd=ROOT, capture_output=True)
+        assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+        outputs.append(_normalize_newlines(result.stdout.decode("utf-8")))
+    assert outputs[0] == outputs[1]
+
+
+@pytest.mark.parametrize(
+    "args,expected_code",
+    [
+        (["--json", "blood/fixtures/missing.pcap"], 1),
+        (["--json"], 2),
+        (["--json", "--bogus", "blood/fixtures/sample-us.pcap"], 2),
+    ],
+)
+def test_blood_cli_flows_errors_match_python_exit_code(args, expected_code, blood_exe):
+    for cmd in (
+        [sys.executable, "-m", "firebreak", "flows"] + args,
+        [str(blood_exe), "flows"] + args,
+    ):
+        result = subprocess.run(cmd, cwd=ROOT, capture_output=True)
+        assert result.returncode == expected_code
+        assert result.stdout == b""
+        assert result.stderr.strip() != b""
+
+
+def test_blood_cli_flows_bad_pcap_matches_python_exit_code(tmp_path, blood_exe):
+    bad = tmp_path / "bad.pcap"
+    bad.write_bytes(b"not a pcap at all")
+    for cmd in (
+        [sys.executable, "-m", "firebreak", "flows", "--json", str(bad)],
+        [str(blood_exe), "flows", "--json", str(bad)],
+    ):
+        result = subprocess.run(cmd, cwd=ROOT, capture_output=True)
+        assert result.returncode == 2
+        assert result.stdout == b""
+        assert result.stderr.strip() != b""

@@ -31,8 +31,9 @@ Parity verification:
 Known scope differences for this slice (all deliberate):
 
 - only the `pcap` subcommand is ported (text and `--json` output, with `--reload`
-  generations in the reload slice below) and `flows` (text only); `flows --json`
-  and the other CLI commands are follow-ups- pcapng and non-Ethernet link types remain unsupported, as in Python
+  generations in the reload slice below) and `flows` (text and `--json`); the other
+  CLI commands are follow-ups
+- pcapng and non-Ethernet link types remain unsupported, as in Python
 - rule-validation error wording and `--help` text differ from Python's argparse/loader messages, while exit codes (1 for I/O, 2 for usage/format errors) match
 - YAML parsing uses Blood's YAML 1.2 package; PyYAML's YAML 1.1 booleans (`yes`/`no`/`on`/`off`) are not treated as booleans, so those quoted-as-bare strings are accepted where Python would reject them as non-strings
 - `--json` output reproduces Python's two-space pretty JSON byte-for-byte for ASCII data; strings are JSON-escaped (quotes, backslashes, control chars) but non-ASCII bytes stay UTF-8 instead of Python's `\uXXXX` escapes
@@ -63,13 +64,43 @@ Known scope differences for this slice:
 
 - `flow.blood` — 64-bit FNV-1a 5-tuple flow hash matching `firebreak.flow` (directional; absent ports hash as `0xFFFFFFFF`, absent addresses/protocols as 0)
 - `flowtable.blood` — bidirectional flow table and connection tracking matching `firebreak.flowtable` (with the core `pcap.Packet` adapter): canonical 5-tuple keys, forward/reverse packet and byte counters, initiator-side TCP state machine (SYN/SYN-ACK/ACK, FIN half-close, simultaneous and passive close, RST, TIME_WAIT), SYN reuse of closed 5-tuples, per-state idle timeouts and lazy expiration driven by packet timestamps
-- `main.blood` — `firebreak flows PCAPFILE` text output (update lines, counters, active states, flow list); `--json` is still rejected with the CLI's not-supported error
+- `main.blood` — `firebreak flows PCAPFILE` text output (update lines, counters, active states, flow list) and `firebreak flows --json PCAPFILE` (see the flows JSON slice below)
 - `flow_tests.blood`, `flowtable_tests.blood` — Blood tests mirroring `tests/test_flowtable.py` scenarios and Python-generated reference outputs (hash vectors, states, directions, counters, expiry order, summaries)
 
 Parity verification:
 
 - `fixtures/sample-us.pcap` and `fixtures/sample-ns-be.pcap` produce byte-identical `flows` text output from the Blood binary and `python -m firebreak flows` (`fixtures/*.flows.expected.txt`, checked by `tests/test_blood_port.py`)
 - `blood check`, `blood test` and `blood lint` pass cleanly, and `blood build firebreak.main` builds the CLI
+
+## Flows `--json` output (done)
+
+`firebreak flows --json PCAPFILE` in `blood/main.blood` ports the JSON document from
+`firebreak.cli::_run_flows`: `engine` (`cpu-flow-table`), `pcap` (path as given),
+the packet/flow counters, `active_states`, `updates` (one object per parsed packet
+matching `firebreak.flowtable.flow_update_to_dict`: index, timestamp, protocol,
+src/dst endpoints, direction, created, state, tcp_state, `flow_hash`, `expired`)
+and `flows` (matching `flow_entry_to_dict`: canonical endpoints, initiator, state,
+packet/byte counters, `flow_hash`, `first_seen`/`last_seen`), pretty-printed with
+two-space indents and a trailing newline. Floats use Python `repr` formatting,
+including signed two-digit exponents (`1e+16`, `1e-05`).
+
+Parity verification:
+
+- `fixtures/sample-us.pcap` and `fixtures/sample-ns-be.pcap` produce byte-identical
+  LF-normalized `flows --json` output from the Blood binary and
+  `python -m firebreak flows --json` (`fixtures/*.flows.expected.json`, checked by
+  `tests/test_blood_port.py`), and an empty pcap matches too (empty `updates`/`flows`)
+- `blood/flows_json_tests.blood` embeds Python-generated documents for a crafted pcap
+  (expired flow, established reverse packet, empty expired lists) and an empty pcap,
+  plus `push_json_f64` formatting cases
+- error exit codes match Python: unreadable pcap 1, bad pcap/usage 2, nothing on stdout
+
+Known scope differences for this slice:
+
+- `flows` metric export/serve flags (`--prometheus`, `--dashboard`, `--otlp-file`,
+  `--serve`) are not ported yet
+- argument/error wording differs from Python's argparse and OS error text, while
+  exit codes match; non-ASCII bytes stay UTF-8 in JSON strings (same as `pcap --json`)
 
 ## Phase 3 — CPU payload signature scanner (done)
 
@@ -104,9 +135,9 @@ Parity verification:
 
 ## Next Blood slices
 
-1. `flows --json` output2. Payload capture, wiring the signature scanner to the core `Packet`/pcap/CLI and
+1. Payload capture, wiring the signature scanner to the core `Packet`/pcap/CLI and
    alert output, and stream-level scanning (`firebreak.scanner`)
-3. NAT and stream helpers on top of the flow table
-4. Live-path/executor models and the GPU batch path (`gpu-parse`, `gpu-classify`, `bench`)
+2. NAT and stream helpers on top of the flow table
+3. Live-path/executor models and the GPU batch path (`gpu-parse`, `gpu-classify`, `bench`)
 
 Until parity is reached the Python tests and benchmarks remain the source of truth for the README.
