@@ -151,10 +151,11 @@ itself is host-agnostic and does not use the GPU.
 
 ## Follow-ups
 
-- Real AF_XDP socket adapter on a Linux host: create the socket, issue the
-planned setsockopt calls, decode `XDP_MMAP_OFFSETS`, `mmap` the ring regions,
-`bind`, and pump `XdpRingBuffer` + `XdpSource`/`XdpVerdictSink` on
-`poll()`/`sendto()`.
+- Real AF_XDP socket adapter on a Linux host: the socket setup half is
+implemented in [xdp-exec.md](xdp-exec.md) (`firebreak.xdpexec`,
+`firebreak xdp-exec`: socket, setsockopt calls, `XDP_MMAP_OFFSETS`, ring
+mmaps, bind, rollback/close). Still open: pump `XdpRingBuffer` +
+`XdpSource`/`XdpVerdictSink` on `poll()`/`sendto()`.
 - `XDP_STATISTICS`/`XDP_OPTIONS` decoders and multi-queue AF_XDP (one socket
 per queue id) once the single-socket adapter is live.
 - Real DPDK EAL/port bring-up plan in the same style for the DPDK side.

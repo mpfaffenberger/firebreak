@@ -116,7 +116,13 @@ ordered load syscalls with the verdict-map slot mask; see
 instruction and license buffers, patches their real addresses into the plan,
 chains the map/program/link fds and rolls back on failure, and exposes
 slot-level verdict map updates on the open session; see
-[docs/bpf-exec.md](docs/bpf-exec.md). Real AF_XDP/DPDK socket adapters and real
+[docs/bpf-exec.md](docs/bpf-exec.md). The Linux AF_XDP socket setup executor
+(`firebreak.xdpexec`, `firebreak xdp-exec`) runs that socket plan: it allocates
+a page-aligned UMEM buffer when none is supplied and patches its address into
+`xdp_umem_reg`, opens the `AF_XDP` socket, issues the ordered `setsockopt`
+calls, decodes the kernel's `XDP_MMAP_OFFSETS`, maps the four ring regions,
+and binds, rolling back on failure; see [docs/xdp-exec.md](docs/xdp-exec.md).
+Real AF_XDP/DPDK packet pumping adapters (on `poll()`/`sendto()`) and real
 eBPF/XDP program integration remain
 open. See [docs/live-path.md](docs/live-path.md),
 [docs/ingest.md](docs/ingest.md), [docs/xdp.md](docs/xdp.md),
@@ -193,6 +199,7 @@ python -m firebreak xdp-apply --engine gpu --rules path\to\rules.yaml --map-slot
 python -m firebreak xdp-config --rx-ring-size 128 --tx-ring-size 32
 python -m firebreak bpf-plan --ifindex 2 --map-slots 256 --value-size 24
 python -m firebreak bpf-exec --program prog.bin --ifindex 2 --dry-run
+python -m firebreak xdp-exec --ifindex 2 --rx-ring-size 128 --tx-ring-size 32 --dry-run
 python -m firebreak ingest --rules path\to\rules.yaml --serve 127.0.0.1:9105 --serve-seconds 5 path\to\trace.pcap
 python -m firebreak dpdk-replay --rules path\to\rules.yaml --mbuf-size 2048 path\to\trace.pcap
 python -m firebreak dpdk-replay --rules path\to\rules.yaml --mbuf-size 2048 --mbuf-segments 4 path\to\trace.pcap
@@ -252,6 +259,10 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
 - [BPF syscall executor](docs/bpf-exec.md) — Phase 4 Linux `bpf()` load
   executor, fd session with rollback, verdict map slot updates, and
   `firebreak bpf-exec`.
+- [AF_XDP socket executor](docs/xdp-exec.md) — Phase 4 Linux AF_XDP socket
+  setup executor: page-aligned UMEM allocation patched into `xdp_umem_reg`,
+  ordered setsockopt calls, `XDP_MMAP_OFFSETS` decode, ring mmaps, bind,
+  rollback and close, and `firebreak xdp-exec`.
 - [DPDK model](docs/dpdk.md) — Phase 4 DPDK mbuf pool, RX/TX burst
   descriptor rings, partial bursts, fail-closed verdict sink, and
   `firebreak dpdk-replay`.
