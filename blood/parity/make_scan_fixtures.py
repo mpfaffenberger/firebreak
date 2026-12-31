@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Build the differential fixtures for the Blood CPU `scan` text CLI.
+"""Build the differential fixtures for the Blood CPU `scan` CLI.
 
 Writes `blood/fixtures/scan-sample.pcap` and `blood/fixtures/signatures.yaml`,
 then runs the Python reference CLI (`python -m firebreak scan`) over the
-fixture pcaps to record `<pcap>.scan.expected.txt`. Run from the repo root:
+fixture pcaps to record `<pcap>.scan.expected.txt`, `<pcap>.scan.expected.json`
+and `scan-sample.alerts.expected.jsonl`. Run from the repo root:
 
     python blood/parity/make_scan_fixtures.py
 """
@@ -203,24 +204,68 @@ def main() -> None:
     FIXTURES.mkdir(parents=True, exist_ok=True)
     SIGNATURES.write_text(SIGNATURES_YAML, encoding="utf-8", newline="\n")
     (FIXTURES / "scan-sample.pcap").write_bytes(build_scan_sample())
+    sig_arg = "blood/fixtures/signatures.yaml"
     for pcap_name in SCAN_PCAPS:
-        result = subprocess.run(
+        pcap_arg = f"blood/fixtures/{pcap_name}"
+        text = subprocess.run(
             [
                 sys.executable,
                 "-m",
                 "firebreak",
                 "scan",
                 "--signatures",
-                str(SIGNATURES.relative_to(ROOT)),
-                str((FIXTURES / pcap_name).relative_to(ROOT)),
+                sig_arg,
+                pcap_arg,
             ],
             cwd=ROOT,
             capture_output=True,
             check=True,
-        )
-        expected_name = pcap_name.replace(".pcap", ".scan.expected.txt")
-        (FIXTURES / expected_name).write_bytes(result.stdout)
-        print(f"wrote {expected_name} ({len(result.stdout)} bytes)")
+        ).stdout.replace(b"\r\n", b"\n")
+        text_name = pcap_name.replace(".pcap", ".scan.expected.txt")
+        (FIXTURES / text_name).write_bytes(text)
+        print(f"wrote {text_name} ({len(text)} bytes)")
+
+        scan_json = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "firebreak",
+                "scan",
+                "--signatures",
+                sig_arg,
+                "--json",
+                pcap_arg,
+            ],
+            cwd=ROOT,
+            capture_output=True,
+            check=True,
+        ).stdout.replace(b"\r\n", b"\n")
+        json_name = pcap_name.replace(".pcap", ".scan.expected.json")
+        (FIXTURES / json_name).write_bytes(scan_json)
+        print(f"wrote {json_name} ({len(scan_json)} bytes)")
+
+        if pcap_name == "scan-sample.pcap":
+            alerts_path = FIXTURES / "scan-sample.alerts.expected.jsonl"
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "firebreak",
+                    "scan",
+                    "--signatures",
+                    sig_arg,
+                    "--alerts",
+                    str(alerts_path),
+                    pcap_arg,
+                ],
+                cwd=ROOT,
+                capture_output=True,
+                check=True,
+            )
+            alerts_path.write_bytes(
+                alerts_path.read_bytes().replace(b"\r\n", b"\n")
+            )
+            print(f"wrote {alerts_path.name} ({alerts_path.stat().st_size} bytes)")
 
 
 if __name__ == "__main__":
