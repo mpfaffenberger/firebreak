@@ -1,8 +1,8 @@
-# Telemetry: Prometheus exporter and HTML dashboard (Phase 5)
+# Telemetry: Prometheus, dashboard, HTTP scrape, and OTLP export (Phase 5)
 
 Phase 5 adds optional dashboards and telemetry exporters. `firebreak.telemetry`
 turns the `LivePath.metrics()` dictionary into a small, stable metric model and
-renders it two ways:
+exports it in several ways:
 
 - **Prometheus text exposition format** for Prometheus or any
   OpenMetrics-compatible collector (`--prometheus FILE`);
@@ -10,7 +10,11 @@ renders it two ways:
 external assets (`--dashboard FILE`);
 - an **HTTP scrape endpoint** (`MetricsHttpServer`) that serves the same
   Prometheus text at `/metrics`, the dashboard at `/`, and an `ok` liveness
-  probe at `/healthz`.
+  probe at `/healthz`;
+- an **OTLP/HTTP JSON metrics exporter** (`otlp_metrics_request`,
+  `render_otlp_json`, `write_otlp`, `OtlpHttpExporter`, `--otlp-file`,
+  `--otlp-endpoint`) for pushing the same samples to an OpenTelemetry
+  collector.
 
 All exports are generated from the same metric samples, so the numbers in the
 dashboard, the scraped file, and the HTTP endpoint always agree.
@@ -169,18 +173,78 @@ host, out-of-range port, invalid static metric) raise `ValueError`.
 also a context manager. `running` reports whether it is started. IPv6 hosts
 use an IPv6 socket automatically. Request logging is suppressed.
 
+## OTLP/HTTP JSON export
+
+`otlp_metrics_request(metrics, *, time_unix_nano=None,
+start_time_unix_nano=None, service_name="firebreak", service_version=None,
+scope_name="firebreak.telemetry", scope_version=None,
+resource_attributes=None)` builds an OTLP `ExportMetricsServiceRequest`
+JSON structure from the same `Metric` sample list:
+
+- one resource with `service.name` (`firebreak` by default),
+  `service.version` (the package version), and any `resource_attributes`
+  overrides;
+- one instrumentation scope (default name `firebreak.telemetry`);
+- one metric per distinct metric name, in first-seen order: counters become a
+  `sum` with `aggregationTemporality: 2` (cumulative) and `isMonotonic: true`,
+  gauges become a `gauge`;
+- one data point per sample: labels become point `attributes` (`key` /
+  `stringValue`), integer values (and whole-number floats) encode as `asInt`
+  strings, other floats as `asDouble`; counters carry `startTimeUnixNano` and
+  every point carries `timeUnixNano` in nanoseconds since the Unix epoch;
+- `time_unix_nano` defaults to the current time and `start_time_unix_nano`
+  defaults to `time_unix_nano`;
+- mixed kinds or help texts within one family, invalid metric names, boolean
+  or non-finite values, and negative or non-integer timestamps raise
+  `ValueError`.
+
+`render_otlp_json(...)` returns the compact JSON text (no extra whitespace).
+`write_otlp(path, metrics, ...)` writes it as UTF-8 with `
+` line endings
+and a trailing newline and returns the number of samples written. Metric
+values match the Prometheus and dashboard exports exactly.
+
+`OtlpHttpExporter(endpoint, *, headers=None, timeout=10.0,
+service_name=..., service_version=None, scope_name=..., scope_version=None,
+resource_attributes=None, transport=None, clock=None)` POSTs the request body
+to a full OTLP/HTTP collector URL (for example
+`http://127.0.0.1:4318/v1/metrics`) using only the standard library:
+
+- `endpoint` must be an absolute `http://` or `https://` URL with a host
+  (`validate_otlp_endpoint`); anything else raises `ValueError`;
+- every request sends `Content-Type: application/json` plus any extra
+  `headers` (an explicit `Content-Type` header is ignored, and header names
+  and values must be single-line);
+- `timeout` is a positive number of seconds; `transport` can replace the
+  network call with a callable `(url, body, headers, timeout) -> (status,
+  response_body)` for tests; `clock` returns the export timestamp in
+  nanoseconds and defaults to `time.time_ns`;
+- `export(metrics)` returns the number of samples sent and records the HTTP
+  status on `last_status`; transport errors and non-2xx responses raise
+  `OtlpExportError` (including the status and up to 200 characters of
+  response body) and never report a successful export.
+
 ## CLI
 
 ```
 firebreak live-apply --rules RULES.yaml [--engine cpu|gpu] [--batch-size N]
     [--max-inflight N] [--quarantine-after N] [--reload INDEX=FILE]...
     [--threads N] [--json] [--prometheus FILE] [--dashboard FILE]
+    [--otlp-file FILE] [--otlp-endpoint URL] [--otlp-header NAME=VALUE]...
     [--serve [HOST:]PORT [--serve-seconds N]] PCAP
 ```
 
 - `--prometheus FILE` writes the Prometheus text export to `FILE`.
 - `--dashboard FILE` writes the HTML dashboard to `FILE` (with the current
   UTC time as `generated_at`).
+- `--otlp-file FILE` writes the OTLP/HTTP JSON request body to `FILE`.
+- `--otlp-endpoint URL` POSTs the OTLP/HTTP JSON request body to `URL` and
+  prints `otlp export: N samples to URL (HTTP STATUS)` to stderr.
+- `--otlp-header NAME=VALUE` adds an HTTP header to `--otlp-endpoint`
+  (repeatable). Without `--otlp-endpoint` the command prints
+  `error: --otlp-header requires --otlp-endpoint` to stderr and exits `2`;
+  invalid `--otlp-endpoint` or `--otlp-header` values fail argument parsing
+  with exit `2`.
 - `--serve [HOST:]PORT` starts the metrics HTTP endpoint with the run's final
   metric snapshot, prints `metrics scrape endpoint:
   http://HOST:PORT/metrics` to stderr, and blocks until Ctrl+C after the
@@ -194,8 +258,11 @@ firebreak live-apply --rules RULES.yaml [--engine cpu|gpu] [--batch-size N]
 All flags are optional and combine freely with each other and with the
 existing text or `--json` output. Exports are written before the normal
 output is printed. If an export file cannot be written, the command prints
-`error: cannot write metrics file ...` or `error: cannot write dashboard file
-...` to stderr, prints nothing to stdout, and exits `1`. If the scrape
+`error: cannot write metrics file ...`, `error: cannot write dashboard file
+...`, or `error: cannot write OTLP file ...` to stderr, prints nothing to
+stdout, and exits `1`. If an OTLP POST fails, the command prints `error:
+cannot export OTLP metrics to URL: ...` to stderr, prints nothing to stdout,
+and exits `1`. If the scrape
 endpoint cannot bind, the command prints `error: cannot serve metrics on
 HOST:PORT: ...` to stderr, prints nothing to stdout, and exits `1`. The
 endpoint line always goes to stderr so `--json` stdout stays one JSON
@@ -207,9 +274,12 @@ document. Invalid rules, pcap, or GPU usage still exit `2` as in
 ```python
 from firebreak.livepath import LivePath, CpuBatchClassifier, run_live
 from firebreak.telemetry import (
+    OtlpHttpExporter,
     live_path_metrics,
     render_dashboard,
+    render_otlp_json,
     render_prometheus,
+    write_otlp,
     write_prometheus,
 )
 
@@ -218,6 +288,12 @@ run_live(path, frames, batch_size=256)
 samples = live_path_metrics(path.metrics(), engine="cpu-live")
 text = render_prometheus(samples)
 page = render_dashboard(samples)
+otlp_body = render_otlp_json(samples)
+write_otlp("metrics.otlp.json", samples)
+OtlpHttpExporter(
+    "http://127.0.0.1:4318/v1/metrics",
+    headers={"Authorization": "Bearer token"},
+).export(samples)
 ```
 
 Helpers: `format_metric_value`, `escape_label_value`, `escape_help_text`.
@@ -237,7 +313,7 @@ server.stop()
 
 - A background exporter process that scrapes a running pipeline without a
   replay run, and per-stage HTTP endpoints.
-- OTLP / StatsD shipping and multi-run time-series history.
+- StatsD shipping and multi-run time-series history.
 - Metric families for other stages (flow table, NAT, signature alerts,
   benchmark suite) following the same exporter model.
 - Grafana dashboard JSON built on the metric names above.

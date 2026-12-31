@@ -83,11 +83,14 @@ validated as a unit, with example packs under `examples/rulepacks/`; see
 candidate CPU/GPU benchmark JSON reports against throughput, latency, and
 correctness thresholds; see [docs/bench-suite.md](docs/bench-suite.md).
 Phase 5 also adds live-path telemetry exporters
-(`firebreak.telemetry`, `firebreak live-apply --prometheus FILE --dashboard FILE`):
+(`firebreak.telemetry`, `firebreak live-apply --prometheus FILE --dashboard FILE --otlp-file FILE --otlp-endpoint URL`):
 a Prometheus text exporter for the fail-closed live-path counters, a
-self-contained HTML dashboard built from the same metric samples, and an HTTP
+self-contained HTML dashboard built from the same metric samples, an HTTP
 scrape endpoint (`MetricsHttpServer`, `live-apply --serve [HOST:]PORT`)
-serving `/metrics`, the dashboard at `/`, and `/healthz`; see
+serving `/metrics`, the dashboard at `/`, and `/healthz`, and an OTLP/HTTP JSON
+metrics exporter (`otlp_metrics_request`/`write_otlp`/`OtlpHttpExporter`,
+`live-apply --otlp-file`/`--otlp-endpoint`/`--otlp-header`) for pushing the
+same samples to an OpenTelemetry collector; see
 [docs/telemetry.md](docs/telemetry.md). Environment and packaging checks
 (`firebreak.setupcheck`, `firebreak doctor`) plus the RTX 3090 setup and
 packaging guide round out Phase 5. See [docs/setup.md](docs/setup.md).
@@ -111,6 +114,7 @@ python -m firebreak live-apply --rules path\to\rules.yaml path\to\trace.pcap
 python -m firebreak live-apply --rules path\to\rules.yaml --reload 2=path\to\strict.yaml path\to\trace.pcap
 python -m firebreak live-apply --engine gpu --rules path\to\rules.yaml path\to\trace.pcap
 python -m firebreak live-apply --rules path\to\rules.yaml --prometheus metrics.prom --dashboard dashboard.html path\to\trace.pcap
+python -m firebreak live-apply --rules path\to\rules.yaml --otlp-endpoint http://127.0.0.1:4318/v1/metrics path\to\trace.pcap
 python -m firebreak live-apply --rules path\to\rules.yaml --serve 127.0.0.1:9105 path\to\trace.pcap
 python -m firebreak ingest --rules path\to\rules.yaml --ring-capacity 1024 path\to\trace.pcap
 python -m firebreak ingest --rules path\to\rules.yaml --pipeline threaded path\to\trace.pcap
@@ -142,8 +146,9 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
 - [Rule packs](docs/rule-packs.md) — Phase 5 rule/signature packs, `pack.yaml`
   manifest validation, example packs, and `firebreak rulepack`.
 - [Telemetry](docs/telemetry.md) — Phase 5 live-path Prometheus text exporter,
-  static HTML dashboard, HTTP `/metrics` scrape endpoint, metric names/labels,
-  and `live-apply --prometheus`/`--dashboard`/`--serve`.
+  static HTML dashboard, HTTP `/metrics` scrape endpoint, OTLP/HTTP JSON
+  metrics export, metric names/labels, and
+  `live-apply --prometheus`/`--dashboard`/`--serve`/`--otlp-*`.
 - [Live path](docs/live-path.md) — Phase 4 fail-closed verdict application,
   action mapping, fail-closed drop rules, backpressure, live rule reload,
   metrics, and `firebreak live-apply`.

@@ -18,12 +18,15 @@ escaping rules are in docs/telemetry.md.
 from __future__ import annotations
 
 import html
+import json
 import math
 import os
 import re
 import socket
 import threading
 import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -797,3 +800,353 @@ def _make_request_handler(
         do_OPTIONS = _method_not_allowed
 
     return Handler
+
+
+# --- OTLP metrics export ---------------------------------------------------
+
+DEFAULT_SERVICE_NAME = "firebreak"
+DEFAULT_SCOPE_NAME = "firebreak.telemetry"
+OTLP_CONTENT_TYPE = "application/json"
+OTLP_TEMPORALITY_CUMULATIVE = 2
+
+
+class OtlpExportError(RuntimeError):
+    """Raised when an OTLP metrics export cannot be delivered."""
+
+
+def validate_otlp_endpoint(endpoint: str) -> str:
+    """Validate an OTLP/HTTP endpoint URL and return it stripped.
+
+    Only absolute ``http`` and ``https`` URLs with a host are accepted;
+    ``ValueError`` is raised otherwise.
+    """
+    if not isinstance(endpoint, str):
+        raise ValueError("OTLP endpoint must be a string")
+    text = endpoint.strip()
+    if not text:
+        raise ValueError("OTLP endpoint must not be empty")
+    parts = urlsplit(text)
+    if parts.scheme not in ("http", "https"):
+        raise ValueError(
+            f"OTLP endpoint must use http:// or https://, got {endpoint!r}"
+        )
+    if not parts.hostname:
+        raise ValueError(f"OTLP endpoint must include a host, got {endpoint!r}")
+    return text
+
+
+def _otlp_attributes(pairs: Iterable[tuple[str, str]]) -> list[dict[str, Any]]:
+    return [
+        {"key": str(key), "value": {"stringValue": str(value)}}
+        for key, value in pairs
+    ]
+
+
+def _otlp_timestamp(value: int, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer or None")
+    if value < 0:
+        raise ValueError(f"{name} must not be negative")
+    return value
+
+
+def _otlp_number_field(value: int | float) -> tuple[str, Any]:
+    if isinstance(value, bool):
+        raise ValueError("boolean metric values are not supported")
+    if isinstance(value, int):
+        return "asInt", str(value)
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"metric value must be finite, got {value!r}")
+    if number.is_integer():
+        return "asInt", str(int(number))
+    return "asDouble", number
+
+
+def otlp_metrics_request(
+    metrics: Iterable[Metric],
+    *,
+    time_unix_nano: int | None = None,
+    start_time_unix_nano: int | None = None,
+    service_name: str = DEFAULT_SERVICE_NAME,
+    service_version: str | None = None,
+    scope_name: str = DEFAULT_SCOPE_NAME,
+    scope_version: str | None = None,
+    resource_attributes: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Build an OTLP ``ExportMetricsServiceRequest`` JSON structure.
+
+    The document carries one resource (``service.name`` plus
+    ``service.version`` and any ``resource_attributes`` overrides), one
+    instrumentation scope, and one metric per distinct metric name.
+    Counter samples become cumulative monotonic ``sum`` data points and
+    gauge samples become ``gauge`` data points; labels become data-point
+    attributes and timestamps are nanoseconds since the Unix epoch.
+    ``time_unix_nano`` defaults to the current time and
+    ``start_time_unix_nano`` defaults to that same timestamp.
+    """
+    if not isinstance(service_name, str) or not service_name.strip():
+        raise ValueError("service_name must be a non-empty string")
+    if not isinstance(scope_name, str) or not scope_name.strip():
+        raise ValueError("scope_name must be a non-empty string")
+    if time_unix_nano is None:
+        time_ns = time.time_ns()
+    else:
+        time_ns = _otlp_timestamp(time_unix_nano, "time_unix_nano")
+    if start_time_unix_nano is None:
+        start_ns = time_ns
+    else:
+        start_ns = _otlp_timestamp(start_time_unix_nano, "start_time_unix_nano")
+    resource_map: dict[str, str] = {
+        "service.name": service_name,
+        "service.version": service_version or __version__,
+    }
+    if resource_attributes:
+        for key, value in resource_attributes.items():
+            if not isinstance(key, str) or not key.strip():
+                raise ValueError(
+                    "resource attribute keys must be non-empty strings"
+                )
+            resource_map[key] = str(value)
+    families: dict[str, list[Metric]] = {}
+    for sample in metrics:
+        _validate_metric(sample)
+        family = families.setdefault(sample.name, [])
+        if family:
+            first = family[0]
+            if sample.kind != first.kind:
+                raise ValueError(
+                    f"metric {sample.name!r} mixes kinds "
+                    f"{first.kind!r} and {sample.kind!r}"
+                )
+            if sample.help_text != first.help_text:
+                raise ValueError(f"metric {sample.name!r} mixes help texts")
+        family.append(sample)
+    otlp_metrics: list[dict[str, Any]] = []
+    for name, family in families.items():
+        first = family[0]
+        points: list[dict[str, Any]] = []
+        for sample in family:
+            point: dict[str, Any] = {
+                "attributes": _otlp_attributes(sample.labels),
+                "timeUnixNano": str(time_ns),
+            }
+            if first.kind == COUNTER:
+                point["startTimeUnixNano"] = str(start_ns)
+            field, encoded = _otlp_number_field(sample.value)
+            point[field] = encoded
+            points.append(point)
+        entry: dict[str, Any] = {
+            "name": name,
+            "description": first.help_text,
+            "unit": "1",
+        }
+        if first.kind == COUNTER:
+            entry["sum"] = {
+                "dataPoints": points,
+                "aggregationTemporality": OTLP_TEMPORALITY_CUMULATIVE,
+                "isMonotonic": True,
+            }
+        else:
+            entry["gauge"] = {"dataPoints": points}
+        otlp_metrics.append(entry)
+    return {
+        "resourceMetrics": [
+            {
+                "resource": {
+                    "attributes": _otlp_attributes(resource_map.items())
+                },
+                "scopeMetrics": [
+                    {
+                        "scope": {
+                            "name": scope_name,
+                            "version": scope_version or __version__,
+                        },
+                        "metrics": otlp_metrics,
+                    }
+                ],
+            }
+        ]
+    }
+
+
+def render_otlp_json(
+    metrics: Iterable[Metric],
+    *,
+    time_unix_nano: int | None = None,
+    start_time_unix_nano: int | None = None,
+    service_name: str = DEFAULT_SERVICE_NAME,
+    service_version: str | None = None,
+    scope_name: str = DEFAULT_SCOPE_NAME,
+    scope_version: str | None = None,
+    resource_attributes: Mapping[str, str] | None = None,
+) -> str:
+    """Render metrics as a compact OTLP/HTTP JSON request body."""
+    document = otlp_metrics_request(
+        metrics,
+        time_unix_nano=time_unix_nano,
+        start_time_unix_nano=start_time_unix_nano,
+        service_name=service_name,
+        service_version=service_version,
+        scope_name=scope_name,
+        scope_version=scope_version,
+        resource_attributes=resource_attributes,
+    )
+    return json.dumps(document, separators=(",", ":"), ensure_ascii=False)
+
+
+def write_otlp(
+    path: str | os.PathLike[str],
+    metrics: Iterable[Metric],
+    *,
+    time_unix_nano: int | None = None,
+    start_time_unix_nano: int | None = None,
+    service_name: str = DEFAULT_SERVICE_NAME,
+    service_version: str | None = None,
+    scope_name: str = DEFAULT_SCOPE_NAME,
+    scope_version: str | None = None,
+    resource_attributes: Mapping[str, str] | None = None,
+) -> int:
+    """Write an OTLP/HTTP JSON request body to ``path``.
+
+    The file is UTF-8 with ``\n`` line endings and a trailing newline.
+    Returns the number of metric samples written.
+    """
+    samples = list(metrics)
+    text = render_otlp_json(
+        samples,
+        time_unix_nano=time_unix_nano,
+        start_time_unix_nano=start_time_unix_nano,
+        service_name=service_name,
+        service_version=service_version,
+        scope_name=scope_name,
+        scope_version=scope_version,
+        resource_attributes=resource_attributes,
+    )
+    with Path(path).open("w", encoding="utf-8", newline="\n") as handle:
+        handle.write(text)
+        handle.write("\n")
+    return len(samples)
+
+
+OtlpTransport = Callable[
+    [str, bytes, dict[str, str], float], tuple[int, bytes]
+]
+
+
+def _post_otlp(
+    url: str, body: bytes, headers: dict[str, str], timeout: float
+) -> tuple[int, bytes]:
+    request = urllib.request.Request(
+        url, data=body, headers=headers, method="POST"
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return int(response.status), response.read()
+    except urllib.error.HTTPError as exc:
+        try:
+            payload = exc.read()
+        except OSError:
+            payload = b""
+        return int(exc.code), payload
+
+
+class OtlpHttpExporter:
+    """POST OTLP/HTTP JSON metrics to a collector endpoint.
+
+    ``endpoint`` is the full collector URL (for example
+    ``http://127.0.0.1:4318/v1/metrics``). Every request sends
+    ``Content-Type: application/json`` plus any extra ``headers`` (for
+    example an ``Authorization`` value). ``transport`` defaults to the
+    standard library URL opener and can be replaced by a callable
+    ``(url, body, headers, timeout) -> (status, response_body)``.
+    ``clock`` returns the export timestamp in nanoseconds since the Unix
+    epoch and defaults to ``time.time_ns``.
+    """
+
+    def __init__(
+        self,
+        endpoint: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        timeout: float = 10.0,
+        service_name: str = DEFAULT_SERVICE_NAME,
+        service_version: str | None = None,
+        scope_name: str = DEFAULT_SCOPE_NAME,
+        scope_version: str | None = None,
+        resource_attributes: Mapping[str, str] | None = None,
+        transport: OtlpTransport | None = None,
+        clock: Callable[[], int] | None = None,
+    ) -> None:
+        self._endpoint = validate_otlp_endpoint(endpoint)
+        request_headers: dict[str, str] = {"Content-Type": OTLP_CONTENT_TYPE}
+        if headers:
+            for key, value in headers.items():
+                if not isinstance(key, str) or not key.strip():
+                    raise ValueError("header names must be non-empty strings")
+                text_value = str(value)
+                if any(ch in key or ch in text_value for ch in "\r\n"):
+                    raise ValueError("header names and values must be single-line")
+                if key.lower() == "content-type":
+                    continue
+                request_headers[key] = text_value
+        self._headers = request_headers
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+            raise ValueError("timeout must be a positive number")
+        if not math.isfinite(float(timeout)) or float(timeout) <= 0:
+            raise ValueError("timeout must be a positive number")
+        self._timeout = float(timeout)
+        self._service_name = service_name
+        self._service_version = service_version
+        self._scope_name = scope_name
+        self._scope_version = scope_version
+        self._resource_attributes = dict(resource_attributes or {})
+        self._transport: OtlpTransport = transport or _post_otlp
+        self._clock: Callable[[], int] = clock or time.time_ns
+        self.last_status: int | None = None
+
+    @property
+    def endpoint(self) -> str:
+        return self._endpoint
+
+    @property
+    def headers(self) -> dict[str, str]:
+        return dict(self._headers)
+
+    def export(self, metrics: Iterable[Metric]) -> int:
+        """Build the OTLP request body and POST it; return the sample count.
+
+        Raises ``OtlpExportError`` if the transport raises or the endpoint
+        answers with a non-2xx HTTP status.
+        """
+        samples = list(metrics)
+        time_ns = _otlp_timestamp(self._clock(), "time_unix_nano")
+        body = render_otlp_json(
+            samples,
+            time_unix_nano=time_ns,
+            service_name=self._service_name,
+            service_version=self._service_version,
+            scope_name=self._scope_name,
+            scope_version=self._scope_version,
+            resource_attributes=self._resource_attributes,
+        ).encode("utf-8")
+        try:
+            status, response_body = self._transport(
+                self._endpoint, body, dict(self._headers), self._timeout
+            )
+        except OSError as exc:
+            raise OtlpExportError(
+                f"OTLP export to {self._endpoint} failed: {exc}"
+            ) from exc
+        status = int(status)
+        self.last_status = status
+        if not 200 <= status < 300:
+            detail = ""
+            if response_body:
+                text = bytes(response_body).decode("utf-8", "replace").strip()
+                if text:
+                    detail = f": {text[:200]}"
+            raise OtlpExportError(
+                f"OTLP endpoint {self._endpoint} returned HTTP {status}{detail}"
+            )
+        return len(samples)
