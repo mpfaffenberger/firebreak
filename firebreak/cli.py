@@ -25,6 +25,11 @@ from .bpfabi import (
     parse_map_flags,
     parse_prog_flags,
 )
+from .bpfexec import (
+    BpfExecError,
+    describe_bpf_load,
+    execute_bpf_load,
+)
 from .classifier import Classifier, Verdict
 from .dpdk import (
     DpdkPeer,
@@ -1003,6 +1008,91 @@ def build_parser() -> argparse.ArgumentParser:
         help="emit one JSON document with the load plan",
     )
 
+    bpf_exec_parser = subparsers.add_parser(
+        "bpf-exec",
+        help="execute the bpf() load of the XDP verdict map/program on Linux",
+    )
+    bpf_exec_parser.add_argument(
+        "--ifindex",
+        type=_positive_int,
+        default=1,
+        metavar="N",
+        help="network interface index for the XDP link (default: 1)",
+    )
+    bpf_exec_parser.add_argument(
+        "--map-slots",
+        type=_positive_int,
+        default=256,
+        metavar="N",
+        help="verdict map slots, a power of two (default: 256)",
+    )
+    bpf_exec_parser.add_argument(
+        "--value-size",
+        type=_positive_int,
+        default=16,
+        metavar="N",
+        help="verdict map value size in bytes (default: 16)",
+    )
+    bpf_exec_parser.add_argument(
+        "--map-flags",
+        type=_map_flags_arg,
+        default=None,
+        metavar="FLAGS",
+        help=(
+            "comma-separated map flags: no-prealloc, numa-node, rdonly, "
+            "wronly, mmapable (default: none)"
+        ),
+    )
+    bpf_exec_parser.add_argument(
+        "--map-name",
+        default="firebreak_vmap",
+        metavar="NAME",
+        help=(
+            "BPF map name, up to 15 ASCII characters "
+            "(default: firebreak_vmap)"
+        ),
+    )
+    bpf_exec_parser.add_argument(
+        "--program",
+        metavar="FILE",
+        help="file with raw eBPF instruction bytes (required for bpf-exec)",
+    )
+    bpf_exec_parser.add_argument(
+        "--license",
+        default="GPL",
+        metavar="TEXT",
+        help="license string the kernel sees for the program (default: GPL)",
+    )
+    bpf_exec_parser.add_argument(
+        "--prog-name",
+        default="firebreak_xdp",
+        metavar="NAME",
+        help=(
+            "BPF program name, up to 15 ASCII characters "
+            "(default: firebreak_xdp)"
+        ),
+    )
+    bpf_exec_parser.add_argument(
+        "--prog-flags",
+        type=_prog_flags_arg,
+        default=None,
+        metavar="FLAGS",
+        help=(
+            "comma-separated program flags: strict-alignment, "
+            "any-alignment, test-state-freq, sleepable (default: none)"
+        ),
+    )
+    bpf_exec_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="resolve the load and buffers without issuing bpf() syscalls",
+    )
+    bpf_exec_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="emit one JSON document with the executed load",
+    )
+
     dpdk_parser = subparsers.add_parser(
         "dpdk-replay",
         help="replay a pcap through the modelled DPDK mbuf/burst path",
@@ -1828,6 +1918,38 @@ def format_bpf_plan_lines(document: dict[str, Any]) -> list[str]:
         lines.append(
             f"  {index}. {call['name']} ({call['command']}): "
             f"{call['length']} bytes"
+        )
+    return lines
+
+
+def format_bpf_exec_lines(document: dict[str, Any]) -> list[str]:
+    map_info = document["map"]
+    prog = document["program"]
+    link = document["link"]
+    buffers = document["buffers"]
+    lines = [
+        f"BPF exec (dry run): ifindex {document['ifindex']}, map slots "
+        f"{map_info['slots']} (slot mask 0x{map_info['slot_mask']:x}), "
+        f"key size {map_info['key_size']}, value size "
+        f"{map_info['value_size']}",
+        f"Map: {map_info['name']}, type {map_info['type_name']} "
+        f"({map_info['type']}), max entries {map_info['slots']}, "
+        f"bpf_attr {map_info['attr_size']} bytes",
+        f"Program: {prog['name']}, type {prog['type_name']} "
+        f"({prog['type']}), {prog['insn_count']} instructions "
+        f"({prog['program_size']} bytes), license {prog['license']}, "
+        f"bpf_attr {prog['attr_size']} bytes",
+        f"Link: ifindex {link['target_ifindex']}, attach type "
+        f"{link['attach_type_name']} ({link['attach_type']}), "
+        f"bpf_attr {link['attr_size']} bytes",
+        f"Buffers: instructions {buffers['insns_size']} bytes, "
+        f"license {buffers['license_size']} bytes (NUL-terminated)",
+        "Syscalls:",
+    ]
+    for index, call in enumerate(document["syscalls"], start=1):
+        lines.append(
+            f"  {index}. {call['name']} ({call['command']}): "
+            f"{call['length']} bytes -> {call['result']}"
         )
     return lines
 
@@ -3425,6 +3547,75 @@ def _run_bpf_plan(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_bpf_exec(args: argparse.Namespace) -> int:
+    if args.program is None:
+        print(
+            "error: bpf-exec requires --program FILE with raw eBPF "
+            "instruction bytes",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        with open(args.program, "rb") as handle:
+            program = handle.read()
+    except OSError as exc:
+        print(f"error: cannot read program file: {exc}", file=sys.stderr)
+        return 1
+    try:
+        plan = BpfXdpLoadPlan(
+            map_slots=args.map_slots,
+            value_size=args.value_size,
+            map_flags=0 if args.map_flags is None else args.map_flags,
+            map_name=args.map_name,
+            program=program,
+            license=args.license,
+            prog_name=args.prog_name,
+            prog_flags=0 if args.prog_flags is None else args.prog_flags,
+            ifindex=args.ifindex,
+        )
+        document = describe_bpf_load(plan) if args.dry_run else None
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.dry_run:
+        if args.json:
+            json.dump(document, sys.stdout, indent=2)
+            sys.stdout.write("\n")
+        else:
+            for line in format_bpf_exec_lines(document):
+                print(line)
+        sys.stdout.flush()
+        return 0
+    try:
+        session = execute_bpf_load(plan)
+    except BpfExecError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    document = session.to_dict()
+    try:
+        session.close()
+    except BpfExecError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    document["closed"] = True
+    if args.json:
+        json.dump(document, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+    else:
+        print(
+            f"BPF loaded: ifindex {document['ifindex']}, map slots "
+            f"{document['map']['slots']} (slot mask "
+            f"0x{document['map']['slot_mask']:x}), value size "
+            f"{document['map']['value_size']}"
+        )
+        print(
+            f"Fds: map {document['map_fd']}, prog {document['prog_fd']}, "
+            f"link {document['link_fd']} (closed on exit)"
+        )
+    sys.stdout.flush()
+    return 0
+
+
 def format_dpdk_mq_line(metrics: dict[str, Any]) -> str:
     line = (
         f"DPDK-MQ: {metrics['dpdk_mq_frames_received']} received, "
@@ -4106,6 +4297,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_xdp_apply(args)
     if args.command == "bpf-plan":
         return _run_bpf_plan(args)
+    if args.command == "bpf-exec":
+        return _run_bpf_exec(args)
     if args.command == "xdp-config":
         return _run_xdp_config(args)
     if args.command == "dpdk-replay":

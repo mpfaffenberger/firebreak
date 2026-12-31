@@ -751,3 +751,23 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     for invalid configs and `1` for an unreadable `--program` file. Tested in
     `tests/test_bpfabi.py` (51 tests); no GPU code changed, and the RTX 3090
     smoke test was run separately. See [bpf-abi.md](bpf-abi.md).
+
+38. **Phase 4 Linux `bpf()` syscall executor (`firebreak.bpfexec`,
+    `firebreak bpf-exec`).** Executes a `BpfXdpLoadPlan` instead of only
+    encoding it: allocates the instruction and NUL-terminated license
+    buffers, patches their real addresses into the `BPF_PROG_LOAD` attr, and
+    issues `BPF_MAP_CREATE` -> `BPF_PROG_LOAD` -> `BPF_LINK_CREATE` with the
+    real fds; any failure closes the fds already opened in reverse order
+    before re-raising. `LinuxBpfSyscall` wraps libc
+    `syscall(__NR_bpf, cmd, attr, len)` (x86_64 321, aarch64 280) with errno
+    translation into `BpfSyscallError` and refuses non-Linux hosts with
+    `BpfPlatformError`; the syscall boundary is injectable, so a simulated
+    kernel exercises buffer pointer patching, fd flow, rollback, and map
+    element round-trips on the Windows RTX 3090 host. `BpfLoadSession`
+    owns `map_fd`/`prog_fd`/`link_fd`, closes them in reverse order,
+    and provides bounds-checked `update_slot`/`lookup_slot`/`delete_slot`
+    calls over the verdict map. `firebreak bpf-exec --program FILE` executes
+    on Linux (closing the fds on exit) or, with `--dry-run`, resolves the
+    load and buffers on any host; text or `--json`. Tested in
+    `tests/test_bpfexec.py` (28 tests); no GPU code changed, and the RTX
+    3090 smoke test was run separately. See [bpf-exec.md](bpf-exec.md).
