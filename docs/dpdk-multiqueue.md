@@ -189,6 +189,13 @@ With `--serve` the same combined samples are served over HTTP on `/metrics`,
   `tests/test_gpu_pipeline_serve.py` covers `dpdk-mq-replay --engine gpu
   --serve` with the `gpu-live` label, `firebreak_live_gpu_info`, and clean
   `--json` stdout.
+- The offline direct pump adapter over this port is
+  `firebreak.dpdkadapter` / `firebreak dpdk-adapter` (see
+  [dpdk-adapter.md](dpdk-adapter.md)): `DpdkPumpAdapter` drives
+  `LivePath` over `DpdkQueueSource`/`DpdkQueueVerdictSink` with staged
+  reloads at batch boundaries, backpressure retry, stall detection, and
+  `dpdk_adapter_*` telemetry; `tests/test_dpdkadapter.py` and
+  `tests/test_gpu_dpdkadapter.py` cover CPU and RTX 3090 runs.
 - Still open: a real DPDK/EAL adapter with real queues, hardware
   offload/descriptor-status flags, and this model
   (`dpdk_model_metrics` does not yet include `dpdk_mq_*`). Programming a

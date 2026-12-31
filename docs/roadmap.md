@@ -68,7 +68,14 @@ multi-segment mbuf chains for jumbo frames (`DpdkQueuePort(max_segments=...)`,
 (`--tx-free-thresh N`), and queue-affine fail-closed TX is
 implemented and tested in
 `firebreak.dpdkqueue` / `firebreak dpdk-mq-replay` (see
-[dpdk-multiqueue.md](dpdk-multiqueue.md)).
+[dpdk-multiqueue.md](dpdk-multiqueue.md)). The DPDK multi-queue pump
+adapter is implemented in `firebreak.dpdkadapter` / `firebreak
+dpdk-adapter` (see [dpdk-adapter.md](dpdk-adapter.md)): it drives
+`LivePath` directly over `DpdkQueueSource`/`DpdkQueueVerdictSink` with
+staged rule reloads at adapter batch boundaries (multi-queue aware),
+submit backpressure drain/retry, immediate drain to queue-affine TX,
+stall detection, and `dpdk_adapter_*` telemetry, tested on the CPU
+reference and the RTX 3090.
 Threaded producer/consumer ingestion is implemented in `firebreak.threaded` /
 `firebreak ingest --pipeline threaded` (see
 [threaded-ingest.md](threaded-ingest.md)). An opt-in consecutive-fault
@@ -201,8 +208,9 @@ load failures without retrying the same generation, and aggregates counters
 across generations; tested on the CPU reference and the RTX 3090 (see
 [xdp-program-path.md](xdp-program-path.md)). A live Linux
 socket beyond
-that offline adapter, a Linux `libdpdk` runtime behind the DPDK executor,
-and running the loader and its verifier against a real Linux kernel remain
+that offline adapter, a Linux `libdpdk` runtime behind the DPDK executor
+and a live Linux `libdpdk` packet pump beyond the offline `dpdk-adapter`
+model, and running the loader and its verifier against a real Linux kernel remain
 open.
 
 ## Phase 5 — Ecosystem
