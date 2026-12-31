@@ -88,6 +88,7 @@ from .telemetry import (
     signature_metrics,
     stream_metrics,
     validate_otlp_endpoint,
+    xdp_action_model_metrics,
     xdp_model_metrics,
     write_dashboard,
     write_otlp,
@@ -100,6 +101,14 @@ from .xdp import (
     XdpVerdictSink,
     pump_xdp,
     xdp_metrics,
+)
+from .xdpaction import (
+    VerdictMapSink,
+    XdpActionShim,
+    XdpActionResult,
+    XdpVerdictMap,
+    run_xdp_actions,
+    xdp_action_metrics,
 )
 
 
@@ -649,6 +658,73 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_stage_export_arguments(xdp_parser)
     xdp_parser.add_argument(
+        "pcap", metavar="PCAP", help="classic pcap file to replay"
+    )
+
+    xdp_apply_parser = subparsers.add_parser(
+        "xdp-apply",
+        help=(
+            "replay a pcap through the modelled XDP verdict map and "
+            "action shim"
+        ),
+    )
+    xdp_apply_parser.add_argument(
+        "--rules", "-r", required=True, metavar="FILE", help="YAML rules file"
+    )
+    xdp_apply_parser.add_argument(
+        "--engine",
+        choices=("cpu", "gpu"),
+        default="cpu",
+        help="classification engine (default: cpu)",
+    )
+    xdp_apply_parser.add_argument(
+        "--batch-size",
+        type=_positive_int,
+        default=256,
+        metavar="N",
+        help="frames per classifier batch (default: 256)",
+    )
+    xdp_apply_parser.add_argument(
+        "--map-slots",
+        type=_positive_int,
+        default=256,
+        metavar="N",
+        help="XDP verdict map slots (default: 256)",
+    )
+    xdp_apply_parser.add_argument(
+        "--max-inflight",
+        type=_positive_int,
+        default=4,
+        metavar="N",
+        help="maximum queued batches before backpressure (default: 4)",
+    )
+    xdp_apply_parser.add_argument(
+        "--quarantine-after",
+        type=_positive_int,
+        default=None,
+        metavar="N",
+        help=(
+            "latch fail-closed quarantine after N consecutive classifier "
+            "faults (default: disabled)"
+        ),
+    )
+    xdp_apply_parser.add_argument(
+        "--threads",
+        type=_positive_int,
+        default=256,
+        metavar="N",
+        help="CUDA threads per block for --engine gpu (default: 256)",
+    )
+    xdp_apply_parser.add_argument(
+        "--json",
+        action="store_true",
+        help=(
+            "emit one JSON document with actions, xdp action, and live "
+            "metrics"
+        ),
+    )
+    _add_stage_export_arguments(xdp_apply_parser)
+    xdp_apply_parser.add_argument(
         "pcap", metavar="PCAP", help="classic pcap file to replay"
     )
 
@@ -1222,6 +1298,48 @@ def format_xdp_line(metrics: dict[str, Any]) -> str:
         f"{metrics['xdp_completions_recycled']} completions recycled, "
         f"{metrics['xdp_umem_chunks_in_use']} of {metrics['xdp_chunk_count']} "
         f"x {metrics['xdp_chunk_size']}-byte chunks in use"
+    )
+
+
+def format_xdp_action_text(result: XdpActionResult) -> str:
+    line = f"{result.index} {result.action.label} {result.reason}"
+    if result.log:
+        line += " log"
+    if result.mark:
+        line += " mark"
+    return line
+
+
+def format_xdp_action_summary(metrics: dict[str, Any]) -> str:
+    return (
+        f"XDP actions: {metrics['xdp_action_applied']} applied "
+        f"({metrics['xdp_action_passed']} passed, "
+        f"{metrics['xdp_action_dropped']} dropped: "
+        f"{metrics['xdp_action_verdict_drops']} verdict, "
+        f"{metrics['xdp_action_fail_closed_drops']} fail-closed; "
+        f"{metrics['xdp_action_logged']} logged, "
+        f"{metrics['xdp_action_marked']} marked, "
+        f"{metrics['xdp_action_mark_ignored']} mark ignored on drop)"
+    )
+
+
+def format_xdp_fail_closed_line(metrics: dict[str, Any]) -> str:
+    return (
+        "XDP fail-closed: "
+        f"{metrics['xdp_action_missing_verdicts']} missing, "
+        f"{metrics['xdp_action_stale_verdicts']} stale, "
+        f"{metrics['xdp_action_mismatched_verdicts']} mismatched, "
+        f"{metrics['xdp_action_invalid_actions']} invalid actions"
+    )
+
+
+def format_verdict_map_line(metrics: dict[str, Any]) -> str:
+    return (
+        f"Verdict map: {metrics['xdp_action_map_slots']} slots, "
+        f"{metrics['xdp_action_map_occupied']} occupied, "
+        f"{metrics['xdp_action_map_published']} published, "
+        f"{metrics['xdp_action_map_overwrites']} overwrites, "
+        f"{metrics['xdp_action_invalid_decisions']} invalid decisions"
     )
 
 
@@ -2411,6 +2529,112 @@ def _run_xdp_replay(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_xdp_apply(args: argparse.Namespace) -> int:
+    try:
+        ruleset = load_rules_file(args.rules)
+    except RuleError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"error: cannot read rules file {args.rules}: {exc}", file=sys.stderr)
+        return 1
+
+    gpu_name: str | None = None
+    if args.engine == "gpu":
+        try:
+            from .gpu import GpuUnavailableError, gpu_device_name
+
+            classifier: Any = GpuBatchClassifier(
+                ruleset, threads_per_block=args.threads
+            )
+        except ImportError as exc:
+            print(
+                f"error: GPU dependencies are not installed: {exc}",
+                file=sys.stderr,
+            )
+            return 2
+        except GpuUnavailableError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        gpu_name = gpu_device_name()
+        engine = "gpu-live"
+    else:
+        classifier = CpuBatchClassifier(ruleset)
+        engine = "cpu-live"
+
+    try:
+        verdict_map = XdpVerdictMap(args.map_slots)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        frames = list(iter_pcap_frames_file(args.pcap))
+    except PcapError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(
+            f"error: cannot read pcap file {args.pcap}: {exc}",
+            file=sys.stderr,
+        )
+        return 1
+
+    sink = VerdictMapSink(verdict_map)
+    shim = XdpActionShim(verdict_map)
+    path = LivePath(
+        classifier,
+        max_inflight_batches=args.max_inflight,
+        max_consecutive_faults=args.quarantine_after,
+    )
+    results = run_xdp_actions(
+        path,
+        frames,
+        batch_size=args.batch_size,
+        verdict_map=verdict_map,
+        sink=sink,
+        shim=shim,
+    )
+    live_metrics = path.metrics()
+    action_doc = xdp_action_metrics(verdict_map, sink, shim)
+
+    if args.prometheus or args.dashboard or args.otlp_file:
+        samples = live_path_metrics(live_metrics, engine=engine, gpu=gpu_name)
+        samples.extend(
+            xdp_action_model_metrics(
+                action_doc, engine=engine, include_build_info=False
+            )
+        )
+        if not _write_stage_exports(samples, args):
+            return 1
+
+    if args.json:
+        document = {
+            "engine": engine,
+            "gpu": gpu_name,
+            "pcap": args.pcap,
+            "rules": args.rules,
+            "batch_size": args.batch_size,
+            **action_doc,
+            **live_metrics,
+            "actions": [result.to_dict() for result in results],
+        }
+        json.dump(document, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+        return 0
+
+    for result in results:
+        print(format_xdp_action_text(result))
+    if results:
+        print()
+    for line in format_live_metrics_lines(live_metrics, gpu_name):
+        print(line)
+    print(format_xdp_action_summary(action_doc))
+    print(format_xdp_fail_closed_line(action_doc))
+    print(format_verdict_map_line(action_doc))
+    return 0
+
+
 def _run_dpdk_replay(args: argparse.Namespace) -> int:
     try:
         ruleset = load_rules_file(args.rules)
@@ -2873,6 +3097,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_ingest(args)
     if args.command == "xdp-replay":
         return _run_xdp_replay(args)
+    if args.command == "xdp-apply":
+        return _run_xdp_apply(args)
     if args.command == "dpdk-replay":
         return _run_dpdk_replay(args)
     if args.command == "rulepack":

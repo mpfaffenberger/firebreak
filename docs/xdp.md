@@ -9,8 +9,10 @@ reference and RTX 3090 GPU engines as the rest of the project.
 
 This is a reference model, not a Linux AF_XDP socket: it makes no
 `AF_XDP`/`XDP` syscalls, needs no privileges or XDP-capable NIC, and has no
-zero-copy mapping. Real socket adapters and kernel verdict application remain
-open; see [Follow-ups](#follow-ups).
+zero-copy mapping. Real socket adapters and real eBPF/XDP program integration
+remain open; the kernel verdict-application boundary (verdict map + XDP
+action shim) is modelled in [xdp-actions.md](xdp-actions.md). See
+[Follow-ups](#follow-ups).
 
 ## UMEM chunks
 
@@ -199,7 +201,9 @@ reference and the RTX 3090.
   UMEM, `mmap` the four rings, and drive `XdpSource`/`XdpVerdictSink` from
   `poll()`/`recvfrom()` instead of `XdpPeer`.
 - Kernel verdict application (XDP action shim or AF_XDP TX) and zero-copy
-  UMEM sharing.
+  UMEM sharing; the XDP verdict map and action shim reference model is in
+  `firebreak.xdpaction` / [xdp-actions.md](xdp-actions.md), real BPF/XDP
+  program attachment remains open.
 - A real DPDK adapter on a Linux host; the DPDK mbuf/ring ownership rules
   are now modelled in `firebreak.dpdk` (see [dpdk.md](dpdk.md)).
 - Threaded producer/consumer execution is in `firebreak.threaded` /

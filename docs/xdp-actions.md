@@ -1,0 +1,242 @@
+# XDP action shim: verdict map and kernel verdict application (Phase 4)
+
+Phase 4's live path (`firebreak.livepath`) maps classifier verdicts to
+fail-closed `pass`/`drop` decisions with `log`/`mark` side flags, and the
+AF_XDP/DPDK models enforce those decisions in userspace (`XdpVerdictSink`,
+`DpdkVerdictSink`). The kernel verdict-application boundary is one step
+further out: the XDP program running on the NIC looks up the verdict the
+userspace classifier published in a BPF map and returns an XDP action.
+`firebreak.xdpaction` models that boundary in platform-independent Python so
+its fail-closed rules can be tested offline on the CPU reference and the RTX
+3090, matching the offline-model approach used in [xdp.md](xdp.md) and
+[dpdk.md](dpdk.md).
+
+This is a reference model: it makes no BPF syscalls and loads no XDP program.
+Real eBPF map and XDP program integration on a Linux host remains open; see
+[Follow-ups](#follow-ups). `firebreak xdp-apply` replays a pcap through
+`LivePath` -> verdict map -> action shim with the CPU reference or the GPU
+engine.
+
+## Model
+
+### Actions and verdict entries
+
+`XdpAction` uses the Linux UAPI `enum xdp_action` codes:
+
+| Action | Code | Meaning |
+| --- | --- | --- |
+| `XDP_ABORTED` | 0 | abort processing with a trace point (drop) |
+| `XDP_DROP` | 1 | drop the frame |
+| `XDP_PASS` | 2 | pass the frame up the stack |
+| `XDP_TX` | 3 | transmit the frame back out the same port |
+| `XDP_REDIRECT` | 4 | redirect the frame to another port/cpumap |
+
+The shim only ever returns `XDP_PASS` or `XDP_DROP`; the other codes exist in
+the model so corrupt or unsupported map values can be rejected fail-closed.
+
+`XdpVerdictEntry` is one verdict map value:
+
+- `action`: an XDP action code kept as an `int` so invalid values can be
+  modelled and rejected;
+- `frame`: the frame index the entry was made for;
+- `generation`: the policy generation that produced the entry;
+- `flags`: `VERDICT_FLAG_LOG` (1) and `VERDICT_FLAG_MARK` (2) side flags.
+
+`entry_from_decision(decision, generation=0)` maps one `LiveDecision`:
+`pass` publishes `XDP_PASS`, `drop` publishes `XDP_DROP`, and the decision's
+`log`/`mark` flags are copied. Any other enforcement action fails closed to
+`XDP_DROP` with the log flag and without the mark flag.
+
+### Verdict map
+
+`XdpVerdictMap(slots=256)` is a fixed-size array map keyed by
+`frame_index % slots`. `put(entry)` validates the entry (integer action code,
+`frame >= 0`, `generation >= 0`, flags subset of `VERDICT_FLAG_LOG |
+VERDICT_FLAG_MARK`), writes it into its frame's slot, and counts `published`
+and `overwrites` (writes that replaced an occupied slot). `get(frame_index)`
+returns the slot's entry or `None`; `reset()` clears the slots; `stats()`
+returns `slots`, `occupied`, `published`, and `overwrites`.
+
+Because frames `i`, `i + slots`, ... share a slot, every entry carries its
+frame index and policy generation so the kernel side can prove the entry was
+made for the frame and policy it is enforcing. A map with fewer slots than
+frames in a batch therefore cannot silently apply one frame's verdict to
+another: the overwritten frames fail closed (see below).
+
+### Userspace sink
+
+`VerdictMapSink(verdict_map, generation=0)` implements the ingest
+`VerdictSink` contract (`emit(decision)`): it maps each live decision to a
+verdict entry stamped with the active policy generation and publishes it into
+the map. Set `sink.generation` when a rule reload activates a new policy.
+Decisions whose enforcement action is neither `pass` nor `drop` are published
+fail-closed (`XDP_DROP` + log, never mark) and counted in
+`invalid_decisions`. Upstream decision semantics are in
+[live-path.md](live-path.md).
+
+### Kernel-side action shim
+
+`XdpActionShim(verdict_map)` emulates the BPF program: `apply(frame_index,
+generation)` and `apply_batch(frame_indexes, generation)` return
+`XdpActionResult(index, action, flags, reason)` for each frame. Lookups are
+checked in this order, and every failed check applies `XDP_DROP` with the
+log flag and never the mark flag:
+
+| Check | Reason | Result |
+| --- | --- | --- |
+| slot is empty | `missing-verdict` | `XDP_DROP`, log |
+| slot holds entry for another frame | `mismatched-verdict` | `XDP_DROP`, log |
+| entry generation != active generation | `stale-verdict` | `XDP_DROP`, log |
+| action is not `XDP_PASS`/`XDP_DROP` | `invalid-action` | `XDP_DROP`, log |
+| `XDP_PASS` entry | `pass` | `XDP_PASS`, recorded log/mark flags |
+| `XDP_DROP` entry | `drop` | `XDP_DROP`, recorded log flag only |
+
+Invalid action codes include `XDP_TX`, `XDP_REDIRECT`, `XDP_ABORTED`, and any
+unknown integer. `mark` never upgrades a drop: a `XDP_DROP` entry that carries
+the mark flag still drops, the mark flag is stripped from the result, and the
+shim counts it in `mark_ignored`. Fail-closed results always have `log=True`
+and `mark=False`. A negative frame index or generation raises `ValueError`
+(API misuse; the kernel side never sees negative indices).
+
+`XdpActionResult` exposes `passed`, `dropped`, `log`, and `mark` properties and
+`to_dict()` (`index`, `action` as `XDP_PASS`/`XDP_DROP`, `action_code`, `log`,
+`mark`, `reason`).
+
+## Batch application
+
+`run_xdp_actions(path, frames, *, batch_size=256, verdict_map=None,
+sink=None, shim=None, generation=None)` drives the whole pipeline:
+
+1. frames are processed in contiguous batches of `batch_size` through
+   `LivePath.process_batch`;
+2. the live decisions are published through the sink into the verdict map,
+   stamped with the active policy generation (`path.metrics()`
+   `policy_generation`, or the `generation=` override);
+3. the shim applies that batch before the next batch writes into the map, so
+   slots can be reused across batches when `slots >= batch_size` without
+   mismatches;
+4. one `XdpActionResult` per frame is returned in input order.
+
+Consequences:
+
+- With `slots >= batch_size`, actions match `run_live` decisions (`pass` ->
+  `XDP_PASS`, `drop` -> `XDP_DROP`, log/mark preserved). Fail-closed live
+  decisions (unparsed frames, classifier faults, quarantined batches) are
+  published as `XDP_DROP` + log entries, so the shim applies `XDP_DROP` with
+  the log flag and reason `drop`.
+- With `slots < batch_size`, later frames overwrite earlier frames' slots in
+  the same batch; the clobbered frames fail closed with `mismatched-verdict`.
+- Applying a batch under a newer policy generation without republishing its
+  entries fails closed with `stale-verdict`.
+- Empty input returns an empty list.
+
+## CLI: `firebreak xdp-apply`
+
+```
+firebreak xdp-apply --rules RULES.yaml [--engine cpu|gpu] [--batch-size N]
+    [--map-slots N] [--max-inflight N] [--quarantine-after N] [--threads N]
+    [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE]
+    [--otlp-endpoint URL] [--otlp-header NAME=VALUE]... PCAP
+```
+
+`--rules`, `--engine`, `--batch-size`, `--max-inflight`,
+`--quarantine-after`, and `--threads` behave exactly as in
+`firebreak live-apply`. `--map-slots` sets the verdict map size (default
+256; keep it at least `--batch-size`). Exit codes match the other pipeline
+commands: `0` success, `1` unreadable input or metric file, `2` rules, pcap,
+argument, or GPU unavailability errors.
+
+Text output prints one line per applied action
+(`index XDP_ACTION reason [log] [mark]`), a blank line, the live metrics
+lines (including `GPU:` for `--engine gpu`), then three summary lines:
+
+```
+0 XDP_PASS pass
+1 XDP_DROP drop
+2 XDP_PASS pass mark
+3 XDP_PASS pass log
+4 XDP_DROP drop log
+
+Packets: 5 (3 passed, 2 dropped); ...
+XDP actions: 5 applied (3 passed, 2 dropped: 2 verdict, 0 fail-closed; 2 logged, 1 marked, 0 mark ignored on drop)
+XDP fail-closed: 0 missing, 0 stale, 0 mismatched, 0 invalid actions
+Verdict map: 256 slots, 5 occupied, 5 published, 0 overwrites, 0 invalid decisions
+```
+
+With `--map-slots 2 --batch-size 5` the first three frames collide and print
+`XDP_DROP mismatched-verdict log` with
+`XDP fail-closed: 0 missing, 0 stale, 3 mismatched, 0 invalid actions`.
+
+`--json` emits one document with `engine`, `gpu`, `pcap`, `rules`,
+`batch_size`, every `xdp_action_*` counter from `xdp_action_metrics()`, every
+live-path metric, and an `actions` list of `XdpActionResult.to_dict()`
+entries. `--prometheus`/`--dashboard`/`--otlp-file`/`--otlp-endpoint` write
+exports before the normal output, combining the live-path families with the
+`xdp_action_model_metrics` families under one `firebreak_build_info`.
+
+## Metrics
+
+`xdp_action_metrics(verdict_map, sink, shim)` flattens the verdict map, sink,
+and shim counters into one mapping; `firebreak.telemetry.xdp_action_model_metrics`
+translates it into the exporter family below, labeled with the classifier
+`engine` (`cpu-live` or `gpu-live`):
+
+| Summary key | Prometheus metric | Type |
+| --- | --- | --- |
+| `xdp_action_map_slots` | `firebreak_xdp_action_map_slots` | gauge |
+| `xdp_action_map_occupied` | `firebreak_xdp_action_map_occupied` | gauge |
+| `xdp_action_map_published` | `firebreak_xdp_action_map_published_total` | counter |
+| `xdp_action_map_overwrites` | `firebreak_xdp_action_map_overwrites_total` | counter |
+| `xdp_action_invalid_decisions` | `firebreak_xdp_action_invalid_decisions_total` | counter |
+| `xdp_action_applied` | `firebreak_xdp_action_applied_total` | counter |
+| `xdp_action_passed` | `firebreak_xdp_action_passed_total` | counter |
+| `xdp_action_dropped` | `firebreak_xdp_action_dropped_total` | counter |
+| `xdp_action_verdict_drops` | `firebreak_xdp_action_verdict_drops_total` | counter |
+| `xdp_action_fail_closed_drops` | `firebreak_xdp_action_fail_closed_drops_total` | counter |
+| `xdp_action_missing_verdicts` | `firebreak_xdp_action_missing_verdicts_total` | counter |
+| `xdp_action_stale_verdicts` | `firebreak_xdp_action_stale_verdicts_total` | counter |
+| `xdp_action_mismatched_verdicts` | `firebreak_xdp_action_mismatched_verdicts_total` | counter |
+| `xdp_action_invalid_actions` | `firebreak_xdp_action_invalid_actions_total` | counter |
+| `xdp_action_logged` | `firebreak_xdp_action_logged_total` | counter |
+| `xdp_action_marked` | `firebreak_xdp_action_marked_total` | counter |
+| `xdp_action_mark_ignored` | `firebreak_xdp_action_mark_ignored_total` | counter |
+
+`xdp_action_dropped` always equals `xdp_action_verdict_drops +
+xdp_action_fail_closed_drops`, and `xdp_action_fail_closed_drops` equals the
+sum of the missing, stale, mismatched, and invalid-action counters.
+`xdp_action_logged` counts applied results carrying the log flag (including
+all fail-closed drops); `xdp_action_marked` counts applied results carrying
+the mark flag (only `XDP_PASS` results can carry mark). Exporter wiring is
+described in [telemetry.md](telemetry.md).
+
+## Verification
+
+`tests/test_xdpaction.py` covers the CPU reference: Linux action codes,
+decision-to-entry mapping (including unknown enforcement fail-closed), map
+slot/overwrite/validation rules, shim pass/drop/flags, every fail-closed
+reason (missing, mismatched, stale, invalid actions including `XDP_TX`,
+`XDP_REDIRECT`, `XDP_ABORTED`, and unknown codes), sink generation and
+invalid-decision handling, end-to-end `run_xdp_actions` parity with
+`run_live`, batch-before-slot-reuse isolation, small-map collisions,
+unrepublished generation staleness, classifier-fault/quarantine propagation,
+and CLI text/JSON/parity/export/error behavior.
+
+`tests/test_gpu_xdpaction.py` runs the same pipeline and CLI on the RTX 3090
+(`GpuBatchClassifier`, `--engine gpu`) and checks exact differential parity of
+actions and metrics against the CPU reference.
+
+```powershell
+python -m pytest tests/test_xdpaction.py tests/test_gpu_xdpaction.py -q
+python -m flake8 firebreak tests
+```
+
+On the Windows RTX 3090 host (`Aureole`) all 24 new tests pass (20 CPU + 4
+GPU) and flake8 is clean.
+
+## Follow-ups
+
+- Real eBPF map loading and XDP program attachment (`libbpf`/`bcc` or an
+  AF_XDP TX path) on a Linux host; this model stays syscall-free.
+- Per-RX-queue sharded verdict maps for DPDK multi-queue ingestion.
+- Using `VerdictMapSink`/`XdpActionShim` as an alternative kernel-shim path
+  inside the AF_XDP/DPDK pumps.

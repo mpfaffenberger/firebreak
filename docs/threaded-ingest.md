@@ -120,5 +120,6 @@ counters when `threaded` is true (see [telemetry.md](telemetry.md)).
 - Real AF_XDP/DPDK socket adapters feeding `ThreadedIngest`: `XdpSource` and
   `DpdkSource` already implement `FrameSource`; wiring them to kernel sockets
   remains open (see [xdp.md](xdp.md) and [dpdk.md](dpdk.md)).
-- Kernel verdict application in `VerdictSink`.
+- Kernel verdict application in `VerdictSink`: the offline XDP verdict map
+  and action shim are in `firebreak.xdpaction` / [xdp-actions.md](xdp-actions.md).
 - Live rule reload wiring inside `LivePath`.

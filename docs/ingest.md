@@ -12,9 +12,10 @@ The contract mirrors an RX descriptor ring: the source hands over frames in
 bounded batches, the ring has a fixed capacity, and backpressure is signalled
 explicitly instead of dropping frames or buffering without limit. The
 AF_XDP UMEM and descriptor-ring model lives in [xdp.md](xdp.md), and the
-DPDK mbuf/burst-port model lives in [dpdk.md](dpdk.md); real AF_XDP/DPDK
-socket adapters and kernel verdict application remain open;
-see [Follow-ups](#follow-ups).
+DPDK mbuf/burst-port model lives in [dpdk.md](dpdk.md), and the XDP verdict
+map and action shim model lives in [xdp-actions.md](xdp-actions.md); real
+AF_XDP/DPDK socket adapters and real eBPF/XDP program integration remain
+open; see [Follow-ups](#follow-ups).
 
 The contract can be driven by the single-threaded `IngestLoop` or by the
 threaded producer/consumer pipeline in `firebreak.threaded`
@@ -146,7 +147,10 @@ threaded`, the threaded producer/consumer counters); see
   AF_XDP model is in `firebreak.xdp` / [xdp.md](xdp.md) and the offline DPDK
   model is in `firebreak.dpdk` / [dpdk.md](dpdk.md); real sockets, zero-copy
   RX, and TX completion remain open).
-- Kernel verdict application implementing `VerdictSink`.
+- Kernel verdict application implementing `VerdictSink`: the offline XDP
+  verdict map and action shim are in `firebreak.xdpaction` /
+  `firebreak xdp-apply` ([xdp-actions.md](xdp-actions.md)); real eBPF/XDP
+  program integration remains open.
 - Threaded producer/consumer execution is implemented in `firebreak.threaded`
   (`firebreak ingest --pipeline threaded`); see
   [threaded-ingest.md](threaded-ingest.md). Real socket-backed producers remain
