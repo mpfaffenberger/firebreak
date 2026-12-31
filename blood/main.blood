@@ -256,7 +256,7 @@ fn sort_reload_specs(mut specs: Vec<ReloadSpec>) {
 
 fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(
-        "usage: firebreak pcap --rules RULES.yaml [--json] [--reload INDEX=FILE]... PCAPFILE\n       firebreak flows [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak nat --nat NAT.yaml [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak stream-scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak rulepack list|show|validate [--packs DIR] [--json] [NAME]\n       firebreak bench-suite --suite SUITE.yaml [--json]"
+        "usage: firebreak pcap --rules RULES.yaml [--json] [--reload INDEX=FILE]... PCAPFILE\n       firebreak flows [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak nat --nat NAT.yaml [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak stream-scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak rulepack list|show|validate [--packs DIR] [--json] [NAME]\n       firebreak bench-suite --suite SUITE.yaml [--json]\n       firebreak bench --rules RULES.yaml [--repeat N] [--warmup N] [--json] PCAPFILE"
     )
 }
 
@@ -2184,7 +2184,7 @@ fn run_rulepack(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails 
     0u8
 }
 
-fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { CliError } {
+fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { CliError } {
     if args.len() < 1u64 {
         usage()
         return 2u8
@@ -2203,6 +2203,9 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } 
     }
     if args[0] == "stream-scan" {
         return run_stream_scan(args)?
+    }
+    if args[0] == "bench" {
+        return run_bench(args)?
     }
     if args[0] == "rulepack" {
         return run_rulepack(args)?
@@ -2334,6 +2337,146 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } 
             msg: "cannot write output",
             code: 1u8,
         },
+    }
+    0u8
+}
+
+fn parse_bench_uint(text: str, positive: bool) -> Option<u64> {
+    if text.len() == 0u64 {
+        return .None
+    }
+    let digits: str = if text.byte(0u64) == '+' { text[1u64..text.len()] } else { text }
+    if digits.len() == 0u64 {
+        return .None
+    }
+    for i in 0..digits.len() {
+        if !std.text.is_ascii_digit(digits.byte(i)) {
+            return .None
+        }
+    }
+    let value: u64 = std.text.parse_u64(digits) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if positive && value < 1u64 {
+        return .None
+    }
+    .Some(value)
+}
+
+fn run_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { CliError } {
+    let rules_path: Option<str> = .None
+    let pcap_path: Option<str> = .None
+    let repeat_count: u64 = 3u64
+    let warmup_count: u64 = 1u64
+    let want_json: bool = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--rules" || arg == "-r" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            let rules_value: str = args[i + 1u64]
+            if rules_value.len() > 1u64 && rules_value.byte(0u64) == '-' {
+                usage()
+                return 2u8
+            }
+            rules_path = .Some(rules_value.clone())
+            i += 2u64
+        } else if arg == "--repeat" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            let repeat_value: str = args[i + 1u64]
+            let parsed_repeat: Option<u64> = parse_bench_uint(repeat_value, true)
+            if parsed_repeat is .Some(count) {
+                repeat_count = count
+            } else {
+                fail CliError {
+                    msg: "argument --repeat: expected a positive integer, got '${repeat_value}'",
+                    code: 2u8,
+                }
+            }
+            i += 2u64
+        } else if arg == "--warmup" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            let warmup_value: str = args[i + 1u64]
+            let parsed_warmup: Option<u64> = parse_bench_uint(warmup_value, false)
+            if parsed_warmup is .Some(count) {
+                warmup_count = count
+            } else {
+                fail CliError {
+                    msg: "argument --warmup: expected a non-negative integer, got '${warmup_value}'",
+                    code: 2u8,
+                }
+            }
+            i += 2u64
+        } else if arg == "--json" {
+            want_json = true
+            i += 1u64
+        } else if arg.len() > 1u64 && arg.byte(0u64) == '-' {
+            usage()
+            return 2u8
+        } else if pcap_path is .None {
+            pcap_path = .Some(arg.clone())
+            i += 1u64
+        } else {
+            usage()
+            return 2u8
+        }
+    }
+    let .Some(rules_file) = rules_path else {
+        usage()
+        return 2u8
+    }
+    let .Some(pcap_file) = pcap_path else {
+        usage()
+        return 2u8
+    }
+    let rules_text: str = std.sys.Fs.read_text(rules_file) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "cannot read rules file ${rules_file}",
+            code: 1u8,
+        },
+        std.Malformed { .. } => fail CliError {
+            msg: "rules file ${rules_file} is not valid UTF-8",
+            code: 1u8,
+        },
+    }
+    let ruleset: RuleSet = parse_rules_text(rules_text, rules_file) catch {
+        RuleError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    let result: BenchmarkResult = benchmark_cpu_replay(
+        ruleset,
+        pcap_file,
+        repeat_count,
+        warmup_count,
+        .Some(rules_file.clone()),
+    ) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "cannot read pcap file ${pcap_file}",
+            code: 1u8,
+        },
+        PcapError { msg } => fail CliError { msg: msg, code: 2u8 },
+        CounterMismatch { .. } => fail CliError {
+            msg: "classification counters changed between replay runs; benchmark output would not be trustworthy",
+            code: 1u8,
+        },
+        BenchParamError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    if want_json {
+        let document: str = bench_result_to_json(result)
+        write_stdout(document)?
+    } else {
+        let body: str = format_benchmark_text(result)
+        body.push("\n")
+        write_stdout(body)?
     }
     0u8
 }
@@ -2504,7 +2647,7 @@ fn run_nat(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Cloc
     0u8
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     try {
         run(std.os.args())?
     } catch {
