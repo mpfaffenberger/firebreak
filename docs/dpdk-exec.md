@@ -201,3 +201,7 @@ EAL/ethdev library (RSS key/hash flags applied via `rte_eth_dev_configure`).
 `DpdkSource` / `DpdkVerdictSink` once a port is up.
 - `rte_eal_cleanup` and `rte_eth_dev_reset` in teardown, and per-port
 `rte_eth_dev_info` capability checks before configure.
+- Port statistics and link polling (`rte_eth_stats_get`,
+`rte_eth_stats_reset`, `rte_eth_link_get` / `rte_eth_link_get_nowait`)
+are planned and decoded in [dpdk-stats.md](dpdk-stats.md) with a
+fail-closed health monitor; the runtime still needs those calls.

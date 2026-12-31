@@ -87,6 +87,13 @@ from .dpdkrss import (
     describe_dpdk_rss,
     random_rss_key,
 )
+from .dpdkstats import (
+    DpdkStatsPlan,
+    describe_dpdk_stats,
+    format_dpdk_stats_lines,
+    unpack_eth_link,
+    unpack_eth_stats,
+)
 from .ingest import IngestLoop, PcapSource
 from .threaded import ThreadedIngest
 from .livepath import (
@@ -2066,6 +2073,63 @@ def build_parser() -> argparse.ArgumentParser:
         "--json",
         action="store_true",
         help="emit one JSON document with the RSS hash update plan",
+    )
+
+    dpdk_stats_parser = subparsers.add_parser(
+        "dpdk-stats",
+        help="plan and decode DPDK port statistics and link status queries",
+    )
+    dpdk_stats_parser.add_argument(
+        "--port",
+        type=_nonnegative_int,
+        default=0,
+        metavar="N",
+        help="port id (default: 0)",
+    )
+    dpdk_stats_parser.add_argument(
+        "--reset-stats",
+        action="store_true",
+        help="include rte_eth_stats_reset before reading the counters",
+    )
+    dpdk_stats_parser.add_argument(
+        "--link-nowait",
+        action="store_true",
+        help="use rte_eth_link_get_nowait instead of the blocking call",
+    )
+    dpdk_stats_parser.add_argument(
+        "--stats-hex",
+        default=None,
+        metavar="HEX",
+        help="704-byte rte_eth_stats snapshot in hex to decode",
+    )
+    dpdk_stats_parser.add_argument(
+        "--stats-prev-hex",
+        default=None,
+        metavar="HEX",
+        help="previous rte_eth_stats snapshot in hex for a delta",
+    )
+    dpdk_stats_parser.add_argument(
+        "--link-hex",
+        default=None,
+        metavar="HEX",
+        help="8-byte rte_eth_link snapshot in hex to decode",
+    )
+    dpdk_stats_parser.add_argument(
+        "--expected-speed",
+        type=_positive_int,
+        default=None,
+        metavar="MBPS",
+        help="expected link speed in Mbps for the health verdict",
+    )
+    dpdk_stats_parser.add_argument(
+        "--require-full-duplex",
+        action="store_true",
+        help="treat a half-duplex link as degraded",
+    )
+    dpdk_stats_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="emit one JSON document with the plan and decoded snapshots",
     )
 
     dpdk_parser = subparsers.add_parser(
@@ -5696,6 +5760,56 @@ def _run_dpdk_rss(args: argparse.Namespace) -> int:
     return 0
 
 
+def _dpdk_stats_hex(name: str, value: str) -> bytes:
+    try:
+        return bytes.fromhex(value)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be hex bytes: {exc}") from exc
+
+
+def _run_dpdk_stats(args: argparse.Namespace) -> int:
+    try:
+        plan = DpdkStatsPlan(
+            port_id=args.port,
+            reset_stats=args.reset_stats,
+            link_nowait=args.link_nowait,
+        )
+        stats = None
+        if args.stats_hex is not None:
+            stats = unpack_eth_stats(
+                _dpdk_stats_hex("--stats-hex", args.stats_hex)
+            )
+        previous = None
+        if args.stats_prev_hex is not None:
+            previous = unpack_eth_stats(
+                _dpdk_stats_hex("--stats-prev-hex", args.stats_prev_hex)
+            )
+        link = None
+        if args.link_hex is not None:
+            link = unpack_eth_link(
+                _dpdk_stats_hex("--link-hex", args.link_hex)
+            )
+        document = describe_dpdk_stats(
+            plan,
+            stats=stats,
+            previous_stats=previous,
+            link=link,
+            expected_speed=args.expected_speed,
+            require_full_duplex=args.require_full_duplex,
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        json.dump(document, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+    else:
+        for line in format_dpdk_stats_lines(document):
+            print(line)
+    sys.stdout.flush()
+    return 0
+
+
 def _build_dpdk_init_plan(args: argparse.Namespace) -> DpdkInitPlan:
     eal = DpdkEalConfig(
         lcores=args.lcores,
@@ -6725,6 +6839,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_dpdk_reta(args)
     if args.command == "dpdk-rss":
         return _run_dpdk_rss(args)
+    if args.command == "dpdk-stats":
+        return _run_dpdk_stats(args)
     if args.command == "dpdk-replay":
         return _run_dpdk_replay(args)
     if args.command == "dpdk-mq-replay":

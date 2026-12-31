@@ -142,7 +142,12 @@ hash configuration plan is implemented in `firebreak.dpdkrss` /
 `firebreak dpdk-rss` (see [dpdk-rss.md](dpdk-rss.md)): the 24-byte
 `rte_eth_rss_conf` codec, deterministic and random 40-byte key generation,
 port hash-cap validation, and the `rte_eth_dev_rss_hash_update` /
-`rte_eth_dev_rss_hash_conf_get` steps. The AF_XDP
+`rte_eth_dev_rss_hash_conf_get` steps. The DPDK port statistics and
+link-status read side is implemented in `firebreak.dpdkstats` /
+`firebreak dpdk-stats` (see [dpdk-stats.md](dpdk-stats.md)): the 704-byte
+`rte_eth_stats` and 8-byte `rte_eth_link` codecs, the `rte_eth_stats_get` /
+`rte_eth_stats_reset` / `rte_eth_link_get(_nowait)` read plan, stats deltas,
+and a fail-closed `PortHealthMonitor` for link flaps and stats resets. The AF_XDP
 `poll()`/`sendto()` wakeup and readiness I/O layer is implemented in
 `firebreak.xdpio` (see [xdp-io.md](xdp-io.md)): `XdpSocketIo` wraps an open
 socket session with `kick()` (`sendto` wakeup), `poll()` readiness decoding,
