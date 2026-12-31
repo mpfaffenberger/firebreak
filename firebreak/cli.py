@@ -79,7 +79,11 @@ from .telemetry import (
     MetricsHttpServer,
     OtlpExportError,
     OtlpHttpExporter,
+    flow_table_metrics,
     live_path_metrics,
+    nat_metrics,
+    signature_metrics,
+    stream_metrics,
     validate_otlp_endpoint,
     write_dashboard,
     write_otlp,
@@ -286,6 +290,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="emit one JSON document with flow updates and flows",
     )
+    _add_stage_export_arguments(flows_parser)
     flows_parser.add_argument(
         "pcap", metavar="PCAP", help="classic pcap file to replay"
     )
@@ -302,6 +307,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="emit one JSON document with translations and mappings",
     )
+    _add_stage_export_arguments(nat_parser)
     nat_parser.add_argument(
         "pcap", metavar="PCAP", help="classic pcap file to replay"
     )
@@ -323,6 +329,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="emit one JSON document with matches, alerts and counters",
     )
+    _add_stage_export_arguments(scan_parser)
     scan_parser.add_argument(
         "pcap", metavar="PCAP", help="classic pcap file to scan"
     )
@@ -348,6 +355,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="emit one JSON document with stream matches, alerts and counters",
     )
+    _add_stage_export_arguments(stream_scan_parser)
     stream_scan_parser.add_argument(
         "pcap", metavar="PCAP", help="classic pcap file to scan"
     )
@@ -1522,6 +1530,60 @@ def _run_bench_suite(args: argparse.Namespace) -> int:
     return 0 if result.passed else 1
 
 
+def _add_stage_export_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--prometheus",
+        metavar="FILE",
+        help="write Prometheus text metrics for this stage to FILE",
+    )
+    parser.add_argument(
+        "--dashboard",
+        metavar="FILE",
+        help="write an HTML metrics dashboard for this stage to FILE",
+    )
+    parser.add_argument(
+        "--otlp-file",
+        metavar="FILE",
+        help="write the OTLP/HTTP JSON metrics request body to FILE",
+    )
+
+
+def _write_stage_exports(samples: list[Any], args: argparse.Namespace) -> bool:
+    # Write --prometheus/--dashboard/--otlp-file exports for a stage run.
+    if args.prometheus:
+        try:
+            write_prometheus(args.prometheus, samples)
+        except OSError as exc:
+            print(
+                f"error: cannot write metrics file {args.prometheus}: {exc}",
+                file=sys.stderr,
+            )
+            return False
+    if args.dashboard:
+        try:
+            write_dashboard(
+                args.dashboard,
+                samples,
+                generated_at=datetime.now(timezone.utc),
+            )
+        except OSError as exc:
+            print(
+                f"error: cannot write dashboard file {args.dashboard}: {exc}",
+                file=sys.stderr,
+            )
+            return False
+    if args.otlp_file:
+        try:
+            write_otlp(args.otlp_file, samples)
+        except OSError as exc:
+            print(
+                f"error: cannot write OTLP file {args.otlp_file}: {exc}",
+                file=sys.stderr,
+            )
+            return False
+    return True
+
+
 def _run_flows(args: argparse.Namespace) -> int:
     try:
         packets = list(iter_pcap_file(args.pcap))
@@ -1538,6 +1600,11 @@ def _run_flows(args: argparse.Namespace) -> int:
         if update is not None
     ]
     summary = table.summary()
+
+    if not _write_stage_exports(
+        flow_table_metrics(summary, engine="cpu-flow-table"), args
+    ):
+        return 1
 
     if args.json:
         document = {
@@ -1606,6 +1673,11 @@ def _run_nat(args: argparse.Namespace) -> int:
     table = NatTable(nat_rules)
     outcomes = [table.process(packet) for packet in packets]
     summary = table.summary()
+
+    if not _write_stage_exports(
+        nat_metrics(summary, engine="cpu-nat"), args
+    ):
+        return 1
 
     if args.json:
         document = {
@@ -1701,6 +1773,14 @@ def _run_scan(args: argparse.Namespace) -> int:
             )
             return 1
 
+    if not _write_stage_exports(
+        signature_metrics(
+            summary, alerts=alert_log.summary(), engine="cpu-signatures"
+        ),
+        args,
+    ):
+        return 1
+
     if args.json:
         document = {
             "engine": "cpu-signatures",
@@ -1780,6 +1860,14 @@ def _run_stream_scan(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 1
+
+    if not _write_stage_exports(
+        stream_metrics(
+            summary, alerts=alert_log.summary(), engine="cpu-stream-signatures"
+        ),
+        args,
+    ):
+        return 1
 
     if args.json:
         document = {
