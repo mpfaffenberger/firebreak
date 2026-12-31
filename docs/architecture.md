@@ -103,6 +103,11 @@ Firebreak is an experimental GPU-accelerated packet classifier and intrusion-det
   fails closed (log, never mark) on missing, mismatched, stale, or
   non-pass/drop entries; `run_xdp_actions`/`firebreak xdp-apply` replay a
   pcap through it; see [xdp-actions.md](xdp-actions.md).
+- Phase 4 AF_XDP I/O reference: `firebreak.xdpio` adds the `poll()`
+  readiness and `sendto()` wakeup syscall layer on top of
+  `XdpSocketSession` (`XdpSocketIo`, `LinuxXdpIoSyscall`), attaches
+  `XdpRingBuffer` views to the mapped rings, and decodes poll results with
+  `XDP_RING_NEED_WAKEUP`-aware kicks; see [xdp-io.md](xdp-io.md).
 - Real AF_XDP/DPDK socket ingestion and real eBPF/XDP program integration
   remain open.
 
@@ -817,7 +822,44 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     `tests/test_dpdkinit.py` (29 tests); no GPU code changed, and the RTX
     3090 smoke test was run separately. See [dpdk-init.md](dpdk-init.md).
 
-41. **Phase 4 DPDK bring-up executor, rollback, and teardown session
+40. **Phase 4 AF_XDP statistics/options queries (`firebreak.xdpabi`,
+    `firebreak.xdpexec`, `firebreak xdp-exec`).** Adds the
+    `XDP_STATISTICS`/`XDP_OPTIONS` UAPI codecs: `XdpStatistics` holds the six
+    little-endian `u64` counters (`rx_dropped`, `rx_invalid_descs`,
+    `tx_invalid_descs`, `rx_ring_full`, `rx_fill_ring_empty_descs`,
+    `tx_ring_empty_descs`) and `unpack_statistics` zero-fills counters from
+    shorter payloads sent by older kernels; `XdpOptions` carries the `u32`
+    flags with `XDP_OPTIONS_ZEROCOPY` (`zerocopy`) and preserves unknown
+    future bits (`unknown_flags`). `XdpSocketSession.statistics()` and
+    `options()` issue `getsockopt(SOL_XDP, XDP_STATISTICS/XDP_OPTIONS)`
+    through the injectable boundary, decode the result, append an
+    `XdpCallRecord`, cache it in `statistics_result`/`options_result`, and
+    render it in `to_dict()`; querying a closed session raises. `firebreak
+    xdp-exec --query-statistics --query-options` queries after bind on Linux
+    and previews the two getsockopt steps (`queries` + `sequence`) on
+    `--dry-run`. Tested in `tests/test_xdpabi.py` and
+    `tests/test_xdpexec.py` with the simulated kernel on the RTX 3090 host;
+    no GPU code changed. See [xdp-abi.md](xdp-abi.md) and
+    [xdp-exec.md](xdp-exec.md).
+
+41. **Phase 4 AF_XDP `poll()`/`sendto()` wakeup I/O layer
+    (`firebreak.xdpio`).** Adds the I/O syscall pair a real AF_XDP pump needs
+    on top of `XdpSocketSession`: `pack_pollfd`/`unpack_pollfd` encode 8-byte
+    `struct pollfd`, `XdpPollResult` decodes
+    `POLLIN`/`POLLOUT`/`POLLERR`/`POLLHUP`/`POLLNVAL`, and `XdpSocketIo`
+    issues the AF_XDP wakeup `sendto(fd, NULL, 0, MSG_DONTWAIT, NULL, 0)`
+    (`kick`), calls `poll()` with decoded results and counters, attaches
+    `XdpRingBuffer` views over the session's mapped `rx`/`tx`/`fill`/
+    `completion` rings (`ring`), and kicks only when
+    `XDP_RING_NEED_WAKEUP` is set (`kick_if_needed`). `LinuxXdpIoSyscall`
+    extends `LinuxXdpSocketSyscall` with libc `poll()`/`sendto()` wrappers
+    and errno translation; the injectable boundary lets tests exercise real
+    allocated ring buffers and a simulated kernel on the Windows RTX 3090
+    host. Closed sessions reject I/O operations. Tested in
+    `tests/test_xdpio.py` (18 tests); no GPU code changed, and the RTX 3090
+    smoke test was run separately. See [xdp-io.md](xdp-io.md).
+
+42. **Phase 4 DPDK bring-up executor, rollback, and teardown session
     (`firebreak.dpdkexec`).** Executes `DpdkInitPlan.steps()` in order over
     an injectable `DpdkRuntime` boundary (`eal_init`,
     `eth_dev_count_avail`, `pktmbuf_pool_create`, `eth_dev_configure`,

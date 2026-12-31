@@ -72,6 +72,20 @@ the kernel, the four `XdpMapping` records, and the executed `calls`
   document with the kernel offsets, fd, UMEM allocation, mappings with
   addresses, and executed calls).
 
+## Statistics and options queries
+
+`XdpSocketSession.statistics()` issues `getsockopt(fd, SOL_XDP,
+XDP_STATISTICS)` through the same injectable boundary, decodes the
+`xdp_statistics` counters (shorter payloads from older kernels zero-fill the
+counters they did not report), appends an `XdpCallRecord` to `calls`, caches
+the result in `statistics_result`, and returns the `XdpStatistics`.
+`options()` does the same for `XDP_OPTIONS`, returning the decoded
+`XdpOptions` flags (`zerocopy` for `XDP_OPTIONS_ZEROCOPY`). Both raise
+`XdpSyscallError` when the kernel rejects the query, `XdpExecError` for a
+malformed payload, and `XdpExecError` when the session is already closed.
+`to_dict()` adds `statistics` and `options` (the decoded documents, or
+`null` until the first query).
+
 `describe_xdp_socket(plan, offsets=None, umem_reg_version=2)` resolves the
 same setup without syscalls: the plan document plus the ordered `sequence`
 of calls and ring mmaps. Without `offsets` it previews the reference x86_64
@@ -83,17 +97,25 @@ always maps the kernel-reported offsets.
 ```
 python -m firebreak xdp-exec --ifindex 2 --chunks 2048 --dry-run
 python -m firebreak xdp-exec --rx-ring-size 128 --tx-ring-size 32 --dry-run --json
+python -m firebreak xdp-exec --query-statistics --query-options --dry-run
 ```
 
 Options match `xdp-config`: `--ifindex N`, `--queue N`, `--chunk-size N`,
 `--chunks N`, `--headroom N`, `--rx-ring-size N`, `--tx-ring-size N`,
 `--umem-addr ADDR`, `--page-size N`, `--bind-flags FLAGS`,
 `--shared-umem-fd FD`, `--umem-flags FLAGS`, `--tx-metadata-len N`,
-`--umem-reg-version {1,2}`, plus `--dry-run` and `--json`.
+`--umem-reg-version {1,2}`, plus `--query-statistics`, `--query-options`,
+`--dry-run`, and `--json`.
 
 - `--dry-run` prints the resolved setup without issuing syscalls (the
   ordered calls, UMEM allocation, ring mmaps from the reference layout, and
   bind), or the plan document with `--json`. Usable on any host.
+- `--query-statistics` and `--query-options` query `XDP_STATISTICS` and
+  `XDP_OPTIONS` after bind on Linux and include the decoded records in the
+  session text/JSON output (`Statistics:` / `Options:` lines). With
+  `--dry-run` the same flags preview the two getsockopt steps in the
+  `sequence` and list them in `queries`; a failed query still closes the
+  session and exits `1`.
 - Without `--dry-run`, the setup is executed with the real syscalls and the
   CLI prints the session summary, or the session document with `--json`.
   The session is closed on exit (rings unmapped, fd closed), so `xdp-exec`
@@ -112,12 +134,19 @@ closes. `tests/test_xdpexec.py` covers the ctypes wrapper (fake libc, errno
 translation, platform guard), plan execution and UMEM address patching,
 UMEM seeding, explicit addresses, v1/v2 offsets decode, rollback on failures
 at every stage, close ordering and error reporting, `describe_xdp_socket`,
-and the `xdp-exec` CLI text/JSON/error paths.
+and the `xdp-exec` CLI text/JSON/error paths. It also covers the
+`XDP_STATISTICS`/`XDP_OPTIONS` queries: the simulated kernel serves both
+payloads, short statistics payloads zero-fill, closed-session queries raise,
+kernel errors and malformed/oversized/non-bytes payloads surface as
+`XdpSyscallError`/`XdpExecError`, `describe_xdp_socket` previews the query
+steps, and the CLI dry-run and session text output include the decoded
+records.
 
 ## Out of scope
 
-Pumping packets on `poll()`/`sendto()` (the packet I/O loop), attaching the
-socket to `XdpRingBuffer`/`XdpSource`/`XdpVerdictSink`, `XDP_STATISTICS` and
-`XDP_OPTIONS` decoders, multi-queue AF_XDP, real AF_XDP syscalls against a
-live kernel from the Windows host (there is none), and the eBPF instruction
-model/interpreter (#80).
+The `poll()`/`sendto()` wakeup and readiness I/O layer lives in
+`firebreak.xdpio` (see [xdp-io.md](xdp-io.md)); the full packet pump loop,
+attaching the session to `XdpRingBuffer`/`XdpSource`/`XdpVerdictSink`,
+multi-queue AF_XDP, real AF_XDP syscalls against a live kernel from the
+Windows host (there is none), and the eBPF instruction model/interpreter
+(#80) remain out of scope.

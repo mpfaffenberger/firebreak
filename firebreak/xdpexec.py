@@ -20,9 +20,10 @@ executes that plan against a Linux AF_XDP socket, mirroring
   to ``plan.ifindex``/``plan.queue_id``; any failure unmaps the regions
   mapped so far and closes the fd before the error is re-raised.
 - :class:`XdpSocketSession` owns the fd, UMEM buffer, decoded offsets, and
-  ring mappings; ``close()`` unmaps every region and closes the fd
-  (attempting every cleanup), and ``to_dict()`` renders the session as one
-  JSON-friendly document.
+  ring mappings; ``statistics()`` and ``options()`` query
+  ``XDP_STATISTICS``/``XDP_OPTIONS`` on the open socket; ``close()`` unmaps
+  every region and closes the fd (attempting every cleanup), and
+  ``to_dict()`` renders the session as one JSON-friendly document.
 - :func:`describe_xdp_socket` resolves the same setup without syscalls,
   which is the ``firebreak xdp-exec --dry-run`` path.
 
@@ -48,12 +49,20 @@ from .xdpabi import (
     XDP_MMAP_OFFSETS,
     XDP_MMAP_OFFSETS_SIZE,
     XDP_OPTION_NAMES,
+    XDP_OPTIONS,
+    XDP_OPTIONS_SIZE,
+    XDP_STATISTICS,
+    XDP_STATISTICS_SIZE,
     XdpMmapOffsets,
+    XdpOptions,
     XdpSockoptCall,
     XdpSocketPlan,
+    XdpStatistics,
     pack_umem_reg,
     reference_mmap_offsets,
     unpack_mmap_offsets,
+    unpack_options,
+    unpack_statistics,
 )
 
 SOCK_RAW = 3
@@ -387,7 +396,10 @@ class XdpSocketSession:
     zero, which ``umem_allocated`` and ``umem_size`` (the allocation length,
     else ``0``) record. ``offsets`` is the ``XDP_MMAP_OFFSETS`` layout the
     kernel returned and ``mappings`` are the four ring regions mapped at it.
-    ``calls`` records every step that succeeded.
+    ``calls`` records every step that succeeded. ``statistics_result`` and
+    ``options_result`` hold the last decoded ``XDP_STATISTICS`` and
+    ``XDP_OPTIONS`` results (``None`` until queried with :meth:`statistics`
+    and :meth:`options`).
     """
 
     def __init__(
@@ -417,6 +429,8 @@ class XdpSocketSession:
         self.closed = False
         self.closed_mappings: list[str] = []
         self.closed_fd: int | None = None
+        self.statistics_result: XdpStatistics | None = None
+        self.options_result: XdpOptions | None = None
         self._syscall = syscall
         self._umem_buffer = umem_buffer
 
@@ -427,6 +441,11 @@ class XdpSocketSession:
         self.close()
         return False
 
+    @property
+    def syscall(self) -> Any:
+        """Return the syscall boundary used to set up the socket."""
+        return self._syscall
+
     def mapping(self, name: str) -> XdpMapping:
         """Return the mapped region called ``name`` (rx/tx/fill/completion)."""
         for mapping in self.mappings:
@@ -434,6 +453,94 @@ class XdpSocketSession:
                 return mapping
         known = ", ".join(mapping.name for mapping in self.mappings)
         raise KeyError(f"unknown ring mapping {name!r}; known {known}")
+
+    def _require_open(self, operation: str) -> None:
+        if self.closed:
+            raise XdpExecError(
+                f"{operation} on a closed AF_XDP socket session"
+            )
+
+    def _query(
+        self, option: int, name: str, length: int
+    ) -> bytes:
+        operation = f"getsockopt({name})"
+        raw = _invoke(
+            operation,
+            self._syscall.getsockopt,
+            self.fd,
+            SOL_XDP,
+            option,
+            length,
+        )
+        if not isinstance(raw, (bytes, bytearray)):
+            raise XdpExecError(
+                f"{operation} returned {type(raw).__name__}, "
+                "expected bytes"
+            )
+        raw = bytes(raw)
+        if len(raw) > length:
+            raise XdpExecError(
+                f"{operation} returned {len(raw)} bytes for a "
+                f"{length}-byte request"
+            )
+        return raw
+
+    def statistics(self) -> XdpStatistics:
+        """Query ``XDP_STATISTICS`` on the open socket.
+
+        Issues ``getsockopt(fd, SOL_XDP, XDP_STATISTICS)`` through the
+        syscall boundary, decodes the kernel's ``xdp_statistics`` counters,
+        records the call in ``calls``, caches the result in
+        ``statistics_result``, and returns it.
+        """
+        operation = "getsockopt(XDP_STATISTICS)"
+        self._require_open(operation)
+        raw = self._query(
+            XDP_STATISTICS, "XDP_STATISTICS", XDP_STATISTICS_SIZE
+        )
+        try:
+            stats = unpack_statistics(raw)
+        except ValueError as exc:
+            raise XdpExecError(
+                f"invalid XDP_STATISTICS payload: {exc}"
+            ) from exc
+        self.statistics_result = stats
+        self.calls.append(
+            XdpCallRecord(
+                "getsockopt",
+                "XDP_STATISTICS",
+                XDP_STATISTICS_SIZE,
+                f"{len(raw)} bytes",
+            )
+        )
+        return stats
+
+    def options(self) -> XdpOptions:
+        """Query ``XDP_OPTIONS`` on the open socket.
+
+        Issues ``getsockopt(fd, SOL_XDP, XDP_OPTIONS)`` through the syscall
+        boundary, decodes the socket's mode flags, records the call in
+        ``calls``, caches the result in ``options_result``, and returns it.
+        """
+        operation = "getsockopt(XDP_OPTIONS)"
+        self._require_open(operation)
+        raw = self._query(XDP_OPTIONS, "XDP_OPTIONS", XDP_OPTIONS_SIZE)
+        try:
+            options = unpack_options(raw)
+        except ValueError as exc:
+            raise XdpExecError(
+                f"invalid XDP_OPTIONS payload: {exc}"
+            ) from exc
+        self.options_result = options
+        self.calls.append(
+            XdpCallRecord(
+                "getsockopt",
+                "XDP_OPTIONS",
+                XDP_OPTIONS_SIZE,
+                f"flags=0x{options.flags:x}",
+            )
+        )
+        return options
 
     def close(self) -> list[str]:
         """Unmap every ring region and close the socket fd.
@@ -491,6 +598,16 @@ class XdpSocketSession:
             mapping.to_dict() for mapping in self.mappings
         ]
         document["calls"] = [record.to_dict() for record in self.calls]
+        document["statistics"] = (
+            self.statistics_result.to_dict()
+            if self.statistics_result is not None
+            else None
+        )
+        document["options"] = (
+            self.options_result.to_dict()
+            if self.options_result is not None
+            else None
+        )
         if self.closed:
             document["closed_mappings"] = list(self.closed_mappings)
             document["closed_fd"] = self.closed_fd
@@ -713,6 +830,8 @@ def describe_xdp_socket(
     offsets: XdpMmapOffsets | None = None,
     umem_reg_version: int = 2,
     offsets_source: str | None = None,
+    query_statistics: bool = False,
+    query_options: bool = False,
 ) -> dict[str, Any]:
     """Describe what :func:`execute_xdp_socket` would issue, without syscalls.
 
@@ -765,5 +884,33 @@ def describe_xdp_socket(
         f"bind(sockaddr_xdp, ifindex {plan.ifindex}, "
         f"queue {plan.queue_id}) -> ok"
     )
+    queries: list[dict[str, Any]] = []
+    if query_statistics:
+        queries.append(
+            {
+                "option": XDP_STATISTICS,
+                "name": "XDP_STATISTICS",
+                "length": XDP_STATISTICS_SIZE,
+            }
+        )
+    if query_options:
+        queries.append(
+            {
+                "option": XDP_OPTIONS,
+                "name": "XDP_OPTIONS",
+                "length": XDP_OPTIONS_SIZE,
+            }
+        )
+    document["queries"] = queries
+    for query in queries:
+        result = (
+            "xdp_statistics counters"
+            if query["name"] == "XDP_STATISTICS"
+            else "xdp_options flags"
+        )
+        sequence.append(
+            f"getsockopt({query['name']}, {query['length']} bytes) -> "
+            f"{result}"
+        )
     document["sequence"] = sequence
     return document

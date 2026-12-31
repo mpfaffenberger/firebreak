@@ -119,19 +119,24 @@ setup executor is implemented in `firebreak.xdpexec` / `firebreak xdp-exec`
 none is supplied and patches its address into `xdp_umem_reg`, issues the
 ordered `setsockopt` calls, decodes the kernel's `XDP_MMAP_OFFSETS`, maps the
 four ring regions, and binds, rolling back on failure; `close()` unmaps the
-rings and closes the fd. The DPDK EAL/mempool/port bring-up planner is
+rings and closes the fd. The open session can also query `XDP_STATISTICS`
+counters and `XDP_OPTIONS` flags (`XdpSocketSession.statistics()`/`options()`,
+`xdp-exec --query-statistics --query-options`). The DPDK EAL/mempool/port
+bring-up planner is
 implemented in `firebreak.dpdkinit` / `firebreak dpdk-plan` (see
 [dpdk-init.md](dpdk-init.md)): validated `rte_eal_init` argv, mempool sizing,
 port offload/RSS/queue configuration, and the ordered ethdev setup steps up to
-`rte_eth_dev_start`. The bring-up executor is implemented in
+`rte_eth_dev_start`. The AF_XDP `poll()`/`sendto()` wakeup and readiness I/O
+layer is implemented in `firebreak.xdpio` (see [xdp-io.md](xdp-io.md)):
+`XdpSocketIo` wraps an open socket session with `kick()` (`sendto` wakeup),
+`poll()` readiness decoding, `ring(name)` views over the kernel-mapped ring
+memory, and `kick_if_needed()` for `XDP_RING_NEED_WAKEUP`. The bring-up executor is implemented in
 `firebreak.dpdkexec` (see [dpdk-exec.md](dpdk-exec.md)): it runs the plan
 steps over an injectable ethdev runtime boundary with a
 `SimulatedDpdkRuntime` reference model for tests, records completed calls,
 rolls back created ports and mempools in reverse order when a step fails, and
 returns a session whose idempotent `close()` stops started ports, closes
-configured ports, and frees mempools while attempting every cleanup. Pumping
-packets on `poll()`/`sendto()`, a Linux `libdpdk` runtime behind that
-executor, and the eBPF instruction model/interpreter (#80) remain open.
+configured ports, and frees mempools while attempting every cleanup. The full AF_XDP packet pump loop, a Linux `libdpdk` runtime behind that executor, and the eBPF instruction model/interpreter (#80) remain open.
 
 ## Phase 5 — Ecosystem
 
