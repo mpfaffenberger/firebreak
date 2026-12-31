@@ -93,7 +93,8 @@ kernel-shim path (`VerdictShimPath`, `xdp-replay`/`dpdk-replay
 `xdp-apply`, `dpdk-replay`, and `dpdk-mq-replay` can serve their combined
 metric families over HTTP with `--serve [HOST:]PORT` /
 `--serve-seconds N` (the same `/metrics`, `/`, and `/healthz` routes as
-`live-apply --serve`).
+`live-apply --serve`), and `flows`, `nat`, `scan`, and `stream-scan` do the
+same for their stage metric families.
 Real AF_XDP/DPDK socket adapters and real eBPF/XDP program integration remain
 open. See [docs/live-path.md](docs/live-path.md),
 [docs/ingest.md](docs/ingest.md), [docs/xdp.md](docs/xdp.md),
@@ -151,7 +152,9 @@ python -m firebreak scan --signatures path\to\signatures.yaml --alerts path\to\a
 python -m firebreak stream-scan --signatures path\to\signatures.yaml path\to\trace.pcap
 python -m firebreak stream-scan --signatures path\to\signatures.yaml --alerts path\to\stream-alerts.jsonl path\to\trace.pcap
 python -m firebreak flows --prometheus flows.prom path\to\trace.pcap
+python -m firebreak flows --serve 127.0.0.1:9105 --serve-seconds 5 path\to\trace.pcap
 python -m firebreak scan --signatures path\to\signatures.yaml --prometheus scan.prom path\to\trace.pcap
+python -m firebreak scan --signatures path\to\signatures.yaml --serve 127.0.0.1:9105 --serve-seconds 5 path\to\trace.pcap
 python -m firebreak live-apply --rules path\to\rules.yaml path\to\trace.pcap
 python -m firebreak live-apply --rules path\to\rules.yaml --reload 2=path\to\strict.yaml path\to\trace.pcap
 python -m firebreak live-apply --engine gpu --rules path\to\rules.yaml path\to\trace.pcap

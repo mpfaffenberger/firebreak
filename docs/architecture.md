@@ -126,7 +126,9 @@ Firebreak is an experimental GPU-accelerated packet classifier and intrusion-det
   [telemetry.md](telemetry.md) and [bench-suite.md](bench-suite.md). The
   pipeline commands `ingest`, `xdp-replay`, `xdp-apply`, `dpdk-replay`, and
   `dpdk-mq-replay` serve their combined samples over HTTP with
-  `--serve [HOST:]PORT` / `--serve-seconds N` (decision 32).
+  `--serve [HOST:]PORT` / `--serve-seconds N` (decision 32), and the stage
+  commands `flows`, `nat`, `scan`, and `stream-scan` serve their stage
+  metric families the same way (decision 33).
 
 ### IDS path
 
@@ -648,3 +650,18 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     `tests/test_pipeline_serve.py` on the CPU reference and
     `tests/test_gpu_pipeline_serve.py` on the RTX 3090. See
     [telemetry.md](telemetry.md).
+33. **Phase 5 stage HTTP metrics endpoint (`--serve` on `flows`, `nat`,
+    `scan`, `stream-scan`).** The four stage commands accept
+    `--serve [HOST:]PORT` and `--serve-seconds N` and serve the same stage
+    metric samples (`flow_table_metrics`, `nat_metrics`,
+    `signature_metrics`, `stream_metrics`, including alert severity samples)
+    their `--prometheus`/`--dashboard`/`--otlp-file` exports write through
+    `MetricsHttpServer`: `/metrics`, the HTML dashboard at `/` and
+    `/dashboard`, and `ok` at `/healthz`, with the stage `engine` labels
+    (`cpu-flow-table`, `cpu-nat`, `cpu-signatures`/`gpu-signatures`,
+    `cpu-stream-signatures`). The scrape URL goes to stderr before stdout so
+    `--json` stays one JSON document; bind failures exit `1`, and
+    `--serve-seconds` without `--serve` exits `2`. Tested in
+    `tests/test_stage_serve.py` on the CPU reference and
+    `tests/test_gpu_stage_serve.py` on the RTX 3090 (`scan --engine gpu
+    --serve`). See [telemetry.md](telemetry.md).

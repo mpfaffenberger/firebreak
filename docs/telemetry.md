@@ -440,10 +440,10 @@ sample with the `engine` label, and add `firebreak_build_info` unless
 stream-scan` accept the same export flags:
 
 ```
-firebreak flows [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAP
-firebreak nat --nat FILE [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAP
-firebreak scan --signatures FILE [--alerts FILE] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAP
-firebreak stream-scan --signatures FILE [--alerts FILE] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAP
+firebreak flows [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT [--serve-seconds N]] PCAP
+firebreak nat --nat FILE [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT [--serve-seconds N]] PCAP
+firebreak scan --signatures FILE [--alerts FILE] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT [--serve-seconds N]] PCAP
+firebreak stream-scan --signatures FILE [--alerts FILE] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT [--serve-seconds N]] PCAP
 firebreak bench-suite --suite FILE [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE]
 ```
 
@@ -491,6 +491,36 @@ Example:
 
 ```
 firebreak ingest --rules rules.yaml --serve 127.0.0.1:9105 --serve-seconds 5 trace.pcap
+```
+
+### Stage HTTP scrape endpoint
+
+`firebreak flows`, `firebreak nat`, `firebreak scan`, and `firebreak
+stream-scan` also accept `--serve [HOST:]PORT` and `--serve-seconds N` and
+serve the same samples their `--prometheus`/`--dashboard`/`--otlp-file`
+exports write over HTTP with the `MetricsHttpServer` routes: `/metrics`
+(Prometheus text), `/` and `/dashboard` (HTML dashboard), and `/healthz`
+(`ok`). The served bytes at `/metrics` match the `--prometheus FILE` export
+for the same run, including the flow-table, NAT, signature, and stream
+engine labels and the `firebreak_ids_alerts_*`/`firebreak_stream_alerts_*`
+severity samples. The flags combine freely with the file exports and with
+`--json` or text output.
+
+- After treating the pcap, the command starts the endpoint and prints
+  `metrics scrape endpoint: http://HOST:PORT/metrics` to stderr before the
+  normal stdout output, so `--json` stdout stays one JSON document.
+- Without `--serve-seconds` the command blocks until Ctrl+C; with
+  `--serve-seconds N` it serves for N seconds and exits `0`.
+- `--serve-seconds` without `--serve` prints
+  `error: --serve-seconds requires --serve` to stderr and exits `2`.
+- A bind failure prints `error: cannot serve metrics on HOST:PORT: ...` to
+  stderr, prints nothing to stdout, and exits `1`.
+
+Example:
+
+```
+firebreak flows --serve 127.0.0.1:9105 --serve-seconds 5 trace.pcap
+firebreak scan --signatures signatures.yaml --engine gpu --serve 127.0.0.1:9105 --serve-seconds 5 trace.pcap
 ```
 
 `firebreak bench-suite` writes the `bench_suite_metrics` samples for the
@@ -751,8 +781,7 @@ server.stop()
 ## Follow-ups
 
 - A background exporter process that scrapes a pipeline while it is still
-  running (the replay commands serve their final snapshot with `--serve`),
-  and per-stage HTTP endpoints for `flows`, `nat`, `scan`, and
-  `stream-scan`.
+  running (the replay and stage commands serve their final snapshot with
+  `--serve`).
 - StatsD shipping and multi-run time-series history.
 - Grafana dashboard JSON built on the metric names above.

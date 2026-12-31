@@ -117,7 +117,10 @@ payload signature scanner, and TCP stream scanner are exported through
 `firebreak bench-suite --prometheus/--dashboard/--otlp-file`: suite and check
 pass/fail gauges, counter-match, baseline/candidate throughput and latency,
 and signed change fractions labeled with `suite`, `check`, and
-`benchmark_engine`; see [telemetry.md](telemetry.md).
+`benchmark_engine`; see [telemetry.md](telemetry.md). Stage commands
+`flows`, `nat`, `scan`, and `stream-scan` also serve their metric families
+over HTTP with `--serve [HOST:]PORT` / `--serve-seconds N` (see
+[telemetry.md](telemetry.md)).
 
 Packaging and setup docs for the 3090 host are in
 [setup.md](setup.md), with the `firebreak doctor` environment self-check
