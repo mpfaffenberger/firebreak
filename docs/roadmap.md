@@ -76,11 +76,12 @@ application are still open.
 - [x] Optional dashboards and telemetry exporters.
 
 Phase 5 note: live-path telemetry exporters are implemented in
-`firebreak.telemetry` / `firebreak live-apply --prometheus/--dashboard/--serve`
-(Prometheus text export, a self-contained HTML dashboard, and an HTTP scrape
-endpoint serving `/metrics`, the dashboard at `/`, and `/healthz`; see
-[telemetry.md](telemetry.md)). OTLP shipping and metric families for other
-stages remain open.
+`firebreak.telemetry` / `firebreak live-apply
+--prometheus/--dashboard/--serve/--otlp-file/--otlp-endpoint` (Prometheus text
+export, a self-contained HTML dashboard, an HTTP scrape endpoint serving
+`/metrics`, the dashboard at `/`, and `/healthz`, and an OTLP/HTTP JSON metrics
+exporter for pushing the same samples to an OpenTelemetry collector; see
+[telemetry.md](telemetry.md)). Metric families for other stages remain open.
 
 Packaging and setup docs for the 3090 host are in
 [setup.md](setup.md), with the `firebreak doctor` environment self-check

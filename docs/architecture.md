@@ -86,9 +86,12 @@ Firebreak is an experimental GPU-accelerated packet classifier and intrusion-det
 
 - Phase 5 reference: `firebreak.telemetry` exports live-path metrics as
   Prometheus text (`live-apply --prometheus FILE`), a self-contained HTML
-  dashboard (`live-apply --dashboard FILE`), and serves the same samples over
-  HTTP via `MetricsHttpServer` / `live-apply --serve [HOST:]PORT` (`/metrics`,
-  dashboard at `/`, `ok` at `/healthz`); see [telemetry.md](telemetry.md).
+  dashboard (`live-apply --dashboard FILE`), serves the same samples over HTTP
+  via `MetricsHttpServer` / `live-apply --serve [HOST:]PORT` (`/metrics`,
+  dashboard at `/`, `ok` at `/healthz`), and exports them as OTLP/HTTP JSON
+  (`otlp_metrics_request`/`render_otlp_json`/`write_otlp`,
+  `live-apply --otlp-file`; `OtlpHttpExporter`,
+  `live-apply --otlp-endpoint/--otlp-header`); see [telemetry.md](telemetry.md).
   Exporters for other stages remain open.
 
 ### IDS path

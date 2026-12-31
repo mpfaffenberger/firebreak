@@ -77,8 +77,12 @@ from .streams import StreamScanner, stream_match_to_dict
 from .telemetry import (
     DEFAULT_SCRAPE_HOST,
     MetricsHttpServer,
+    OtlpExportError,
+    OtlpHttpExporter,
     live_path_metrics,
+    validate_otlp_endpoint,
     write_dashboard,
+    write_otlp,
     write_prometheus,
 )
 from .xdp import (
@@ -169,6 +173,28 @@ def _serve_endpoint(value: str) -> tuple[str, int]:
             f"port must be between 0 and 65535, got {port}"
         )
     return host_text, port
+
+
+def _otlp_endpoint(value: str) -> str:
+    try:
+        return validate_otlp_endpoint(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _header_spec(value: str) -> tuple[str, str]:
+    name, sep, header_value = value.partition("=")
+    name = name.strip()
+    header_value = header_value.strip()
+    if not sep or not name or not header_value:
+        raise argparse.ArgumentTypeError(
+            f"expected NAME=VALUE, got {value!r}"
+        )
+    if any(ch in name or ch in header_value for ch in "\r\n"):
+        raise argparse.ArgumentTypeError(
+            f"header name and value must be single-line, got {value!r}"
+        )
+    return name, header_value
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -395,6 +421,26 @@ def build_parser() -> argparse.ArgumentParser:
         "--dashboard",
         metavar="FILE",
         help="write a static HTML metrics dashboard to FILE",
+    )
+    live_apply_parser.add_argument(
+        "--otlp-file",
+        metavar="FILE",
+        help="write the OTLP/HTTP JSON metrics request body to FILE",
+    )
+    live_apply_parser.add_argument(
+        "--otlp-endpoint",
+        type=_otlp_endpoint,
+        default=None,
+        metavar="URL",
+        help="POST the OTLP/HTTP JSON metrics request to URL",
+    )
+    live_apply_parser.add_argument(
+        "--otlp-header",
+        action="append",
+        type=_header_spec,
+        default=None,
+        metavar="NAME=VALUE",
+        help="extra HTTP header for --otlp-endpoint (repeatable)",
     )
     live_apply_parser.add_argument(
         "--serve",
@@ -1788,6 +1834,9 @@ def _run_live_apply(args: argparse.Namespace) -> int:
     if args.serve_seconds is not None and args.serve is None:
         print("error: --serve-seconds requires --serve", file=sys.stderr)
         return 2
+    if args.otlp_header and args.otlp_endpoint is None:
+        print("error: --otlp-header requires --otlp-endpoint", file=sys.stderr)
+        return 2
     try:
         ruleset = load_rules_file(args.rules)
     except RuleError as exc:
@@ -1867,7 +1916,13 @@ def _run_live_apply(args: argparse.Namespace) -> int:
     metrics = path.metrics()
 
     export_metrics = None
-    if args.prometheus or args.dashboard or args.serve is not None:
+    if (
+        args.prometheus
+        or args.dashboard
+        or args.otlp_file
+        or args.otlp_endpoint
+        or args.serve is not None
+    ):
         export_metrics = live_path_metrics(metrics, engine=engine, gpu=gpu_name)
     if args.prometheus:
         try:
@@ -1891,6 +1946,36 @@ def _run_live_apply(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 1
+
+    if args.otlp_file:
+        try:
+            write_otlp(args.otlp_file, export_metrics)
+        except OSError as exc:
+            print(
+                f"error: cannot write OTLP file {args.otlp_file}: {exc}",
+                file=sys.stderr,
+            )
+            return 1
+    if args.otlp_endpoint:
+        otlp_headers = dict(args.otlp_header or [])
+        try:
+            exporter = OtlpHttpExporter(
+                args.otlp_endpoint, headers=otlp_headers
+            )
+            exported = exporter.export(export_metrics)
+        except OtlpExportError as exc:
+            print(
+                f"error: cannot export OTLP metrics to "
+                f"{args.otlp_endpoint}: {exc}",
+                file=sys.stderr,
+            )
+            return 1
+        print(
+            f"otlp export: {exported} samples to {args.otlp_endpoint} "
+            f"(HTTP {exporter.last_status})",
+            file=sys.stderr,
+        )
+        sys.stderr.flush()
 
     server: MetricsHttpServer | None = None
     if args.serve is not None:
