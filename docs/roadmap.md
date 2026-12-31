@@ -85,7 +85,8 @@ is modelled offline in `firebreak.xdpaction` / `firebreak xdp-apply` (a
 fixed XDP verdict map tagged with frame identity and policy generation plus
 a fail-closed action shim that applies `XDP_PASS`/`XDP_DROP`; see
 [xdp-actions.md](xdp-actions.md)), tested against the CPU reference and the
-RTX 3090. `ingest`, `xdp-replay`, `xdp-apply`, and `dpdk-replay` also serve
+RTX 3090 and opt-in wired into the AF_XDP/DPDK sinks as a kernel-shim path
+(`VerdictShimPath`, `xdp-replay`/`dpdk-replay --verdict-map-slots N`). `ingest`, `xdp-replay`, `xdp-apply`, and `dpdk-replay` also serve
 their combined metric samples over HTTP with `--serve [HOST:]PORT` /
 `--serve-seconds N` (the same `/metrics`, `/`, and `/healthz` routes as
 `live-apply --serve`; see [telemetry.md](telemetry.md)). Attaching either

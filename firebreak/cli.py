@@ -114,6 +114,7 @@ from .xdp import (
 )
 from .xdpaction import (
     VerdictMapSink,
+    VerdictShimPath,
     XdpActionShim,
     XdpActionResult,
     XdpVerdictMap,
@@ -612,6 +613,16 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     xdp_parser.add_argument(
+        "--verdict-map-slots",
+        type=_positive_int,
+        default=None,
+        metavar="N",
+        help=(
+            "route decisions through the XDP verdict map and action shim "
+            "with N slots (default: disabled)"
+        ),
+    )
+    xdp_parser.add_argument(
         "--chunk-size",
         type=_positive_int,
         default=2048,
@@ -767,6 +778,16 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "latch fail-closed quarantine after N consecutive classifier "
             "faults (default: disabled)"
+        ),
+    )
+    dpdk_parser.add_argument(
+        "--verdict-map-slots",
+        type=_positive_int,
+        default=None,
+        metavar="N",
+        help=(
+            "route decisions through the modelled verdict map and action shim "
+            "with N slots (default: disabled)"
         ),
     )
     dpdk_parser.add_argument(
@@ -1454,6 +1475,20 @@ def format_verdict_map_line(metrics: dict[str, Any]) -> str:
         f"{metrics['xdp_action_map_published']} published, "
         f"{metrics['xdp_action_map_overwrites']} overwrites, "
         f"{metrics['xdp_action_invalid_decisions']} invalid decisions"
+    )
+
+
+def format_verdict_shim_line(metrics: dict[str, Any], prefix: str) -> str:
+    return (
+        f"Verdict shim: {metrics[prefix + '_verdict_map_slots']} slots, "
+        f"{metrics[prefix + '_verdict_published']} published, "
+        f"{metrics[prefix + '_verdict_map_overwrites']} overwrites, "
+        f"{metrics[prefix + '_verdict_invalid_decisions']} invalid decisions, "
+        f"{metrics[prefix + '_verdict_fail_closed_drops']} fail-closed drops "
+        f"({metrics[prefix + '_verdict_missing_verdicts']} missing, "
+        f"{metrics[prefix + '_verdict_stale_verdicts']} stale, "
+        f"{metrics[prefix + '_verdict_mismatched_verdicts']} mismatched, "
+        f"{metrics[prefix + '_verdict_invalid_actions']} invalid actions)"
     )
 
 
@@ -2639,7 +2674,12 @@ def _run_xdp_replay(args: argparse.Namespace) -> int:
         return 2
 
     source = XdpSource(socket, peer)
-    sink = XdpVerdictSink(source)
+    verdict_path = (
+        VerdictShimPath(slots=args.verdict_map_slots)
+        if args.verdict_map_slots is not None
+        else None
+    )
+    sink = XdpVerdictSink(source, verdict_path=verdict_path)
     path = LivePath(
         classifier,
         max_inflight_batches=args.max_inflight,
@@ -2705,6 +2745,8 @@ def _run_xdp_replay(args: argparse.Namespace) -> int:
             print(line)
         print(format_ingest_ring_line(ingest_metrics))
         print(format_xdp_line(xdp_doc))
+        if verdict_path is not None:
+            print(format_verdict_shim_line(xdp_doc, "xdp"))
     sys.stdout.flush()
     _wait_on_metrics_server(server, args)
     return 0
@@ -2909,7 +2951,12 @@ def _run_dpdk_replay(args: argparse.Namespace) -> int:
         return 2
 
     source = DpdkSource(port, peer)
-    sink = DpdkVerdictSink(source)
+    verdict_path = (
+        VerdictShimPath(slots=args.verdict_map_slots)
+        if args.verdict_map_slots is not None
+        else None
+    )
+    sink = DpdkVerdictSink(source, verdict_path=verdict_path)
     path = LivePath(
         classifier,
         max_inflight_batches=args.max_inflight,
@@ -2975,6 +3022,8 @@ def _run_dpdk_replay(args: argparse.Namespace) -> int:
             print(line)
         print(format_ingest_ring_line(ingest_metrics))
         print(format_dpdk_line(dpdk_doc))
+        if verdict_path is not None:
+            print(format_verdict_shim_line(dpdk_doc, "dpdk"))
     sys.stdout.flush()
     _wait_on_metrics_server(server, args)
     return 0

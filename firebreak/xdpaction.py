@@ -30,6 +30,10 @@ rules can be tested offline on the CPU reference and the RTX 3090:
 - ``run_xdp_actions`` replays frames through ``LivePath`` in contiguous
   batches, publishes each batch's decisions into the map, and applies the
   shim to that batch before the next batch can overwrite the slots.
+- ``VerdictShimPath`` pairs a map, its publisher, and the shim to publish
+  and apply one decision at a time, and ``verdict_shim_metrics`` names its
+  counters; the AF_XDP and DPDK verdict sinks accept a ``VerdictShimPath``
+  as an optional kernel-shim path.
 
 ``firebreak xdp-apply`` replays a pcap through this stack (CPU or GPU engine).
 This is a reference model: it makes no BPF syscalls and loads no XDP program;
@@ -399,6 +403,92 @@ def xdp_action_metrics(
     }
     metrics.update(shim.metrics())
     return metrics
+
+
+class VerdictShimPath:
+    """Per-decision verdict-map publish plus kernel-shim apply path.
+
+    Pairs an ``XdpVerdictMap``, its ``VerdictMapSink`` publisher, and an
+    ``XdpActionShim`` so a live pump can route each decision through the same
+    kernel-shim boundary ``firebreak xdp-apply`` models: publish the decision
+    as a verdict entry stamped with ``generation`` and immediately apply that
+    frame's entry through the shim. Because each decision is applied right
+    after it is published, a later frame reusing an earlier frame's slot
+    cannot clobber an unapplied verdict: the map still counts the overwrite,
+    but no frame fails closed for it. ``verdict_map`` and ``shim`` may be
+    passed separately (for example a shim over a different map) to model
+    corrupt or mismatched kernel state.
+    """
+
+    def __init__(
+        self,
+        verdict_map: XdpVerdictMap | None = None,
+        shim: XdpActionShim | None = None,
+        *,
+        slots: int | None = None,
+        generation: int = 0,
+    ) -> None:
+        if verdict_map is not None and slots is not None:
+            raise ValueError("pass either verdict_map or slots, not both")
+        _check_nonnegative("generation", generation)
+        if verdict_map is None:
+            verdict_map = XdpVerdictMap(
+                DEFAULT_MAP_SLOTS if slots is None else slots
+            )
+        if shim is None:
+            shim = XdpActionShim(verdict_map)
+        self.verdict_map = verdict_map
+        self.shim = shim
+        self.publisher = VerdictMapSink(verdict_map, generation)
+        self.generation = generation
+
+    def apply(self, decision: LiveDecision) -> XdpActionResult:
+        """Publish ``decision`` and apply its entry through the shim."""
+        self.publisher.generation = self.generation
+        self.publisher.emit(decision)
+        return self.shim.apply(decision.index, self.generation)
+
+    def stats(self) -> dict[str, int]:
+        """Flatten the map, publisher, and shim counters (unprefixed)."""
+        return {
+            "map_slots": self.verdict_map.slots,
+            "map_overwrites": self.verdict_map.overwrites,
+            "published": self.verdict_map.published,
+            "invalid_decisions": self.publisher.invalid_decisions,
+            "fail_closed_drops": self.shim.fail_closed_drops,
+            "missing_verdicts": self.shim.missing_verdicts,
+            "stale_verdicts": self.shim.stale_verdicts,
+            "mismatched_verdicts": self.shim.mismatched_verdicts,
+            "invalid_actions": self.shim.invalid_actions,
+        }
+
+
+_VERDICT_SHIM_STAT_KEYS = (
+    "map_slots",
+    "map_overwrites",
+    "published",
+    "invalid_decisions",
+    "fail_closed_drops",
+    "missing_verdicts",
+    "stale_verdicts",
+    "mismatched_verdicts",
+    "invalid_actions",
+)
+
+
+def verdict_shim_metrics(
+    prefix: str, path: VerdictShimPath | None
+) -> dict[str, int]:
+    """Prefix a ``VerdictShimPath``'s counters, or zeros when disabled."""
+    stats = (
+        path.stats()
+        if path is not None
+        else {key: 0 for key in _VERDICT_SHIM_STAT_KEYS}
+    )
+    return {
+        f"{prefix}_verdict_{key}": stats[key]
+        for key in _VERDICT_SHIM_STAT_KEYS
+    }
 
 
 def _active_generation(path: LivePath) -> int:

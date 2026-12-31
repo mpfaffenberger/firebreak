@@ -86,7 +86,10 @@ userspace decisions are published into a fixed-size verdict map tagged with
 frame identity and policy generation, and the kernel-side shim applies
 `XDP_PASS`/`XDP_DROP` while failing closed (log, never mark) on missing,
 mismatched, stale, or non-pass/drop entries; see
-[docs/xdp-actions.md](docs/xdp-actions.md). `ingest`, `xdp-replay`,
+[docs/xdp-actions.md](docs/xdp-actions.md). The verdict map and action
+shim can also be opt-in wired into the AF_XDP and DPDK sinks as a
+kernel-shim path (`VerdictShimPath`, `xdp-replay`/`dpdk-replay
+--verdict-map-slots N`). `ingest`, `xdp-replay`,
 `xdp-apply`, and `dpdk-replay` can serve their combined metric families
 over HTTP with `--serve [HOST:]PORT` / `--serve-seconds N` (the same
 `/metrics`, `/`, and `/healthz` routes as `live-apply --serve`).
@@ -162,6 +165,8 @@ python -m firebreak xdp-apply --engine gpu --rules path\to\rules.yaml --map-slot
 python -m firebreak ingest --rules path\to\rules.yaml --serve 127.0.0.1:9105 --serve-seconds 5 path\to\trace.pcap
 python -m firebreak dpdk-replay --rules path\to\rules.yaml --mbuf-size 2048 path\to\trace.pcap
 python -m firebreak dpdk-replay --rules path\to\rules.yaml --mbuf-size 2048 --mbuf-segments 4 path\to\trace.pcap
+python -m firebreak xdp-replay --rules path\to\rules.yaml --verdict-map-slots 64 path\to\trace.pcap
+python -m firebreak dpdk-replay --rules path\to\rules.yaml --verdict-map-slots 64 path\to\trace.pcap
 python -m firebreak rulepack list --packs examples\rulepacks
 python -m firebreak rulepack show web-baseline --packs examples\rulepacks
 python -m firebreak rulepack validate --packs examples\rulepacks
@@ -211,7 +216,8 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
   `firebreak dpdk-replay`.
 - [XDP action shim](docs/xdp-actions.md) — Phase 4 XDP verdict map,
   kernel-side action shim with fail-closed lookup rules and log/mark flag
-  handling, and `firebreak xdp-apply`.
+  handling, `firebreak xdp-apply`, and the opt-in kernel-shim path in the
+  AF_XDP/DPDK sinks (`--verdict-map-slots`).
 - [Setup](docs/setup.md) — packaging, RTX 3090 host setup, editable
   installs, wheel builds, and `firebreak doctor`.
 - [GPU environment](docs/gpu-environment.md) — provisioned RTX 3090 test toolchain and smoke test.

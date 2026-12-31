@@ -28,6 +28,7 @@ from firebreak.livepath import (  # noqa: E402
 )
 from firebreak.pcap import RawFrame  # noqa: E402
 from firebreak.rules import parse_rules_text  # noqa: E402
+from firebreak.xdpaction import VerdictShimPath  # noqa: E402
 from tests import pcapgen  # noqa: E402
 
 GPU_REASON = "CUDA GPU or Numba CUDA toolchain unavailable"
@@ -105,6 +106,7 @@ def _run_dpdk(
     classifier,
     frames,
     *,
+    verdict_path=None,
     mbuf_size=256,
     pool_size=8,
     rx_desc_size=4,
@@ -120,7 +122,7 @@ def _run_dpdk(
     )
     peer = DpdkPeer(port, frames, capture_tx=True)
     source = DpdkSource(port, peer)
-    sink = DpdkVerdictSink(source)
+    sink = DpdkVerdictSink(source, verdict_path=verdict_path)
     path = LivePath(classifier, max_inflight_batches=2)
     loop = IngestLoop(
         source, path, ring_capacity=8, batch_size=3, sink=sink
@@ -458,3 +460,105 @@ def test_gpu_dpdk_cli_mbuf_segments_matches_cpu(tmp_path, capsys):
     ):
         assert gpu_doc[key] == cpu_doc[key], key
     assert gpu_doc["dpdk_segmented_frames"] == 3
+
+
+@requires_gpu
+def test_gpu_dpdk_verdict_path_matches_cpu():
+    ruleset = parse_rules_text(RULES)
+    frames = _frames(count=2)
+    cpu = _run_dpdk(
+        CpuBatchClassifier(ruleset),
+        frames,
+        verdict_path=VerdictShimPath(slots=8),
+    )
+    gpu = _run_dpdk(
+        GpuBatchClassifier(ruleset),
+        frames,
+        verdict_path=VerdictShimPath(slots=8),
+    )
+    assert _decisions_without_generation(gpu[0]) == _decisions_without_generation(
+        cpu[0]
+    )
+    assert gpu[4].captured_tx == cpu[4].captured_tx
+    for key in (
+        "dpdk_frames_received",
+        "dpdk_enforced_passed",
+        "dpdk_enforced_dropped",
+        "dpdk_tx_full_drops",
+        "dpdk_unmatched_decisions",
+        "dpdk_frames_in_flight",
+        "dpdk_mbufs_in_use",
+        "dpdk_logged",
+        "dpdk_marked",
+        "dpdk_verdict_map_slots",
+        "dpdk_verdict_published",
+        "dpdk_verdict_map_overwrites",
+        "dpdk_verdict_invalid_decisions",
+        "dpdk_verdict_fail_closed_drops",
+        "dpdk_verdict_missing_verdicts",
+        "dpdk_verdict_stale_verdicts",
+        "dpdk_verdict_mismatched_verdicts",
+        "dpdk_verdict_invalid_actions",
+    ):
+        assert gpu[3][key] == cpu[3][key], key
+    assert gpu[3]["dpdk_verdict_map_slots"] == 8
+    assert gpu[3]["dpdk_verdict_published"] == 10
+    assert gpu[3]["dpdk_verdict_map_overwrites"] == 2
+    assert gpu[3]["dpdk_verdict_fail_closed_drops"] == 0
+    assert gpu[3]["dpdk_frames_in_flight"] == 0
+    assert gpu[5].pool.in_use == 0
+    assert gpu[5].pool.allocated == gpu[5].pool.freed
+
+
+@requires_gpu
+def test_gpu_dpdk_cli_verdict_map_slots_matches_cpu(tmp_path, capsys):
+    rules_path, pcap_path = _write_fixtures(tmp_path)
+    common = [
+        "--rules",
+        str(rules_path),
+        "--batch-size",
+        "2",
+        "--ring-capacity",
+        "3",
+        "--mbuf-size",
+        "256",
+        "--pool-size",
+        "8",
+        "--rx-desc-size",
+        "4",
+        "--tx-desc-size",
+        "4",
+        "--verdict-map-slots",
+        "2",
+        "--json",
+        str(pcap_path),
+    ]
+    rc = main(["dpdk-replay", *common])
+    cpu_doc = json.loads(capsys.readouterr().out)
+    assert rc == 0
+
+    rc = main(["dpdk-replay", "--engine", "gpu", *common])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.err == ""
+    gpu_doc = json.loads(captured.out)
+    assert gpu_doc["engine"] == "gpu-live"
+    assert gpu_doc["gpu"] and "RTX 3090" in gpu_doc["gpu"]
+    for doc in (cpu_doc, gpu_doc):
+        for decision in doc["decisions"]:
+            decision.pop("generation", None)
+    assert gpu_doc["decisions"] == cpu_doc["decisions"]
+    for key in (
+        "dpdk_enforced_passed",
+        "dpdk_enforced_dropped",
+        "dpdk_tx_full_drops",
+        "dpdk_verdict_map_slots",
+        "dpdk_verdict_published",
+        "dpdk_verdict_map_overwrites",
+        "dpdk_verdict_fail_closed_drops",
+    ):
+        assert gpu_doc[key] == cpu_doc[key], key
+    assert gpu_doc["dpdk_verdict_map_slots"] == 2
+    assert gpu_doc["dpdk_verdict_published"] == 5
+    assert gpu_doc["dpdk_verdict_map_overwrites"] == 3
+    assert gpu_doc["dpdk_verdict_fail_closed_drops"] == 0

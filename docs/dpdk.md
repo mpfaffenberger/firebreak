@@ -134,6 +134,19 @@ after the live path drains.
   `unmatched_decisions` and closed; `dpdk_logged`/`dpdk_marked` count log/mark
   flags.
 
+With a `verdict_path` (`firebreak.xdpaction.VerdictShimPath`), each matched
+decision is first published into an XDP verdict map and applied through the
+kernel-side action shim, and enforcement follows the shim's `XDP_PASS` /
+`XDP_DROP` result instead of the raw decision. A shim fail-closed result
+(missing, stale, or mismatched entry, or a non-pass/drop action) drops the
+frame (freeing its whole mbuf chain) with the log flag and is counted in
+`dpdk_verdict_fail_closed_drops` and the matching reason counter; decisions
+with unknown actions are published fail-closed (counted in
+`dpdk_verdict_invalid_decisions`) and unmatched decisions are counted without
+being published. Because the path publishes and applies one decision at a
+time, any slot count is safe: a frame that reuses an earlier frame's slot
+only bumps `dpdk_verdict_map_overwrites`.
+
 `pump_dpdk(loop, source)` runs `IngestLoop.run()` until the source is
 exhausted, repeating after temporary mbuf starvation, then drains queued TX
 descriptors so every transmitted mbuf chain returns to the pool. After
@@ -146,6 +159,7 @@ empty, and `allocated == freed`.
 firebreak dpdk-replay --rules RULES.yaml [--engine cpu|gpu] [--batch-size N]
     [--ring-capacity N] [--max-inflight N] [--quarantine-after N]
     [--mbuf-size N] [--mbuf-segments N] [--pool-size N]
+    [--verdict-map-slots N]
     [--rx-desc-size N] [--tx-desc-size N] [--threads N] [--json]
     [--serve [HOST:]PORT [--serve-seconds N]] PCAP
 ```
@@ -153,7 +167,8 @@ firebreak dpdk-replay --rules RULES.yaml [--engine cpu|gpu] [--batch-size N]
 Defaults: `--engine cpu`, `--batch-size 256`, `--ring-capacity 1024`,
 `--max-inflight 4`, `--quarantine-after` disabled, `--mbuf-size 2048`,
 `--mbuf-segments 1`, `--pool-size 256`,
-`--rx-desc-size 64`, `--tx-desc-size 64`, `--threads 256`. Descriptor sizes
+`--rx-desc-size 64`, `--tx-desc-size 64`, `--threads 256`,
+`--verdict-map-slots` disabled. Descriptor sizes
 must be powers of two; all sizes/counts must be positive. `--mbuf-segments N`
 allows jumbo frames up to `N * mbuf-size` bytes by chaining up to `N` mbufs;
 the default `1` rejects larger frames. The CLI loads the
@@ -166,7 +181,13 @@ DPDK: 5 received, 3 transmitted, 2 dropped, 0 tx-full drops, 0 of 8 x 256-byte m
 ```
 
 When any frame was delivered as a multi-segment chain, the line ends with
-`, N segmented`.
+`, N segmented`. With `--verdict-map-slots N`, decisions also pass through
+the verdict map and action shim and a second summary line is printed after
+the DPDK line:
+
+```
+Verdict shim: 256 slots, 5 published, 0 overwrites, 0 invalid decisions, 0 fail-closed drops (0 missing, 0 stale, 0 mismatched, 0 invalid actions)
+```
 
 With `--json`, one document is printed with `engine`, `gpu`, `pcap`, `rules`,
 `batch_size`, every `dpdk_*` counter, every ingest metric, every live-path
@@ -210,6 +231,10 @@ unavailable, or usage error.
 | `dpdk_tx_full_drops` | Passed frames dropped because TX stayed full after backpressure |
 | `dpdk_unmatched_decisions` | Decisions with no in-flight mbuf |
 | `dpdk_logged`, `dpdk_marked` | Decisions carrying log/mark flags |
+| `dpdk_verdict_map_slots`, `dpdk_verdict_map_overwrites`, `dpdk_verdict_published` | Verdict shim path map configuration and publish counters (slots 0 when disabled) |
+| `dpdk_verdict_invalid_decisions` | Decisions with an unknown enforcement action mapped fail-closed |
+| `dpdk_verdict_fail_closed_drops` | Frames the verdict shim dropped fail-closed (sum of the next four) |
+| `dpdk_verdict_missing_verdicts`, `dpdk_verdict_stale_verdicts`, `dpdk_verdict_mismatched_verdicts`, `dpdk_verdict_invalid_actions` | Fail-closed drop reasons of the verdict shim path |
 
 ## Verification
 
@@ -220,13 +245,17 @@ unavailable, or usage error.
   decisions, mbuf-chain allocation/linking/read/write/free and atomic
   allocation failure, multi-segment delivery/TX/drop and oversize rejection,
   and the full pipeline against `run_live` on the CPU reference across small
-  pool and ring configurations, plus CLI text/JSON/error paths including
-  `--mbuf-segments`.
+  pool and ring configurations, verdict shim path parity with the direct
+  sink, small-map overwrites, every shim fail-closed reason (including a
+  multi-segment chain freed on fail-closed drop), invalid/unmatched
+  decisions, plus CLI text/JSON/validation paths including `--mbuf-segments`
+  and `--verdict-map-slots`.
 - `tests/test_gpu_dpdk.py` runs the same pipeline and `firebreak dpdk-replay
   --engine gpu` on the NVIDIA GeForce RTX 3090 and compares decisions, live
   metrics, DPDK counters, transmitted payloads, and mbuf ownership with the
   CPU reference, including a multi-segment jumbo-frame pipeline and CLI run
-  (6 passed on 2026-12-30, GPU: NVIDIA GeForce RTX 3090).
+  and the verdict shim path (`--verdict-map-slots`) (8 passed on 2026-12-30,
+  GPU: NVIDIA GeForce RTX 3090).
 
 `firebreak dpdk-replay` accepts `--prometheus FILE`, `--dashboard FILE`, and
 `--otlp-file FILE` to export the live-path, ingest, and `dpdk_model_metrics`
@@ -243,7 +272,9 @@ reference and the RTX 3090.
   `firebreak dpdk-mq-replay` (see [dpdk-multiqueue.md](dpdk-multiqueue.md));
   offload flags and hardware RX/TX descriptor status remain open; kernel
   verdict application is modelled offline in
-  `firebreak.xdpaction` / [xdp-actions.md](xdp-actions.md).
+  `firebreak.xdpaction` / [xdp-actions.md](xdp-actions.md), and the
+  single-queue sink can route decisions through it with
+  `--verdict-map-slots`.
 - Threaded producer/consumer execution is in `firebreak.threaded` /
   `firebreak ingest --pipeline threaded` (see
   [threaded-ingest.md](threaded-ingest.md)); feeding `DpdkSource` from a

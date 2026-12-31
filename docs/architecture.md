@@ -70,7 +70,10 @@ Firebreak is an experimental GPU-accelerated packet classifier and intrusion-det
   `VerdictMapSink`, and `XdpActionShim` applies `XDP_PASS`/`XDP_DROP` with
   fail-closed drops (log only) for missing, mismatched, stale, or
   non-pass/drop entries; `run_xdp_actions`/`firebreak xdp-apply` replay a pcap
-  through it; see [xdp-actions.md](xdp-actions.md).
+  through it; the AF_XDP and DPDK verdict sinks also accept an optional
+  `VerdictShimPath` (`xdp-replay`/`dpdk-replay --verdict-map-slots N`) to
+  publish and apply each decision through the map and shim before
+  enforcement; see [xdp-actions.md](xdp-actions.md).
 - **Phase 4 multi-queue model:** `firebreak.dpdkqueue` extends that model
   to multiple RX/TX queues sharing one pool, Toeplitz RSS/RETA steering,
   per-queue stalls, queue-affine fail-closed TX, and
