@@ -13,10 +13,12 @@ This module models that multi-queue boundary in platform-independent Python:
   5-tuple with a 40-byte key and a power-of-two RETA. Non-IPv4 or malformed
   frames fall back to RX queue 0 and are counted in ``fallbacks``.
 - ``DpdkQueuePort`` shares one ``MbufPool`` across ``rx_queues`` RX rings and
-  ``tx_queues`` TX rings, with per-queue refill/burst methods.
+  ``tx_queues`` TX rings, with per-queue refill/burst methods and optional
+  multi-segment mbuf chains (``max_segments``) for jumbo frames.
 - ``DpdkQueuePeer`` is the simulated NIC/PMD side: it steers each offered
-  frame to its RSS RX queue and records per-queue ``rx_missed``/``rx_nombuf``
-  stalls, then drains every TX queue and frees transmitted mbufs.
+  frame to its RSS RX queue, chains extra mbuf segments for jumbo frames,
+  records per-queue ``rx_missed``/``rx_nombuf`` stalls, then drains every TX
+  queue and frees transmitted mbuf chains.
 - ``DpdkQueueSource`` implements ``firebreak.ingest.FrameSource`` and bursts
   round-robin across RX queues, tracking ``(rx_queue, mbuf, length)`` per
   in-flight frame.
@@ -37,6 +39,7 @@ from collections import deque
 from typing import Any, Iterable, Sequence
 
 from .dpdk import (
+    DEFAULT_MAX_SEGMENTS,
     DEFAULT_MBUF_SIZE,
     DEFAULT_POOL_SIZE,
     DEFAULT_RX_DESC_SIZE,
@@ -231,7 +234,9 @@ class DpdkQueuePort:
     same ``MbufPool``. RX queue ``q`` maps to TX queue ``q % tx_queues`` for
     queue-affine reinjection. Descriptor sizes and queue counts must be
     positive, and descriptor sizes must be powers of two (validated by the
-    ring classes).
+    ring classes). ``max_segments`` caps how many mbufs a frame may chain
+    (default 1, so frames fit in a single mbuf); the maximum frame size is
+    ``mbuf_size * max_segments`` (``max_frame_bytes``).
     """
 
     def __init__(
@@ -243,9 +248,12 @@ class DpdkQueuePort:
         rx_desc_size: int = DEFAULT_RX_DESC_SIZE,
         tx_queues: int = DEFAULT_TX_QUEUES,
         tx_desc_size: int = DEFAULT_TX_DESC_SIZE,
+        max_segments: int = DEFAULT_MAX_SEGMENTS,
     ) -> None:
         _check_positive("rx_queues", rx_queues)
         _check_positive("tx_queues", tx_queues)
+        _check_positive("max_segments", max_segments)
+        self.max_segments = max_segments
         self.pool = MbufPool(mbuf_size, pool_size)
         self.rx_queues = rx_queues
         self.tx_queues = tx_queues
@@ -260,6 +268,10 @@ class DpdkQueuePort:
         self.rx_burst_packets = [0] * rx_queues
         self.tx_burst_packets = [0] * tx_queues
         self.refill_shortfalls = [0] * rx_queues
+
+    @property
+    def max_frame_bytes(self) -> int:
+        return self.pool.mbuf_size * self.max_segments
 
     def rx_ring(self, queue: int) -> DpdkRxRing:
         _check_queue("rx", queue, self.rx_queues)
@@ -318,13 +330,17 @@ class DpdkQueuePort:
                 )
             if not self.pool.is_allocated(descriptor.mbuf):
                 raise ValueError(f"mbuf {descriptor.mbuf} is not allocated")
-            if (
-                descriptor.length < 0
-                or descriptor.length > self.pool.mbuf_size
-            ):
+            chain = self.pool.chain(descriptor.mbuf)
+            if len(chain) > self.max_segments:
                 raise ValueError(
-                    f"TX length {descriptor.length} outside mbuf size "
-                    f"{self.pool.mbuf_size}"
+                    f"TX mbuf chain of {len(chain)} segments exceeds "
+                    f"max_segments {self.max_segments}"
+                )
+            capacity = len(chain) * self.pool.mbuf_size
+            if descriptor.length < 0 or descriptor.length > capacity:
+                raise ValueError(
+                    f"TX length {descriptor.length} outside mbuf chain "
+                    f"capacity {capacity}"
                 )
         accepted = self.tx_rings[queue].enqueue(descriptors)
         self.tx_burst_packets[queue] += accepted
@@ -338,9 +354,11 @@ class DpdkQueuePeer:
     queue. ``deliver`` moves the head frame into its queue's RX ring when an
     empty descriptor and an mbuf are available; a full RX queue counts
     ``rx_missed[queue]`` and a dry pool counts ``rx_nombuf[queue]``, leaving
-    the frame pending. ``poll_tx`` round-robins across TX queues, captures
-    payloads when requested, frees each transmitted mbuf, and records
-    per-queue TX counters.
+    the frame pending. A frame larger than one mbuf allocates and links extra
+    tail segments from the shared pool (up to ``max_segments``) and counts
+    ``segmented_frames`` when it spans more than one mbuf. ``poll_tx``
+    round-robins across TX queues, captures payloads when requested, frees
+    each transmitted mbuf chain, and records per-queue TX counters.
     """
 
     def __init__(
@@ -373,15 +391,19 @@ class DpdkQueuePeer:
         self.rx_nombuf = [0] * port.rx_queues
         self.tx_consumed_by_queue = [0] * port.tx_queues
         self.tx_bytes_by_queue = [0] * port.tx_queues
+        self.segmented_frames = 0
+        self.segmented_frames_by_queue = [0] * port.rx_queues
         for frame in frames:
             self.offer(frame)
 
     def offer(self, frame: RawFrame) -> None:
         """Queue one frame for its RSS RX queue."""
-        if len(frame.data) > self.port.pool.mbuf_size:
+        if len(frame.data) > self.port.max_frame_bytes:
             raise ValueError(
                 f"frame {frame.index} is {len(frame.data)} bytes, larger "
-                f"than the {self.port.pool.mbuf_size}-byte mbuf"
+                f"than the {self.port.max_frame_bytes}-byte mbuf capacity "
+                f"({self.port.pool.mbuf_size} bytes x "
+                f"{self.port.max_segments} segments)"
             )
         queue = self.rss.queue_for_frame(frame)
         self._pending.append((frame, queue))
@@ -415,14 +437,28 @@ class DpdkQueuePeer:
                     raise RuntimeError(
                         "RX refill did not provide an empty descriptor"
                     )
+            segments = max(
+                1,
+                (len(frame.data) + port.pool.mbuf_size - 1)
+                // port.pool.mbuf_size,
+            )
+            if segments > 1:
+                extra = port.pool.alloc_chain(segments - 1)
+                if extra is None:
+                    self.rx_nombuf[queue] += 1
+                    break
+                port.pool.link(mbuf, extra)
             self._pending.popleft()
-            port.pool.write(mbuf, frame.data)
+            port.pool.write_chain(mbuf, frame.data)
             marked = ring.mark_ready(len(frame.data))
             if marked != mbuf:  # pragma: no cover - state is consistent
                 raise RuntimeError(
                     "RX mark_ready did not match empty descriptor"
                 )
             self._rx_meta[mbuf] = frame
+            if segments > 1:
+                self.segmented_frames += 1
+                self.segmented_frames_by_queue[queue] += 1
             self.delivered_by_queue[queue] += 1
             self.delivered += 1
             delivered += 1
@@ -448,11 +484,13 @@ class DpdkQueuePeer:
                 if not descriptors:
                     continue
                 descriptor = descriptors[0]
-                payload = pool.read(descriptor.mbuf, descriptor.length)
+                payload = pool.read_chain(
+                    descriptor.mbuf, descriptor.length
+                )
                 if self.capture_tx:
                     self.captured_tx.append(payload)
                 self.transmitted_bytes += len(payload)
-                pool.free(descriptor.mbuf)
+                pool.free_chain(descriptor.mbuf)
                 self.tx_consumed += 1
                 self.tx_consumed_by_queue[queue] += 1
                 self.tx_bytes_by_queue[queue] += len(payload)
@@ -466,6 +504,7 @@ class DpdkQueuePeer:
         return {
             "dpdk_mq_peer_offered": self.offered,
             "dpdk_mq_peer_delivered": self.delivered,
+            "dpdk_mq_segmented_frames": self.segmented_frames,
             "dpdk_mq_peer_pending": self.frames_pending,
             "dpdk_mq_peer_tx_consumed": self.tx_consumed,
             "dpdk_mq_peer_tx_bytes": self.transmitted_bytes,
@@ -512,7 +551,7 @@ class DpdkQueueSource:
     def _frame_for(
         self, descriptor: DpdkDescriptor, queue: int
     ) -> RawFrame:
-        payload = self.port.pool.read(
+        payload = self.port.pool.read_chain(
             descriptor.mbuf, descriptor.length
         )
         meta = self.peer.take_rx_metadata(descriptor.mbuf)
@@ -653,11 +692,11 @@ class DpdkQueueVerdictSink:
                 self.transmitted_by_queue[tx_queue] += 1
             else:
                 self.tx_full_drops += 1
-                port.pool.free(mbuf)
+                port.pool.free_chain(mbuf)
         else:
             self.dropped_freed += 1
             self.dropped_by_rx_queue[rx_queue] += 1
-            port.pool.free(mbuf)
+            port.pool.free_chain(mbuf)
         if decision.log:
             self.logged += 1
         if decision.mark:
@@ -685,6 +724,7 @@ def queue_metrics(
             {
                 "queue": queue,
                 "delivered": peer.delivered_by_queue[queue],
+                "segmented": peer.segmented_frames_by_queue[queue],
                 "missed": peer.rx_missed[queue],
                 "nombuf": peer.rx_nombuf[queue],
                 "refilled": ring.refilled,
@@ -721,6 +761,7 @@ def dpdk_queue_metrics(
     """Flatten the multi-queue DPDK model configuration and counters."""
     metrics: dict[str, Any] = {
         "dpdk_mq_mbuf_size": port.pool.mbuf_size,
+        "dpdk_mq_mbuf_segments": port.max_segments,
         "dpdk_mq_pool_size": port.pool.pool_size,
         "dpdk_mq_rx_queues": port.rx_queues,
         "dpdk_mq_tx_queues": port.tx_queues,

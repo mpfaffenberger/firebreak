@@ -76,8 +76,9 @@ Firebreak is an experimental GPU-accelerated packet classifier and intrusion-det
   enforcement; see [xdp-actions.md](xdp-actions.md).
 - **Phase 4 multi-queue model:** `firebreak.dpdkqueue` extends that model
   to multiple RX/TX queues sharing one pool, Toeplitz RSS/RETA steering,
-  per-queue stalls, queue-affine fail-closed TX, and `firebreak
-  dpdk-mq-replay` (telemetry exports and `--serve`); see
+  per-queue stalls, multi-segment mbuf chains for jumbo frames,
+  queue-affine fail-closed TX, and `firebreak dpdk-mq-replay`
+  (`--mbuf-segments`, telemetry exports and `--serve`); see
   [dpdk-multiqueue.md](dpdk-multiqueue.md).
 
 ### Live verdict application
@@ -621,13 +622,17 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     refill/burst accounting and `tx_queue_for_rx = rx % tx_queues` affinity.
     `DpdkQueuePeer` hashes each offered frame once, delivers head-of-line into
     its RX ring with per-queue `rx_missed`/`rx_nombuf` stalls, and drains TX
-    round-robin while freeing mbufs. `DpdkQueueSource` bursts RX queues
+    round-robin while freeing mbufs. `DpdkQueuePort(max_segments=...)`,
+    `DpdkQueuePeer` chain allocation/counting, `DpdkQueueSource` chained
+    reads, and whole-chain TX/drop freeing extend the model to jumbo frames.
+    `DpdkQueueSource` bursts RX queues
     round-robin and tracks `(rx_queue, mbuf, length)` ownership;
     `DpdkQueueVerdictSink` transmits passes on the queue-affine TX ring with one
     drain/retry then fail-closed free, frees drops, and closes unmatched
     decisions. `pump_dpdk_queues` drains the live path until exhausted and
     drains TX so the pool returns all-free. `firebreak dpdk-mq-replay` exposes
-    `--rx-queues`, `--tx-queues`, `--rx-desc-size`, `--tx-desc-size`, and
+    `--rx-queues`, `--tx-queues`, `--rx-desc-size`, `--tx-desc-size`,
+    `--mbuf-segments`, and
     text/JSON output with `dpdk_mq_*` metrics and per-queue stats, plus
     `--prometheus`/`--dashboard`/`--otlp-file` exports and `--serve`
     HTTP metrics; tested on the CPU reference and differentially on the
@@ -665,3 +670,21 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     `tests/test_stage_serve.py` on the CPU reference and
     `tests/test_gpu_stage_serve.py` on the RTX 3090 (`scan --engine gpu
     --serve`). See [telemetry.md](telemetry.md).
+
+34. **Phase 4 DPDK multi-queue multi-segment mbuf chains
+    (`firebreak.dpdkqueue`, `firebreak dpdk-mq-replay --mbuf-segments`).**
+    `DpdkQueuePort` accepts `max_segments` (default 1) with
+    `max_frame_bytes = mbuf_size * max_segments`; `tx_burst` validates chain
+    length and chain capacity. `DpdkQueuePeer.offer` rejects frames larger than
+    `max_frame_bytes`; `deliver` allocates and links extra tail segments from the
+    shared pool (a shortfall counts per-queue `rx_nombuf` and leaves the frame
+    pending), writes across the chain, and counts `segmented_frames` and
+    `segmented_frames_by_queue`. `DpdkQueueSource` reads payloads across chains,
+    `DpdkQueuePeer.poll_tx` reads and frees whole chains, and
+    `DpdkQueueVerdictSink` frees whole chains on drop and TX-full fail-closed
+    drops. `dpdk_queue_metrics` adds `dpdk_mq_mbuf_segments` and
+    `dpdk_mq_segmented_frames`; per-RX-queue stats add `segmented`. The CLI adds
+    `--mbuf-segments N` and a `, N segmented` text suffix when any frame was
+    segmented (default behavior unchanged). Tested in `tests/test_dpdkqueue.py`
+    and differentially on the RTX 3090 in `tests/test_gpu_dpdkqueue.py`. See
+    [dpdk-multiqueue.md](dpdk-multiqueue.md).

@@ -71,7 +71,8 @@ mbuf ownership, multi-segment mbuf chains for jumbo frames
 differentially tested with the CPU reference and the RTX 3090 GPU engine.
 The DPDK multi-queue RSS port model (`firebreak.dpdkqueue`,
 `firebreak dpdk-mq-replay`) adds multiple RX/TX rings sharing one mbuf
-pool, Toeplitz RSS/RETA queue steering, per-queue stalls, and queue-affine
+pool, Toeplitz RSS/RETA queue steering, per-queue stalls, multi-segment
+mbuf chains for jumbo frames (`--mbuf-segments`), and queue-affine
 fail-closed TX, also differentially tested on the RTX 3090; see
 [docs/dpdk-multiqueue.md](docs/dpdk-multiqueue.md).
 Threaded producer/consumer ingestion (`firebreak.threaded`, `firebreak ingest

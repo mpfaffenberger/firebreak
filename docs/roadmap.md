@@ -62,7 +62,9 @@ frames, fail-closed verdict sink) is implemented
 and tested offline in `firebreak.dpdk` / `firebreak dpdk-replay` against the
 CPU reference and the RTX 3090 GPU engine (see [dpdk.md](dpdk.md)).
 Multi-queue RSS ingress with a shared mbuf pool, per-queue RX/TX rings,
-and queue-affine fail-closed TX is implemented and tested in
+multi-segment mbuf chains for jumbo frames (`DpdkQueuePort(max_segments=...)`,
+`dpdk-mq-replay --mbuf-segments N`), and queue-affine fail-closed TX is
+implemented and tested in
 `firebreak.dpdkqueue` / `firebreak dpdk-mq-replay` (see
 [dpdk-multiqueue.md](dpdk-multiqueue.md)).
 Threaded producer/consumer ingestion is implemented in `firebreak.threaded` /
