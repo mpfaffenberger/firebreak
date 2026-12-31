@@ -316,6 +316,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="emit one JSON document with flow updates and flows",
     )
     _add_stage_export_arguments(flows_parser)
+    _add_serve_arguments(flows_parser)
     flows_parser.add_argument(
         "pcap", metavar="PCAP", help="classic pcap file to replay"
     )
@@ -333,6 +334,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="emit one JSON document with translations and mappings",
     )
     _add_stage_export_arguments(nat_parser)
+    _add_serve_arguments(nat_parser)
     nat_parser.add_argument(
         "pcap", metavar="PCAP", help="classic pcap file to replay"
     )
@@ -375,6 +377,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="CUDA threads per block for --engine gpu (default: 256)",
     )
     _add_stage_export_arguments(scan_parser)
+    _add_serve_arguments(scan_parser)
     scan_parser.add_argument(
         "pcap", metavar="PCAP", help="classic pcap file to scan"
     )
@@ -401,6 +404,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="emit one JSON document with stream matches, alerts and counters",
     )
     _add_stage_export_arguments(stream_scan_parser)
+    _add_serve_arguments(stream_scan_parser)
     stream_scan_parser.add_argument(
         "pcap", metavar="PCAP", help="classic pcap file to scan"
     )
@@ -1952,6 +1956,8 @@ def _wait_on_metrics_server(
 
 
 def _run_flows(args: argparse.Namespace) -> int:
+    if _serve_seconds_requires_serve(args):
+        return 2
     try:
         packets = list(iter_pcap_file(args.pcap))
     except PcapError as exc:
@@ -1968,9 +1974,18 @@ def _run_flows(args: argparse.Namespace) -> int:
     ]
     summary = table.summary()
 
-    if not _write_stage_exports(
-        flow_table_metrics(summary, engine="cpu-flow-table"), args
+    samples: list[Any] = []
+    if (
+        args.prometheus
+        or args.dashboard
+        or args.otlp_file
+        or args.serve is not None
     ):
+        samples = flow_table_metrics(summary, engine="cpu-flow-table")
+        if not _write_stage_exports(samples, args):
+            return 1
+    server, serving = _start_metrics_server(args, samples)
+    if not serving:
         return 1
 
     if args.json:
@@ -1989,6 +2004,8 @@ def _run_flows(args: argparse.Namespace) -> int:
         }
         json.dump(document, sys.stdout, indent=2)
         sys.stdout.write("\n")
+        sys.stdout.flush()
+        _wait_on_metrics_server(server, args)
         return 0
 
     for update in updates:
@@ -2012,10 +2029,14 @@ def _run_flows(args: argparse.Namespace) -> int:
         print("Flows:")
         for entry in table.all_flows:
             print(format_flow_entry_text(entry))
+    sys.stdout.flush()
+    _wait_on_metrics_server(server, args)
     return 0
 
 
 def _run_nat(args: argparse.Namespace) -> int:
+    if _serve_seconds_requires_serve(args):
+        return 2
     try:
         nat_rules = load_nat_rules_file(args.nat)
     except NatError as exc:
@@ -2041,9 +2062,18 @@ def _run_nat(args: argparse.Namespace) -> int:
     outcomes = [table.process(packet) for packet in packets]
     summary = table.summary()
 
-    if not _write_stage_exports(
-        nat_metrics(summary, engine="cpu-nat"), args
+    samples: list[Any] = []
+    if (
+        args.prometheus
+        or args.dashboard
+        or args.otlp_file
+        or args.serve is not None
     ):
+        samples = nat_metrics(summary, engine="cpu-nat")
+        if not _write_stage_exports(samples, args):
+            return 1
+    server, serving = _start_metrics_server(args, samples)
+    if not serving:
         return 1
 
     if args.json:
@@ -2070,6 +2100,8 @@ def _run_nat(args: argparse.Namespace) -> int:
         }
         json.dump(document, sys.stdout, indent=2)
         sys.stdout.write("\n")
+        sys.stdout.flush()
+        _wait_on_metrics_server(server, args)
         return 0
 
     for outcome in outcomes:
@@ -2097,10 +2129,14 @@ def _run_nat(args: argparse.Namespace) -> int:
         print("Mappings:")
         for mapping in table.all_mappings:
             print(format_nat_mapping_text(mapping))
+    sys.stdout.flush()
+    _wait_on_metrics_server(server, args)
     return 0
 
 
 def _run_scan(args: argparse.Namespace) -> int:
+    if _serve_seconds_requires_serve(args):
+        return 2
     try:
         signatures = load_signatures_file(args.signatures)
     except SignatureError as exc:
@@ -2166,12 +2202,20 @@ def _run_scan(args: argparse.Namespace) -> int:
             )
             return 1
 
-    if not _write_stage_exports(
-        signature_metrics(
-            summary, alerts=alert_log.summary(), engine=engine
-        ),
-        args,
+    samples: list[Any] = []
+    if (
+        args.prometheus
+        or args.dashboard
+        or args.otlp_file
+        or args.serve is not None
     ):
+        samples = signature_metrics(
+            summary, alerts=alert_log.summary(), engine=engine
+        )
+        if not _write_stage_exports(samples, args):
+            return 1
+    server, serving = _start_metrics_server(args, samples)
+    if not serving:
         return 1
 
     if args.json:
@@ -2191,6 +2235,8 @@ def _run_scan(args: argparse.Namespace) -> int:
         }
         json.dump(document, sys.stdout, indent=2)
         sys.stdout.write("\n")
+        sys.stdout.flush()
+        _wait_on_metrics_server(server, args)
         return 0
 
     for alert in alerts:
@@ -2211,10 +2257,14 @@ def _run_scan(args: argparse.Namespace) -> int:
             f"Signature {item['name']} ({item['kind']}, "
             f"severity={item['severity']}): {item['matches']} matches"
         )
+    sys.stdout.flush()
+    _wait_on_metrics_server(server, args)
     return 0
 
 
 def _run_stream_scan(args: argparse.Namespace) -> int:
+    if _serve_seconds_requires_serve(args):
+        return 2
     try:
         signatures = load_signatures_file(args.signatures)
     except SignatureError as exc:
@@ -2254,12 +2304,20 @@ def _run_stream_scan(args: argparse.Namespace) -> int:
             )
             return 1
 
-    if not _write_stage_exports(
-        stream_metrics(
-            summary, alerts=alert_log.summary(), engine="cpu-stream-signatures"
-        ),
-        args,
+    samples: list[Any] = []
+    if (
+        args.prometheus
+        or args.dashboard
+        or args.otlp_file
+        or args.serve is not None
     ):
+        samples = stream_metrics(
+            summary, alerts=alert_log.summary(), engine="cpu-stream-signatures"
+        )
+        if not _write_stage_exports(samples, args):
+            return 1
+    server, serving = _start_metrics_server(args, samples)
+    if not serving:
         return 1
 
     if args.json:
@@ -2283,6 +2341,8 @@ def _run_stream_scan(args: argparse.Namespace) -> int:
         }
         json.dump(document, sys.stdout, indent=2)
         sys.stdout.write("\n")
+        sys.stdout.flush()
+        _wait_on_metrics_server(server, args)
         return 0
 
     for alert in alerts:
@@ -2308,6 +2368,8 @@ def _run_stream_scan(args: argparse.Namespace) -> int:
             f"Signature {item['name']} ({item['kind']}, "
             f"severity={item['severity']}): {item['matches']} matches"
         )
+    sys.stdout.flush()
+    _wait_on_metrics_server(server, args)
     return 0
 
 
