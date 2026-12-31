@@ -1,0 +1,6 @@
+version: 1
+default_action: log
+rules:
+  - name: allow-tcp
+    action: accept
+    protocol: tcp

@@ -1,0 +1,30 @@
+0 1700000000.000001 udp 10.0.0.5:53000 -> 8.8.8.8:53 drop block-admin generation=2
+1 1700000001.123456 tcp 10.0.1.2:40000 -> 93.184.216.34:443 drop block-admin generation=2
+2 1700000002.999999 tcp 10.0.2.3:39999 -> 93.184.216.34:443 drop block-admin generation=2
+3 1700000003.500000 tcp 10.0.3.4:5000 -> 1.2.3.4:22 drop block-admin generation=2
+4 1700000004.000007 icmp 10.0.0.1 -> 10.0.0.2 drop block-admin generation=2
+5 1700000005.000042 tcp 192.168.1.1:1234 -> 192.168.99.9:22 accept default generation=2
+6 1700000006.000000 unparsed - -> - accept default generation=2
+7 1700000007.000100 tcp 10.0.0.5:5555 -> 8.8.8.8:81 drop block-admin generation=2
+8 1700000008.000101 tcp 10.0.0.5 -> 8.8.8.8 drop block-admin generation=2
+9 1700000009.000102 tcp 1.1.1.1:3333 -> 192.168.1.10:443 accept default generation=2
+10 1700000010.000103 unparsed - -> - accept default generation=2
+11 1700000011.000104 icmp 10.1.2.3 -> 172.16.0.1 drop block-admin generation=2
+12 1700000012.000105 udp 10.0.0.5:53000 -> 9.9.9.9:5353 drop block-admin generation=2
+13 1700000013.000106 2 10.0.0.5 -> 224.0.0.1 drop block-admin generation=2
+14 1700000014.000107 tcp 1.1.1.1:1000 -> 192.168.6.6:80 accept default generation=2
+15 1700000015.000108 unparsed - -> - accept default generation=2
+16 1700000016.000109 unparsed - -> - accept default generation=2
+17 1700000017.000110 tcp 10.0.0.5:2000 -> 192.168.6.6:80 drop block-admin generation=2
+
+Packets: 18
+Generation 1 (6 rules, default drop, blood/fixtures/rules.yaml): 0 packets, default (drop) 0
+  Rule allow-dns (accept): 0
+  Rule allow-web (accept): 0
+  Rule allow-ack-psh (log): 0
+  Rule from-admin (mark): 0
+  Rule deny-icmp (drop): 0
+  Rule catch-tail (log): 0
+Generation 2 (2 rules, default accept, blood/fixtures/reload-rules-a.yaml): 18 packets, default (accept) 7
+  Rule block-admin (drop): 11
+  Rule allow-dns (accept): 0

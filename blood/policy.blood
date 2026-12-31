@@ -1,0 +1,403 @@
+namespace firebreak
+
+/// One installed policy generation: which rule set is active, where it came
+/// from, and the rule-set shape recorded for summaries.
+pub struct PolicySnapshot {
+    pub generation: u64
+    pub ruleset_index: u64
+    pub rule_count: u64
+    pub default_action: u8
+    pub source: Option<str>
+}
+
+/// Record of one activation, including where it took effect.
+pub struct ReloadEvent {
+    pub generation: u64
+    pub previous_generation: u64
+    pub rule_count: u64
+    pub default_action: u8
+    pub source: Option<str>
+    pub activated_at: Option<u64>
+}
+
+/// Two policy buffers (active + staging) with atomic activation.
+///
+/// Rule sets live in `rulesets` and are never dropped, so `history` keeps
+/// every activation and `rollback` can re-activate an earlier rule set.
+/// `history` is ordered by activation; its last entry is the active
+/// generation. At most one policy is staged at a time (`staged`): staging
+/// again replaces the pending policy and counts it in `discarded_pending`.
+pub struct DoubleBufferedPolicy {
+    pub rulesets: Vec<RuleSet>
+    pub history: Vec<PolicySnapshot>
+    pub staged: Option<PolicySnapshot>
+    pub active_buffer: u64
+    pub reloads: Vec<ReloadEvent>
+    pub reload_count: u64
+    pub discarded_pending: u64
+}
+
+/// Per-generation counters of the reloadable classifier.
+pub struct GenerationClassifier {
+    pub generation: u64
+    pub classifier: Classifier
+}
+
+/// Scalar classifier over a `DoubleBufferedPolicy` with one `Classifier` (and
+/// therefore one set of rule/default counters) per policy generation.
+pub struct ReloadableClassifier {
+    pub policy: DoubleBufferedPolicy
+    pub classifiers: Vec<GenerationClassifier>
+}
+
+/// One rule row of a generation summary: rule name, action and hit count.
+pub struct RuleHitSummary {
+    pub name: str
+    pub action: u8
+    pub hits: u64
+}
+
+/// Counter summary for one policy generation: the shape of
+/// `Classifier.summary()` plus the generation and its source label.
+pub struct GenerationSummary {
+    pub generation: u64
+    pub packets: u64
+    pub default_action: u8
+    pub default_hits: u64
+    pub rules: Vec<RuleHitSummary>
+    pub source: Option<str>
+}
+
+/// A verdict stamped with the policy generation that produced it.
+pub struct ReloadableVerdict {
+    pub index: u64
+    pub action: u8
+    pub rule_index: Option<u64>
+    pub rule_name: Option<str>
+    pub generation: u64
+}
+
+fn clone_opt_str(value: Option<str>) -> Option<str> {
+    if value is .Some(s) {
+        .Some(s.clone())
+    } else {
+        .None
+    }
+}
+
+/// Deep copy of a rule set (Blood structs are move-only; the Python policy
+/// shares one rule set between the policy and its classifiers).
+pub fn clone_ruleset(ruleset: RuleSet) -> RuleSet {
+    let rules: Vec<Rule> = []
+    let n: u64 = ruleset.rules.len()
+    for i in 0..n {
+        let rule: Rule = ruleset.rules[i]
+        rules.push(Rule {
+            name: rule.name.clone(),
+            action: rule.action,
+            src: rule.src,
+            dst: rule.dst,
+            protocol: rule.protocol,
+            src_port: rule.src_port,
+            dst_port: rule.dst_port,
+            tcp_flags: rule.tcp_flags,
+        })
+    }
+    RuleSet {
+        version: ruleset.version,
+        default_action: ruleset.default_action,
+        rules: rules,
+    }
+}
+
+fn last_snapshot_index(policy: DoubleBufferedPolicy) -> u64 {
+    policy.history.len() - 1u64
+}
+
+/// Active policy generation number (1 for the initial rule set).
+pub fn policy_generation(policy: DoubleBufferedPolicy) -> u64 {
+    policy.history[last_snapshot_index(policy)].generation
+}
+
+/// The active rule set, as an owned copy.
+pub fn active_ruleset(policy: DoubleBufferedPolicy) -> RuleSet {
+    let idx: u64 = last_snapshot_index(policy)
+    let ruleset_index: u64 = policy.history[idx].ruleset_index
+    clone_ruleset(policy.rulesets[ruleset_index])
+}
+
+/// Initial policy: the given rule set is generation 1 in buffer 0.
+pub fn new_policy(move ruleset: RuleSet, source: Option<str>) -> DoubleBufferedPolicy {
+    let rule_count: u64 = ruleset.rules.len()
+    let default_action: u8 = ruleset.default_action
+    let rulesets: Vec<RuleSet> = [ruleset]
+    let history: Vec<PolicySnapshot> = [PolicySnapshot {
+        generation: 1u64,
+        ruleset_index: 0u64,
+        rule_count: rule_count,
+        default_action: default_action,
+        source: clone_opt_str(source),
+    }]
+    DoubleBufferedPolicy {
+        rulesets: rulesets,
+        history: history,
+        staged: .None,
+        active_buffer: 0u64,
+        reloads: [],
+        reload_count: 0u64,
+        discarded_pending: 0u64,
+    }
+}
+
+fn install_staged(
+    mut policy: DoubleBufferedPolicy,
+    ruleset_index: u64,
+    rule_count: u64,
+    default_action: u8,
+    source: Option<str>,
+) {
+    if policy.staged is .Some(_) {
+        policy.discarded_pending += 1u64
+    }
+    let generation: u64 = policy_generation(policy) + 1u64
+    policy.staged = .Some(PolicySnapshot {
+        generation: generation,
+        ruleset_index: ruleset_index,
+        rule_count: rule_count,
+        default_action: default_action,
+        source: clone_opt_str(source),
+    })
+}
+
+/// Prepare the next rule set in the inactive buffer. Returns its generation.
+pub fn policy_stage(
+    mut policy: DoubleBufferedPolicy,
+    move ruleset: RuleSet,
+    source: Option<str>,
+) -> u64 {
+    let rule_count: u64 = ruleset.rules.len()
+    let default_action: u8 = ruleset.default_action
+    let ruleset_index: u64 = policy.rulesets.len()
+    policy.rulesets.push(ruleset)
+    install_staged(mut policy, ruleset_index, rule_count, default_action, source)
+    policy_generation(policy) + 1u64
+}
+
+/// Swap the staged policy into active; a no-op returning `.None` when nothing
+/// is staged. Returns the newly active generation.
+pub fn policy_activate(mut policy: DoubleBufferedPolicy, at: Option<u64>) -> Option<u64> {
+    let staged: Option<PolicySnapshot> = std.mem.replace(mut policy.staged, .None)
+    if staged is .Some(snapshot) {
+        let previous_generation: u64 = policy_generation(policy)
+        let generation: u64 = snapshot.generation
+        let rule_count: u64 = snapshot.rule_count
+        let default_action: u8 = snapshot.default_action
+        let source: Option<str> = clone_opt_str(snapshot.source)
+        policy.active_buffer = 1u64 - policy.active_buffer
+        policy.reload_count += 1u64
+        policy.reloads.push(ReloadEvent {
+            generation: generation,
+            previous_generation: previous_generation,
+            rule_count: rule_count,
+            default_action: default_action,
+            source: source,
+            activated_at: at,
+        })
+        policy.history.push(snapshot)
+        .Some(generation)
+    } else {
+        .None
+    }
+}
+
+/// Stage and activate a rule set in one call. Returns the new generation.
+pub fn policy_reload(
+    mut policy: DoubleBufferedPolicy,
+    move ruleset: RuleSet,
+    source: Option<str>,
+    at: Option<u64>,
+) -> u64 {
+    let staged_generation: u64 = policy_stage(mut policy, move ruleset, source)
+    let activated: Option<u64> = policy_activate(mut policy, at)
+    if activated is .Some(generation) {
+        generation
+    } else {
+        staged_generation
+    }
+}
+
+/// Re-activate the rule set that was active before the current generation as
+/// a new generation. Returns `.None` when there is no previous generation.
+fn policy_rollback(mut policy: DoubleBufferedPolicy, at: Option<u64>) -> Option<u64> {
+    let n: u64 = policy.history.len()
+    if n < 2u64 {
+        return .None
+    }
+    let previous: u64 = n - 2u64
+    let ruleset_index: u64 = policy.history[previous].ruleset_index
+    let rule_count: u64 = policy.history[previous].rule_count
+    let default_action: u8 = policy.history[previous].default_action
+    let source: Option<str> = clone_opt_str(policy.history[previous].source)
+    install_staged(mut policy, ruleset_index, rule_count, default_action, source)
+    policy_activate(mut policy, at)
+}
+
+/// Wrap a policy in a reloadable classifier with per-generation counters.
+pub fn new_reloadable(move policy: DoubleBufferedPolicy) -> ReloadableClassifier {
+    ReloadableClassifier {
+        policy: policy,
+        classifiers: [],
+    }
+}
+
+fn classifier_position(rc: ReloadableClassifier, generation: u64) -> Option<u64> {
+    let n: u64 = rc.classifiers.len()
+    for i in 0..n {
+        if rc.classifiers[i].generation == generation {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Stage a rule set on the wrapped policy. Returns the staged generation.
+pub fn reloadable_stage(
+    mut rc: ReloadableClassifier,
+    move ruleset: RuleSet,
+    source: Option<str>,
+) -> u64 {
+    policy_stage(mut rc.policy, move ruleset, source)
+}
+
+/// Activate the staged rule set at a packet boundary.
+pub fn reloadable_activate(mut rc: ReloadableClassifier, at: Option<u64>) -> Option<u64> {
+    policy_activate(mut rc.policy, at)
+}
+
+/// Stage and activate a rule set in one call. Returns the new generation.
+fn reloadable_reload(
+    mut rc: ReloadableClassifier,
+    move ruleset: RuleSet,
+    source: Option<str>,
+    at: Option<u64>,
+) -> u64 {
+    policy_reload(mut rc.policy, move ruleset, source, at)
+}
+
+/// Re-activate the previous generation as a fresh generation.
+pub fn reloadable_rollback(mut rc: ReloadableClassifier, at: Option<u64>) -> Option<u64> {
+    policy_rollback(mut rc.policy, at)
+}
+
+/// Classify one packet against the active generation and stamp the verdict
+/// with the generation that produced it.
+pub fn classify_reloadable(mut rc: ReloadableClassifier, packet: Packet) -> ReloadableVerdict {
+    let generation: u64 = policy_generation(rc.policy)
+    let found: Option<u64> = classifier_position(rc, generation)
+    let idx: u64 = if found is .Some(p) {
+        p
+    } else {
+        let ruleset: RuleSet = active_ruleset(rc.policy)
+        rc.classifiers.push(GenerationClassifier {
+            generation: generation,
+            classifier: new_classifier(move ruleset),
+        })
+        rc.classifiers.len() - 1u64
+    }
+    let verdict: Verdict = classify_packet(mut rc.classifiers[idx].classifier, packet)
+    let rule_name: Option<str> = if verdict.rule_index is .Some(ri) {
+        .Some(rc.classifiers[idx].classifier.ruleset.rules[ri].name.clone())
+    } else {
+        .None
+    }
+    ReloadableVerdict {
+        index: verdict.index,
+        action: verdict.action,
+        rule_index: verdict.rule_index,
+        rule_name: rule_name,
+        generation: generation,
+    }
+}
+
+/// Total packets classified across every generation.
+fn reloadable_total(rc: ReloadableClassifier) -> u64 {
+    let total: u64 = 0u64
+    let n: u64 = rc.classifiers.len()
+    for i in 0..n {
+        total += rc.classifiers[i].classifier.total
+    }
+    total
+}
+
+fn summary_for_snapshot(rc: ReloadableClassifier, snapshot_index: u64) -> GenerationSummary {
+    let generation: u64 = rc.policy.history[snapshot_index].generation
+    let ruleset_index: u64 = rc.policy.history[snapshot_index].ruleset_index
+    let default_action: u8 = rc.policy.history[snapshot_index].default_action
+    let source: Option<str> = clone_opt_str(rc.policy.history[snapshot_index].source)
+    let rules: Vec<RuleHitSummary> = []
+    let packets: u64 = 0u64
+    let default_hits: u64 = 0u64
+    let pos: Option<u64> = classifier_position(rc, generation)
+    if pos is .Some(p) {
+        let classifier: Classifier = rc.classifiers[p].classifier
+        packets = classifier.total
+        default_hits = classifier.default_hits
+        let count: u64 = classifier.ruleset.rules.len()
+        for i in 0..count {
+            rules.push(RuleHitSummary {
+                name: classifier.ruleset.rules[i].name.clone(),
+                action: classifier.ruleset.rules[i].action,
+                hits: classifier.hits[i],
+            })
+        }
+    } else {
+        let count: u64 = rc.policy.rulesets[ruleset_index].rules.len()
+        for i in 0..count {
+            rules.push(RuleHitSummary {
+                name: rc.policy.rulesets[ruleset_index].rules[i].name.clone(),
+                action: rc.policy.rulesets[ruleset_index].rules[i].action,
+                hits: 0u64,
+            })
+        }
+    }
+    GenerationSummary {
+        generation: generation,
+        packets: packets,
+        default_action: default_action,
+        default_hits: default_hits,
+        rules: rules,
+        source: source,
+    }
+}
+
+/// Summary of one generation (counters are zero for a generation that has
+/// not classified any packets yet). Fails with `NotFound` for an unknown
+/// generation, mirroring Python's `KeyError`.
+fn reloadable_generation_summary(
+    rc: ReloadableClassifier,
+    generation: u64,
+) -> GenerationSummary fails { NotFound } {
+    let n: u64 = rc.policy.history.len()
+    for i in 0..n {
+        if rc.policy.history[i].generation == generation {
+            return summary_for_snapshot(rc, i)
+        }
+    }
+    fail NotFound {}
+}
+
+/// Summary of the active generation.
+fn reloadable_summary(rc: ReloadableClassifier) -> GenerationSummary {
+    summary_for_snapshot(rc, last_snapshot_index(rc.policy))
+}
+
+/// Summaries of every activated generation, in activation order, including
+/// generations that have not classified any packets yet.
+pub fn reloadable_all_summaries(rc: ReloadableClassifier) -> Vec<GenerationSummary> {
+    let out: Vec<GenerationSummary> = []
+    let n: u64 = rc.policy.history.len()
+    for i in 0..n {
+        out.push(summary_for_snapshot(rc, i))
+    }
+    out
+}

@@ -1,0 +1,322 @@
+namespace firebreak
+
+fn p_lines(parts: Vec<str>) -> str {
+    std.text.join(parts, "\n")
+}
+
+fn p_opt_str_is(value: Option<str>, expected: str) -> bool {
+    if value is .Some(s) {
+        s == expected
+    } else {
+        false
+    }
+}
+
+fn p_rules_a() -> str {
+    p_lines([
+        "default_action: drop",
+        "rules:",
+        "  - name: allow-web-a",
+        "    action: accept",
+        "    protocol: tcp",
+        "    dst_port: 80",
+    ])
+}
+
+fn p_rules_b() -> str {
+    p_lines([
+        "default_action: log",
+        "rules:",
+        "  - name: allow-web-b",
+        "    action: accept",
+        "    protocol: tcp",
+        "    dst_port: 80",
+        "  - name: allow-udp-b",
+        "    action: mark",
+        "    protocol: udp",
+    ])
+}
+
+fn p_packet(index: u64) -> Packet {
+    Packet {
+        index: index,
+        ts_sec: index,
+        ts_frac: 0u64,
+        ts_resolution: TS_RES_MICROS,
+        parsed: true,
+        orig_len: 60u64,
+        src_ip: 0x0A00_0001u32,
+        dst_ip: 0x0A00_0002u32,
+        protocol: 6u8,
+        src_port: .Some(40000u16),
+        dst_port: .Some(80u16),
+        tcp_flags: .Some(2u8),
+        tcp_seq: .None,
+    }
+}
+
+fn p_tcp(index: u64, dport: u16) -> Packet {
+    let packet: Packet = p_packet(index)
+    packet.dst_port = .Some(dport)
+    packet
+}
+
+fn p_udp(index: u64, sport: u16, dport: u16) -> Packet {
+    let packet: Packet = p_packet(index)
+    packet.protocol = 17u8
+    packet.src_port = .Some(sport)
+    packet.dst_port = .Some(dport)
+    packet.tcp_flags = .None
+    packet
+}
+
+test "policy stage leaves active and activate swaps buffers" {
+    let rules_a = parse_rules_text(p_rules_a(), "a.yaml")?
+    let rules_b = parse_rules_text(p_rules_b(), "b.yaml")?
+    let policy = new_policy(move rules_a, .Some("a.yaml"))
+
+    assert policy_generation(policy) == 1u64
+    assert policy.active_buffer == 0u64
+    assert p_opt_str_is(policy.history[0].source, "a.yaml")
+    assert policy.history[0].rule_count == 1u64
+    assert policy.staged is .None
+    assert policy_activate(mut policy, .None) is .None
+    assert policy.reload_count == 0u64
+
+    let staged_gen: u64 = policy_stage(mut policy, move rules_b, .Some("b.yaml"))
+    assert staged_gen == 2u64
+    match policy.staged {
+        .Some(snapshot) => {
+            assert snapshot.generation == 2u64
+            assert p_opt_str_is(snapshot.source, "b.yaml")
+            assert snapshot.rule_count == 2u64
+            assert snapshot.default_action == ACTION_LOG
+        },
+        .None => assert false,
+    }
+    assert policy_generation(policy) == 1u64
+    assert policy.active_buffer == 0u64
+
+    let activated: Option<u64> = policy_activate(mut policy, .Some(7u64))
+    match activated {
+        .Some(generation) => assert generation == 2u64,
+        .None => assert false,
+    }
+    assert policy_generation(policy) == 2u64
+    assert policy.active_buffer == 1u64
+    assert policy.staged is .None
+    assert policy.reload_count == 1u64
+    assert policy.history.len() == 2u64
+    assert policy.history[0].generation == 1u64
+    assert policy.history[1].generation == 2u64
+    assert policy.reloads.len() == 1u64
+    assert policy.reloads[0].generation == 2u64
+    assert policy.reloads[0].previous_generation == 1u64
+    assert policy.reloads[0].rule_count == 2u64
+    assert policy.reloads[0].default_action == ACTION_LOG
+    assert p_opt_str_is(policy.reloads[0].source, "b.yaml")
+    match policy.reloads[0].activated_at {
+        .Some(at) => assert at == 7u64,
+        .None => assert false,
+    }
+    let active = active_ruleset(policy)
+    assert active.default_action == ACTION_LOG
+    assert active.rules.len() == 2u64
+    assert active.rules[0].name == "allow-web-b"
+    assert active.rules[1].name == "allow-udp-b"
+}
+
+test "policy staging twice replaces pending" {
+    let rules_a = parse_rules_text(p_rules_a(), "a.yaml")?
+    let rules_b = parse_rules_text(p_rules_b(), "b.yaml")?
+    let rules_a2 = parse_rules_text(p_rules_a(), "a2.yaml")?
+    let policy = new_policy(move rules_a, .None)
+
+    let first: u64 = policy_stage(mut policy, move rules_b, .Some("b.yaml"))
+    let second: u64 = policy_stage(mut policy, move rules_a2, .Some("a2.yaml"))
+    assert first == 2u64
+    assert second == 2u64
+    assert policy_generation(policy) == 1u64
+    assert policy.discarded_pending == 1u64
+    match policy.staged {
+        .Some(snapshot) => assert p_opt_str_is(snapshot.source, "a2.yaml"),
+        .None => assert false,
+    }
+    match policy_activate(mut policy, .None) {
+        .Some(generation) => assert generation == 2u64,
+        .None => assert false,
+    }
+    assert policy_generation(policy) == 2u64
+    assert policy.history.len() == 2u64
+    assert p_opt_str_is(policy.history[1].source, "a2.yaml")
+    assert active_ruleset(policy).default_action == ACTION_DROP
+}
+
+test "policy reload alternates buffers and generations" {
+    let rules_a = parse_rules_text(p_rules_a(), "a.yaml")?
+    let rules_a3 = parse_rules_text(p_rules_a(), "a3.yaml")?
+    let rules_b = parse_rules_text(p_rules_b(), "b.yaml")?
+    let rules_b4 = parse_rules_text(p_rules_b(), "b4.yaml")?
+    let policy = new_policy(move rules_a, .None)
+
+    let g2: u64 = policy_reload(mut policy, move rules_b, .Some("g2.yaml"), .Some(2u64))
+    assert g2 == 2u64
+    assert policy.active_buffer == 1u64
+    let g3: u64 = policy_reload(mut policy, move rules_a3, .Some("g3.yaml"), .Some(3u64))
+    assert g3 == 3u64
+    assert policy.active_buffer == 0u64
+    let g4: u64 = policy_reload(mut policy, move rules_b4, .Some("g4.yaml"), .Some(4u64))
+    assert g4 == 4u64
+    assert policy.active_buffer == 1u64
+
+    assert policy_generation(policy) == 4u64
+    assert policy.history.len() == 4u64
+    assert policy.reload_count == 3u64
+    assert policy.reloads.len() == 3u64
+    match policy.reloads[0].activated_at {
+        .Some(at) => assert at == 2u64,
+        .None => assert false,
+    }
+    match policy.reloads[1].activated_at {
+        .Some(at) => assert at == 3u64,
+        .None => assert false,
+    }
+    match policy.reloads[2].activated_at {
+        .Some(at) => assert at == 4u64,
+        .None => assert false,
+    }
+}
+
+test "policy rollback without history is a no-op" {
+    let rules_a = parse_rules_text(p_rules_a(), "a.yaml")?
+    let policy = new_policy(move rules_a, .None)
+    assert policy_rollback(mut policy, .None) is .None
+    assert policy_generation(policy) == 1u64
+    assert policy.reload_count == 0u64
+    assert policy.reloads.len() == 0u64
+    assert policy.staged is .None
+}
+
+test "policy rollback reactivates previous ruleset as new generation" {
+    let rules_a = parse_rules_text(p_rules_a(), "a.yaml")?
+    let rules_b = parse_rules_text(p_rules_b(), "b.yaml")?
+    let policy = new_policy(move rules_a, .Some("a.yaml"))
+    let g2: u64 = policy_reload(mut policy, move rules_b, .Some("b.yaml"), .Some(1u64))
+    assert g2 == 2u64
+
+    let rolled: Option<u64> = policy_rollback(mut policy, .Some(4u64))
+    match rolled {
+        .Some(generation) => assert generation == 3u64,
+        .None => assert false,
+    }
+    assert policy_generation(policy) == 3u64
+    let active = active_ruleset(policy)
+    assert active.default_action == ACTION_DROP
+    assert active.rules.len() == 1u64
+    assert active.rules[0].name == "allow-web-a"
+    assert policy.history.len() == 3u64
+    assert p_opt_str_is(policy.history[2].source, "a.yaml")
+    assert policy.reload_count == 2u64
+    assert policy.reloads[1].generation == 3u64
+    assert policy.reloads[1].previous_generation == 2u64
+    assert p_opt_str_is(policy.reloads[1].source, "a.yaml")
+    match policy.reloads[1].activated_at {
+        .Some(at) => assert at == 4u64,
+        .None => assert false,
+    }
+
+    let again: Option<u64> = policy_rollback(mut policy, .None)
+    match again {
+        .Some(generation) => assert generation == 4u64,
+        .None => assert false,
+    }
+    assert policy_generation(policy) == 4u64
+    let active_b = active_ruleset(policy)
+    assert active_b.default_action == ACTION_LOG
+    assert active_b.rules.len() == 2u64
+    assert active_b.rules[0].name == "allow-web-b"
+}
+
+test "reloadable classifier keeps counters per generation" {
+    let rules_a = parse_rules_text(p_rules_a(), "a.yaml")?
+    let rules_b = parse_rules_text(p_rules_b(), "b.yaml")?
+    let policy = new_policy(move rules_a, .Some("a.yaml"))
+    let rc = new_reloadable(move policy)
+
+    let v0: ReloadableVerdict = classify_reloadable(mut rc, p_tcp(0u64, 80u16))
+    assert v0.action == ACTION_ACCEPT
+    assert v0.rule_index is .Some(0u64)
+    assert v0.generation == 1u64
+
+    let g2: u64 = reloadable_reload(mut rc, move rules_b, .Some("b.yaml"), .Some(1u64))
+    assert g2 == 2u64
+    assert policy_generation(rc.policy) == 2u64
+
+    let v1: ReloadableVerdict = classify_reloadable(mut rc, p_udp(1u64, 5000u16, 53u16))
+    assert v1.action == ACTION_MARK
+    assert v1.rule_index is .Some(1u64)
+    assert v1.generation == 2u64
+
+    let v2: ReloadableVerdict = classify_reloadable(mut rc, p_tcp(2u64, 443u16))
+    assert v2.action == ACTION_LOG
+    assert v2.rule_index is .None
+    assert v2.generation == 2u64
+
+    let summaries = reloadable_all_summaries(rc)
+    assert summaries.len() == 2u64
+    assert summaries[0].generation == 1u64
+    assert summaries[0].packets == 1u64
+    assert summaries[0].default_hits == 0u64
+    assert summaries[0].rules.len() == 1u64
+    assert summaries[0].rules[0].name == "allow-web-a"
+    assert summaries[0].rules[0].action == ACTION_ACCEPT
+    assert summaries[0].rules[0].hits == 1u64
+    assert p_opt_str_is(summaries[0].source, "a.yaml")
+    assert summaries[1].generation == 2u64
+    assert summaries[1].packets == 2u64
+    assert summaries[1].default_action == ACTION_LOG
+    assert summaries[1].default_hits == 1u64
+    assert summaries[1].rules.len() == 2u64
+    assert summaries[1].rules[0].name == "allow-web-b"
+    assert summaries[1].rules[0].action == ACTION_ACCEPT
+    assert summaries[1].rules[0].hits == 0u64
+    assert summaries[1].rules[1].name == "allow-udp-b"
+    assert summaries[1].rules[1].action == ACTION_MARK
+    assert summaries[1].rules[1].hits == 1u64
+    assert p_opt_str_is(summaries[1].source, "b.yaml")
+
+    let active: GenerationSummary = reloadable_summary(rc)
+    assert active.generation == 2u64
+    assert reloadable_total(rc) == 3u64
+}
+
+test "reloadable generation summary for unused generation" {
+    let rules_a = parse_rules_text(p_rules_a(), "a.yaml")?
+    let rules_b = parse_rules_text(p_rules_b(), "b.yaml")?
+    let policy = new_policy(move rules_a, .None)
+    let rc = new_reloadable(move policy)
+    let g2: u64 = reloadable_reload(mut rc, move rules_b, .Some("b.yaml"), .None)
+    assert g2 == 2u64
+
+    let summary: GenerationSummary = reloadable_summary(rc)
+    assert summary.generation == 2u64
+    assert summary.packets == 0u64
+    assert summary.default_action == ACTION_LOG
+    assert summary.rules.len() == 2u64
+    assert summary.rules[0].hits == 0u64
+    assert summary.rules[1].hits == 0u64
+
+    let all = reloadable_all_summaries(rc)
+    assert all.len() == 2u64
+    assert all[0].generation == 1u64
+    assert all[0].packets == 0u64
+    assert all[1].generation == 2u64
+
+    let unknown: bool = try {
+        let _s = reloadable_generation_summary(rc, 99u64)?
+        false
+    } catch {
+        NotFound { .. } => true,
+    }
+    assert unknown
+}
