@@ -3046,3 +3046,245 @@ def test_blood_cli_stream_scan_empty_export_paths_are_skipped(
     blood_out = _normalize_newlines(blood_result.stdout.decode("utf-8"))
     python_out = _normalize_newlines(python_result.stdout.decode("utf-8"))
     assert blood_out == python_out == _expected_stream("stream-sample.pcap")
+
+
+LIVE_CASES = [
+    (
+        "sample-us.live",
+        ["sample-us.pcap"],
+    ),
+    (
+        "sample-ns-be.live-batches",
+        [
+            "sample-ns-be.pcap",
+            "--batch-size",
+            "2",
+            "--max-inflight",
+            "1",
+            "--quarantine-after",
+            "3",
+        ],
+    ),
+    (
+        "sample-us.live-reload",
+        [
+            "sample-us.pcap",
+            "--batch-size",
+            "4",
+            "--max-inflight",
+            "1",
+            "--reload",
+            "9=blood/fixtures/reload-rules-b.yaml",
+            "--reload",
+            "3=blood/fixtures/reload-rules-a.yaml",
+            "--reload",
+            "12=blood/fixtures/reload-rules-b.yaml",
+        ],
+    ),
+    (
+        "scan-empty.live",
+        ["scan-empty.pcap"],
+    ),
+]
+
+
+def _live_args(case_args, json_output):
+    pcap = case_args[0]
+    rest = case_args[1:]
+    args = [
+        "live-apply",
+        "--rules",
+        "blood/fixtures/rules.yaml",
+    ]
+    args.extend(rest)
+    if json_output:
+        args.append("--json")
+    args.append("blood/fixtures/" + pcap)
+    return args
+
+
+def _live_expected(name, json_output):
+    suffix = ".expected.json" if json_output else ".expected.txt"
+    return _normalize_newlines(
+        (FIXTURES / (name + suffix)).read_text(encoding="utf-8")
+    )
+
+
+@pytest.mark.parametrize("json_output", [False, True], ids=["text", "json"])
+@pytest.mark.parametrize(
+    "name,case_args", LIVE_CASES, ids=[case[0] for case in LIVE_CASES]
+)
+def test_blood_live_fixture_matches_python_reference(
+    name, case_args, json_output
+):
+    args = _live_args(case_args, json_output)
+    result = subprocess.run(
+        [sys.executable, "-m", "firebreak"] + args,
+        cwd=ROOT,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+    assert _normalize_newlines(result.stdout.decode("utf-8")) == _live_expected(
+        name, json_output
+    )
+
+
+@pytest.mark.parametrize("json_output", [False, True], ids=["text", "json"])
+@pytest.mark.parametrize(
+    "name,case_args", LIVE_CASES, ids=[case[0] for case in LIVE_CASES]
+)
+def test_blood_cli_live_matches_python_reference(
+    name, case_args, json_output, blood_exe
+):
+    args = _live_args(case_args, json_output)
+    result = subprocess.run(
+        [str(blood_exe)] + args,
+        cwd=ROOT,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+    assert _normalize_newlines(result.stdout.decode("utf-8")) == _live_expected(
+        name, json_output
+    )
+    reference = subprocess.run(
+        [sys.executable, "-m", "firebreak"] + args,
+        cwd=ROOT,
+        capture_output=True,
+    )
+    assert reference.returncode == 0
+    assert _normalize_newlines(result.stdout.decode("utf-8")) == (
+        _normalize_newlines(reference.stdout.decode("utf-8"))
+    )
+
+
+def test_blood_cli_live_errors_match_python(blood_exe):
+    f = "blood/fixtures/"
+    cases = [
+        ["live-apply", "--rules", f + "missing.yaml", f + "sample-us.pcap"],
+        ["live-apply", "--rules", f + "rules.yaml", f + "missing.pcap"],
+        ["live-apply", "--rules", f + "signatures.yaml", f + "sample-us.pcap"],
+        ["live-apply", "--rules", f + "rules.yaml", "README.md"],
+        [
+            "live-apply",
+            "--rules",
+            f + "rules.yaml",
+            "--batch-size",
+            "0",
+            f + "sample-us.pcap",
+        ],
+        [
+            "live-apply",
+            "--rules",
+            f + "rules.yaml",
+            "--max-inflight",
+            "0",
+            f + "sample-us.pcap",
+        ],
+        [
+            "live-apply",
+            "--rules",
+            f + "rules.yaml",
+            "--quarantine-after",
+            "0",
+            f + "sample-us.pcap",
+        ],
+        [
+            "live-apply",
+            "--rules",
+            f + "rules.yaml",
+            "--reload",
+            "99=" + f + "reload-rules-a.yaml",
+            f + "sample-us.pcap",
+        ],
+        [
+            "live-apply",
+            "--rules",
+            f + "rules.yaml",
+            "--reload",
+            "0=" + f + "reload-rules-a.yaml",
+            f + "scan-empty.pcap",
+        ],
+        [
+            "live-apply",
+            "--rules",
+            f + "rules.yaml",
+            "--reload",
+            "bad",
+            f + "sample-us.pcap",
+        ],
+        ["live-apply", "--rules", "--json", f + "sample-us.pcap"],
+        [
+            "live-apply",
+            "--rules",
+            f + "rules.yaml",
+            "--engine",
+            "bogus",
+            f + "sample-us.pcap",
+        ],
+        [
+            "live-apply",
+            "--rules",
+            f + "rules.yaml",
+            "--threads",
+            "0",
+            f + "sample-us.pcap",
+        ],
+        [
+            "live-apply",
+            "--rules",
+            f + "rules.yaml",
+            "--threads",
+            "abc",
+            f + "sample-us.pcap",
+        ],
+        [
+            "live-apply",
+            "--rules",
+            f + "rules.yaml",
+            "--bogus",
+            f + "sample-us.pcap",
+        ],
+        [
+            "live-apply",
+            "--rules",
+            f + "rules.yaml",
+            f + "sample-us.pcap",
+            "extra",
+        ],
+        ["live-apply", f + "sample-us.pcap"],
+        ["live-apply", "--rules", f + "rules.yaml"],
+    ]
+    for args in cases:
+        blood_result = subprocess.run(
+            [str(blood_exe)] + args, cwd=ROOT, capture_output=True
+        )
+        reference = subprocess.run(
+            [sys.executable, "-m", "firebreak"] + args,
+            cwd=ROOT,
+            capture_output=True,
+        )
+        assert blood_result.returncode == reference.returncode, args
+        assert blood_result.stdout == reference.stdout == b"", args
+        assert blood_result.stderr != b"", args
+        assert reference.stderr != b"", args
+
+
+def test_blood_cli_live_gpu_engine_is_reported_as_out_of_scope(blood_exe):
+    result = subprocess.run(
+        [
+            str(blood_exe),
+            "live-apply",
+            "--rules",
+            "blood/fixtures/rules.yaml",
+            "--engine",
+            "gpu",
+            "blood/fixtures/sample-us.pcap",
+        ],
+        cwd=ROOT,
+        capture_output=True,
+    )
+    assert result.returncode == 2
+    assert result.stdout == b""
+    assert "GPU engine is not available" in result.stderr.decode(
+        "utf-8", errors="replace"
+    )

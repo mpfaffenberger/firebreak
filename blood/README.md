@@ -18,12 +18,14 @@ This directory is the Blood workspace for the Firebreak rewrite. The Python pack
 | `firebreak.signatures` | `signatures.blood` | signature YAML model/parser/validation, literal `content`/`hex` and byte-regex matching with `nocase`, header predicates, scanner counters and summary; verified against Python `firebreak.signatures` by unit + generated parity tests |
 | `firebreak.streams` | `streams.blood` | CPU directional TCP stream reassembly (SYN anchor, 32-bit sequence wrap, out-of-order buffering, first-seen-wins overlap/retransmission trimming, gap/counter summary) and stream-level signature scanning (per-stream header eligibility, earliest match per signature, packet attribution) |
 | `firebreak.telemetry` (flow, NAT, signature + stream stages) | `telemetry.blood` | integer Prometheus metric model, value/label/HELP formatting, `flow_table_metrics` / `nat_metrics` / `signature_metrics` / `stream_metrics` samples, `render_prometheus` family grouping, `render_dashboard` HTML dashboard (escaping, relative bars, `%` ties-to-even formatting) and `render_otlp_json` compact OTLP/HTTP JSON body for the CPU flow, NAT, scan and stream stages (Prometheus, dashboard, OTLP) |
+| `firebreak.livepath` | `livepath.blood` | fail-closed live decision stage: action mapping, unparsed/invalid fail-closed, verdict alignment counters, bounded batch queue with backpressure, fault batch drops + quarantine/reset, batch-boundary reloads, `run_live` and text/`--json` renderers |
 | `firebreak.policy` | `policy.blood` | double-buffered policy: active/staging generations, `stage`/`activate`/`reload`/`rollback`, reload events, per-generation summaries and `ReloadableClassifier` counters |
+| `firebreak.cli` (`live-apply` CPU engine, text + `--json`) | `main.blood` | `live-apply --rules RULES.yaml [--engine cpu] [--batch-size N] [--max-inflight N] [--quarantine-after N] [--reload INDEX=FILE]... [--json] PCAPFILE` text output (decision lines, optional generation suffix, packets/batches/faults/quarantine/fail-closed/policy counters) and JSON live-path document |
 | `firebreak.cli` (`rulepack list` / `show` / `validate`, text + `--json`) | `main.blood` | `rulepack list [--packs DIR] [--json]`, `rulepack show NAME [--packs DIR] [--json]` and `rulepack validate [--packs DIR] [--json]` text output and JSON documents (`packs_dir`, `count` / `valid` / `validated`, `packs` with `rule_pack_to_dict` fields) |
 | `firebreak.cli` (`pcap --reload`, text + `--json`) | `main.blood` | `--reload INDEX=FILE` (repeatable) sorted by index, staged/activated at packet boundaries, ` generation=N` verdict suffix and per-generation summary block in text mode; reload JSON document (`generation`, `generations`, `reloads`, per-verdict `generation`) with `--json` |
 | `firebreak.benchsuite` | `benchsuite.blood` | `bench-suite --suite FILE [--json]`: YAML suite manifest validation (version, defaults, per-check thresholds, unknown/duplicate keys, `batch_size`), `cpu-reference` and `gpu-classifier` report parsing with sweep selection, engine/batch/counter checks, throughput and latency regression limits, `min_packets_per_second` floor, text summary and `--json` document, Python parity |
 
-Not ported yet: the Python `prepare` reload hook, `scan --engine gpu` / `--batch-size` / `--threads`, the `--serve` metrics export and `--otlp-endpoint` / `--otlp-header` exporters, stream/live-path/GPU slices, `bench`, `gpu-bench`, `bench-suite` telemetry exports (`--prometheus` / `--dashboard` / `--otlp-file`), `doctor`, and the rest of the CLI. The Blood policy model is single-threaded. See [`docs/blood-rewrite.md`](../docs/blood-rewrite.md) for the phase plan and follow-ups.
+Not ported yet: the Python `prepare` reload hook, `scan --engine gpu` / `--batch-size` / `--threads`, the `--serve` metrics export and `--otlp-endpoint` / `--otlp-header` exporters, stream `--dashboard` / `--otlp-file`, `live-apply --engine gpu` and its telemetry exports, `ingest`, stream/GPU slices, `bench`, `gpu-bench`, `bench-suite` telemetry exports (`--prometheus` / `--dashboard` / `--otlp-file`), `doctor`, and the rest of the CLI. The Blood policy model is single-threaded. See [`docs/blood-rewrite.md`](../docs/blood-rewrite.md) for the phase plan and follow-ups.
 
 `blood-lint.json` allows `unwired_export`: the binary wires the `pcap --reload` path, while the rest of the ported `firebreak.policy` API (rollback, generation summaries, `reloadable_reload`) is exercised by `blood test`.
 
@@ -59,6 +61,8 @@ firebreak.exe nat --nat fixtures/nat-snat.yaml --prometheus nat.prom --dashboard
 firebreak.exe rulepack list --packs ../examples/rulepacks
 firebreak.exe rulepack show dns-guard --packs ../examples/rulepacks --json
 firebreak.exe rulepack validate --packs ../examples/rulepacks
+firebreak.exe live-apply --rules fixtures/rules.yaml fixtures/sample-us.pcap
+firebreak.exe live-apply --rules fixtures/rules.yaml --json --batch-size 4 --max-inflight 1 --reload 9=fixtures/reload-rules-b.yaml fixtures/sample-us.pcap
 ```
 
 The `yaml` dependency is pinned to Blood `v0.0.28` in `package.lock`. On non-Windows hosts install Blood from https://github.com/anomalyco/blood and the platform toolchain per its `docs/`.
@@ -99,6 +103,7 @@ The `yaml` dependency is pinned to Blood `v0.0.28` in `package.lock`. On non-Win
 - `fixtures/*.scan.expected.prom` — exact Python `firebreak scan --prometheus` Prometheus text metrics (LF-normalized)
 - `fixtures/*.scan.expected.html` — exact Python `firebreak scan --dashboard` HTML dashboard output with the wall-clock stamp replaced by `at __GENERATED_AT__` (LF-normalized)
 - `fixtures/*.scan.expected.otlp.json` — exact Python `firebreak scan --otlp-file` OTLP JSON body with nanosecond timestamps replaced by `__TIME_UNIX_NANO__` (LF-normalized)
+- `fixtures/*.live*.expected.txt` / `fixtures/*.live*.expected.json` — exact Python `firebreak live-apply` text and `--json` output for the default, batch/backpressure/quarantine and `--reload` cases (LF-normalized)
 - `fixtures/rulepack-*.expected.txt` / `fixtures/rulepack-*.expected.json` — exact Python `firebreak rulepack list|show|validate [--json]` output on `examples/rulepacks` (LF-normalized, path separators folded to `/`)
 - `fixtures/bench-suite.yaml`, `fixtures/bench-cpu-*.json`, `fixtures/bench-gpu-*.json` — bench-suite manifest and `cpu-reference` / `gpu-classifier` report fixtures (passing, regressing, floor, explicit-batch, auto-batch and engine-swap checks)
 - `fixtures/bench-suite.text.expected.txt` / `fixtures/bench-suite.json.expected.json` — exact Python `firebreak bench-suite` text and `--json` output (LF-normalized)
@@ -121,6 +126,7 @@ The NAT fixtures and expected outputs are generated from the Python reference (`
 `fixtures/*.scan.expected.html` and `fixtures/*.scan.expected.otlp.json` are generated from the Python reference CLI by `blood/parity/make_scan_dashboard_fixtures.py`; regenerate with `python blood/parity/make_scan_dashboard_fixtures.py` from the repo root.
 `fixtures/*.stream.expected.html` and `fixtures/*.stream.expected.otlp.json` are generated from the Python reference CLI by `blood/parity/make_stream_dashboard_fixtures.py`; regenerate with `python blood/parity/make_stream_dashboard_fixtures.py` from the repo root.
 `fixtures/rulepack-*.expected.txt` / `fixtures/rulepack-*.expected.json` are generated by `blood/parity/make_rulepack_fixtures.py`; regenerate with `python blood/parity/make_rulepack_fixtures.py` from the repo root.
+`fixtures/*.live*.expected.txt` / `fixtures/*.live*.expected.json` are generated from the Python reference CLI by `blood/parity/make_livepath_fixtures.py`; regenerate with `python blood/parity/make_livepath_fixtures.py` from the repo root.
 
 `fixtures/bench-suite.*.expected.*` are generated from the Python reference (`firebreak bench-suite`) by `blood/parity/make_bench_suite_fixtures.py`; regenerate with `python blood/parity/make_bench_suite_fixtures.py` from the repo root.
 
