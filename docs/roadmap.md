@@ -290,7 +290,10 @@ follow-ups.
 - [ ] Payload capture and signature-scanner CLI/alert wiring, stream scanning.
 - [x] Phase 1: flow hash, flow table / TCP conntrack, idle-timeout expiry and
       `firebreak flows` text CLI in `blood/`.
-- [ ] NAT.
+- [x] Phase 2: CPU reference NAT stage in `blood/nat.blood` (SNAT/DNAT
+      YAML rule parsing/validation, stateful mapping table with SNAT port
+      pools and idle expiry, `firebreak nat` text/JSON CLI) with Python-oracle
+      parity tests.
 - [ ] Live-path/executor models and GPU batch path.
 
 ## First three tasks

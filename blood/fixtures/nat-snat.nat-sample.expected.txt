@@ -1,0 +1,34 @@
+0 1700000000.000001 tcp 10.0.0.1:40001 -> 8.8.8.8:53 => 203.0.113.5:40001 -> 8.8.8.8:53 forward egress-pool
+1 1700000000.000002 tcp 8.8.8.8:53 -> 203.0.113.5:40001 => 8.8.8.8:53 -> 10.0.0.1:40001 reverse egress-pool
+2 1700000000.000003 tcp 10.0.0.2:50000 -> 1.1.1.1:443 => 203.0.113.5:40000 -> 1.1.1.1:443 forward egress-pool
+3 1700000000.000004 tcp 10.0.0.3:50000 -> 1.1.1.1:443 => 203.0.113.5:40001 -> 1.1.1.1:443 forward egress-pool
+4 1700000000.000005 tcp 10.0.0.4:50000 -> 1.1.1.1:443 => 203.0.113.5:40002 -> 1.1.1.1:443 forward egress-pool
+5 1700000000.000006 icmp 10.0.0.5 -> 8.8.8.8 => 203.0.113.5 -> 8.8.8.8 forward ping
+6 1700000000.000007 icmp 8.8.8.8 -> 203.0.113.5 => 8.8.8.8 -> 10.0.0.5 reverse ping
+7 1700000000.000008 udp 10.0.0.6:53000 -> 8.8.8.8:53 => 203.0.113.5:53000 -> 8.8.8.8:53 forward dns-udp
+8 1700000000.000009 udp 8.8.8.8:53 -> 203.0.113.5:53000 => 8.8.8.8:53 -> 10.0.0.6:53000 reverse dns-udp
+9 1700000000.000010 udp 192.0.2.9:53000 -> 203.0.113.5:53 passthrough
+10 1700000000.000011 udp 10.0.0.53:53 -> 192.0.2.9:53000 passthrough
+11 1700000000.000012 tcp 198.51.100.7:52000 -> 203.0.113.5:443 passthrough
+12 1700000000.000013 tcp 10.0.0.10:8443 -> 198.51.100.7:52000 => 203.0.113.5:40000 -> 198.51.100.7:52000 forward egress-pool
+13 1700000000.000014 unparsed - -> - passthrough
+14 1700000000.000015 udp 10.0.0.7:40000 -> 8.8.8.8:53 => 203.0.113.5:40000 -> 8.8.8.8:53 forward dns-udp
+15 1700000301.000001 tcp 10.0.0.8:50000 -> 1.1.1.1:443 => 203.0.113.5:40000 -> 1.1.1.1:443 forward egress-pool
+16 1700000301.000002 tcp 1.1.1.1:443 -> 203.0.113.5:40000 => 1.1.1.1:443 -> 10.0.0.8:50000 reverse egress-pool
+
+Packets: 17 (13 translated [9 forward, 4 reverse], 4 passthrough, 0 exhausted)
+Mappings: 9 created, 1 active, 8 expired
+Rule egress-pool (snat): 6 translations
+Rule dns-udp (snat): 2 translations
+Rule ping (snat): 1 translations
+
+Mappings:
+tcp 10.0.0.1:40001 -> 8.8.8.8:53 => 203.0.113.5:40001 -> 8.8.8.8:53 action=snat rule=egress-pool state=expired packets=2 (1/1) bytes=116
+tcp 10.0.0.2:50000 -> 1.1.1.1:443 => 203.0.113.5:40000 -> 1.1.1.1:443 action=snat rule=egress-pool state=expired packets=1 (1/0) bytes=58
+tcp 10.0.0.3:50000 -> 1.1.1.1:443 => 203.0.113.5:40001 -> 1.1.1.1:443 action=snat rule=egress-pool state=expired packets=1 (1/0) bytes=58
+tcp 10.0.0.4:50000 -> 1.1.1.1:443 => 203.0.113.5:40002 -> 1.1.1.1:443 action=snat rule=egress-pool state=expired packets=1 (1/0) bytes=58
+icmp 10.0.0.5 -> 8.8.8.8 => 203.0.113.5 -> 8.8.8.8 action=snat rule=ping state=expired packets=2 (1/1) bytes=92
+udp 10.0.0.6:53000 -> 8.8.8.8:53 => 203.0.113.5:53000 -> 8.8.8.8:53 action=snat rule=dns-udp state=expired packets=2 (1/1) bytes=92
+tcp 10.0.0.10:8443 -> 198.51.100.7:52000 => 203.0.113.5:40000 -> 198.51.100.7:52000 action=snat rule=egress-pool state=expired packets=1 (1/0) bytes=58
+udp 10.0.0.7:40000 -> 8.8.8.8:53 => 203.0.113.5:40000 -> 8.8.8.8:53 action=snat rule=dns-udp state=expired packets=1 (1/0) bytes=46
+tcp 10.0.0.8:50000 -> 1.1.1.1:443 => 203.0.113.5:40000 -> 1.1.1.1:443 action=snat rule=egress-pool state=active packets=2 (1/1) bytes=116

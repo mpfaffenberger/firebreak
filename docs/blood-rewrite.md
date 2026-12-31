@@ -102,6 +102,47 @@ Known scope differences for this slice:
 - argument/error wording differs from Python's argparse and OS error text, while
   exit codes match; non-ASCII bytes stay UTF-8 in JSON strings (same as `pcap --json`)
 
+## Phase 2 — CPU reference NAT stage (done)
+
+- `nat.blood` — SNAT/DNAT rule YAML model, parsing and validation matching
+  `firebreak.nat` (`version: 1`, ordered first-match `snat`/`dnat` rules,
+  `name`, `to`, `src`/`dst` CIDR, `protocol`, `src_port`/`dst_port`,
+  `port` for dnat, `ports` pool for snat, duplicate/unknown checks,
+  `NatTimeouts`), plus the stateful mapping table: unparsed passthrough,
+  lazy idle expiry driven by packet timestamps (strictly greater than the
+  timeout), reverse-key de-translation, forward-key reuse, first-match rule
+  translation, SNAT port-pool allocation (keep the source port when in-pool
+  and free, else lowest free port), `exhausted` outcomes, per-rule
+  translation counters and summary
+- `main.blood` — `firebreak nat --nat NAT.yaml [--json] PCAPFILE` text and
+  JSON output matching `firebreak nat` (outcome lines, counters, rules,
+  `Mappings:` list; JSON document with `engine`, `pcap`, `nat`, counters,
+  `rules`, `outcomes`, `mappings`), plus exit-code parity (2 for invalid NAT
+  rules / bad pcap / usage, 1 for unreadable files)
+- `nat_tests.blood` — Blood tests mirroring `tests/test_nat.py` scenarios
+  (rule parsing/validation, SNAT keep/allocate/exhaust, reverse collision,
+  expired-port reuse and exact-boundary expiry, per-protocol timeouts, DNAT
+  port forwarding and address-only rewriting, ICMP, first-match order,
+  existing-mapping precedence, unparsed passthrough, text/JSON serialization)
+
+Parity verification:
+
+- `fixtures/nat-snat.yaml` and `fixtures/nat-dnat.yaml` replay against
+  `fixtures/nat-sample.pcap` (SNAT/DNAT forward + reverse traffic, port pool
+  allocation and exhaustion, expiry and port reuse, ICMP, ARP passthrough,
+  UDP DNS) and `fixtures/sample-us.pcap`; the Blood binary produces
+  byte-identical text and `--json` output to `python -m firebreak nat`
+  (`fixtures/nat-*.expected.txt` / `*.expected.json`, checked by
+  `tests/test_blood_port.py`)
+- `python blood/parity/make_nat_fixtures.py` regenerates the NAT fixtures and
+  Python-reference expected outputs
+- `blood check`, `blood test` and `blood lint` pass cleanly, and
+  `blood build firebreak.main` builds the CLI
+- known scope note: the `nat` telemetry flags (`--prometheus`, `--otlp-file`,
+  `--serve`), GPU NAT kernel, ICMP error payload translation, static 1:1
+  mappings and checksum/frame rewriting are follow-ups, as in the Python CPU
+  reference model
+
 ## Phase 3 — CPU payload signature scanner (done)
 
 - `signatures.blood` — signature YAML model, parsing and validation matching
@@ -137,7 +178,7 @@ Parity verification:
 
 1. Payload capture, wiring the signature scanner to the core `Packet`/pcap/CLI and
    alert output, and stream-level scanning (`firebreak.scanner`)
-2. NAT and stream helpers on top of the flow table
+2. Stream helpers on top of the flow table
 3. Live-path/executor models and the GPU batch path (`gpu-parse`, `gpu-classify`, `bench`)
 
 Until parity is reached the Python tests and benchmarks remain the source of truth for the README.

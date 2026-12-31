@@ -1,0 +1,499 @@
+{
+  "engine": "cpu-nat",
+  "pcap": "blood/fixtures/sample-us.pcap",
+  "nat": "blood/fixtures/nat-snat.yaml",
+  "packets": 18,
+  "translated": 5,
+  "forward": 5,
+  "reverse": 0,
+  "passthrough": 13,
+  "exhausted": 0,
+  "mappings_created": 5,
+  "mappings_active": 5,
+  "mappings_expired": 0,
+  "rules": [
+    {
+      "name": "egress-pool",
+      "action": "snat",
+      "translations": 3
+    },
+    {
+      "name": "dns-udp",
+      "action": "snat",
+      "translations": 1
+    },
+    {
+      "name": "ping",
+      "action": "snat",
+      "translations": 1
+    }
+  ],
+  "outcomes": [
+    {
+      "index": 0,
+      "timestamp": "1700000000.000001",
+      "parsed": true,
+      "protocol": "udp",
+      "src": "10.0.0.5",
+      "src_port": 53000,
+      "dst": "8.8.8.8",
+      "dst_port": 53,
+      "status": "translated",
+      "direction": "forward",
+      "rule": "dns-udp",
+      "changed": true,
+      "new_src": "203.0.113.5",
+      "new_src_port": 53000,
+      "new_dst": "8.8.8.8",
+      "new_dst_port": 53
+    },
+    {
+      "index": 1,
+      "timestamp": "1700000001.123456",
+      "parsed": true,
+      "protocol": "tcp",
+      "src": "10.0.1.2",
+      "src_port": 40000,
+      "dst": "93.184.216.34",
+      "dst_port": 443,
+      "status": "passthrough",
+      "direction": null,
+      "rule": null,
+      "changed": false,
+      "new_src": "10.0.1.2",
+      "new_src_port": 40000,
+      "new_dst": "93.184.216.34",
+      "new_dst_port": 443
+    },
+    {
+      "index": 2,
+      "timestamp": "1700000002.999999",
+      "parsed": true,
+      "protocol": "tcp",
+      "src": "10.0.2.3",
+      "src_port": 39999,
+      "dst": "93.184.216.34",
+      "dst_port": 443,
+      "status": "passthrough",
+      "direction": null,
+      "rule": null,
+      "changed": false,
+      "new_src": "10.0.2.3",
+      "new_src_port": 39999,
+      "new_dst": "93.184.216.34",
+      "new_dst_port": 443
+    },
+    {
+      "index": 3,
+      "timestamp": "1700000003.500000",
+      "parsed": true,
+      "protocol": "tcp",
+      "src": "10.0.3.4",
+      "src_port": 5000,
+      "dst": "1.2.3.4",
+      "dst_port": 22,
+      "status": "passthrough",
+      "direction": null,
+      "rule": null,
+      "changed": false,
+      "new_src": "10.0.3.4",
+      "new_src_port": 5000,
+      "new_dst": "1.2.3.4",
+      "new_dst_port": 22
+    },
+    {
+      "index": 4,
+      "timestamp": "1700000004.000007",
+      "parsed": true,
+      "protocol": "icmp",
+      "src": "10.0.0.1",
+      "src_port": null,
+      "dst": "10.0.0.2",
+      "dst_port": null,
+      "status": "translated",
+      "direction": "forward",
+      "rule": "ping",
+      "changed": true,
+      "new_src": "203.0.113.5",
+      "new_src_port": null,
+      "new_dst": "10.0.0.2",
+      "new_dst_port": null
+    },
+    {
+      "index": 5,
+      "timestamp": "1700000005.000042",
+      "parsed": true,
+      "protocol": "tcp",
+      "src": "192.168.1.1",
+      "src_port": 1234,
+      "dst": "192.168.99.9",
+      "dst_port": 22,
+      "status": "passthrough",
+      "direction": null,
+      "rule": null,
+      "changed": false,
+      "new_src": "192.168.1.1",
+      "new_src_port": 1234,
+      "new_dst": "192.168.99.9",
+      "new_dst_port": 22
+    },
+    {
+      "index": 6,
+      "timestamp": "1700000006.000000",
+      "parsed": false,
+      "protocol": "unparsed",
+      "src": null,
+      "src_port": null,
+      "dst": null,
+      "dst_port": null,
+      "status": "passthrough",
+      "direction": null,
+      "rule": null,
+      "changed": false,
+      "new_src": null,
+      "new_src_port": null,
+      "new_dst": null,
+      "new_dst_port": null
+    },
+    {
+      "index": 7,
+      "timestamp": "1700000007.000100",
+      "parsed": true,
+      "protocol": "tcp",
+      "src": "10.0.0.5",
+      "src_port": 5555,
+      "dst": "8.8.8.8",
+      "dst_port": 81,
+      "status": "translated",
+      "direction": "forward",
+      "rule": "egress-pool",
+      "changed": true,
+      "new_src": "203.0.113.5",
+      "new_src_port": 40000,
+      "new_dst": "8.8.8.8",
+      "new_dst_port": 81
+    },
+    {
+      "index": 8,
+      "timestamp": "1700000008.000101",
+      "parsed": true,
+      "protocol": "tcp",
+      "src": "10.0.0.5",
+      "src_port": null,
+      "dst": "8.8.8.8",
+      "dst_port": null,
+      "status": "translated",
+      "direction": "forward",
+      "rule": "egress-pool",
+      "changed": true,
+      "new_src": "203.0.113.5",
+      "new_src_port": 40000,
+      "new_dst": "8.8.8.8",
+      "new_dst_port": null
+    },
+    {
+      "index": 9,
+      "timestamp": "1700000009.000102",
+      "parsed": true,
+      "protocol": "tcp",
+      "src": "1.1.1.1",
+      "src_port": 3333,
+      "dst": "192.168.1.10",
+      "dst_port": 443,
+      "status": "passthrough",
+      "direction": null,
+      "rule": null,
+      "changed": false,
+      "new_src": "1.1.1.1",
+      "new_src_port": 3333,
+      "new_dst": "192.168.1.10",
+      "new_dst_port": 443
+    },
+    {
+      "index": 10,
+      "timestamp": "1700000010.000103",
+      "parsed": false,
+      "protocol": "unparsed",
+      "src": null,
+      "src_port": null,
+      "dst": null,
+      "dst_port": null,
+      "status": "passthrough",
+      "direction": null,
+      "rule": null,
+      "changed": false,
+      "new_src": null,
+      "new_src_port": null,
+      "new_dst": null,
+      "new_dst_port": null
+    },
+    {
+      "index": 11,
+      "timestamp": "1700000011.000104",
+      "parsed": true,
+      "protocol": "icmp",
+      "src": "10.1.2.3",
+      "src_port": null,
+      "dst": "172.16.0.1",
+      "dst_port": null,
+      "status": "passthrough",
+      "direction": null,
+      "rule": null,
+      "changed": false,
+      "new_src": "10.1.2.3",
+      "new_src_port": null,
+      "new_dst": "172.16.0.1",
+      "new_dst_port": null
+    },
+    {
+      "index": 12,
+      "timestamp": "1700000012.000105",
+      "parsed": true,
+      "protocol": "udp",
+      "src": "10.0.0.5",
+      "src_port": 53000,
+      "dst": "9.9.9.9",
+      "dst_port": 5353,
+      "status": "passthrough",
+      "direction": null,
+      "rule": null,
+      "changed": false,
+      "new_src": "10.0.0.5",
+      "new_src_port": 53000,
+      "new_dst": "9.9.9.9",
+      "new_dst_port": 5353
+    },
+    {
+      "index": 13,
+      "timestamp": "1700000013.000106",
+      "parsed": true,
+      "protocol": "2",
+      "src": "10.0.0.5",
+      "src_port": null,
+      "dst": "224.0.0.1",
+      "dst_port": null,
+      "status": "passthrough",
+      "direction": null,
+      "rule": null,
+      "changed": false,
+      "new_src": "10.0.0.5",
+      "new_src_port": null,
+      "new_dst": "224.0.0.1",
+      "new_dst_port": null
+    },
+    {
+      "index": 14,
+      "timestamp": "1700000014.000107",
+      "parsed": true,
+      "protocol": "tcp",
+      "src": "1.1.1.1",
+      "src_port": 1000,
+      "dst": "192.168.6.6",
+      "dst_port": 80,
+      "status": "passthrough",
+      "direction": null,
+      "rule": null,
+      "changed": false,
+      "new_src": "1.1.1.1",
+      "new_src_port": 1000,
+      "new_dst": "192.168.6.6",
+      "new_dst_port": 80
+    },
+    {
+      "index": 15,
+      "timestamp": "1700000015.000108",
+      "parsed": false,
+      "protocol": "unparsed",
+      "src": null,
+      "src_port": null,
+      "dst": null,
+      "dst_port": null,
+      "status": "passthrough",
+      "direction": null,
+      "rule": null,
+      "changed": false,
+      "new_src": null,
+      "new_src_port": null,
+      "new_dst": null,
+      "new_dst_port": null
+    },
+    {
+      "index": 16,
+      "timestamp": "1700000016.000109",
+      "parsed": false,
+      "protocol": "unparsed",
+      "src": null,
+      "src_port": null,
+      "dst": null,
+      "dst_port": null,
+      "status": "passthrough",
+      "direction": null,
+      "rule": null,
+      "changed": false,
+      "new_src": null,
+      "new_src_port": null,
+      "new_dst": null,
+      "new_dst_port": null
+    },
+    {
+      "index": 17,
+      "timestamp": "1700000017.000110",
+      "parsed": true,
+      "protocol": "tcp",
+      "src": "10.0.0.5",
+      "src_port": 2000,
+      "dst": "192.168.6.6",
+      "dst_port": 80,
+      "status": "translated",
+      "direction": "forward",
+      "rule": "egress-pool",
+      "changed": true,
+      "new_src": "203.0.113.5",
+      "new_src_port": 40000,
+      "new_dst": "192.168.6.6",
+      "new_dst_port": 80
+    }
+  ],
+  "mappings": [
+    {
+      "rule": "dns-udp",
+      "action": "snat",
+      "protocol": "udp",
+      "original_src": {
+        "ip": "10.0.0.5",
+        "port": 53000
+      },
+      "original_dst": {
+        "ip": "8.8.8.8",
+        "port": 53
+      },
+      "translated_src": {
+        "ip": "203.0.113.5",
+        "port": 53000
+      },
+      "translated_dst": {
+        "ip": "8.8.8.8",
+        "port": 53
+      },
+      "state": "active",
+      "packets": 1,
+      "forward_packets": 1,
+      "reverse_packets": 0,
+      "bytes": 44,
+      "first_seen": 1700000000.000001,
+      "last_seen": 1700000000.000001
+    },
+    {
+      "rule": "ping",
+      "action": "snat",
+      "protocol": "icmp",
+      "original_src": {
+        "ip": "10.0.0.1",
+        "port": null
+      },
+      "original_dst": {
+        "ip": "10.0.0.2",
+        "port": null
+      },
+      "translated_src": {
+        "ip": "203.0.113.5",
+        "port": null
+      },
+      "translated_dst": {
+        "ip": "10.0.0.2",
+        "port": null
+      },
+      "state": "active",
+      "packets": 1,
+      "forward_packets": 1,
+      "reverse_packets": 0,
+      "bytes": 42,
+      "first_seen": 1700000004.000007,
+      "last_seen": 1700000004.000007
+    },
+    {
+      "rule": "egress-pool",
+      "action": "snat",
+      "protocol": "tcp",
+      "original_src": {
+        "ip": "10.0.0.5",
+        "port": 5555
+      },
+      "original_dst": {
+        "ip": "8.8.8.8",
+        "port": 81
+      },
+      "translated_src": {
+        "ip": "203.0.113.5",
+        "port": 40000
+      },
+      "translated_dst": {
+        "ip": "8.8.8.8",
+        "port": 81
+      },
+      "state": "active",
+      "packets": 1,
+      "forward_packets": 1,
+      "reverse_packets": 0,
+      "bytes": 62,
+      "first_seen": 1700000007.0001,
+      "last_seen": 1700000007.0001
+    },
+    {
+      "rule": "egress-pool",
+      "action": "snat",
+      "protocol": "tcp",
+      "original_src": {
+        "ip": "10.0.0.5",
+        "port": null
+      },
+      "original_dst": {
+        "ip": "8.8.8.8",
+        "port": null
+      },
+      "translated_src": {
+        "ip": "203.0.113.5",
+        "port": 40000
+      },
+      "translated_dst": {
+        "ip": "8.8.8.8",
+        "port": null
+      },
+      "state": "active",
+      "packets": 1,
+      "forward_packets": 1,
+      "reverse_packets": 0,
+      "bytes": 54,
+      "first_seen": 1700000008.000101,
+      "last_seen": 1700000008.000101
+    },
+    {
+      "rule": "egress-pool",
+      "action": "snat",
+      "protocol": "tcp",
+      "original_src": {
+        "ip": "10.0.0.5",
+        "port": 2000
+      },
+      "original_dst": {
+        "ip": "192.168.6.6",
+        "port": 80
+      },
+      "translated_src": {
+        "ip": "203.0.113.5",
+        "port": 40000
+      },
+      "translated_dst": {
+        "ip": "192.168.6.6",
+        "port": 80
+      },
+      "state": "active",
+      "packets": 1,
+      "forward_packets": 1,
+      "reverse_packets": 0,
+      "bytes": 54,
+      "first_seen": 1700000017.00011,
+      "last_seen": 1700000017.00011
+    }
+  ]
+}
