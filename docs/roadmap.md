@@ -135,9 +135,13 @@ round-robin and weighted RETA builders, optional per-group masks, and the
 `firebreak.xdpio` (see [xdp-io.md](xdp-io.md)): `XdpSocketIo` wraps an open
 socket session with `kick()` (`sendto` wakeup), `poll()` readiness decoding,
 `ring(name)` views over the kernel-mapped ring memory, and
-`kick_if_needed()` for `XDP_RING_NEED_WAKEUP`. The full AF_XDP packet pump
-loop, the real DPDK adapter loop, and the eBPF instruction
-model/interpreter (#80) remain open.
+`kick_if_needed()` for `XDP_RING_NEED_WAKEUP`. The bring-up executor is implemented in
+`firebreak.dpdkexec` (see [dpdk-exec.md](dpdk-exec.md)): it runs the plan
+steps over an injectable ethdev runtime boundary with a
+`SimulatedDpdkRuntime` reference model for tests, records completed calls,
+rolls back created ports and mempools in reverse order when a step fails, and
+returns a session whose idempotent `close()` stops started ports, closes
+configured ports, and frees mempools while attempting every cleanup. The full AF_XDP packet pump loop, a Linux `libdpdk` runtime behind that executor, and the eBPF instruction model/interpreter (#80) remain open.
 
 ## Phase 5 — Ecosystem
 
