@@ -108,9 +108,14 @@ are implemented in `firebreak.bpfabi` / `firebreak bpf-plan` (see
 [bpf-abi.md](bpf-abi.md)): `union bpf_attr` codecs for verdict map creation,
 map element access, XDP program load, and XDP link attach, plus a validated
 `BPF_MAP_CREATE` -> `BPF_PROG_LOAD` -> `BPF_LINK_CREATE` plan carrying the
-verdict-map slot mask. Attaching either model to real AF_XDP/DPDK sockets
-(the Linux syscall/mmap adapter) and real eBPF/XDP program integration are
-still open.
+verdict-map slot mask. The Linux `bpf()` syscall executor is implemented in
+`firebreak.bpfexec` / `firebreak bpf-exec` (see
+[bpf-exec.md](bpf-exec.md)): it allocates the instruction and license
+buffers, patches their real addresses into the plan, chains the map,
+program, and link fds (rolling back opened fds on failure), and exposes
+slot-level verdict map updates on the open session. Attaching either model
+to real AF_XDP/DPDK sockets (the Linux syscall/mmap adapter) and the eBPF
+instruction model/interpreter (#80) remain open.
 
 ## Phase 5 — Ecosystem
 

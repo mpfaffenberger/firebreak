@@ -109,6 +109,7 @@ with `error: ...` on stderr; an unreadable `--program` file exits `1`.
 ## Out of scope
 
 Making `bpf()` syscalls, creating real maps, generating libbpf object files,
-and the eBPF instruction model/interpreter (issue #80). The Linux adapter
-that executes `BpfXdpLoadPlan` is still open with the AF_XDP/DPDK syscall
-adapters.
+and the eBPF instruction model/interpreter (issue #80). The Linux side that
+executes `BpfXdpLoadPlan` is in [bpf-exec.md](bpf-exec.md)
+(`firebreak.bpfexec`, `firebreak bpf-exec`); the AF_XDP/DPDK socket adapters
+remain open.

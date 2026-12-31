@@ -674,7 +674,9 @@ class BpfXdpLoadPlan:
        index with attach type ``BPF_XDP``.
 
     ``program`` may be raw eBPF instruction bytes (8 bytes per instruction);
-    otherwise ``insn_count`` gives the instruction count (default 1).
+    otherwise ``insn_count`` gives the instruction count (default 1). The
+    raw bytes are kept as ``program`` (``None`` when only ``insn_count`` is
+    given) so ``firebreak bpf-exec`` can load them.
     ``insns_addr``, ``license_addr``, and the ``prog_fd`` passed to
     ``syscalls``/``to_dict`` are userspace values the Linux adapter fills in
     at syscall time; the default of 0 is an unresolved template.
@@ -770,6 +772,7 @@ class BpfXdpLoadPlan:
         self.map_name = map_name
         self.insn_count = insn_count
         self.program_size = program_size
+        self.program = bytes(program) if program is not None else None
         self.license = license
         self.prog_name = prog_name
         self.prog_flags = prog_flags
