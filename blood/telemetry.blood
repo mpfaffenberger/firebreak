@@ -33,6 +33,12 @@ pub struct Metric {
 /// Builder engine label value for the CPU signature scan stage.
 pub const SIGNATURE_ENGINE: str = "cpu-signatures"
 
+/// Builder engine label value for the CPU flow-table stage.
+pub const FLOW_TABLE_ENGINE: str = "cpu-flow-table"
+
+pub const FLOW_STATE_METRIC_NAME: str = "firebreak_flow_state_active"
+pub const FLOW_STATE_HELP_TEXT: str = "Active flows in each flow state."
+
 pub const BUILD_INFO_NAME: str = "firebreak_build_info"
 pub const BUILD_INFO_HELP: str = "Firebreak build information."
 pub const FIREBREAK_VERSION: str = "0.1.0"
@@ -260,6 +266,116 @@ pub fn render_prometheus(metrics: Vec<Metric>) -> str {
 pub fn render_scan_prometheus(run: ScanRun, engine: str) -> str {
     let samples: Vec<Metric> = signature_metrics(run.summary, run.severity_counts, engine)
     render_prometheus(samples)
+}
+
+/// `(metric name, kind, help text)` specs for the flow table, in the same
+/// order as `firebreak.telemetry.FLOW_TABLE_METRIC_SPECS`.
+fn flow_table_metric_specs() -> Vec<MetricSpec> {
+    let specs: Vec<MetricSpec> = []
+    specs.push(MetricSpec {
+        name: "firebreak_flow_packets_total",
+        kind: .Counter,
+        help_text: "Packets processed by the flow table.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_flow_unparsed_total",
+        kind: .Counter,
+        help_text: "Packets the flow table could not parse.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_flow_created_total",
+        kind: .Counter,
+        help_text: "Flows created by the flow table.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_flow_expired_total",
+        kind: .Counter,
+        help_text: "Flows expired by idle timeout.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_flow_closed_total",
+        kind: .Counter,
+        help_text: "Flows closed by TCP teardown.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_flow_active",
+        kind: .Gauge,
+        help_text: "Flows currently active in the flow table.",
+    })
+    specs
+}
+
+/// Flow state label in `firebreak.flowtable.FLOW_STATES` order.
+fn flow_state_metric_name(index: u64) -> str {
+    if index == 0u64 {
+        "new"
+    } else if index == 1u64 {
+        "established"
+    } else if index == 2u64 {
+        "closing"
+    } else {
+        "closed"
+    }
+}
+
+/// Build the exporter samples for a `FlowTable.summary()`, matching
+/// `firebreak.telemetry.flow_table_metrics` in sample order: the counter and
+/// gauge specs, one `firebreak_flow_state_active{engine,state}` gauge per
+/// flow state (`new`, `established`, `closing`, `closed`), then
+/// `firebreak_build_info`.
+pub fn flow_table_metrics(summary: FlowSummary, engine: str) -> Vec<Metric> {
+    let samples: Vec<Metric> = []
+    let specs: Vec<MetricSpec> = flow_table_metric_specs()
+    let spec_values: Vec<u64> = [
+        summary.packets,
+        summary.unparsed,
+        summary.flows_created,
+        summary.flows_expired,
+        summary.flows_closed,
+        summary.flows_active,
+    ]
+    for i in 0..specs.len() {
+        samples.push(Metric {
+            name: specs[i].name.clone(),
+            kind: specs[i].kind,
+            help_text: specs[i].help_text.clone(),
+            labels: engine_label(engine),
+            value: spec_values[i],
+        })
+    }
+    let state_values: Vec<u64> = [
+        summary.active_new,
+        summary.active_established,
+        summary.active_closing,
+        summary.active_closed,
+    ]
+    for i in 0..4u64 {
+        let labels: Vec<MetricLabel> = engine_label(engine)
+        labels.push(MetricLabel {
+            key: "state",
+            value: flow_state_metric_name(i),
+        })
+        samples.push(Metric {
+            name: FLOW_STATE_METRIC_NAME.clone(),
+            kind: .Gauge,
+            help_text: FLOW_STATE_HELP_TEXT.clone(),
+            labels: labels,
+            value: state_values[i],
+        })
+    }
+    let build_labels: Vec<MetricLabel> = []
+    build_labels.push(MetricLabel {
+        key: "version",
+        value: FIREBREAK_VERSION.clone(),
+    })
+    samples.push(Metric {
+        name: BUILD_INFO_NAME.clone(),
+        kind: .Gauge,
+        help_text: BUILD_INFO_HELP.clone(),
+        labels: build_labels,
+        value: 1u64,
+    })
+    samples
 }
 
 

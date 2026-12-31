@@ -1,0 +1,145 @@
+namespace firebreak
+
+fn flows_telemetry_summary() -> FlowSummary {
+    FlowSummary {
+        packets: 12u64,
+        unparsed: 2u64,
+        flows_created: 5u64,
+        flows_expired: 1u64,
+        flows_closed: 1u64,
+        flows_active: 3u64,
+        active_new: 1u64,
+        active_established: 1u64,
+        active_closing: 0u64,
+        active_closed: 1u64,
+    }
+}
+
+fn flows_telemetry_zero_summary() -> FlowSummary {
+    FlowSummary {
+        packets: 0u64,
+        unparsed: 0u64,
+        flows_created: 0u64,
+        flows_expired: 0u64,
+        flows_closed: 0u64,
+        flows_active: 0u64,
+        active_new: 0u64,
+        active_established: 0u64,
+        active_closing: 0u64,
+        active_closed: 0u64,
+    }
+}
+
+test "flows telemetry sample order and prometheus render match python" {
+    let summary: FlowSummary = flows_telemetry_summary()
+    let samples: Vec<Metric> = flow_table_metrics(summary, FLOW_TABLE_ENGINE)
+    assert samples.len() == 11u64
+    assert samples[0u64].name == "firebreak_flow_packets_total"
+    assert samples[0u64].kind == .Counter
+    assert samples[0u64].value == 12u64
+    assert samples[0u64].labels[0u64].key == "engine"
+    assert samples[0u64].labels[0u64].value == "cpu-flow-table"
+    assert samples[1u64].name == "firebreak_flow_unparsed_total"
+    assert samples[1u64].value == 2u64
+    assert samples[2u64].name == "firebreak_flow_created_total"
+    assert samples[2u64].value == 5u64
+    assert samples[3u64].name == "firebreak_flow_expired_total"
+    assert samples[3u64].value == 1u64
+    assert samples[4u64].name == "firebreak_flow_closed_total"
+    assert samples[4u64].value == 1u64
+    assert samples[5u64].name == "firebreak_flow_active"
+    assert samples[5u64].kind == .Gauge
+    assert samples[5u64].value == 3u64
+    assert samples[6u64].name == FLOW_STATE_METRIC_NAME
+    assert samples[6u64].labels[1u64].key == "state"
+    assert samples[6u64].labels[1u64].value == "new"
+    assert samples[6u64].value == 1u64
+    assert samples[7u64].labels[1u64].value == "established"
+    assert samples[7u64].value == 1u64
+    assert samples[8u64].labels[1u64].value == "closing"
+    assert samples[8u64].value == 0u64
+    assert samples[9u64].labels[1u64].value == "closed"
+    assert samples[9u64].value == 1u64
+    assert samples[10u64].name == BUILD_INFO_NAME
+    assert samples[10u64].labels[0u64].value == "0.1.0"
+    assert samples[10u64].value == 1u64
+    let expected: str = r#"# HELP firebreak_flow_packets_total Packets processed by the flow table.
+# TYPE firebreak_flow_packets_total counter
+firebreak_flow_packets_total{engine="cpu-flow-table"} 12
+# HELP firebreak_flow_unparsed_total Packets the flow table could not parse.
+# TYPE firebreak_flow_unparsed_total counter
+firebreak_flow_unparsed_total{engine="cpu-flow-table"} 2
+# HELP firebreak_flow_created_total Flows created by the flow table.
+# TYPE firebreak_flow_created_total counter
+firebreak_flow_created_total{engine="cpu-flow-table"} 5
+# HELP firebreak_flow_expired_total Flows expired by idle timeout.
+# TYPE firebreak_flow_expired_total counter
+firebreak_flow_expired_total{engine="cpu-flow-table"} 1
+# HELP firebreak_flow_closed_total Flows closed by TCP teardown.
+# TYPE firebreak_flow_closed_total counter
+firebreak_flow_closed_total{engine="cpu-flow-table"} 1
+# HELP firebreak_flow_active Flows currently active in the flow table.
+# TYPE firebreak_flow_active gauge
+firebreak_flow_active{engine="cpu-flow-table"} 3
+# HELP firebreak_flow_state_active Active flows in each flow state.
+# TYPE firebreak_flow_state_active gauge
+firebreak_flow_state_active{engine="cpu-flow-table",state="new"} 1
+firebreak_flow_state_active{engine="cpu-flow-table",state="established"} 1
+firebreak_flow_state_active{engine="cpu-flow-table",state="closing"} 0
+firebreak_flow_state_active{engine="cpu-flow-table",state="closed"} 1
+# HELP firebreak_build_info Firebreak build information.
+# TYPE firebreak_build_info gauge
+firebreak_build_info{version="0.1.0"} 1
+"#
+    assert render_prometheus(samples) == expected
+}
+
+test "flows telemetry zero summary prometheus render matches python" {
+    let samples: Vec<Metric> = flow_table_metrics(
+        flows_telemetry_zero_summary(),
+        FLOW_TABLE_ENGINE,
+    )
+    let expected: str = r#"# HELP firebreak_flow_packets_total Packets processed by the flow table.
+# TYPE firebreak_flow_packets_total counter
+firebreak_flow_packets_total{engine="cpu-flow-table"} 0
+# HELP firebreak_flow_unparsed_total Packets the flow table could not parse.
+# TYPE firebreak_flow_unparsed_total counter
+firebreak_flow_unparsed_total{engine="cpu-flow-table"} 0
+# HELP firebreak_flow_created_total Flows created by the flow table.
+# TYPE firebreak_flow_created_total counter
+firebreak_flow_created_total{engine="cpu-flow-table"} 0
+# HELP firebreak_flow_expired_total Flows expired by idle timeout.
+# TYPE firebreak_flow_expired_total counter
+firebreak_flow_expired_total{engine="cpu-flow-table"} 0
+# HELP firebreak_flow_closed_total Flows closed by TCP teardown.
+# TYPE firebreak_flow_closed_total counter
+firebreak_flow_closed_total{engine="cpu-flow-table"} 0
+# HELP firebreak_flow_active Flows currently active in the flow table.
+# TYPE firebreak_flow_active gauge
+firebreak_flow_active{engine="cpu-flow-table"} 0
+# HELP firebreak_flow_state_active Active flows in each flow state.
+# TYPE firebreak_flow_state_active gauge
+firebreak_flow_state_active{engine="cpu-flow-table",state="new"} 0
+firebreak_flow_state_active{engine="cpu-flow-table",state="established"} 0
+firebreak_flow_state_active{engine="cpu-flow-table",state="closing"} 0
+firebreak_flow_state_active{engine="cpu-flow-table",state="closed"} 0
+# HELP firebreak_build_info Firebreak build information.
+# TYPE firebreak_build_info gauge
+firebreak_build_info{version="0.1.0"} 1
+"#
+    assert render_prometheus(samples) == expected
+}
+
+test "flows telemetry custom engine label reaches every sample" {
+    let samples: Vec<Metric> = flow_table_metrics(
+        flows_telemetry_summary(),
+        "gpu-flow-table",
+    )
+    for i in 0..10u64 {
+        assert samples[i].labels[0u64].key == "engine"
+        assert samples[i].labels[0u64].value == "gpu-flow-table"
+    }
+    assert samples[6u64].labels[1u64].key == "state"
+    assert samples[6u64].labels[1u64].value == "new"
+    assert samples[10u64].labels[0u64].key == "version"
+}

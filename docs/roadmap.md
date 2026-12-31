@@ -298,7 +298,10 @@ follow-ups.
 - [x] `stream-scan --json` document and `--alerts` JSON Lines output parity
       in `blood/main.blood` (Python differential fixtures and in-memory Blood
       tests).
-- [ ] `scan --engine gpu`, `--dashboard` / `--otlp-file` / `--serve` exports.
+- [ ] `scan --engine gpu` and `--serve` / `--otlp-endpoint` exports.
+- [x] `flows --prometheus` / `--dashboard` / `--otlp-file` flow-table telemetry
+      exports (`blood/telemetry.blood`, `blood/main.blood`) with Python-oracle
+      parity fixtures and in-memory Blood tests.
 - [x] Phase 1: flow hash, flow table / TCP conntrack, idle-timeout expiry and
       `firebreak flows` text CLI in `blood/`.
 - [x] Phase 2: CPU reference NAT stage in `blood/nat.blood` (SNAT/DNAT

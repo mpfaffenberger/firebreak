@@ -18,11 +18,13 @@ This directory is the Blood workspace for the Firebreak rewrite. The Python pack
 | `firebreak.signatures` | `signatures.blood` | signature YAML model/parser/validation, literal `content`/`hex` and byte-regex matching with `nocase`, header predicates, scanner counters and summary; verified against Python `firebreak.signatures` by unit + generated parity tests |
 | `firebreak.streams` | `streams.blood` | CPU directional TCP stream reassembly (SYN anchor, 32-bit sequence wrap, out-of-order buffering, first-seen-wins overlap/retransmission trimming, gap/counter summary) and stream-level signature scanning (per-stream header eligibility, earliest match per signature, packet attribution) |
 | `firebreak.telemetry` (signature stage) | `telemetry.blood` | integer Prometheus metric model, value/label/HELP formatting, `signature_metrics` samples, `render_prometheus` family grouping, `render_dashboard` HTML dashboard (escaping, relative bars, `%` ties-to-even formatting) and `render_otlp_json` compact OTLP/HTTP JSON body for the CPU scan stage |
+| `firebreak.telemetry` (flow stage) | `telemetry.blood` | `flow_table_metrics` samples for `FlowTable.summary()`: flow packet/unparsed/created/expired/closed counters, active-flows gauge, `firebreak_flow_state_active{engine,state}` gauges in `new`/`established`/`closing`/`closed` order and build info, matching Python sample order, labels and help text |
+| `firebreak.cli` (`flows --prometheus` / `--dashboard` / `--otlp-file`) | `main.blood`, `telemetry.blood` | flow-table telemetry exports written before stdout in Python order (Prometheus, dashboard, OTLP), combinable with text and `--json`; empty paths skipped; write errors exit 1 with the Python `cannot write metrics file` / `cannot write dashboard file` / `cannot write OTLP file` messages |
 | `firebreak.policy` | `policy.blood` | double-buffered policy: active/staging generations, `stage`/`activate`/`reload`/`rollback`, reload events, per-generation summaries and `ReloadableClassifier` counters |
 | `firebreak.cli` (`rulepack list` / `show` / `validate`, text + `--json`) | `main.blood` | `rulepack list [--packs DIR] [--json]`, `rulepack show NAME [--packs DIR] [--json]` and `rulepack validate [--packs DIR] [--json]` text output and JSON documents (`packs_dir`, `count` / `valid` / `validated`, `packs` with `rule_pack_to_dict` fields) |
 | `firebreak.cli` (`pcap --reload`, text + `--json`) | `main.blood` | `--reload INDEX=FILE` (repeatable) sorted by index, staged/activated at packet boundaries, ` generation=N` verdict suffix and per-generation summary block in text mode; reload JSON document (`generation`, `generations`, `reloads`, per-verdict `generation`) with `--json` |
 
-Not ported yet: the Python `prepare` reload hook, `scan --engine gpu` / `--batch-size` / `--threads`, the `--serve` metrics export and `--otlp-endpoint` / `--otlp-header` exporters, `--dashboard` / `--otlp-file` for the non-scan stages, `stream-scan --json` / `--alerts` / metrics export, stream/live-path/GPU slices, `bench`, `doctor`, and the rest of the CLI. The Blood policy model is single-threaded. See [`docs/blood-rewrite.md`](../docs/blood-rewrite.md) for the phase plan and follow-ups.
+Not ported yet: the Python `prepare` reload hook, `scan --engine gpu` / `--batch-size` / `--threads`, the `--serve` metrics export and `--otlp-endpoint` / `--otlp-header` exporters, `--dashboard` / `--otlp-file` for the NAT and stream stages, `flows --serve` / `--serve-seconds`, `stream-scan --json` / `--alerts` / metrics export, stream/live-path/GPU slices, `bench`, `doctor`, and the rest of the CLI. The Blood policy model is single-threaded. See [`docs/blood-rewrite.md`](../docs/blood-rewrite.md) for the phase plan and follow-ups.
 
 `blood-lint.json` allows `unwired_export`: the binary wires the `pcap --reload` path, while the rest of the ported `firebreak.policy` API (rollback, generation summaries, `reloadable_reload`) is exercised by `blood test`.
 
@@ -43,6 +45,7 @@ blood build firebreak.main -o firebreak.exe
 firebreak.exe pcap --rules fixtures/rules.yaml fixtures/sample-us.pcap
 firebreak.exe flows fixtures/sample-us.pcap
 firebreak.exe flows --json fixtures/sample-us.pcap
+firebreak.exe flows --prometheus flows.prom --dashboard flows.html --otlp-file flows.otlp.json fixtures/sample-us.pcap
 firebreak.exe nat --nat fixtures/nat-snat.yaml fixtures/nat-sample.pcap
 firebreak.exe scan --signatures fixtures/signatures.yaml fixtures/scan-sample.pcap
 firebreak.exe scan --signatures fixtures/signatures.yaml --json fixtures/scan-sample.pcap
@@ -67,6 +70,9 @@ The `yaml` dependency is pinned to Blood `v0.0.28` in `package.lock`. On non-Win
 - `fixtures/*.expected.txt` — exact Python `firebreak pcap` text output (LF-normalized)
 - `fixtures/*.flows.expected.txt` — exact Python `firebreak flows` text output (LF-normalized)
 - `fixtures/*.flows.expected.json` — exact Python `firebreak flows --json` output (LF-normalized)
+- `fixtures/*.flows.expected.prom` — exact Python `firebreak flows --prometheus` Prometheus text metrics (LF-normalized)
+- `fixtures/*.flows.expected.html` — exact Python `firebreak flows --dashboard` HTML dashboard output with the wall-clock stamp replaced by `at __GENERATED_AT__` (LF-normalized)
+- `fixtures/*.flows.expected.otlp.json` — exact Python `firebreak flows --otlp-file` OTLP JSON body with nanosecond timestamps replaced by `__TIME_UNIX_NANO__` (LF-normalized)
 - `fixtures/*.expected.json` — exact Python `firebreak pcap --json` output (LF-normalized)
 - `fixtures/reload-rules-a.yaml`, `fixtures/reload-rules-b.yaml` — alternate rule sets for `--reload` runs
 - `fixtures/*.reload*.expected.txt` / `*.reload*.expected.json` — exact Python `firebreak pcap --reload` text and `--json` output (out-of-order reloads, reload at packet 0, big-endian ns pcap)
@@ -98,6 +104,7 @@ The NAT fixtures and expected outputs are generated from the Python reference (`
 
 `fixtures/*.scan.expected.prom` are generated from the Python reference (`firebreak.telemetry`) by `blood/parity/make_scan_prom_fixtures.py`; regenerate with `python blood/parity/make_scan_prom_fixtures.py` from the repo root.
 `fixtures/*.scan.expected.html` and `fixtures/*.scan.expected.otlp.json` are generated from the Python reference CLI by `blood/parity/make_scan_dashboard_fixtures.py`; regenerate with `python blood/parity/make_scan_dashboard_fixtures.py` from the repo root.
+`fixtures/*.flows.expected.prom`, `fixtures/*.flows.expected.html` and `fixtures/*.flows.expected.otlp.json` are generated from the Python reference CLI by `blood/parity/make_flows_telemetry_fixtures.py`; regenerate with `python blood/parity/make_flows_telemetry_fixtures.py` from the repo root.
 `fixtures/rulepack-*.expected.txt` / `fixtures/rulepack-*.expected.json` are generated by `blood/parity/make_rulepack_fixtures.py`; regenerate with `python blood/parity/make_rulepack_fixtures.py` from the repo root.
 
 Blood's `*_tests.blood` files are pure in-memory tests and embed the same golden fixture, so `blood test` passes without a filesystem or Python.

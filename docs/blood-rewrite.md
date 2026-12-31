@@ -425,10 +425,52 @@ Known scope differences for this slice:
   exit codes and empty stdout match (`cannot write dashboard file` and
   `cannot write OTLP file` prefixes match)
 
+## Phase 3g — `flows --prometheus` / `--dashboard` / `--otlp-file` exports (done)
+
+- `telemetry.blood` — `FLOW_TABLE_ENGINE` (`cpu-flow-table`),
+  `FLOW_STATE_METRIC_NAME`/`FLOW_STATE_HELP_TEXT`, the six flow-table metric
+  specs (`firebreak_flow_{packets,unparsed,created,expired,closed}_total`
+  counters and the `firebreak_flow_active` gauge) and `flow_table_metrics`,
+  which builds samples in Python order: the specs with the `engine` label, one
+  `firebreak_flow_state_active{engine,state}` gauge per flow state (`new`,
+  `established`, `closing`, `closed`), then `firebreak_build_info`; samples
+  render through the shared `render_prometheus`, `render_dashboard` and
+  `render_otlp_json` functions
+- `main.blood` — `FlowsRun`, `flows_run`, `render_flows_text` and
+  `render_flows_json` share one flow-table replay between text/`--json` output
+  and metrics exports; `firebreak flows [--json] [--prometheus FILE]
+  [--dashboard FILE] [--otlp-file FILE] PCAPFILE` writes the flow-table samples
+  before stdout in Python order (prometheus, dashboard, otlp), combines with
+  text and `--json`, skips empty paths and exits 1 with Python's `cannot write
+  metrics file` / `cannot write dashboard file` / `cannot write OTLP file`
+  messages and empty stdout; missing or option-like export values exit 2
+
+Parity verification:
+
+- `blood/flows_telemetry_tests.blood` asserts the `flow_table_metrics` sample
+  order, kinds, labels and values, the exact Python-rendered Prometheus text for
+  a populated and a zero summary, and the custom engine label on every sample
+- `blood/fixtures/sample-us.pcap`, `sample-ns-be.pcap` and `scan-empty.pcap`
+  produce byte-identical LF-normalized `--prometheus` text, `--dashboard` HTML
+  and `--otlp-file` JSON files (and identical stdout) from the Blood binary and
+  `python -m firebreak flows`, ignoring only the wall-clock timestamps, generated
+  by `blood/parity/make_flows_telemetry_fixtures.py` and checked in
+  `tests/test_blood_port.py` together with the combined
+  prometheus/dashboard/otlp/`--json` run, export errors and empty-path skipping
+
+Known scope differences for this slice:
+
+- only the flow-table metrics and offline exports are ported; `flows --serve` /
+  `--serve-seconds`, NAT and stream metric families, `stream-scan --prometheus`
+  and `--otlp-endpoint`/`--otlp-header` remain follow-ups
+- usage/error wording differs from Python's argparse and OS error messages while
+  exit codes and empty stdout match (`cannot write metrics file`,
+  `cannot write dashboard file` and `cannot write OTLP file` prefixes match)
+
 ## Next Blood slices
 
 1. `scan --engine gpu`, `--serve` / `--otlp-endpoint` exporter modes, the
-   flow/NAT/stream metric families and the GPU stream path
+   NAT/stream metric families and the GPU stream path
 2. Stream helpers on top of the flow table
 3. Live-path/executor models and the GPU batch path (`gpu-parse`, `gpu-classify`, `bench`)
 
