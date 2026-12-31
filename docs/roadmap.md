@@ -278,7 +278,9 @@ follow-ups.
 - [x] CPU first-match classifier with per-rule/default counters in `blood/`.
 - [x] `firebreak pcap` text CLI output and Python differential fixtures
       (`blood/fixtures/`, `tests/test_blood_port.py`).
-- [ ] `pcap --json` output and `--reload` parity.
+- [x] `pcap --json` output parity with `firebreak pcap --json`
+      (`fixtures/*.expected.json`, `json_tests.blood`).
+- [ ] `flows --json` output and `pcap --reload` parity.
 - [x] Phase 3: CPU payload signature scanner in `blood/signatures.blood`
       (YAML model/parser/validation, literal `content`/`hex` and byte-regex
       matching, header predicates, scanner counters/summary) with Python-oracle

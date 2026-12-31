@@ -1,0 +1,128 @@
+namespace firebreak
+
+fn json_rules() -> str {
+    r#"version: 1
+default_action: drop
+rules:
+  - name: allow-web
+    action: accept
+    protocol: tcp
+    dst_port: 80
+  - name: udp-rule
+    action: log
+    protocol: udp
+"#
+}
+
+fn json_expected_small() -> str {
+    r#"{
+  "packets": 3,
+  "default_action": "drop",
+  "default_hits": 2,
+  "rules": [
+    {
+      "name": "allow-web",
+      "action": "accept",
+      "hits": 1
+    },
+    {
+      "name": "udp-rule",
+      "action": "log",
+      "hits": 0
+    }
+  ],
+  "verdicts": [
+    {
+      "index": 0,
+      "timestamp": "1700000000.123456",
+      "parsed": true,
+      "protocol": "tcp",
+      "src": "10.0.0.1",
+      "src_port": 1234,
+      "dst": "10.0.0.2",
+      "dst_port": 80,
+      "tcp_flags": 18,
+      "action": "accept",
+      "rule": "allow-web"
+    },
+    {
+      "index": 1,
+      "timestamp": "1700000001.000001",
+      "parsed": true,
+      "protocol": "icmp",
+      "src": "10.0.0.3",
+      "src_port": null,
+      "dst": "10.0.0.4",
+      "dst_port": null,
+      "tcp_flags": null,
+      "action": "drop",
+      "rule": null
+    },
+    {
+      "index": 2,
+      "timestamp": "1700000002.000002",
+      "parsed": false,
+      "protocol": "unparsed",
+      "src": null,
+      "src_port": null,
+      "dst": null,
+      "dst_port": null,
+      "tcp_flags": null,
+      "action": "drop",
+      "rule": null
+    }
+  ]
+}
+"#
+}
+
+test "run_json matches the Python reference JSON document" {
+    let pcap_data = std.enc.hex_decode_vec("d4c3b2a1020004000000000000000000ffff00000100000000f1536540e20100360000003600000002000000000202000000000108004500002800010000400600000a0000010a00000204d200500000000000000000501200000000000001f15365010000002e0000002e00000002000000000202000000000108004500002000010000400100000a0000030a000004080000000000000070696e6702f15365020000000300000003000000010203")?
+    let rs = parse_rules_text(json_rules(), "rules.yaml")?
+    let packets = parse_pcap_bytes(pcap_data)?
+    let doc = run_json(move rs, move packets)
+    assert doc == json_expected_small()
+}
+
+test "run_json escapes strings and renders empty arrays" {
+    let pcap_data = std.enc.hex_decode_vec("d4c3b2a1020004000000000000000000ffff000001000000")?
+    let rules_text: str = r#"default_action: accept
+rules:
+  - name: 'a"b\c'
+    action: accept
+"#
+    let rs = parse_rules_text(rules_text, "rules.yaml")?
+    let packets = parse_pcap_bytes(pcap_data)?
+    let doc = run_json(move rs, move packets)
+    let expected: str = r#"{
+  "packets": 0,
+  "default_action": "accept",
+  "default_hits": 0,
+  "rules": [
+    {
+      "name": "a\"b\\c",
+      "action": "accept",
+      "hits": 0
+    }
+  ],
+  "verdicts": []
+}
+"#
+    assert doc == expected
+}
+
+test "run_json renders empty rules" {
+    let pcap_data = std.enc.hex_decode_vec("d4c3b2a1020004000000000000000000ffff000001000000")?
+    let rs = parse_rules_text("default_action: mark\nrules: []\n", "rules.yaml")?
+    let packets = parse_pcap_bytes(pcap_data)?
+    let doc = run_json(move rs, move packets)
+    let expected: str = r#"{
+  "packets": 0,
+  "default_action": "mark",
+  "default_hits": 0,
+  "rules": [],
+  "verdicts": []
+}
+"#
+    assert doc == expected
+}

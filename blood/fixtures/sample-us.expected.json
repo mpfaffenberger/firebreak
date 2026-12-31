@@ -1,0 +1,273 @@
+{
+  "packets": 18,
+  "default_action": "drop",
+  "default_hits": 7,
+  "rules": [
+    {
+      "name": "allow-dns",
+      "action": "accept",
+      "hits": 1
+    },
+    {
+      "name": "allow-web",
+      "action": "accept",
+      "hits": 4
+    },
+    {
+      "name": "allow-ack-psh",
+      "action": "log",
+      "hits": 1
+    },
+    {
+      "name": "from-admin",
+      "action": "mark",
+      "hits": 2
+    },
+    {
+      "name": "deny-icmp",
+      "action": "drop",
+      "hits": 2
+    },
+    {
+      "name": "catch-tail",
+      "action": "log",
+      "hits": 1
+    }
+  ],
+  "verdicts": [
+    {
+      "index": 0,
+      "timestamp": "1700000000.000001",
+      "parsed": true,
+      "protocol": "udp",
+      "src": "10.0.0.5",
+      "src_port": 53000,
+      "dst": "8.8.8.8",
+      "dst_port": 53,
+      "tcp_flags": null,
+      "action": "accept",
+      "rule": "allow-dns"
+    },
+    {
+      "index": 1,
+      "timestamp": "1700000001.123456",
+      "parsed": true,
+      "protocol": "tcp",
+      "src": "10.0.1.2",
+      "src_port": 40000,
+      "dst": "93.184.216.34",
+      "dst_port": 443,
+      "tcp_flags": 2,
+      "action": "accept",
+      "rule": "allow-web"
+    },
+    {
+      "index": 2,
+      "timestamp": "1700000002.999999",
+      "parsed": true,
+      "protocol": "tcp",
+      "src": "10.0.2.3",
+      "src_port": 39999,
+      "dst": "93.184.216.34",
+      "dst_port": 443,
+      "tcp_flags": 24,
+      "action": "log",
+      "rule": "allow-ack-psh"
+    },
+    {
+      "index": 3,
+      "timestamp": "1700000003.500000",
+      "parsed": true,
+      "protocol": "tcp",
+      "src": "10.0.3.4",
+      "src_port": 5000,
+      "dst": "1.2.3.4",
+      "dst_port": 22,
+      "tcp_flags": 2,
+      "action": "mark",
+      "rule": "from-admin"
+    },
+    {
+      "index": 4,
+      "timestamp": "1700000004.000007",
+      "parsed": true,
+      "protocol": "icmp",
+      "src": "10.0.0.1",
+      "src_port": null,
+      "dst": "10.0.0.2",
+      "dst_port": null,
+      "tcp_flags": null,
+      "action": "drop",
+      "rule": "deny-icmp"
+    },
+    {
+      "index": 5,
+      "timestamp": "1700000005.000042",
+      "parsed": true,
+      "protocol": "tcp",
+      "src": "192.168.1.1",
+      "src_port": 1234,
+      "dst": "192.168.99.9",
+      "dst_port": 22,
+      "tcp_flags": 4,
+      "action": "log",
+      "rule": "catch-tail"
+    },
+    {
+      "index": 6,
+      "timestamp": "1700000006.000000",
+      "parsed": false,
+      "protocol": "unparsed",
+      "src": null,
+      "src_port": null,
+      "dst": null,
+      "dst_port": null,
+      "tcp_flags": null,
+      "action": "drop",
+      "rule": null
+    },
+    {
+      "index": 7,
+      "timestamp": "1700000007.000100",
+      "parsed": true,
+      "protocol": "tcp",
+      "src": "10.0.0.5",
+      "src_port": 5555,
+      "dst": "8.8.8.8",
+      "dst_port": 81,
+      "tcp_flags": 16,
+      "action": "mark",
+      "rule": "from-admin"
+    },
+    {
+      "index": 8,
+      "timestamp": "1700000008.000101",
+      "parsed": true,
+      "protocol": "tcp",
+      "src": "10.0.0.5",
+      "src_port": null,
+      "dst": "8.8.8.8",
+      "dst_port": null,
+      "tcp_flags": null,
+      "action": "drop",
+      "rule": null
+    },
+    {
+      "index": 9,
+      "timestamp": "1700000009.000102",
+      "parsed": true,
+      "protocol": "tcp",
+      "src": "1.1.1.1",
+      "src_port": 3333,
+      "dst": "192.168.1.10",
+      "dst_port": 443,
+      "tcp_flags": 2,
+      "action": "accept",
+      "rule": "allow-web"
+    },
+    {
+      "index": 10,
+      "timestamp": "1700000010.000103",
+      "parsed": false,
+      "protocol": "unparsed",
+      "src": null,
+      "src_port": null,
+      "dst": null,
+      "dst_port": null,
+      "tcp_flags": null,
+      "action": "drop",
+      "rule": null
+    },
+    {
+      "index": 11,
+      "timestamp": "1700000011.000104",
+      "parsed": true,
+      "protocol": "icmp",
+      "src": "10.1.2.3",
+      "src_port": null,
+      "dst": "172.16.0.1",
+      "dst_port": null,
+      "tcp_flags": null,
+      "action": "drop",
+      "rule": "deny-icmp"
+    },
+    {
+      "index": 12,
+      "timestamp": "1700000012.000105",
+      "parsed": true,
+      "protocol": "udp",
+      "src": "10.0.0.5",
+      "src_port": 53000,
+      "dst": "9.9.9.9",
+      "dst_port": 5353,
+      "tcp_flags": null,
+      "action": "drop",
+      "rule": null
+    },
+    {
+      "index": 13,
+      "timestamp": "1700000013.000106",
+      "parsed": true,
+      "protocol": "2",
+      "src": "10.0.0.5",
+      "src_port": null,
+      "dst": "224.0.0.1",
+      "dst_port": null,
+      "tcp_flags": null,
+      "action": "drop",
+      "rule": null
+    },
+    {
+      "index": 14,
+      "timestamp": "1700000014.000107",
+      "parsed": true,
+      "protocol": "tcp",
+      "src": "1.1.1.1",
+      "src_port": 1000,
+      "dst": "192.168.6.6",
+      "dst_port": 80,
+      "tcp_flags": 2,
+      "action": "accept",
+      "rule": "allow-web"
+    },
+    {
+      "index": 15,
+      "timestamp": "1700000015.000108",
+      "parsed": false,
+      "protocol": "unparsed",
+      "src": null,
+      "src_port": null,
+      "dst": null,
+      "dst_port": null,
+      "tcp_flags": null,
+      "action": "drop",
+      "rule": null
+    },
+    {
+      "index": 16,
+      "timestamp": "1700000016.000109",
+      "parsed": false,
+      "protocol": "unparsed",
+      "src": null,
+      "src_port": null,
+      "dst": null,
+      "dst_port": null,
+      "tcp_flags": null,
+      "action": "drop",
+      "rule": null
+    },
+    {
+      "index": 17,
+      "timestamp": "1700000017.000110",
+      "parsed": true,
+      "protocol": "tcp",
+      "src": "10.0.0.5",
+      "src_port": 2000,
+      "dst": "192.168.6.6",
+      "dst_port": 80,
+      "tcp_flags": 18,
+      "action": "accept",
+      "rule": "allow-web"
+    }
+  ]
+}
