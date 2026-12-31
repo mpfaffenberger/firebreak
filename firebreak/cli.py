@@ -58,6 +58,7 @@ from .dpdkqueue import (
     pump_dpdk_queues,
     queue_metrics,
 )
+from .dpdkadapter import DpdkPumpAdapter
 from .dpdkinit import (
     DEFAULT_RSS_KEY,
     RTE_ETH_RSS_KEY_SIZE,
@@ -123,6 +124,7 @@ from .telemetry import (
     OtlpHttpExporter,
     bench_suite_metrics,
     dpdk_model_metrics,
+    dpdk_adapter_metrics,
     dpdk_queue_model_metrics,
     flow_table_metrics,
     ingest_metrics as build_ingest_metrics,
@@ -2263,6 +2265,160 @@ def build_parser() -> argparse.ArgumentParser:
     _add_stage_export_arguments(dpdk_mq_parser)
     _add_serve_arguments(dpdk_mq_parser)
     dpdk_mq_parser.add_argument(
+        "pcap", metavar="PCAP", help="classic pcap file to replay"
+    )
+
+    dpdk_adapter_parser = subparsers.add_parser(
+        "dpdk-adapter",
+        help=(
+            "replay a pcap through the multi-queue DPDK pump adapter "
+            "over a simulated port"
+        ),
+    )
+    dpdk_adapter_parser.add_argument(
+        "--rules", "-r", required=True, metavar="FILE", help="YAML rules file"
+    )
+    dpdk_adapter_parser.add_argument(
+        "--engine",
+        choices=("cpu", "gpu"),
+        default="cpu",
+        help="classification engine (default: cpu)",
+    )
+    dpdk_adapter_parser.add_argument(
+        "--batch-size",
+        type=_positive_int,
+        default=256,
+        metavar="N",
+        help="frames per adapter receive (default: 256)",
+    )
+    dpdk_adapter_parser.add_argument(
+        "--max-polls",
+        type=_positive_int,
+        default=None,
+        metavar="N",
+        help=(
+            "maximum adapter receives before stopping "
+            "(default: run until the source is exhausted)"
+        ),
+    )
+    dpdk_adapter_parser.add_argument(
+        "--max-inflight",
+        type=_positive_int,
+        default=4,
+        metavar="N",
+        help="maximum queued batches before backpressure (default: 4)",
+    )
+    dpdk_adapter_parser.add_argument(
+        "--reload",
+        action="append",
+        type=_reload_spec,
+        default=None,
+        metavar="INDEX=FILE",
+        help=(
+            "stage and activate a new rules file at the adapter batch "
+            "boundary containing frame INDEX (repeatable)"
+        ),
+    )
+    dpdk_adapter_parser.add_argument(
+        "--quarantine-after",
+        type=_positive_int,
+        default=None,
+        metavar="N",
+        help=(
+            "latch fail-closed quarantine after N consecutive classifier "
+            "faults (default: disabled)"
+        ),
+    )
+    dpdk_adapter_parser.add_argument(
+        "--verdict-map-slots",
+        type=_positive_int,
+        default=None,
+        metavar="N",
+        help=(
+            "route decisions through per-RX-queue sharded verdict maps "
+            "and action shims with N slots per shard (default: disabled)"
+        ),
+    )
+    dpdk_adapter_parser.add_argument(
+        "--mbuf-size",
+        type=_positive_int,
+        default=2048,
+        metavar="N",
+        help="DPDK mbuf payload size in bytes (default: 2048)",
+    )
+    dpdk_adapter_parser.add_argument(
+        "--mbuf-segments",
+        type=_positive_int,
+        default=1,
+        metavar="N",
+        help=(
+            "maximum mbuf segments chained per frame for jumbo "
+            "frames (default: 1)"
+        ),
+    )
+    dpdk_adapter_parser.add_argument(
+        "--pool-size",
+        type=_positive_int,
+        default=256,
+        metavar="N",
+        help="DPDK mbuf pool size (default: 256)",
+    )
+    dpdk_adapter_parser.add_argument(
+        "--rx-queues",
+        type=_positive_int,
+        default=2,
+        metavar="N",
+        help="number of RX queues on the port (default: 2)",
+    )
+    dpdk_adapter_parser.add_argument(
+        "--tx-queues",
+        type=_positive_int,
+        default=2,
+        metavar="N",
+        help="number of TX queues on the port (default: 2)",
+    )
+    dpdk_adapter_parser.add_argument(
+        "--rx-desc-size",
+        type=_positive_int,
+        default=64,
+        metavar="N",
+        help="RX descriptor ring size, a power of two (default: 64)",
+    )
+    dpdk_adapter_parser.add_argument(
+        "--tx-desc-size",
+        type=_positive_int,
+        default=64,
+        metavar="N",
+        help="TX descriptor ring size, a power of two (default: 64)",
+    )
+    dpdk_adapter_parser.add_argument(
+        "--tx-free-thresh",
+        type=_nonnegative_int,
+        default=0,
+        metavar="N",
+        help=(
+            "drain queued TX descriptors when free TX slots reach N "
+            "before enqueueing a passed frame (default: 0, disabled)"
+        ),
+    )
+    dpdk_adapter_parser.add_argument(
+        "--threads",
+        type=_positive_int,
+        default=256,
+        metavar="N",
+        help="CUDA threads per block for --engine gpu (default: 256)",
+    )
+    dpdk_adapter_parser.add_argument(
+        "--json",
+        action="store_true",
+        help=(
+            "emit one JSON document with decisions, adapter, dpdk_mq, "
+            "queues, and live metrics"
+        ),
+    )
+    _add_stage_export_arguments(dpdk_adapter_parser)
+    _add_serve_arguments(dpdk_adapter_parser)
+    dpdk_adapter_parser.add_argument(
         "pcap", metavar="PCAP", help="classic pcap file to replay"
     )
 
@@ -5880,6 +6036,214 @@ def _run_dpdk_mq_replay(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_dpdk_adapter(args: argparse.Namespace) -> int:
+    if _serve_seconds_requires_serve(args):
+        return 2
+    try:
+        ruleset = load_rules_file(args.rules)
+    except RuleError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(
+            f"error: cannot read rules file {args.rules}: {exc}",
+            file=sys.stderr,
+        )
+        return 1
+
+    reload_specs = sorted(args.reload or [], key=lambda item: item[0])
+    reload_rules: list[tuple[int, Any, str]] = []
+    for index, reload_file in reload_specs:
+        try:
+            reload_rules.append(
+                (index, load_rules_file(reload_file), reload_file)
+            )
+        except RuleError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        except OSError as exc:
+            print(
+                f"error: cannot read rules file {reload_file}: {exc}",
+                file=sys.stderr,
+            )
+            return 1
+
+    gpu_name: str | None = None
+    if args.engine == "gpu":
+        try:
+            from .gpu import GpuUnavailableError, gpu_device_name
+
+            classifier: Any = GpuBatchClassifier(
+                ruleset, threads_per_block=args.threads
+            )
+        except ImportError as exc:
+            print(
+                f"error: GPU dependencies are not installed: {exc}",
+                file=sys.stderr,
+            )
+            return 2
+        except GpuUnavailableError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        gpu_name = gpu_device_name()
+        engine = "gpu-live"
+    else:
+        classifier = CpuBatchClassifier(ruleset)
+        engine = "cpu-live"
+
+    try:
+        port = DpdkQueuePort(
+            mbuf_size=args.mbuf_size,
+            pool_size=args.pool_size,
+            rx_queues=args.rx_queues,
+            rx_desc_size=args.rx_desc_size,
+            tx_queues=args.tx_queues,
+            tx_desc_size=args.tx_desc_size,
+            max_segments=args.mbuf_segments,
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        frames = list(iter_pcap_frames_file(args.pcap))
+    except PcapError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(
+            f"error: cannot read pcap file {args.pcap}: {exc}",
+            file=sys.stderr,
+        )
+        return 1
+
+    for index, _, _ in reload_rules:
+        if index >= len(frames):
+            print(
+                f"error: reload index {index} is out of range for "
+                f"{len(frames)} packets",
+                file=sys.stderr,
+            )
+            return 2
+
+    try:
+        peer = DpdkQueuePeer(port, frames)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    source = DpdkQueueSource(port, peer)
+    try:
+        if args.verdict_map_slots is not None:
+            sharded_map = ShardedVerdictMap(
+                port.rx_queues, args.verdict_map_slots
+            )
+            sink = DpdkQueueVerdictSink(
+                source,
+                verdict_map=sharded_map,
+                shim=ShardedActionShim(sharded_map),
+                tx_free_thresh=args.tx_free_thresh,
+            )
+        else:
+            sink = DpdkQueueVerdictSink(
+                source, tx_free_thresh=args.tx_free_thresh
+            )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    path = LivePath(
+        classifier,
+        max_inflight_batches=args.max_inflight,
+        max_consecutive_faults=args.quarantine_after,
+    )
+    adapter = DpdkPumpAdapter(
+        source,
+        sink,
+        path,
+        batch_size=args.batch_size,
+        max_polls=args.max_polls,
+        reloads=reload_rules or None,
+    )
+    try:
+        decisions = adapter.run()
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    live_metrics = path.metrics()
+    adapter_doc = adapter.to_dict()
+    mq_doc = dpdk_queue_metrics(port, peer, source, sink)
+    queues_doc = queue_metrics(port, peer, source)
+
+    samples: list[Any] = []
+    if (
+        args.prometheus
+        or args.dashboard
+        or args.otlp_file
+        or args.serve is not None
+    ):
+        samples = live_path_metrics(live_metrics, engine=engine, gpu=gpu_name)
+        samples.extend(
+            dpdk_adapter_metrics(
+                adapter.stats(), engine=engine, include_build_info=False
+            )
+        )
+        samples.extend(
+            dpdk_queue_model_metrics(
+                mq_doc, engine=engine, include_build_info=False
+            )
+        )
+        if not _write_stage_exports(samples, args):
+            return 1
+    server, serving = _start_metrics_server(args, samples)
+    if not serving:
+        return 1
+
+    if args.json:
+        document = {
+            "engine": engine,
+            "gpu": gpu_name,
+            "pcap": args.pcap,
+            "rules": args.rules,
+            "batch_size": args.batch_size,
+            "max_polls": args.max_polls,
+            **mq_doc,
+            **live_metrics,
+            "adapter": adapter_doc,
+            "queues": queues_doc,
+            "decisions": [decision.to_dict() for decision in decisions],
+        }
+        json.dump(document, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+    else:
+        show_generation = bool(reload_rules)
+        for decision in decisions:
+            print(
+                format_live_decision_text(
+                    decision, show_generation=show_generation
+                )
+            )
+        if decisions:
+            print()
+        for line in format_live_metrics_lines(live_metrics, gpu_name):
+            print(line)
+        print(
+            f"Adapter: {adapter_doc['dpdk_adapter_frames_received']} frames "
+            f"received, {adapter_doc['dpdk_adapter_receives']} receives, "
+            f"{adapter_doc['dpdk_adapter_batches']} batches, "
+            f"{adapter_doc['dpdk_adapter_submit_retries']} backpressure "
+            f"retries, {adapter_doc['dpdk_adapter_reloads_applied']} reloads "
+            f"applied, {adapter_doc['dpdk_adapter_frames_in_flight']} in "
+            f"flight, stopped {adapter_doc['dpdk_adapter_stopped_by']}"
+        )
+        print(format_dpdk_mq_line(mq_doc))
+        if args.verdict_map_slots is not None:
+            print(format_sharded_verdict_line(mq_doc, "dpdk_mq"))
+    sys.stdout.flush()
+    _wait_on_metrics_server(server, args)
+    return 0
+
+
 def _run_gpu_parse(args: argparse.Namespace) -> int:
     try:
         frames = list(iter_pcap_frames_file(args.pcap))
@@ -6246,6 +6610,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_dpdk_replay(args)
     if args.command == "dpdk-mq-replay":
         return _run_dpdk_mq_replay(args)
+    if args.command == "dpdk-adapter":
+        return _run_dpdk_adapter(args)
     if args.command == "rulepack":
         return _run_rulepack(args)
     if args.command == "gpu-parse":

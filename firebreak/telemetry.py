@@ -1535,6 +1535,46 @@ DPDK_QUEUE_METRIC_SPECS: tuple[tuple[str, str, str, str], ...] = (
 )
 
 
+DPDK_ADAPTER_METRIC_SPECS: tuple[tuple[str, str, str, str], ...] = (
+    ("dpdk_adapter_batch_size", "firebreak_dpdk_adapter_batch_size", GAUGE,
+     "Frames per DPDK adapter receive."),
+    ("dpdk_adapter_receives", "firebreak_dpdk_adapter_receives_total",
+     COUNTER, "Adapter receives from the DPDK queue source."),
+    ("dpdk_adapter_frames_received",
+     "firebreak_dpdk_adapter_frames_received_total", COUNTER,
+     "Frames received by the DPDK adapter."),
+    ("dpdk_adapter_empty_receives",
+     "firebreak_dpdk_adapter_empty_receives_total", COUNTER,
+     "Adapter receives that returned no frames."),
+    ("dpdk_adapter_batches", "firebreak_dpdk_adapter_batches_total", COUNTER,
+     "Batches submitted to the live path by the adapter."),
+    ("dpdk_adapter_submit_retries",
+     "firebreak_dpdk_adapter_submit_retries_total", COUNTER,
+     "Live-path submits that drained and retried under backpressure."),
+    ("dpdk_adapter_reloads_applied",
+     "firebreak_dpdk_adapter_reloads_applied_total", COUNTER,
+     "Staged rule reloads activated at adapter batch boundaries."),
+    ("dpdk_adapter_decisions", "firebreak_dpdk_adapter_decisions_total",
+     COUNTER, "Decisions drained to the DPDK verdict sink."),
+    ("dpdk_adapter_tx_drained", "firebreak_dpdk_adapter_tx_drained_total",
+     COUNTER,
+     "TX descriptors drained through the simulated peer at shutdown."),
+    ("dpdk_adapter_frames_in_flight",
+     "firebreak_dpdk_adapter_frames_in_flight", GAUGE,
+     "Frames received but not yet enforced when the adapter stopped."),
+    ("dpdk_adapter_mbufs_in_use", "firebreak_dpdk_adapter_mbufs_in_use",
+     GAUGE, "Mbufs still in use when the adapter stopped."),
+    ("dpdk_adapter_exhausted", "firebreak_dpdk_adapter_exhausted", GAUGE,
+     "Whether the source was exhausted (0 or 1)."),
+    ("dpdk_adapter_stalled", "firebreak_dpdk_adapter_stalled", GAUGE,
+     "Whether the adapter stopped on a stalled receive (0 or 1)."),
+)
+
+_DPDK_ADAPTER_BOOL_KEYS = frozenset(
+    {"dpdk_adapter_exhausted", "dpdk_adapter_stalled"}
+)
+
+
 def ingest_metrics(
     summary: Mapping[str, Any],
     *,
@@ -1732,6 +1772,50 @@ def dpdk_queue_model_metrics(
     samples = _summary_samples(
         summary, DPDK_QUEUE_METRIC_SPECS, labels, "DPDK multi-queue"
     )
+    if include_build_info:
+        samples.append(_build_info_sample(version))
+    return samples
+
+
+def dpdk_adapter_metrics(
+    summary: Mapping[str, Any],
+    *,
+    engine: str = DEFAULT_DPDK_ENGINE,
+    version: str | None = None,
+    include_build_info: bool = True,
+) -> list[Metric]:
+    """Build exporter metrics from a ``DpdkPumpAdapter.stats()`` mapping.
+
+    Adapter configuration gauges plus the receive, batch, backpressure,
+    reload, decision, TX-drain, in-flight, and mbuf counters all carry an
+    ``engine`` label. Boolean exhausted/stalled flags are exported as 0/1
+    gauges. Pass ``include_build_info=False`` when combining families into
+    one scrape.
+    """
+    keys = tuple(spec[0] for spec in DPDK_ADAPTER_METRIC_SPECS)
+    _require_summary_keys("DPDK adapter", summary, keys)
+    labels = (("engine", engine),)
+    samples: list[Metric] = []
+    for key, name, kind, help_text in DPDK_ADAPTER_METRIC_SPECS:
+        raw = _lookup_summary(summary, key)
+        if key in _DPDK_ADAPTER_BOOL_KEYS:
+            if not isinstance(raw, bool):
+                raise ValueError(
+                    f"DPDK adapter metric {key!r} must be a boolean, "
+                    f"got {raw!r}"
+                )
+            value: int | float = 1 if raw else 0
+        else:
+            value = _check_number("DPDK adapter", key, raw)
+        samples.append(
+            Metric(
+                name=name,
+                value=value,
+                kind=kind,
+                help_text=help_text,
+                labels=labels,
+            )
+        )
     if include_build_info:
         samples.append(_build_info_sample(version))
     return samples
