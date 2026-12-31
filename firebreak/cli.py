@@ -80,6 +80,13 @@ from .dpdkexec import (
     execute_dpdk_plan,
 )
 from .dpdkreta import DpdkRetaPlan, describe_dpdk_reta
+from .dpdkrss import (
+    DEFAULT_RSS_HF,
+    DpdkRssHashPlan,
+    derive_rss_key,
+    describe_dpdk_rss,
+    random_rss_key,
+)
 from .ingest import IngestLoop, PcapSource
 from .threaded import ThreadedIngest
 from .livepath import (
@@ -2011,6 +2018,56 @@ def build_parser() -> argparse.ArgumentParser:
         help="emit one JSON document with the RETA update plan",
     )
 
+    dpdk_rss_parser = subparsers.add_parser(
+        "dpdk-rss",
+        help="build a DPDK RSS hash key and hash function update plan",
+    )
+    dpdk_rss_parser.add_argument(
+        "--port",
+        type=_nonnegative_int,
+        default=0,
+        metavar="N",
+        help="port id (default: 0)",
+    )
+    rss_key_group = dpdk_rss_parser.add_mutually_exclusive_group()
+    rss_key_group.add_argument(
+        "--rss-key",
+        type=_dpdk_rss_key_arg,
+        default=None,
+        metavar="HEX",
+        help="40-byte RSS hash key in hex (default: DPDK key)",
+    )
+    rss_key_group.add_argument(
+        "--key-seed",
+        default=None,
+        metavar="TEXT",
+        help="derive the 40-byte key deterministically from TEXT",
+    )
+    rss_key_group.add_argument(
+        "--random-key",
+        action="store_true",
+        help="draw a random 40-byte key from the OS entropy source",
+    )
+    dpdk_rss_parser.add_argument(
+        "--rss-hash",
+        type=_dpdk_rss_hash_arg,
+        default=DEFAULT_RSS_HF,
+        metavar="FLAGS",
+        help="comma-separated RSS hashes (default: tcp-ipv4,udp-ipv4)",
+    )
+    dpdk_rss_parser.add_argument(
+        "--rss-caps",
+        type=_dpdk_rss_hash_arg,
+        default=None,
+        metavar="FLAGS",
+        help="supported RSS hash mask reported by the port",
+    )
+    dpdk_rss_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="emit one JSON document with the RSS hash update plan",
+    )
+
     dpdk_parser = subparsers.add_parser(
         "dpdk-replay",
         help="replay a pcap through the modelled DPDK mbuf/burst path",
@@ -3246,6 +3303,36 @@ def format_dpdk_reta_lines(document: dict[str, Any]) -> list[str]:
         lines.append(
             f"group {index}: mask=0x{mask:016x} {per_queue}"
         )
+    return lines
+
+
+def format_dpdk_rss_lines(document: dict[str, Any]) -> list[str]:
+    summary = document["summary"]
+    lines = [
+        f"DPDK RSS hash update: port {summary['port_id']}, "
+        f"{summary['hash_functions']} hash function(s), key "
+        f"{summary['rss_key_len']} bytes",
+        f"key: {document['rss_key_hex']}",
+        "hash functions: "
+        + ", ".join(document["rss_hash_names"])
+        + f" (0x{summary['rss_hf']:x})",
+    ]
+    caps = document["rss_hash_caps"]
+    if caps is not None:
+        lines.append(f"supported caps: 0x{caps:x}")
+    lines.extend(
+        [
+            "call: rte_eth_dev_rss_hash_update("
+            f"port_id={summary['port_id']}, "
+            f"rss_conf=<{summary['rss_conf_bytes']} bytes>, "
+            f"rss_key_len={summary['rss_key_len']}, "
+            f"rss_hf=0x{summary['rss_hf']:x})",
+            f"rss_conf: {document['rss_conf_hex']}",
+            "read-back: rte_eth_dev_rss_hash_conf_get("
+            f"port_id={summary['port_id']}, "
+            f"rss_key={summary['rss_key_len']} bytes)",
+        ]
+    )
     return lines
 
 
@@ -5579,6 +5666,36 @@ def _run_dpdk_reta(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_dpdk_rss(args: argparse.Namespace) -> int:
+    try:
+        if args.random_key:
+            key = random_rss_key()
+        elif args.key_seed is not None:
+            key = derive_rss_key(args.key_seed)
+        elif args.rss_key is not None:
+            key = args.rss_key
+        else:
+            key = DEFAULT_RSS_KEY
+        plan = DpdkRssHashPlan(
+            port_id=args.port,
+            rss_key=key,
+            rss_hf=args.rss_hash,
+            rss_hash_caps=args.rss_caps,
+        )
+        document = describe_dpdk_rss(plan)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        json.dump(document, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+    else:
+        for line in format_dpdk_rss_lines(document):
+            print(line)
+    sys.stdout.flush()
+    return 0
+
+
 def _build_dpdk_init_plan(args: argparse.Namespace) -> DpdkInitPlan:
     eal = DpdkEalConfig(
         lcores=args.lcores,
@@ -6606,6 +6723,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_dpdk_exec(args)
     if args.command == "dpdk-reta":
         return _run_dpdk_reta(args)
+    if args.command == "dpdk-rss":
+        return _run_dpdk_rss(args)
     if args.command == "dpdk-replay":
         return _run_dpdk_replay(args)
     if args.command == "dpdk-mq-replay":

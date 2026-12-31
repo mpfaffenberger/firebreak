@@ -124,8 +124,9 @@ on the RTX 3090 host.
 
 ## Out of scope
 
-The DPDK bring-up executor/rollback session (#96), `rte_eth_rss_hash_update`
-key and hash flags (planned by `dpdk-init`), real libdpdk/ethdev calls,
+The DPDK bring-up executor/rollback session (#96), real libdpdk/ethdev calls
+(the standalone `rte_eth_dev_rss_hash_update` key and hash-function plan now
+lives in [dpdk-rss.md](dpdk-rss.md)),
 `rte_eth_rx_burst`/`rte_eth_tx_burst` pumping (`DpdkSource`/`DpdkVerdictSink`),
 and real kernel loading; the eBPF program model/interpreter is in
 [xdp-program.md](xdp-program.md).

@@ -211,6 +211,11 @@ builds, validates, and packs the `rte_eth_rss_reta_entry64` array for
 `rte_eth_dev_rss_reta_update` (round-robin or weighted tables, optional
 per-group masks) and returns the matching `DpdkRss` selector for steering
 checks; see [docs/dpdk-reta.md](docs/dpdk-reta.md).
+The DPDK RSS hash configuration plan (`firebreak.dpdkrss`, `firebreak dpdk-rss`)
+models `rte_eth_rss_conf` and plans `rte_eth_dev_rss_hash_update` /
+`rte_eth_dev_rss_hash_conf_get` for post-bring-up key rotation or hash-function
+changes (deterministic or random 40-byte keys, optional port hash caps); see
+[docs/dpdk-rss.md](docs/dpdk-rss.md).
 A live Linux AF_XDP adapter loop wired to a real socket beyond the offline
 pump adapter, a real DPDK/EAL packet pump loop beyond the offline
 `dpdk-adapter` model, and loading the emitted eBPF
@@ -314,6 +319,7 @@ python -m firebreak dpdk-replay --rules path\to\rules.yaml --mbuf-size 2048 path
 python -m firebreak dpdk-plan --rx-queues 2 --tx-queues 2 --rss --rx-offloads ipv4-csum,udp-csum,rss-hash --rss-hash tcp-ipv4,udp-ipv4 --json
 python -m firebreak dpdk-exec --fault rte_eth_dev_start:ENODEV --json
 python -m firebreak dpdk-reta --port 0 --rx-queues 2 --reta-size 128 --weights 3,1 --json
+python -m firebreak dpdk-rss --port 0 --rss-hash tcp-ipv4,udp-ipv4 --json
 python -m firebreak dpdk-replay --rules path\to\rules.yaml --mbuf-size 2048 --mbuf-segments 4 path\to\trace.pcap
 python -m firebreak xdp-replay --rules path\to\rules.yaml --verdict-map-slots 64 path\to\trace.pcap
 python -m firebreak dpdk-replay --rules path\to\rules.yaml --verdict-map-slots 64 path\to\trace.pcap
@@ -432,6 +438,10 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
 - [DPDK RETA plan](docs/dpdk-reta.md) — Phase 4 DPDK RSS redirection
   table builders, `rte_eth_rss_reta_entry64` codec, the
   `rte_eth_dev_rss_reta_update` step, and `firebreak dpdk-reta`.
+- [DPDK RSS hash plan](docs/dpdk-rss.md) — Phase 4 DPDK RSS hash key and
+  hash-function update plan, `rte_eth_rss_conf` codec, key derivation,
+  `rte_eth_dev_rss_hash_update`/`rte_eth_dev_rss_hash_conf_get` steps, and
+  `firebreak dpdk-rss`.
 - [DPDK multi-queue pump adapter](docs/dpdk-adapter.md) — Phase 4
   `DpdkPumpAdapter`: direct `LivePath` pump over the multi-queue DPDK
   port with staged reloads at batch boundaries, backpressure retry,
