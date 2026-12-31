@@ -146,16 +146,20 @@ configured ports, and frees mempools while attempting every cleanup.
 against the simulated runtime (`--dry-run`, `--fault OP[:ERRNO]`,
 `--avail-ports N`, `--json`). The AF_XDP ring packet pump loop is
 implemented in `firebreak.xdppump` (see [xdp-pump.md](xdp-pump.md)) over the
-`firebreak.xdpio` I/O layer. The eBPF instruction model for the verdict
+`firebreak.xdpio` I/O layer. The AF_XDP pump adapter in
+`firebreak.xdpadapter` (see [xdp-adapter.md](xdp-adapter.md)) wires the pump
+into the ingest contract (`XdpPumpSource`/`XdpPumpSink`/
+`run_xdp_adapter`), tested against the `firebreak.xdp` reference model and
+on the RTX 3090. The eBPF instruction model for the verdict
 program is implemented in `firebreak.xdpprogram` / `firebreak xdp-program`
 (see [xdp-program.md](xdp-program.md)): 8-byte rBPF/eBPF instruction codecs,
 a label-resolving assembler and disassembler, the 16-byte verdict map value,
 the 23-instruction XDP verdict program mirroring `XdpActionShim`, and an
 in-process interpreter with fail-closed safety errors;
 `firebreak xdp-program --output FILE` writes bytes for `bpf-plan`/
-`bpf-exec --program`. A live Linux adapter wiring the pump to
-`XdpSource`/`XdpVerdictSink`, a Linux `libdpdk` runtime behind the DPDK
-executor, and real kernel program loading remain open.
+`bpf-exec --program`. A live Linux socket beyond that offline adapter, a
+Linux `libdpdk` runtime behind the DPDK executor, and real kernel program
+loading remain open.
 
 ## Phase 5 — Ecosystem
 

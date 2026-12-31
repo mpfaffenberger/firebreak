@@ -99,10 +99,16 @@ python -m pytest tests/test_xdppump.py -q
 python -m pytest tests/test_gpu_xdppump.py -v
 ```
 
+## Adapter
+
+`firebreak.xdpadapter` wires this pump into the ingest contract
+(`XdpPumpSource`/`XdpPumpSink` over `FrameSource`/`VerdictSink`, driven by
+`run_xdp_adapter`); see [xdp-adapter.md](xdp-adapter.md).
+
 ## Out of scope
 
-A live AF_XDP adapter loop wired to `XdpSource`/`XdpVerdictSink`, running
-against a real Linux kernel/NIC from the Windows 3090 host (there is none),
-multi-queue sockets with `XDP_SHARED_UMEM`, and the DPDK runtime behind
-`firebreak.dpdkexec`; the eBPF instruction model/interpreter is in
+Running against a real Linux kernel/NIC from the Windows 3090 host (there
+is none), kernel verdict application on the adapter, multi-queue sockets
+with `XDP_SHARED_UMEM`, and the DPDK runtime behind `firebreak.dpdkexec`;
+the eBPF instruction model/interpreter is in
 [xdp-program.md](xdp-program.md).
