@@ -256,7 +256,7 @@ fn sort_reload_specs(mut specs: Vec<ReloadSpec>) {
 
 fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(
-        "usage: firebreak pcap --rules RULES.yaml [--json] [--reload INDEX=FILE]... PCAPFILE\n       firebreak flows [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak nat --nat NAT.yaml [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak stream-scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak rulepack list|show|validate [--packs DIR] [--json] [NAME]\n       firebreak bench-suite --suite SUITE.yaml [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE]\n       firebreak bench --rules RULES.yaml [--repeat N] [--warmup N] [--json] PCAPFILE\n       firebreak live-apply --rules RULES.yaml [--engine cpu] [--batch-size N] [--max-inflight N] [--quarantine-after N] [--reload INDEX=FILE]... [--json] PCAPFILE"
+        "usage: firebreak pcap --rules RULES.yaml [--json] [--reload INDEX=FILE]... PCAPFILE\n       firebreak flows [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak nat --nat NAT.yaml [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak stream-scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak rulepack list|show|validate [--packs DIR] [--json] [NAME]\n       firebreak bench-suite --suite SUITE.yaml [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE]\n       firebreak bench --rules RULES.yaml [--repeat N] [--warmup N] [--json] PCAPFILE\n       firebreak live-apply --rules RULES.yaml [--engine cpu] [--batch-size N] [--max-inflight N] [--quarantine-after N] [--reload INDEX=FILE]... [--json] PCAPFILE\n       firebreak dpdk-rss [--port N] [--rss-key HEX | --key-seed TEXT | --random-key] [--rss-hash FLAGS] [--rss-caps FLAGS] [--json]"
     )
 }
 
@@ -2184,7 +2184,260 @@ fn run_rulepack(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails 
     0u8
 }
 
-fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { CliError } {
+priv fn default_rss_key_bytes() -> [u8; 40] {
+    let key: [u8; 40] = [0u8; 40]
+    for i in 0..RSS_KEY_LENGTH {
+        if i % 2u64 == 0u64 {
+            key[i] = 0x6du8
+        } else {
+            key[i] = 0x5au8
+        }
+    }
+    key
+}
+
+priv fn parse_nonnegative_int(value: str) -> u64 fails { CliError } {
+    let text: str = std.text.trim(value)
+    let negative: bool = false
+    let body: str = text
+    if body.len() > 0u64 && (body.byte(0) == '+' || body.byte(0) == '-') {
+        negative = body.byte(0) == '-'
+        body = body[1u64..body.len()].clone()
+    }
+    let ok: bool = body.len() > 0u64
+    if ok {
+        for i in 0..body.len() {
+            if !std.text.is_ascii_digit(body.byte(i)) {
+                ok = false
+            }
+        }
+    }
+    if !ok {
+        fail CliError {
+            msg: "argument --port: expected a non-negative integer, got ${py_repr(value)}",
+            code: 2u8,
+        }
+    }
+    let parsed: u64 = std.text.parse_u64(body) catch {
+        std.Malformed { .. } => fail CliError {
+            msg: "argument --port: expected a non-negative integer, got ${py_repr(value)}",
+            code: 2u8,
+        },
+        std.Overflow { .. } => fail CliError {
+            msg: "argument --port: expected a non-negative integer, got ${py_repr(value)}",
+            code: 2u8,
+        },
+    }
+    if negative && parsed != 0u64 {
+        fail CliError {
+            msg: "argument --port: expected a non-negative integer, got ${py_repr(value)}",
+            code: 2u8,
+        }
+    }
+    parsed
+}
+
+priv fn parse_rss_key_hex(value: str) -> [u8; 40] fails { CliError } {
+    let trimmed: str = std.text.trim(value)
+    let nibbles: Vec<u8> = Vec.with_capacity<u8>(80u64)
+    for i in 0..trimmed.len() {
+        let b: u8 = trimmed.byte(i)
+        let skip: bool = b == ':' || b == 32 || b == 9 || b == 10 || b == 11 || b == 12 || b == 13
+        if !skip {
+            match std.enc.hex_nibble(b) {
+                .Some(n) => nibbles.push(n),
+                .None => fail CliError {
+                    msg: "argument --rss-key: expected a 40-byte hex RSS key",
+                    code: 2u8,
+                },
+            }
+        }
+    }
+    if nibbles.len() % 2u64 != 0u64 {
+        fail CliError {
+            msg: "argument --rss-key: expected a 40-byte hex RSS key",
+            code: 2u8,
+        }
+    }
+    let byte_count: u64 = nibbles.len() / 2u64
+    if byte_count != RSS_KEY_LENGTH {
+        let msg = "argument --rss-key: expected a 40-byte hex RSS key, got "
+        msg.push_u64(byte_count)
+        msg.push(" bytes")
+        fail CliError { msg: msg, code: 2u8 }
+    }
+    let key: [u8; 40] = [0u8; 40]
+    for i in 0..RSS_KEY_LENGTH {
+        key[i] = (nibbles[i * 2u64] << 4) | nibbles[i * 2u64 + 1u64]
+    }
+    key
+}
+
+/// `firebreak dpdk-rss`: plan a DPDK RSS hash key/hash-function update.
+pub fn run_dpdk_rss(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Random } fails { CliError } {
+    let port: u64 = 0
+    let key_kind: u64 = 0
+    let key_kind_name: str = ""
+    let hex_key: [u8; 40] = default_rss_key_bytes()
+    let key_seed: str = ""
+    let rss_hf: u64 = DEFAULT_RSS_HF
+    let rss_caps: Option<u64> = .None
+    let want_json: bool = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--port" || arg.starts_with("--port=") {
+            let value: str = ""
+            if arg == "--port" {
+                if i + 1u64 >= args.len() {
+                    usage()
+                    return 2u8
+                }
+                i += 1u64
+                value = args[i].clone()
+            } else {
+                value = arg[7u64..arg.len()].clone()
+            }
+            port = parse_nonnegative_int(value)?
+            i += 1u64
+        } else if arg == "--rss-key" || arg.starts_with("--rss-key=") {
+            let value: str = ""
+            if arg == "--rss-key" {
+                if i + 1u64 >= args.len() {
+                    usage()
+                    return 2u8
+                }
+                i += 1u64
+                value = args[i].clone()
+            } else {
+                value = arg[10u64..arg.len()].clone()
+            }
+            if key_kind != 0u64 && key_kind != 1u64 {
+                fail CliError {
+                    msg: "argument --rss-key: not allowed with argument ${key_kind_name}",
+                    code: 2u8,
+                }
+            }
+            key_kind = 1u64
+            key_kind_name = "--rss-key"
+            hex_key = parse_rss_key_hex(value)?
+            i += 1u64
+        } else if arg == "--key-seed" || arg.starts_with("--key-seed=") {
+            let value: str = ""
+            if arg == "--key-seed" {
+                if i + 1u64 >= args.len() {
+                    usage()
+                    return 2u8
+                }
+                i += 1u64
+                value = args[i].clone()
+            } else {
+                value = arg[11u64..arg.len()].clone()
+            }
+            if key_kind != 0u64 && key_kind != 2u64 {
+                fail CliError {
+                    msg: "argument --key-seed: not allowed with argument ${key_kind_name}",
+                    code: 2u8,
+                }
+            }
+            key_kind = 2u64
+            key_kind_name = "--key-seed"
+            key_seed = value.clone()
+            i += 1u64
+        } else if arg == "--random-key" {
+            if key_kind != 0u64 && key_kind != 3u64 {
+                fail CliError {
+                    msg: "argument --random-key: not allowed with argument ${key_kind_name}",
+                    code: 2u8,
+                }
+            }
+            key_kind = 3u64
+            key_kind_name = "--random-key"
+            i += 1u64
+        } else if arg == "--rss-hash" || arg.starts_with("--rss-hash=") {
+            let value: str = ""
+            if arg == "--rss-hash" {
+                if i + 1u64 >= args.len() {
+                    usage()
+                    return 2u8
+                }
+                i += 1u64
+                value = args[i].clone()
+            } else {
+                value = arg[11u64..arg.len()].clone()
+            }
+            rss_hf = parse_rss_flags(value) catch {
+                DpdkRssError { msg } => fail CliError {
+                    msg: "argument --rss-hash: ${msg}",
+                    code: 2u8,
+                },
+            }
+            i += 1u64
+        } else if arg == "--rss-caps" || arg.starts_with("--rss-caps=") {
+            let value: str = ""
+            if arg == "--rss-caps" {
+                if i + 1u64 >= args.len() {
+                    usage()
+                    return 2u8
+                }
+                i += 1u64
+                value = args[i].clone()
+            } else {
+                value = arg[11u64..arg.len()].clone()
+            }
+            rss_caps = .Some(parse_rss_flags(value) catch {
+                DpdkRssError { msg } => fail CliError {
+                    msg: "argument --rss-caps: ${msg}",
+                    code: 2u8,
+                },
+            })
+            i += 1u64
+        } else if arg == "--json" {
+            want_json = true
+            i += 1u64
+        } else {
+            usage()
+            return 2u8
+        }
+    }
+
+    let key: [u8; 40] = default_rss_key_bytes()
+    if key_kind == 3u64 {
+        let rnd: Vec<u8> = random_rss_key(RSS_KEY_LENGTH) catch {
+            std.os.Errno { .. } => fail CliError { msg: "cannot draw random RSS key", code: 1u8 },
+            DpdkRssError { msg } => fail CliError { msg: msg, code: 2u8 },
+        }
+        for j in 0..RSS_KEY_LENGTH {
+            key[j] = rnd[j]
+        }
+    } else if key_kind == 2u64 {
+        let derived: Vec<u8> = derive_rss_key(key_seed, RSS_KEY_LENGTH) catch {
+            DpdkRssError { msg } => fail CliError { msg: msg, code: 2u8 },
+        }
+        for j in 0..RSS_KEY_LENGTH {
+            key[j] = derived[j]
+        }
+    } else if key_kind == 1u64 {
+        key = hex_key
+    }
+
+    let plan: DpdkRssHashPlan = new_dpdk_rss_plan(port, key, rss_hf, rss_caps) catch {
+        DpdkRssError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    let text: str = if want_json {
+        render_dpdk_rss_json(plan) catch {
+            DpdkRssError { msg } => fail CliError { msg: msg, code: 2u8 },
+        }
+    } else {
+        render_dpdk_rss_text(plan) catch {
+            DpdkRssError { msg } => fail CliError { msg: msg, code: 2u8 },
+        }
+    }
+    write_stdout("${text}\n")?
+    0u8
+}
+
+fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } fails { CliError } {
     if args.len() < 1u64 {
         usage()
         return 2u8
@@ -2203,6 +2456,9 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, s
     }
     if args[0] == "stream-scan" {
         return run_stream_scan(args)?
+    }
+    if args[0] == "dpdk-rss" {
+        return run_dpdk_rss(args)?
     }
     if args[0] == "bench" {
         return run_bench(args)?
@@ -2650,7 +2906,7 @@ fn run_nat(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Cloc
     0u8
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
     try {
         run(std.os.args())?
     } catch {

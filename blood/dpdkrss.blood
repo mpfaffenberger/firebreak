@@ -1,0 +1,448 @@
+namespace firebreak
+
+/// Raised when a DPDK RSS hash plan or rss_conf payload fails validation.
+pub struct DpdkRssError {
+    pub msg: str,
+}
+
+pub const RSS_KEY_LENGTH: u64 = 40
+pub const RTE_ETH_RSS_CONF_SIZE: u64 = 24
+pub const RTE_MAX_PORTS: u64 = 32
+pub const DEFAULT_RSS_HF: u64 = 48
+
+/// Known RSS hash bits (ipv4 .. other-ipv6, bits 2..13).
+priv const RSS_HF_KNOWN: u64 = 0x3ffc
+
+/// Decoded 64-bit `struct rte_eth_rss_conf` fields.
+@derive(Copy, Eq)
+pub struct RssConf {
+    pub key_addr: u64,
+    pub key_len: u64,
+    pub rss_hf: u64,
+}
+
+/// Validated RSS hash key and hash-function update for one DPDK port.
+@derive(Copy)
+pub struct DpdkRssHashPlan {
+    pub port_id: u64,
+    pub rss_key: [u8; 40],
+    pub rss_hf: u64,
+    pub rss_hash_caps: Option<u64>,
+}
+
+pub fn rss_hash_names() -> Vec<str> {
+    let names: Vec<str> = [
+        "ipv4",
+        "frag-ipv4",
+        "tcp-ipv4",
+        "udp-ipv4",
+        "sctp-ipv4",
+        "other-ipv4",
+        "ipv6",
+        "frag-ipv6",
+        "tcp-ipv6",
+        "udp-ipv6",
+        "sctp-ipv6",
+        "other-ipv6",
+    ]
+    names
+}
+
+priv fn rss_known_flags_text() -> str {
+    std.text.join(rss_hash_names(), ", ")
+}
+
+priv fn hex_u64(x: u64) -> str {
+    let s = "0x"
+    std.text.push_hex_u64(mut s, x, 1u64)
+    s
+}
+
+/// Python-style `repr()` for a string, used in validation messages.
+priv fn py_repr(s: str) -> str {
+    let use_double: bool = std.text.contains(s, "'") && !std.text.contains(s, "\"")
+    let out: str = if use_double { "\"" } else { "'" }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b == '\\' {
+            out.push("\\\\")
+        } else if b == '\n' {
+            out.push("\\n")
+        } else if b == '\r' {
+            out.push("\\r")
+        } else if b == '\t' {
+            out.push("\\t")
+        } else if b == '\'' && !use_double {
+            out.push("\\'")
+        } else if b == '"' && use_double {
+            out.push("\\\"")
+        } else if b < 0x20u8 || b == 0x7fu8 || b >= 0x80u8 {
+            out.push("\\x")
+            std.text.push_hex_u64(mut out, b.to_u64(), 2u64)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    if use_double {
+        out.push("\"")
+    } else {
+        out.push("'")
+    }
+    out
+}
+
+/// Parse a comma-separated RSS hash list into its bit mask (`none`/empty is 0).
+pub fn parse_rss_flags(value: str) -> u64 fails { DpdkRssError } {
+    let text: str = std.text.trim(value)
+    if text.len() == 0u64 || std.text.lower(text) == "none" {
+        return 0u64
+    }
+    let names: Vec<str> = rss_hash_names()
+    let flags: u64 = 0
+    let parts: Vec<str> = std.text.split(text, ",")
+    for i in 0..parts.len() {
+        let raw: str = parts[i]
+        let token: str = std.text.replace(std.text.lower(std.text.trim(raw)), "_", "-")
+        if token.len() == 0u64 {
+            fail DpdkRssError { msg: "empty flag in ${py_repr(value)}" }
+        }
+        let bit: u64 = 0
+        for j in 0..names.len() {
+            if token == names[j] {
+                bit = 1u64 << (2u64 + j)
+            }
+        }
+        if bit == 0u64 {
+            fail DpdkRssError {
+                msg: "unknown flag ${py_repr(std.text.trim(raw))}; known flags: ${rss_known_flags_text()}",
+            }
+        }
+        flags |= bit
+    }
+    flags
+}
+
+/// Return the names of `flags` in table order, validating unknown bits.
+pub fn format_rss_flags(flags: u64) -> Vec<str> fails { DpdkRssError } {
+    let unknown: u64 = flags & ~RSS_HF_KNOWN
+    if unknown != 0u64 {
+        fail DpdkRssError { msg: "unknown flag bits ${hex_u64(unknown)}" }
+    }
+    let names: Vec<str> = rss_hash_names()
+    let out: Vec<str> = []
+    for i in 0..names.len() {
+        if flags & (1u64 << (2u64 + i)) != 0u64 {
+            out.push(names[i].clone())
+        }
+    }
+    out
+}
+
+priv fn validate_rss_hf(rss_hf: u64) -> () fails { DpdkRssError } {
+    if rss_hf == 0u64 {
+        fail DpdkRssError { msg: "rss_hf must select at least one hash function" }
+    }
+    let unknown: u64 = rss_hf & ~RSS_HF_KNOWN
+    if unknown != 0u64 {
+        fail DpdkRssError { msg: "unknown rss_hf bits ${hex_u64(unknown)}" }
+    }
+}
+
+/// Encode the 24-byte little-endian 64-bit `struct rte_eth_rss_conf`.
+pub fn pack_rss_conf(rss_key_addr: u64, rss_key_len: u64, rss_hf: u64) -> Vec<u8> fails { DpdkRssError } {
+    if rss_key_len > 255u64 {
+        fail DpdkRssError { msg: "rss_key_len must fit in 0..255, got ${rss_key_len}" }
+    }
+    if rss_key_len > RSS_KEY_LENGTH {
+        fail DpdkRssError { msg: "rss_key_len must be at most ${RSS_KEY_LENGTH}, got ${rss_key_len}" }
+    }
+    validate_rss_hf(rss_hf)?
+    let out: Vec<u8> = Vec.with_capacity<u8>(RTE_ETH_RSS_CONF_SIZE)
+    out.push_u64_le(rss_key_addr)
+    out.push_byte(rss_key_len.to_u8())
+    for _pad in 0..7u64 {
+        out.push_byte(0u8)
+    }
+    out.push_u64_le(rss_hf)
+    out
+}
+
+priv fn read_u64_le(data: [u8], offset: u64) -> u64 {
+    let value: u64 = 0
+    for i in 0..8u64 {
+        value |= data[offset + i].to_u64() << (8u64 * i)
+    }
+    value
+}
+
+/// Decode `rte_eth_rss_conf` into key pointer, key length and hash mask.
+pub fn unpack_rss_conf(data: [u8]) -> RssConf fails { DpdkRssError } {
+    if data.len() != RTE_ETH_RSS_CONF_SIZE {
+        fail DpdkRssError {
+            msg: "rss_conf payload must be ${RTE_ETH_RSS_CONF_SIZE} bytes, got ${data.len()}",
+        }
+    }
+    let key_addr: u64 = read_u64_le(data, 0u64)
+    let key_len: u64 = data[8u64].to_u64()
+    let rss_hf: u64 = read_u64_le(data, 16u64)
+    if key_len > RSS_KEY_LENGTH {
+        fail DpdkRssError { msg: "rss_key_len must be at most ${RSS_KEY_LENGTH}, got ${key_len}" }
+    }
+    validate_rss_hf(rss_hf)?
+    RssConf { key_addr: key_addr, key_len: key_len, rss_hf: rss_hf }
+}
+
+/// Expand `seed` deterministically into an RSS key with SHA-256 counter mode.
+pub fn derive_rss_key(seed: str, length: u64) -> Vec<u8> fails { DpdkRssError } {
+    if seed.len() == 0u64 {
+        fail DpdkRssError { msg: "seed must be a non-empty string" }
+    }
+    if length < 1u64 || length > RSS_KEY_LENGTH {
+        fail DpdkRssError {
+            msg: "length must be between 1 and ${RSS_KEY_LENGTH}, got ${length}",
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(RSS_KEY_LENGTH)
+    let counter: u64 = 0
+    while out.len() < length {
+        let buf = std.bytes.Bytes.new()
+        buf.push_u32_le(counter.to_u32())
+        buf.push_str(seed)
+        let block: [u8; 32] = std.crypto.sha256(std.bytes.Bytes.view_of(buf))
+        for i in 0..32u64 {
+            if out.len() < length {
+                out.push_byte(block[i])
+            }
+        }
+        counter += 1u64
+    }
+    out
+}
+
+/// Return `length` random bytes from the OS entropy source.
+pub fn random_rss_key(length: u64) -> Vec<u8> needs { std.sys.Random } fails { DpdkRssError, std.os.Errno } {
+    if length < 1u64 || length > RSS_KEY_LENGTH {
+        fail DpdkRssError {
+            msg: "length must be between 1 and ${RSS_KEY_LENGTH}, got ${length}",
+        }
+    }
+    return std.sys.Random.bytes(length)?
+}
+
+/// Validate and build an RSS hash configuration plan.
+pub fn new_dpdk_rss_plan(
+    port_id: u64,
+    rss_key: [u8],
+    rss_hf: u64,
+    rss_hash_caps: Option<u64>,
+) -> DpdkRssHashPlan fails { DpdkRssError } {
+    if port_id >= RTE_MAX_PORTS {
+        fail DpdkRssError { msg: "port_id must be below ${RTE_MAX_PORTS}, got ${port_id}" }
+    }
+    if rss_key.len() != RSS_KEY_LENGTH {
+        fail DpdkRssError { msg: "rss_key must be ${RSS_KEY_LENGTH} bytes, got ${rss_key.len()}" }
+    }
+    validate_rss_hf(rss_hf)?
+    if rss_hash_caps is .Some(caps) {
+        let unsupported: u64 = rss_hf & ~caps
+        if unsupported != 0u64 {
+            fail DpdkRssError {
+                msg: "rss_hf bits ${hex_u64(unsupported)} are not supported by the port (rss_hash_caps ${hex_u64(caps)})",
+            }
+        }
+    }
+    let key: [u8; 40] = [0u8; 40]
+    for i in 0..RSS_KEY_LENGTH {
+        key[i] = rss_key[i]
+    }
+    DpdkRssHashPlan {
+        port_id: port_id,
+        rss_key: key,
+        rss_hf: rss_hf,
+        rss_hash_caps: rss_hash_caps,
+    }
+}
+
+priv fn push_rss_name_array(mut out: std.bytes.Bytes, names: Vec<str>, indent: u64) {
+    out.push_str("[\n")
+    for i in 0..names.len() {
+        push_spaces(mut out, indent + 2u64)
+        push_json_string(mut out, names[i].clone())
+        if i + 1u64 < names.len() {
+            out.push_str(",")
+        }
+        out.push_str("\n")
+    }
+    push_spaces(mut out, indent)
+    out.push_str("]")
+}
+
+priv fn push_rss_update_step_json(
+    mut out: std.bytes.Bytes,
+    plan: DpdkRssHashPlan,
+    indent: u64,
+) fails { DpdkRssError } {
+    let names: Vec<str> = format_rss_flags(plan.rss_hf)?
+    let name_count: u64 = names.len()
+    out.push_str("{\n")
+    push_spaces(mut out, indent + 2u64)
+    out.push_str("\"function\": \"rte_eth_dev_rss_hash_update\",\n")
+    push_spaces(mut out, indent + 2u64)
+    out.push_str("\"arguments\": {\n")
+    push_spaces(mut out, indent + 4u64)
+    out.push_str("\"port_id\": ")
+    out.push_u64(plan.port_id)
+    out.push_str(",\n")
+    push_spaces(mut out, indent + 4u64)
+    out.push_str("\"rss_key_hex\": ")
+    push_json_string(mut out, std.enc.hex_str(plan.rss_key))
+    out.push_str(",\n")
+    push_spaces(mut out, indent + 4u64)
+    out.push_str("\"rss_key_len\": ")
+    out.push_u64(RSS_KEY_LENGTH)
+    out.push_str(",\n")
+    push_spaces(mut out, indent + 4u64)
+    out.push_str("\"rss_hf\": ")
+    out.push_u64(plan.rss_hf)
+    out.push_str(",\n")
+    push_spaces(mut out, indent + 4u64)
+    out.push_str("\"rss_hash_names\": ")
+    push_rss_name_array(mut out, names, indent + 4u64)
+    out.push_str(",\n")
+    push_spaces(mut out, indent + 4u64)
+    out.push_str("\"rss_conf_bytes\": ")
+    out.push_u64(RTE_ETH_RSS_CONF_SIZE)
+    out.push_str("\n")
+    push_spaces(mut out, indent + 2u64)
+    out.push_str("},\n")
+    push_spaces(mut out, indent + 2u64)
+    out.push_str("\"description\": ")
+    let description = "update the RSS hash key and "
+    description.push_u64(name_count)
+    description.push(" hash function(s) on port ")
+    description.push_u64(plan.port_id)
+    push_json_string(mut out, description)
+    out.push_str("\n")
+    push_spaces(mut out, indent)
+    out.push_str("}")
+}
+
+priv fn push_rss_get_step_json(mut out: std.bytes.Bytes, plan: DpdkRssHashPlan, indent: u64) {
+    out.push_str("{\n")
+    push_spaces(mut out, indent + 2u64)
+    out.push_str("\"function\": \"rte_eth_dev_rss_hash_conf_get\",\n")
+    push_spaces(mut out, indent + 2u64)
+    out.push_str("\"arguments\": {\n")
+    push_spaces(mut out, indent + 4u64)
+    out.push_str("\"port_id\": ")
+    out.push_u64(plan.port_id)
+    out.push_str(",\n")
+    push_spaces(mut out, indent + 4u64)
+    out.push_str("\"rss_key_len\": ")
+    out.push_u64(RSS_KEY_LENGTH)
+    out.push_str(",\n")
+    push_spaces(mut out, indent + 4u64)
+    out.push_str("\"rss_conf_bytes\": ")
+    out.push_u64(RTE_ETH_RSS_CONF_SIZE)
+    out.push_str("\n")
+    push_spaces(mut out, indent + 2u64)
+    out.push_str("},\n")
+    push_spaces(mut out, indent + 2u64)
+    out.push_str("\"description\": ")
+    let description = "read back the RSS hash key and hash functions from port "
+    description.push_u64(plan.port_id)
+    push_json_string(mut out, description)
+    out.push_str("\n")
+    push_spaces(mut out, indent)
+    out.push_str("}")
+}
+
+/// Pretty-printed JSON document matching Python's `DpdkRssHashPlan.to_dict()`.
+pub fn render_dpdk_rss_json(plan: DpdkRssHashPlan) -> str fails { DpdkRssError } {
+    let names: Vec<str> = format_rss_flags(plan.rss_hf)?
+    let name_count: u64 = names.len()
+    let key_hex: str = std.enc.hex_str(plan.rss_key)
+    let conf: Vec<u8> = pack_rss_conf(0u64, RSS_KEY_LENGTH, plan.rss_hf)?
+    let conf_hex: str = std.enc.hex_str(std.Vec.view_of(conf))
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"port_id\": ")
+    out.push_u64(plan.port_id)
+    out.push_str(",\n  \"rss_key_hex\": ")
+    push_json_string(mut out, key_hex)
+    out.push_str(",\n  \"rss_key_len\": ")
+    out.push_u64(RSS_KEY_LENGTH)
+    out.push_str(",\n  \"rss_hf\": ")
+    out.push_u64(plan.rss_hf)
+    out.push_str(",\n  \"rss_hash_names\": ")
+    push_rss_name_array(mut out, names, 2u64)
+    out.push_str(",\n  \"rss_hash_caps\": ")
+    if plan.rss_hash_caps is .Some(caps) {
+        out.push_u64(caps)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\n  \"rss_conf_bytes\": ")
+    out.push_u64(RTE_ETH_RSS_CONF_SIZE)
+    out.push_str(",\n  \"rss_conf_hex\": ")
+    push_json_string(mut out, conf_hex)
+    out.push_str(",\n  \"step\": ")
+    push_rss_update_step_json(mut out, plan, 2u64)?
+    out.push_str(",\n  \"steps\": [\n")
+    push_spaces(mut out, 4u64)
+    push_rss_update_step_json(mut out, plan, 4u64)?
+    out.push_str(",\n")
+    push_spaces(mut out, 4u64)
+    push_rss_get_step_json(mut out, plan, 4u64)
+    out.push_str("\n  ],\n  \"summary\": {\n    \"port_id\": ")
+    out.push_u64(plan.port_id)
+    out.push_str(",\n    \"rss_key_len\": ")
+    out.push_u64(RSS_KEY_LENGTH)
+    out.push_str(",\n    \"rss_hf\": ")
+    out.push_u64(plan.rss_hf)
+    out.push_str(",\n    \"hash_functions\": ")
+    out.push_u64(name_count)
+    out.push_str(",\n    \"rss_conf_bytes\": ")
+    out.push_u64(RTE_ETH_RSS_CONF_SIZE)
+    out.push_str("\n  }\n}")
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}
+
+/// Text report matching Python's `format_dpdk_rss_lines`, lines joined by `\n`.
+pub fn render_dpdk_rss_text(plan: DpdkRssHashPlan) -> str fails { DpdkRssError } {
+    let names: Vec<str> = format_rss_flags(plan.rss_hf)?
+    let out = "DPDK RSS hash update: port "
+    out.push_u64(plan.port_id)
+    out.push(", ")
+    out.push_u64(names.len())
+    out.push(" hash function(s), key ")
+    out.push_u64(RSS_KEY_LENGTH)
+    out.push(" bytes\nkey: ")
+    out.push(std.enc.hex_str(plan.rss_key))
+    out.push("\nhash functions: ")
+    out.push(std.text.join(names, ", "))
+    out.push(" (")
+    out.push(hex_u64(plan.rss_hf))
+    out.push(")\n")
+    if plan.rss_hash_caps is .Some(caps) {
+        out.push("supported caps: ")
+        out.push(hex_u64(caps))
+        out.push("\n")
+    }
+    out.push("call: rte_eth_dev_rss_hash_update(port_id=")
+    out.push_u64(plan.port_id)
+    out.push(", rss_conf=<")
+    out.push_u64(RTE_ETH_RSS_CONF_SIZE)
+    out.push(" bytes>, rss_key_len=")
+    out.push_u64(RSS_KEY_LENGTH)
+    out.push(", rss_hf=")
+    out.push(hex_u64(plan.rss_hf))
+    out.push(")\nrss_conf: ")
+    let conf: Vec<u8> = pack_rss_conf(0u64, RSS_KEY_LENGTH, plan.rss_hf)?
+    out.push(std.enc.hex_str(std.Vec.view_of(conf)))
+    out.push("\nread-back: rte_eth_dev_rss_hash_conf_get(port_id=")
+    out.push_u64(plan.port_id)
+    out.push(", rss_key=")
+    out.push_u64(RSS_KEY_LENGTH)
+    out.push(" bytes)")
+    out
+}

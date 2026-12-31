@@ -1,0 +1,61 @@
+{
+  "port_id": 2,
+  "rss_key_hex": "e859100c525d5ee716cc0deee29bfca39e1dda6d35cc6cc1b7aed41cf22484916c7e369ddea84b3d",
+  "rss_key_len": 40,
+  "rss_hf": 48,
+  "rss_hash_names": [
+    "tcp-ipv4",
+    "udp-ipv4"
+  ],
+  "rss_hash_caps": null,
+  "rss_conf_bytes": 24,
+  "rss_conf_hex": "000000000000000028000000000000003000000000000000",
+  "step": {
+    "function": "rte_eth_dev_rss_hash_update",
+    "arguments": {
+      "port_id": 2,
+      "rss_key_hex": "e859100c525d5ee716cc0deee29bfca39e1dda6d35cc6cc1b7aed41cf22484916c7e369ddea84b3d",
+      "rss_key_len": 40,
+      "rss_hf": 48,
+      "rss_hash_names": [
+        "tcp-ipv4",
+        "udp-ipv4"
+      ],
+      "rss_conf_bytes": 24
+    },
+    "description": "update the RSS hash key and 2 hash function(s) on port 2"
+  },
+  "steps": [
+    {
+      "function": "rte_eth_dev_rss_hash_update",
+      "arguments": {
+        "port_id": 2,
+        "rss_key_hex": "e859100c525d5ee716cc0deee29bfca39e1dda6d35cc6cc1b7aed41cf22484916c7e369ddea84b3d",
+        "rss_key_len": 40,
+        "rss_hf": 48,
+        "rss_hash_names": [
+          "tcp-ipv4",
+          "udp-ipv4"
+        ],
+        "rss_conf_bytes": 24
+      },
+      "description": "update the RSS hash key and 2 hash function(s) on port 2"
+    },
+    {
+      "function": "rte_eth_dev_rss_hash_conf_get",
+      "arguments": {
+        "port_id": 2,
+        "rss_key_len": 40,
+        "rss_conf_bytes": 24
+      },
+      "description": "read back the RSS hash key and hash functions from port 2"
+    }
+  ],
+  "summary": {
+    "port_id": 2,
+    "rss_key_len": 40,
+    "rss_hf": 48,
+    "hash_functions": 2,
+    "rss_conf_bytes": 24
+  }
+}

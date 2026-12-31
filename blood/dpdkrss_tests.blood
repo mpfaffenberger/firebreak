@@ -1,0 +1,252 @@
+namespace firebreak
+
+priv fn dr_default_key() -> Vec<u8> {
+    let key: Vec<u8> = []
+    for i in 0..40u64 {
+        if i % 2u64 == 0u64 {
+            key.push(0x6du8)
+        } else {
+            key.push(0x5au8)
+        }
+    }
+    key
+}
+
+priv fn dr_pack_error(addr: u64, key_len: u64, rss_hf: u64) -> str {
+    try {
+        let _payload = pack_rss_conf(addr, key_len, rss_hf)?
+        "<no error>"
+    } catch {
+        DpdkRssError { msg } => msg.clone(),
+    }
+}
+
+priv fn dr_unpack_error(data: [u8]) -> str {
+    try {
+        let _conf = unpack_rss_conf(data)?
+        "<no error>"
+    } catch {
+        DpdkRssError { msg } => msg.clone(),
+    }
+}
+
+priv fn dr_derive_error(seed: str, length: u64) -> str {
+    try {
+        let _key = derive_rss_key(seed, length)?
+        "<no error>"
+    } catch {
+        DpdkRssError { msg } => msg.clone(),
+    }
+}
+
+priv fn dr_random_error(length: u64) -> str needs { std.sys.Random } {
+    try {
+        let _key = random_rss_key(length)?
+        "<no error>"
+    } catch {
+        DpdkRssError { msg } => msg.clone(),
+        std.os.Errno { .. } => "os error",
+    }
+}
+
+priv fn dr_plan_error(
+    port: u64,
+    key: [u8],
+    rss_hf: u64,
+    caps: Option<u64>,
+) -> str {
+    try {
+        let _plan = new_dpdk_rss_plan(port, key, rss_hf, caps)?
+        "<no error>"
+    } catch {
+        DpdkRssError { msg } => msg.clone(),
+    }
+}
+
+priv fn dr_parse_error(value: str) -> str {
+    try {
+        let _flags = parse_rss_flags(value)?
+        "<no error>"
+    } catch {
+        DpdkRssError { msg } => msg.clone(),
+    }
+}
+
+priv fn dr_format_error(flags: u64) -> str {
+    try {
+        let _names = format_rss_flags(flags)?
+        "<no error>"
+    } catch {
+        DpdkRssError { msg } => msg.clone(),
+    }
+}
+
+test "dpdkrss pack rss_conf layout and round trip" {
+    let payload = pack_rss_conf(0x1122334455667788u64, 40u64, DEFAULT_RSS_HF)?
+    assert payload.len() == RTE_ETH_RSS_CONF_SIZE
+    assert RTE_ETH_RSS_CONF_SIZE == 24u64
+    assert std.enc.hex_str(payload) == "887766554433221128000000000000003000000000000000"
+    let conf = unpack_rss_conf(payload)?
+    assert conf.key_addr == 0x1122334455667788u64
+    assert conf.key_len == 40u64
+    assert conf.rss_hf == DEFAULT_RSS_HF
+    let default_payload = pack_rss_conf(0u64, RSS_KEY_LENGTH, DEFAULT_RSS_HF)?
+    assert std.enc.hex_str(default_payload) == "000000000000000028000000000000003000000000000000"
+    let default_conf = unpack_rss_conf(default_payload)?
+    assert default_conf.key_addr == 0u64
+    assert default_conf.key_len == RSS_KEY_LENGTH
+    assert default_conf.rss_hf == DEFAULT_RSS_HF
+}
+
+test "dpdkrss pack rss_conf validation" {
+    assert dr_pack_error(0u64, 41u64, DEFAULT_RSS_HF).contains("rss_key_len")
+    assert dr_pack_error(0u64, 256u64, DEFAULT_RSS_HF).contains("rss_key_len")
+    assert dr_pack_error(0u64, 40u64, 0u64).contains("at least one")
+    assert dr_pack_error(0u64, 40u64, 2u64).contains("unknown rss_hf bits 0x2")
+    assert dr_pack_error(0u64, 40u64, 1099511627776u64).contains("unknown rss_hf bits 0x10000000000")
+}
+
+test "dpdkrss unpack rss_conf validation" {
+    let payload = pack_rss_conf(0u64, 40u64, DEFAULT_RSS_HF)?
+    let short: Vec<u8> = []
+    for i in 0..23u64 {
+        short.push(payload[i])
+    }
+    assert dr_unpack_error(std.Vec.view_of(short)).contains("24 bytes")
+    let bad_len = pack_rss_conf(0u64, 40u64, DEFAULT_RSS_HF)?
+    bad_len[8u64] = 41u8
+    assert dr_unpack_error(std.Vec.view_of(bad_len)).contains("at most 40")
+    let bad_hf = pack_rss_conf(0u64, 40u64, DEFAULT_RSS_HF)?
+    for i in 0..8u64 {
+        bad_hf[16u64 + i] = 0u8
+    }
+    assert dr_unpack_error(std.Vec.view_of(bad_hf)).contains("at least one")
+    let unknown_hf = pack_rss_conf(0u64, 40u64, DEFAULT_RSS_HF)?
+    for i in 0..8u64 {
+        unknown_hf[16u64 + i] = 0u8
+    }
+    unknown_hf[16u64] = 2u8
+    assert dr_unpack_error(std.Vec.view_of(unknown_hf)).contains("unknown rss_hf bits 0x2")
+}
+
+test "dpdkrss derive_rss_key is deterministic" {
+    let key = derive_rss_key("firebreak", RSS_KEY_LENGTH)?
+    assert key.len() == RSS_KEY_LENGTH
+    assert std.enc.hex_str(std.Vec.view_of(key)) == "9b53ef3087903ef6bd8286f99755109fbfbeeeb390788d51fa09c4549a93a463444f0b09f4b0a424"
+    let again = derive_rss_key("firebreak", RSS_KEY_LENGTH)?
+    assert std.enc.hex_str(std.Vec.view_of(again)) == std.enc.hex_str(std.Vec.view_of(key))
+    let other = derive_rss_key("firebreak2", RSS_KEY_LENGTH)?
+    assert std.enc.hex_str(std.Vec.view_of(other)) != std.enc.hex_str(std.Vec.view_of(key))
+    let one = derive_rss_key("firebreak", 1u64)?
+    assert std.enc.hex_str(std.Vec.view_of(one)) == "9b"
+    let sixteen = derive_rss_key("seed", 16u64)?
+    assert sixteen.len() == 16u64
+    assert std.enc.hex_str(std.Vec.view_of(sixteen)) == "0ae5f731ae9ff91aac8ca80afb319b10"
+}
+
+test "dpdkrss derive_rss_key validation" {
+    assert dr_derive_error("", 40u64).contains("seed must be a non-empty string")
+    assert dr_derive_error("seed", 0u64).contains("between 1 and 40")
+    assert dr_derive_error("seed", 41u64).contains("between 1 and 40")
+}
+
+test "dpdkrss random_rss_key" {
+    provide { std.sys.Random.Live } {
+        let key = random_rss_key(RSS_KEY_LENGTH)?
+        assert key.len() == RSS_KEY_LENGTH
+        let other = random_rss_key(RSS_KEY_LENGTH)?
+        assert std.enc.hex_str(std.Vec.view_of(key)) != std.enc.hex_str(std.Vec.view_of(other))
+        let sixteen = random_rss_key(16u64)?
+        assert sixteen.len() == 16u64
+        assert dr_random_error(0u64).contains("between 1 and 40")
+        assert dr_random_error(41u64).contains("between 1 and 40")
+    }
+}
+
+test "dpdkrss plan defaults render text and json" {
+    let key = dr_default_key()
+    let plan = new_dpdk_rss_plan(0u64, std.Vec.view_of(key), DEFAULT_RSS_HF, .None)?
+    assert plan.port_id == 0u64
+    assert std.enc.hex_str(plan.rss_key) == "6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a"
+    assert plan.rss_hf == DEFAULT_RSS_HF
+    let names = format_rss_flags(plan.rss_hf)?
+    assert names.len() == 2u64
+    assert names[0u64] == "tcp-ipv4"
+    assert names[1u64] == "udp-ipv4"
+    let text = render_dpdk_rss_text(plan)?
+    assert text == "DPDK RSS hash update: port 0, 2 hash function(s), key 40 bytes\nkey: 6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a\nhash functions: tcp-ipv4, udp-ipv4 (0x30)\ncall: rte_eth_dev_rss_hash_update(port_id=0, rss_conf=<24 bytes>, rss_key_len=40, rss_hf=0x30)\nrss_conf: 000000000000000028000000000000003000000000000000\nread-back: rte_eth_dev_rss_hash_conf_get(port_id=0, rss_key=40 bytes)"
+    let json = render_dpdk_rss_json(plan)?
+    assert json.contains("\"port_id\": 0")
+    assert json.contains("\"rss_hf\": 48")
+    assert json.contains("\"rss_hash_caps\": null")
+    assert json.contains("\"rss_conf_bytes\": 24")
+    assert json.contains("\"function\": \"rte_eth_dev_rss_hash_update\"")
+    assert json.contains("\"function\": \"rte_eth_dev_rss_hash_conf_get\"")
+    assert json.contains("update the RSS hash key and 2 hash function(s) on port 0")
+    assert json.contains("read back the RSS hash key and hash functions from port 0")
+    assert json.contains("\"hash_functions\": 2")
+    assert json.starts_with("{\n  \"port_id\": 0,\n  \"rss_key_hex\": ")
+    assert json.ends_with("\n  }\n}")
+}
+
+test "dpdkrss plan custom key hash and caps" {
+    let key = derive_rss_key("rotate-2026", RSS_KEY_LENGTH)?
+    let flags = parse_rss_flags("ipv4,tcp_ipv4,tcp-ipv6")?
+    assert flags == 1044u64
+    let caps = parse_rss_flags("ipv4,tcp-ipv4,tcp-ipv6,udp-ipv4")?
+    let plan = new_dpdk_rss_plan(3u64, std.Vec.view_of(key), flags, .Some(caps))?
+    assert plan.port_id == 3u64
+    assert plan.rss_hf == 1044u64
+    assert plan.rss_hash_caps is .Some(1076u64)
+    let names = format_rss_flags(plan.rss_hf)?
+    assert names.len() == 3u64
+    assert names[0u64] == "ipv4"
+    assert names[1u64] == "tcp-ipv4"
+    assert names[2u64] == "tcp-ipv6"
+    let text = render_dpdk_rss_text(plan)?
+    assert text.contains("key: e859100c525d5ee716cc0deee29bfca39e1dda6d35cc6cc1b7aed41cf22484916c7e369ddea84b3d")
+    assert text.contains("hash functions: ipv4, tcp-ipv4, tcp-ipv6 (0x414)")
+    assert text.contains("supported caps: 0x434")
+    assert text.contains("call: rte_eth_dev_rss_hash_update(port_id=3, rss_conf=<24 bytes>, rss_key_len=40, rss_hf=0x414)")
+    let json = render_dpdk_rss_json(plan)?
+    assert json.contains("\"rss_hash_caps\": 1076")
+    assert json.contains("\"port_id\": 3")
+    assert json.contains("update the RSS hash key and 3 hash function(s) on port 3")
+}
+
+test "dpdkrss plan validation" {
+    let key = dr_default_key()
+    assert dr_plan_error(32u64, std.Vec.view_of(key), DEFAULT_RSS_HF, .None).contains("below 32")
+    assert dr_plan_error(0u64, std.Vec.view_of(key), 0u64, .None).contains("at least one")
+    assert dr_plan_error(0u64, std.Vec.view_of(key), 2u64, .None).contains("unknown rss_hf bits")
+    let short: Vec<u8> = []
+    for i in 0..39u64 {
+        short.push(key[i])
+    }
+    assert dr_plan_error(0u64, std.Vec.view_of(short), DEFAULT_RSS_HF, .None).contains("40 bytes, got 39")
+    assert dr_plan_error(0u64, std.Vec.view_of(key), 16u64, .Some(4u64)).contains("not supported by the port")
+    assert dr_plan_error(0u64, std.Vec.view_of(key), DEFAULT_RSS_HF, .Some(0u64)).contains("not supported by the port")
+    let high_caps = 16u64 | 1099511627776u64
+    let ok = new_dpdk_rss_plan(0u64, std.Vec.view_of(key), 16u64, .Some(high_caps))?
+    assert ok.rss_hash_caps is .Some(1099511627792u64)
+}
+
+test "dpdkrss parse and format rss flags" {
+    assert parse_rss_flags("")? == 0u64
+    assert parse_rss_flags("none")? == 0u64
+    assert parse_rss_flags("NONE")? == 0u64
+    assert parse_rss_flags(" ipv4 , udp_ipv4 ")? == 36u64
+    assert parse_rss_flags("IPv4,Frag_IPv4")? == 12u64
+    assert parse_rss_flags("ipv4,ipv4")? == 4u64
+    assert parse_rss_flags("other-ipv6")? == 8192u64
+    let names = format_rss_flags(16380u64)?
+    assert names.len() == 12u64
+    assert names[0u64] == "ipv4"
+    assert names[11u64] == "other-ipv6"
+    assert format_rss_flags(0u64)?.len() == 0u64
+    assert dr_parse_error("bogus").contains("unknown flag 'bogus'; known flags: ipv4, frag-ipv4, tcp-ipv4")
+    assert dr_parse_error("tcp-ipv4,").contains("empty flag in 'tcp-ipv4,'")
+    assert dr_parse_error(" ").contains("<no error>")
+    assert dr_format_error(2u64).contains("unknown flag bits 0x2")
+    assert dr_format_error(1099511627776u64).contains("unknown flag bits 0x10000000000")
+}
