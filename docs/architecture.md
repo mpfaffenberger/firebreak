@@ -1122,3 +1122,44 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     shim, empty pcap, error exits) and `tests/test_gpu_xdpadapter.py` (new
     real RTX 3090 CLI test comparing GPU and CPU documents); full suite
     green. See [xdp-adapter.md](xdp-adapter.md).
+
+51. **Phase 4 static XDP verdict program verifier (`firebreak.xdpverify`).**
+    `verify_xdp_program(program, *, value_size=16, allowed_returns=None,
+    max_insns=BPF_MAXINSNS, expect_map_fd=None)` statically explores every
+    reachable path of a program (raw bytes, `BpfInstruction` list, or
+    `XdpVerdictProgram`) with an abstract interpreter tracking scalar
+    constants, context/stack/map-value/map-reference pointer kinds, and
+    initialized stack bytes; joins at merge points degrade constants to
+    unknown, pointers to unknown offsets, and uninitialized on any path.
+    It rejects invalid encodings, out-of-subset opcodes, registers above
+    r10 or writes to r10, uninitialized register reads, loops and backward
+    or out-of-range jumps, jumps into an `ldimm64` continuation slot,
+    falling off the end, misaligned or out-of-bounds context reads (24-byte
+    `xdp_md`, read-only), stack accesses (bounds, alignment, initialized
+    bytes), map-value accesses (bounds, alignment, null check against 0
+    after the lookup), invalid `bpf_map_lookup_elem` helper arguments (r1
+    map fd, r2 4-byte aligned initialized stack key), non-scalar exits and
+    exits whose action is not provably in `allowed_returns`;
+    `expect_map_fd` pins every `ld_map` and the helper's map reference.
+    `verify_verdict_program` applies the fail-closed `{XDP_DROP, XDP_PASS}`
+    contract and returns an `XdpVerifyResult` (reachable/unreachable
+    instruction indexes, exit pcs/actions, helper calls, map fds, stack
+    bytes); violations raise `XdpVerifyError` with `pc`, stable `reason`,
+    and `to_dict()`. `load_xdp_program` and `describe_xdp_program_load`
+    gain `verify=False`, which verifies the template (map fd 0) before
+    `BPF_MAP_CREATE` and the patched program (map fd from `BPF_MAP_CREATE`)
+    before `BPF_PROG_LOAD`, so a bad patch fails before program load and
+    fds roll back. `firebreak xdp-verify` verifies a raw program file or
+    the generated standard program with `--map-fd`, `--map-slots`,
+    `--generation`, `--expect-map-fd`, `--value-size`, `--max-insns`,
+    `--allow-return` (default `pass,drop`, or `any`), and `--json`
+    (exit 0 verified, 2 invalid program/option, 1 unreadable file);
+    `firebreak xdp-load --verify` enables the load-time check. Tested in
+    `tests/test_xdpverify.py` (96 tests: emitted verdict program across
+    map fd/slot/generation combinations, custom/folded programs, every
+    rejection reason, action-list parsing, CLI text/JSON/error paths, and
+    `xdp-load --verify` integration) and `tests/test_gpu_xdpverify.py`
+    (2 real RTX 3090 tests: re-verifying loaded GPU-published program bytes
+    with the patched map fd, 10- and 40-frame GPU batches matching the CPU
+    reference, tampered exit rejected); full suite green. See
+    [xdp-verify.md](xdp-verify.md).

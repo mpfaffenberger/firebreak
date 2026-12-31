@@ -59,6 +59,7 @@ from .xdpprogram import (
     unpack_verdict_value,
 )
 from .xdpaction import XdpAction, XdpVerdictEntry
+from .xdpverify import verify_verdict_program
 
 
 def _check_uint32(name: str, value: int) -> None:
@@ -399,6 +400,7 @@ def load_xdp_program(
     license: str = "GPL",
     prog_name: str = "firebreak_xdp",
     prog_flags: int = 0,
+    verify: bool = False,
     syscall: SyscallFn | None = None,
     close_fd: CloseFn | None = None,
 ) -> XdpProgramSession:
@@ -408,6 +410,12 @@ def load_xdp_program(
     ``BPF_LINK_CREATE`` through ``syscall`` (defaulting to the Linux
     ``bpf()`` syscall), and returns an :class:`XdpProgramSession` over the
     open fds. A patch or syscall failure rolls back every fd already opened.
+
+    With ``verify=True`` the template program and the map-fd-patched program
+    are checked with :func:`firebreak.xdpverify.verify_verdict_program`
+    before each ``bpf()`` step; the patched bytes must reference the fd
+    ``BPF_MAP_CREATE`` returned, so a bad patch fails before
+    ``BPF_PROG_LOAD``.
     """
     load = build_program_load(
         ifindex,
@@ -420,8 +428,14 @@ def load_xdp_program(
         prog_flags=prog_flags,
     )
 
+    if verify:
+        verify_verdict_program(load.program, expect_map_fd=load.program.map_fd)
+
     def patch(map_fd: int) -> bytes:
-        return program_with_map_fd(load.program, map_fd).program
+        patched = program_with_map_fd(load.program, map_fd)
+        if verify:
+            verify_verdict_program(patched, expect_map_fd=map_fd)
+        return patched.program
 
     session = execute_bpf_load(
         load.plan,
@@ -448,8 +462,14 @@ def describe_xdp_program_load(
     license: str = "GPL",
     prog_name: str = "firebreak_xdp",
     prog_flags: int = 0,
+    verify: bool = False,
 ) -> dict[str, Any]:
-    """Describe the verdict program load without issuing ``bpf()`` syscalls."""
+    """Describe the verdict program load without issuing ``bpf()`` syscalls.
+
+    With ``verify=True`` the document also carries a ``verification`` key:
+    the :func:`firebreak.xdpverify.verify_verdict_program` result for the
+    template program.
+    """
     load = build_program_load(
         ifindex,
         map_slots=map_slots,
@@ -476,4 +496,8 @@ def describe_xdp_program_load(
         "placeholder": load.program.map_fd,
         "source": "BPF_MAP_CREATE -> map_fd",
     }
+    if verify:
+        document["verification"] = verify_verdict_program(
+            load.program, expect_map_fd=load.program.map_fd
+        ).to_dict()
     return document

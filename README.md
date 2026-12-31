@@ -129,6 +129,13 @@ verdict program and its `bpf()` load plan, patches the real map fd from
 `BPF_MAP_CREATE` into the instruction buffer before `BPF_PROG_LOAD`, and
 returns a session that publishes/reads verdict entries and evaluates the
 loaded bytecode over the live map; see [docs/xdp-load.md](docs/xdp-load.md).
+The static pre-load verifier for that bytecode is `firebreak.xdpverify` /
+`firebreak xdp-verify` (see [docs/xdp-verify.md](docs/xdp-verify.md)): it
+models the kernel verifier over the emitted instruction subset, rejects
+uninitialized registers, bad stack/context/map-value accesses, invalid
+helper arguments, unchecked null map values, bad jump targets and
+unprovable exit actions, pins the expected map fd, and integrates with
+`xdp-load --verify` before `BPF_PROG_LOAD`.
 The Linux AF_XDP socket setup executor
 (`firebreak.xdpexec`, `firebreak xdp-exec`) runs that socket plan: it allocates
 a page-aligned UMEM buffer when none is supplied and patches its address into
@@ -190,8 +197,9 @@ verdict program into a real kernel from this host (beyond the injectable
 [docs/xdp-io.md](docs/xdp-io.md), [docs/xdp-pump.md](docs/xdp-pump.md),
 [docs/dpdk-init.md](docs/dpdk-init.md), [docs/dpdk-exec.md](docs/dpdk-exec.md),
 [docs/xdp-adapter.md](docs/xdp-adapter.md),
-[docs/xdp-program.md](docs/xdp-program.md), and
-[docs/xdp-load.md](docs/xdp-load.md).
+[docs/xdp-program.md](docs/xdp-program.md),
+[docs/xdp-load.md](docs/xdp-load.md), and
+[docs/xdp-verify.md](docs/xdp-verify.md).
 
 Phase 5 has started with rule packs (`firebreak.rulepacks`, `firebreak rulepack`):
 a `pack.yaml` manifest bundles a named rules file with an optional signature file,
@@ -264,6 +272,8 @@ python -m firebreak xdp-config --rx-ring-size 128 --tx-ring-size 32
 python -m firebreak bpf-plan --ifindex 2 --map-slots 256 --value-size 24
 python -m firebreak bpf-exec --program prog.bin --ifindex 2 --dry-run
 python -m firebreak xdp-load --ifindex 2 --map-slots 64 --generation 1 --dry-run
+python -m firebreak xdp-load --ifindex 2 --map-slots 64 --generation 1 --dry-run --verify
+python -m firebreak xdp-verify --map-fd 7 --map-slots 64 --generation 1 --json
 python -m firebreak xdp-exec --ifindex 2 --rx-ring-size 128 --tx-ring-size 32 --dry-run
 python -m firebreak xdp-exec --ifindex 2 --query-statistics --query-options --dry-run
 python -m firebreak ingest --rules path\to\rules.yaml --serve 127.0.0.1:9105 --serve-seconds 5 path\to\trace.pcap
@@ -339,6 +349,11 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
   XDP verdict program load: real map-fd patching after `BPF_MAP_CREATE`,
   verdict entry publish/lookup/clear, in-process evaluation of the loaded
   bytecode, dry-run documents, and `firebreak xdp-load`.
+- [XDP verdict program verifier](docs/xdp-verify.md) — Phase 4 static
+  pre-load verifier over the emitted verdict-program instruction subset:
+  abstract register/stack/pointer tracking, helper and map-fd checks,
+  fail-closed exit-action proof, `firebreak xdp-verify`, and
+  `xdp-load --verify`.
 - [AF_XDP socket executor](docs/xdp-exec.md) — Phase 4 Linux AF_XDP socket
   setup executor: page-aligned UMEM allocation patched into `xdp_umem_reg`,
   ordered setsockopt calls, `XDP_MMAP_OFFSETS` decode, ring mmaps, bind,
