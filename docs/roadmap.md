@@ -295,8 +295,10 @@ follow-ups.
       Python-oracle parity fixtures and in-memory Blood tests.
 - [x] `scan --prometheus FILE` metrics export (`blood/telemetry.blood`,
       Python-oracle parity fixtures and in-memory Blood tests).
-- [ ] `scan --engine gpu`, `stream-scan --json` / `--alerts` JSONL,
-      `--dashboard` / `--otlp-file` / `--serve` exports.
+- [x] `stream-scan --json` document and `--alerts` JSON Lines output parity
+      in `blood/main.blood` (Python differential fixtures and in-memory Blood
+      tests).
+- [ ] `scan --engine gpu`, `--dashboard` / `--otlp-file` / `--serve` exports.
 - [x] Phase 1: flow hash, flow table / TCP conntrack, idle-timeout expiry and
       `firebreak flows` text CLI in `blood/`.
 - [x] Phase 2: CPU reference NAT stage in `blood/nat.blood` (SNAT/DNAT

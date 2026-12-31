@@ -1009,3 +1009,251 @@ def test_blood_cli_scan_prometheus_errors_match_python(tmp_path, blood_exe):
     assert alerts.read_bytes() == (
         FIXTURES / "scan-sample.alerts.expected.jsonl"
     ).read_bytes()
+
+
+def _expected_stream_json(pcap_name: str) -> str:
+    name = pcap_name.replace(".pcap", ".stream.expected.json")
+    return _normalize_newlines((FIXTURES / name).read_text(encoding="utf-8"))
+
+
+def _stream_json_args(pcap_name: str) -> list[str]:
+    return [
+        "stream-scan",
+        "--signatures",
+        "blood/fixtures/signatures.yaml",
+        "--json",
+        f"blood/fixtures/{pcap_name}",
+    ]
+
+
+@pytest.mark.parametrize("pcap_name", STREAM_PCAPS)
+def test_stream_json_fixture_matches_python_reference(pcap_name):
+    result = subprocess.run(
+        [sys.executable, "-m", "firebreak"] + _stream_json_args(pcap_name),
+        cwd=ROOT,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+    assert _normalize_newlines(result.stdout.decode("utf-8")) == _expected_stream_json(
+        pcap_name
+    )
+
+
+@pytest.mark.parametrize("pcap_name", STREAM_PCAPS)
+def test_blood_cli_stream_scan_json_matches_python_reference(pcap_name, blood_exe):
+    result = subprocess.run(
+        [str(blood_exe)] + _stream_json_args(pcap_name),
+        cwd=ROOT,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+    assert _normalize_newlines(result.stdout.decode("utf-8")) == _expected_stream_json(
+        pcap_name
+    )
+
+
+@pytest.mark.parametrize("pcap_name", STREAM_PCAPS)
+def test_blood_cli_stream_scan_alerts_jsonl_matches_python_reference(
+    tmp_path, pcap_name, blood_exe
+):
+    py_path = tmp_path / "py.jsonl"
+    bl_path = tmp_path / "blood.jsonl"
+    for cmd, path in (
+        ([sys.executable, "-m", "firebreak"], py_path),
+        ([str(blood_exe)], bl_path),
+    ):
+        result = subprocess.run(
+            cmd
+            + [
+                "stream-scan",
+                "--signatures",
+                "blood/fixtures/signatures.yaml",
+                "--alerts",
+                str(path),
+                f"blood/fixtures/{pcap_name}",
+            ],
+            cwd=ROOT,
+            capture_output=True,
+        )
+        assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+        assert _normalize_newlines(result.stdout.decode("utf-8")) == _expected_stream(
+            pcap_name
+        )
+    py_jsonl = _normalize_newlines(py_path.read_text(encoding="utf-8"))
+    bl_jsonl = _normalize_newlines(bl_path.read_text(encoding="utf-8"))
+    assert bl_jsonl == py_jsonl
+    expected_jsonl = _normalize_newlines(
+        (
+            FIXTURES / pcap_name.replace(".pcap", ".stream.alerts.expected.jsonl")
+        ).read_text(encoding="utf-8")
+    )
+    assert py_jsonl == expected_jsonl
+
+
+def test_blood_cli_stream_scan_json_with_alerts_matches_python_reference(
+    tmp_path, blood_exe
+):
+    py_path = tmp_path / "py.jsonl"
+    bl_path = tmp_path / "blood.jsonl"
+    outputs = []
+    for cmd, path in (
+        ([sys.executable, "-m", "firebreak"], py_path),
+        ([str(blood_exe)], bl_path),
+    ):
+        result = subprocess.run(
+            cmd
+            + [
+                "stream-scan",
+                "--signatures",
+                "blood/fixtures/signatures.yaml",
+                "--json",
+                "--alerts",
+                str(path),
+                "blood/fixtures/stream-sample.pcap",
+            ],
+            cwd=ROOT,
+            capture_output=True,
+        )
+        assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+        outputs.append(_normalize_newlines(result.stdout.decode("utf-8")))
+    assert outputs[0] == outputs[1] == _expected_stream_json("stream-sample.pcap")
+    expected_jsonl = _normalize_newlines(
+        (FIXTURES / "stream-sample.stream.alerts.expected.jsonl").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert _normalize_newlines(py_path.read_text(encoding="utf-8")) == expected_jsonl
+    assert _normalize_newlines(bl_path.read_text(encoding="utf-8")) == expected_jsonl
+
+
+def test_blood_cli_stream_scan_empty_alerts_file_matches_python_reference(
+    tmp_path, blood_exe
+):
+    sigs = tmp_path / "never.yaml"
+    sigs.write_text(
+        "signatures:\n"
+        "  - name: never-match\n"
+        "    content: \"NO_MATCH_EVER_7f3a9\"\n"
+        "    severity: info\n",
+        encoding="utf-8",
+    )
+    py_path = tmp_path / "py.jsonl"
+    bl_path = tmp_path / "blood.jsonl"
+    outputs = []
+    for cmd, path in (
+        ([sys.executable, "-m", "firebreak"], py_path),
+        ([str(blood_exe)], bl_path),
+    ):
+        result = subprocess.run(
+            cmd
+            + [
+                "stream-scan",
+                "--signatures",
+                str(sigs),
+                "--alerts",
+                str(path),
+                "blood/fixtures/stream-sample.pcap",
+            ],
+            cwd=ROOT,
+            capture_output=True,
+        )
+        assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+        outputs.append(_normalize_newlines(result.stdout.decode("utf-8")))
+    assert outputs[0] == outputs[1]
+    assert "Matches: 0" in outputs[0]
+    assert py_path.exists() and bl_path.exists()
+    assert py_path.read_bytes() == b""
+    assert bl_path.read_bytes() == b""
+
+
+def test_blood_cli_stream_scan_empty_pcap_json_matches_python_reference(
+    tmp_path, blood_exe
+):
+    empty = tmp_path / "empty.pcap"
+    empty.write_bytes(
+        bytes.fromhex("d4c3b2a1020004000000000000000000ffff000001000000")
+    )
+    outputs = []
+    for cmd in (
+        [
+            sys.executable,
+            "-m",
+            "firebreak",
+            "stream-scan",
+            "--signatures",
+            "blood/fixtures/signatures.yaml",
+            "--json",
+            str(empty),
+        ],
+        [
+            str(blood_exe),
+            "stream-scan",
+            "--signatures",
+            "blood/fixtures/signatures.yaml",
+            "--json",
+            str(empty),
+        ],
+    ):
+        result = subprocess.run(cmd, cwd=ROOT, capture_output=True)
+        assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+        outputs.append(_normalize_newlines(result.stdout.decode("utf-8")))
+    assert outputs[0] == outputs[1]
+
+
+def test_blood_cli_stream_scan_alerts_write_error_matches_python_reference(
+    tmp_path, blood_exe
+):
+    missing = tmp_path / "missing-dir" / "alerts.jsonl"
+    for cmd in (
+        [sys.executable, "-m", "firebreak"],
+        [str(blood_exe)],
+    ):
+        result = subprocess.run(
+            cmd
+            + [
+                "stream-scan",
+                "--signatures",
+                "blood/fixtures/signatures.yaml",
+                "--alerts",
+                str(missing),
+                "blood/fixtures/stream-sample.pcap",
+            ],
+            cwd=ROOT,
+            capture_output=True,
+        )
+        assert result.returncode == 1
+        assert result.stdout == b""
+        assert b"cannot write alerts file" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "extra_args",
+    [
+        ["--signatures", "blood/fixtures/signatures.yaml", "--alerts"],
+        [
+            "--signatures",
+            "blood/fixtures/signatures.yaml",
+            "--alerts",
+            "--json",
+            "blood/fixtures/stream-sample.pcap",
+        ],
+        ["--signatures", "--json", "blood/fixtures/stream-sample.pcap"],
+        [
+            "--signatures",
+            "blood/fixtures/signatures.yaml",
+            "--bogus",
+            "blood/fixtures/stream-sample.pcap",
+        ],
+    ],
+)
+def test_blood_cli_stream_scan_alerts_usage_errors_match_python_exit_code(
+    extra_args, blood_exe
+):
+    for cmd in (
+        [sys.executable, "-m", "firebreak", "stream-scan"] + extra_args,
+        [str(blood_exe), "stream-scan"] + extra_args,
+    ):
+        result = subprocess.run(cmd, cwd=ROOT, capture_output=True)
+        assert result.returncode == 2
+        assert result.stdout == b""
+        assert result.stderr.strip() != b""

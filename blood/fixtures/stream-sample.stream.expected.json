@@ -1,0 +1,231 @@
+{
+  "engine": "cpu-stream-signatures",
+  "pcap": "blood/fixtures/stream-sample.pcap",
+  "signature_file": "blood/fixtures/signatures.yaml",
+  "packets": 17,
+  "unparsed": 1,
+  "ignored": 1,
+  "tracked_packets": 15,
+  "streams": 5,
+  "streams_with_matches": 3,
+  "total_matches": 4,
+  "total_alerts": 4,
+  "severity_counts": {
+    "info": 0,
+    "low": 1,
+    "medium": 1,
+    "high": 1,
+    "critical": 1
+  },
+  "reassembly": {
+    "streams": 5,
+    "packets": 15,
+    "payload_packets": 11,
+    "out_of_order_segments": 2,
+    "retransmitted_segments": 1,
+    "overlap_bytes": 4,
+    "duplicate_bytes": 3,
+    "reassembled_bytes": 76,
+    "buffered_bytes": 3,
+    "buffered_segments": 1,
+    "streams_with_gaps": 1
+  },
+  "signatures": [
+    {
+      "name": "web-admin-uri",
+      "kind": "content",
+      "pattern": "/admin",
+      "severity": "high",
+      "description": "Admin URI in a web request",
+      "matches": 1
+    },
+    {
+      "name": "login-password-nocase",
+      "kind": "content",
+      "pattern": "password",
+      "severity": "medium",
+      "description": "Password value in cleartext",
+      "matches": 0
+    },
+    {
+      "name": "dns-admin-label",
+      "kind": "hex",
+      "pattern": "61 64 6d 69 6e",
+      "severity": "low",
+      "description": "Hex-encoded admin label",
+      "matches": 1
+    },
+    {
+      "name": "icmp-ping-payload",
+      "kind": "content",
+      "pattern": "ping-",
+      "severity": "info",
+      "description": "ICMP echo payload",
+      "matches": 0
+    },
+    {
+      "name": "tcp-to-https-secret",
+      "kind": "content",
+      "pattern": "secret",
+      "severity": "critical",
+      "description": "Secret sent over HTTPS",
+      "matches": 1
+    },
+    {
+      "name": "pe-marker",
+      "kind": "hex",
+      "pattern": "4d5a9000",
+      "severity": "high",
+      "description": "MZ header marker",
+      "matches": 0
+    },
+    {
+      "name": "auth-basic-regex",
+      "kind": "regex",
+      "pattern": "Authorization: Basic [a-z]+",
+      "severity": "low",
+      "description": "Basic auth header",
+      "matches": 0
+    },
+    {
+      "name": "admin-area",
+      "kind": "content",
+      "pattern": "ADMINAREA",
+      "severity": "medium",
+      "description": "AdminArea token from internal hosts",
+      "matches": 1
+    },
+    {
+      "name": "never-matches",
+      "kind": "content",
+      "pattern": "nonexistent-needle",
+      "severity": "info",
+      "description": "Unused signature for zero-count rows",
+      "matches": 0
+    }
+  ],
+  "matches": [
+    {
+      "index": 1,
+      "timestamp": "1700000200.200000",
+      "protocol": "tcp",
+      "src": "10.0.0.5",
+      "src_port": 53000,
+      "dst": "93.184.216.34",
+      "dst_port": 80,
+      "signature": "web-admin-uri",
+      "kind": "content",
+      "offset": 4,
+      "length": 6
+    },
+    {
+      "index": 1,
+      "timestamp": "1700000200.200000",
+      "protocol": "tcp",
+      "src": "10.0.0.5",
+      "src_port": 53000,
+      "dst": "93.184.216.34",
+      "dst_port": 80,
+      "signature": "dns-admin-label",
+      "kind": "hex",
+      "offset": 5,
+      "length": 5
+    },
+    {
+      "index": 7,
+      "timestamp": "1700000200.800000",
+      "protocol": "tcp",
+      "src": "10.0.0.5",
+      "src_port": 53001,
+      "dst": "10.0.0.9",
+      "dst_port": 443,
+      "signature": "tcp-to-https-secret",
+      "kind": "content",
+      "offset": 0,
+      "length": 6
+    },
+    {
+      "index": 11,
+      "timestamp": "1700000200.1200000",
+      "protocol": "tcp",
+      "src": "10.0.0.5",
+      "src_port": 53002,
+      "dst": "10.0.0.9",
+      "dst_port": 8080,
+      "signature": "admin-area",
+      "kind": "content",
+      "offset": 1,
+      "length": 9
+    }
+  ],
+  "alerts": [
+    {
+      "alert_id": 1,
+      "index": 1,
+      "timestamp": "1700000200.200000",
+      "protocol": "tcp",
+      "src": "10.0.0.5",
+      "src_port": 53000,
+      "dst": "93.184.216.34",
+      "dst_port": 80,
+      "signature": "web-admin-uri",
+      "severity": "high",
+      "description": "Admin URI in a web request",
+      "kind": "content",
+      "pattern": "/admin",
+      "offset": 4,
+      "length": 6
+    },
+    {
+      "alert_id": 2,
+      "index": 1,
+      "timestamp": "1700000200.200000",
+      "protocol": "tcp",
+      "src": "10.0.0.5",
+      "src_port": 53000,
+      "dst": "93.184.216.34",
+      "dst_port": 80,
+      "signature": "dns-admin-label",
+      "severity": "low",
+      "description": "Hex-encoded admin label",
+      "kind": "hex",
+      "pattern": "61 64 6d 69 6e",
+      "offset": 5,
+      "length": 5
+    },
+    {
+      "alert_id": 3,
+      "index": 7,
+      "timestamp": "1700000200.800000",
+      "protocol": "tcp",
+      "src": "10.0.0.5",
+      "src_port": 53001,
+      "dst": "10.0.0.9",
+      "dst_port": 443,
+      "signature": "tcp-to-https-secret",
+      "severity": "critical",
+      "description": "Secret sent over HTTPS",
+      "kind": "content",
+      "pattern": "secret",
+      "offset": 0,
+      "length": 6
+    },
+    {
+      "alert_id": 4,
+      "index": 11,
+      "timestamp": "1700000200.1200000",
+      "protocol": "tcp",
+      "src": "10.0.0.5",
+      "src_port": 53002,
+      "dst": "10.0.0.9",
+      "dst_port": 8080,
+      "signature": "admin-area",
+      "severity": "medium",
+      "description": "AdminArea token from internal hosts",
+      "kind": "content",
+      "pattern": "ADMINAREA",
+      "offset": 1,
+      "length": 9
+    }
+  ]
+}

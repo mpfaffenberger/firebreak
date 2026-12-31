@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Build the differential fixtures for the Blood CPU `stream-scan` text CLI.
+"""Build the differential fixtures for the Blood CPU `stream-scan` CLI.
 
 Writes `blood/fixtures/stream-sample.pcap` (out-of-order, overlap,
 retransmission, sequence wrap, mid-stream anchor and a gap), then runs the
 Python reference CLI (`python -m firebreak stream-scan`) over every fixture
-pcap to record `<pcap>.stream.expected.txt`. Run from the repo root:
+pcap to record `<pcap>.stream.expected.txt`, `.stream.expected.json` and
+`.stream.alerts.expected.jsonl`. Run from the repo root:
 
     python blood/parity/make_stream_fixtures.py
 """
@@ -13,6 +14,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -90,24 +92,49 @@ def main() -> None:
     if not SIGNATURES.exists():
         raise SystemExit(f"missing signatures fixture: {SIGNATURES}")
     (FIXTURES / "stream-sample.pcap").write_bytes(build_stream_sample())
+    sig_arg = "blood/fixtures/signatures.yaml"
     for pcap_name in STREAM_PCAPS:
+        pcap_arg = f"blood/fixtures/{pcap_name}"
+        base_cmd = [
+            sys.executable,
+            "-m",
+            "firebreak",
+            "stream-scan",
+            "--signatures",
+            sig_arg,
+        ]
         result = subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "firebreak",
-                "stream-scan",
-                "--signatures",
-                str(SIGNATURES.relative_to(ROOT)),
-                str((FIXTURES / pcap_name).relative_to(ROOT)),
-            ],
+            base_cmd + [pcap_arg],
             cwd=ROOT,
             capture_output=True,
             check=True,
-        )
+        ).stdout.replace(b"\r\n", b"\n")
         expected_name = pcap_name.replace(".pcap", ".stream.expected.txt")
-        (FIXTURES / expected_name).write_bytes(result.stdout)
-        print(f"wrote {expected_name} ({len(result.stdout)} bytes)")
+        (FIXTURES / expected_name).write_bytes(result)
+        print(f"wrote {expected_name} ({len(result)} bytes)")
+
+        json_result = subprocess.run(
+            base_cmd + ["--json", pcap_arg],
+            cwd=ROOT,
+            capture_output=True,
+            check=True,
+        ).stdout.replace(b"\r\n", b"\n")
+        json_name = pcap_name.replace(".pcap", ".stream.expected.json")
+        (FIXTURES / json_name).write_bytes(json_result)
+        print(f"wrote {json_name} ({len(json_result)} bytes)")
+
+        alerts_name = pcap_name.replace(".pcap", ".stream.alerts.expected.jsonl")
+        with tempfile.TemporaryDirectory() as tmp:
+            alerts_path = Path(tmp) / "alerts.jsonl"
+            subprocess.run(
+                base_cmd + ["--alerts", str(alerts_path), pcap_arg],
+                cwd=ROOT,
+                capture_output=True,
+                check=True,
+            )
+            alerts_bytes = alerts_path.read_bytes().replace(b"\r\n", b"\n")
+        (FIXTURES / alerts_name).write_bytes(alerts_bytes)
+        print(f"wrote {alerts_name} ({len(alerts_bytes)} bytes)")
 
 
 if __name__ == "__main__":

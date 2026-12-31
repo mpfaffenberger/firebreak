@@ -256,7 +256,7 @@ fn sort_reload_specs(mut specs: Vec<ReloadSpec>) {
 
 fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(
-        "usage: firebreak pcap --rules RULES.yaml [--json] [--reload INDEX=FILE]... PCAPFILE\n       firebreak flows [--json] PCAPFILE\n       firebreak nat --nat NAT.yaml [--json] PCAPFILE\n       firebreak scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] PCAPFILE\n       firebreak stream-scan --signatures SIG.yaml PCAPFILE"
+        "usage: firebreak pcap --rules RULES.yaml [--json] [--reload INDEX=FILE]... PCAPFILE\n       firebreak flows [--json] PCAPFILE\n       firebreak nat --nat NAT.yaml [--json] PCAPFILE\n       firebreak scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] PCAPFILE\n       firebreak stream-scan --signatures SIG.yaml [--json] [--alerts FILE] PCAPFILE"
     )
 }
 
@@ -977,9 +977,21 @@ pub fn render_scan_json(run: ScanRun, pcap_path: str, signatures_path: str) -> s
     std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
 }
 
-/// Full text report for CPU TCP stream reassembly and stream-level
-/// signature matching, matching `firebreak stream-scan`.
-pub fn run_stream_scan_text(move signatures: SignatureSet, move packets: Vec<Packet>) -> str {
+/// Result of one CPU TCP stream scan run, shared by the text, `--json` and
+/// `--alerts` output modes.
+pub struct StreamScanRun {
+    pub summary: StreamScannerSummary
+    pub matches: Vec<StreamMatch>
+    pub alerts: Vec<Alert>
+    pub severity_counts: Vec<u64>
+}
+
+/// Run the CPU stream scanner once over parsed packets, collecting stream
+/// matches, summary counters and alert records in match order.
+pub fn stream_scan_run(
+    move signatures: SignatureSet,
+    move packets: Vec<Packet>,
+) -> StreamScanRun {
     let scanner: StreamScanner = new_stream_scanner(signatures)
     let packet_count: u64 = packets.len()
     for i in 0..packet_count {
@@ -993,54 +1005,94 @@ pub fn run_stream_scan_text(move signatures: SignatureSet, move packets: Vec<Pac
     for _ in 0..SEVERITY_COUNT {
         counts.push(0u64)
     }
-    let out: str = ""
+    let alerts: Vec<Alert> = []
     let match_count: u64 = matches.len()
     for m in 0..match_count {
-        let sev: str = ""
-        for j in 0..total.signatures.len() {
-            if total.signatures[j].name == matches[m].signature {
-                sev = total.signatures[j].severity.clone()
+        let sig_index: u64 = 0u64
+        for k in 0..total.signatures.len() {
+            if total.signatures[k].name == matches[m].signature {
+                sig_index = k
             }
         }
+        let sev: str = total.signatures[sig_index].severity.clone()
         counts[severity_level(sev)] += 1u64
-        out.push_u64(matches[m].packet.index)
+        alerts.push(Alert {
+            alert_id: m + 1u64,
+            signature: matches[m].signature.clone(),
+            kind: matches[m].kind.clone(),
+            offset: matches[m].offset,
+            length: matches[m].length,
+            severity: total.signatures[sig_index].severity.clone(),
+            description: total.signatures[sig_index].description.clone(),
+            pattern: total.signatures[sig_index].pattern.clone(),
+            packet_index: matches[m].packet.index,
+            timestamp: StreamPacket.timestamp_text(matches[m].packet),
+            protocol: "tcp",
+            parsed: true,
+            src_ip: matches[m].stream.src_ip,
+            src_port: .Some(matches[m].stream.src_port),
+            dst_ip: matches[m].stream.dst_ip,
+            dst_port: .Some(matches[m].stream.dst_port),
+        })
+    }
+    StreamScanRun {
+        summary: total,
+        matches: matches,
+        alerts: alerts,
+        severity_counts: counts,
+    }
+}
+
+/// Full text report for CPU TCP stream reassembly and stream-level
+/// signature matching, matching `firebreak stream-scan`.
+pub fn run_stream_scan_text(move signatures: SignatureSet, move packets: Vec<Packet>) -> str {
+    let run: StreamScanRun = stream_scan_run(move signatures, move packets)
+    render_stream_scan_text(run)
+}
+
+/// Render a stream scan result as the `firebreak stream-scan` text report.
+pub fn render_stream_scan_text(run: StreamScanRun) -> str {
+    let out: str = ""
+    let match_count: u64 = run.matches.len()
+    for m in 0..match_count {
+        out.push_u64(run.matches[m].packet.index)
         out.push(" ")
-        out.push(StreamPacket.timestamp_text(matches[m].packet))
+        out.push(StreamPacket.timestamp_text(run.matches[m].packet))
         out.push(" tcp ")
-        out.push(StreamKey.text(matches[m].stream))
+        out.push(StreamKey.text(run.matches[m].stream))
         out.push(" ")
-        out.push(matches[m].signature)
+        out.push(run.matches[m].signature)
         out.push(" ")
-        out.push(matches[m].kind)
+        out.push(run.matches[m].kind)
         out.push(" offset=")
-        out.push_u64(matches[m].offset)
+        out.push_u64(run.matches[m].offset)
         out.push(" len=")
-        out.push_u64(matches[m].length)
+        out.push_u64(run.matches[m].length)
         out.push(" severity=")
-        out.push(sev)
+        out.push(run.alerts[m].severity)
         out.push("\n")
     }
     if match_count > 0u64 {
         out.push("\n")
     }
     out.push("Packets: ")
-    out.push_u64(total.packets)
+    out.push_u64(run.summary.packets)
     out.push(" (")
-    out.push_u64(total.tracked_packets)
+    out.push_u64(run.summary.tracked_packets)
     out.push(" tracked TCP, ")
-    out.push_u64(total.ignored)
+    out.push_u64(run.summary.ignored)
     out.push(" ignored, ")
-    out.push_u64(total.unparsed)
+    out.push_u64(run.summary.unparsed)
     out.push(" unparsed)\n")
     out.push("Streams: ")
-    out.push_u64(total.streams)
+    out.push_u64(run.summary.streams)
     out.push(" (")
-    out.push_u64(total.streams_with_matches)
+    out.push_u64(run.summary.streams_with_matches)
     out.push(" with matches), ")
-    out.push_u64(total.reassembly.reassembled_bytes)
+    out.push_u64(run.summary.reassembly.reassembled_bytes)
     out.push(" bytes reassembled\n")
     out.push("Matches: ")
-    out.push_u64(total.total_matches)
+    out.push_u64(run.summary.total_matches)
     out.push("\n")
     out.push("Alerts: ")
     out.push_u64(match_count)
@@ -1051,27 +1103,178 @@ pub fn run_stream_scan_text(move signatures: SignatureSet, move packets: Vec<Pac
         }
         out.push(severity_name(level))
         out.push(" ")
-        out.push_u64(counts[level])
+        out.push_u64(run.severity_counts[level])
     }
     out.push(")\n")
-    let summary_count: u64 = total.signatures.len()
+    let summary_count: u64 = run.summary.signatures.len()
     for k in 0..summary_count {
         out.push("Signature ")
-        out.push(total.signatures[k].name)
+        out.push(run.summary.signatures[k].name)
         out.push(" (")
-        out.push(total.signatures[k].kind)
+        out.push(run.summary.signatures[k].kind)
         out.push(", severity=")
-        out.push(total.signatures[k].severity)
+        out.push(run.summary.signatures[k].severity)
         out.push("): ")
-        out.push_u64(total.signatures[k].matches)
+        out.push_u64(run.summary.signatures[k].matches)
         out.push(" matches\n")
     }
     out
 }
 
+/// One match object of a stream-scan JSON document, matching
+/// `firebreak.streams.stream_match_to_dict`.
+fn push_json_stream_match(mut out: std.bytes.Bytes, m: StreamMatch) {
+    out.push_str("    {\n      \"index\": ")
+    out.push_u64(m.packet.index)
+    out.push_str(",\n      \"timestamp\": ")
+    push_json_string(mut out, StreamPacket.timestamp_text(m.packet))
+    out.push_str(",\n      \"protocol\": \"tcp\"")
+    out.push_str(",\n      \"src\": ")
+    push_json_string(mut out, ipv4_text(m.stream.src_ip))
+    out.push_str(",\n      \"src_port\": ")
+    out.push_u64(m.stream.src_port.to_u64())
+    out.push_str(",\n      \"dst\": ")
+    push_json_string(mut out, ipv4_text(m.stream.dst_ip))
+    out.push_str(",\n      \"dst_port\": ")
+    out.push_u64(m.stream.dst_port.to_u64())
+    out.push_str(",\n      \"signature\": ")
+    push_json_string(mut out, m.signature)
+    out.push_str(",\n      \"kind\": ")
+    push_json_string(mut out, m.kind)
+    out.push_str(",\n      \"offset\": ")
+    out.push_u64(m.offset)
+    out.push_str(",\n      \"length\": ")
+    out.push_u64(m.length)
+    out.push_str("\n    }")
+}
+
+/// Offline stream replay with the `--json` document shape of the Python
+/// reference (`firebreak stream-scan --json`, pretty-printed with two-space
+/// indents).
+pub fn render_stream_scan_json(
+    run: StreamScanRun,
+    pcap_path: str,
+    signatures_path: str,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"engine\": \"cpu-stream-signatures\",\n  \"pcap\": ")
+    push_json_string(mut out, pcap_path)
+    out.push_str(",\n  \"signature_file\": ")
+    push_json_string(mut out, signatures_path)
+    out.push_str(",\n  \"packets\": ")
+    out.push_u64(run.summary.packets)
+    out.push_str(",\n  \"unparsed\": ")
+    out.push_u64(run.summary.unparsed)
+    out.push_str(",\n  \"ignored\": ")
+    out.push_u64(run.summary.ignored)
+    out.push_str(",\n  \"tracked_packets\": ")
+    out.push_u64(run.summary.tracked_packets)
+    out.push_str(",\n  \"streams\": ")
+    out.push_u64(run.summary.streams)
+    out.push_str(",\n  \"streams_with_matches\": ")
+    out.push_u64(run.summary.streams_with_matches)
+    out.push_str(",\n  \"total_matches\": ")
+    out.push_u64(run.summary.total_matches)
+    out.push_str(",\n  \"total_alerts\": ")
+    out.push_u64(run.alerts.len())
+    out.push_str(",\n  \"severity_counts\": {\n")
+    for level in 0..SEVERITY_COUNT {
+        if level > 0u64 {
+            out.push_str(",\n")
+        }
+        out.push_str("    ")
+        push_json_string(mut out, severity_name(level))
+        out.push_str(": ")
+        out.push_u64(run.severity_counts[level])
+    }
+    out.push_str("\n  },\n  \"reassembly\": {\n    \"streams\": ")
+    out.push_u64(run.summary.reassembly.streams)
+    out.push_str(",\n    \"packets\": ")
+    out.push_u64(run.summary.reassembly.packets)
+    out.push_str(",\n    \"payload_packets\": ")
+    out.push_u64(run.summary.reassembly.payload_packets)
+    out.push_str(",\n    \"out_of_order_segments\": ")
+    out.push_u64(run.summary.reassembly.out_of_order_segments)
+    out.push_str(",\n    \"retransmitted_segments\": ")
+    out.push_u64(run.summary.reassembly.retransmitted_segments)
+    out.push_str(",\n    \"overlap_bytes\": ")
+    out.push_u64(run.summary.reassembly.overlap_bytes)
+    out.push_str(",\n    \"duplicate_bytes\": ")
+    out.push_u64(run.summary.reassembly.duplicate_bytes)
+    out.push_str(",\n    \"reassembled_bytes\": ")
+    out.push_u64(run.summary.reassembly.reassembled_bytes)
+    out.push_str(",\n    \"buffered_bytes\": ")
+    out.push_u64(run.summary.reassembly.buffered_bytes)
+    out.push_str(",\n    \"buffered_segments\": ")
+    out.push_u64(run.summary.reassembly.buffered_segments)
+    out.push_str(",\n    \"streams_with_gaps\": ")
+    out.push_u64(run.summary.reassembly.streams_with_gaps)
+    out.push_str("\n  },\n  \"signatures\": ")
+    let sig_count: u64 = run.summary.signatures.len()
+    if sig_count == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..sig_count {
+            out.push_str("    {\n      \"name\": ")
+            push_json_string(mut out, run.summary.signatures[i].name)
+            out.push_str(",\n      \"kind\": ")
+            push_json_string(mut out, run.summary.signatures[i].kind)
+            out.push_str(",\n      \"pattern\": ")
+            push_json_string(mut out, run.summary.signatures[i].pattern)
+            out.push_str(",\n      \"severity\": ")
+            push_json_string(mut out, run.summary.signatures[i].severity)
+            out.push_str(",\n      \"description\": ")
+            push_json_string(mut out, run.summary.signatures[i].description)
+            out.push_str(",\n      \"matches\": ")
+            out.push_u64(run.summary.signatures[i].matches)
+            out.push_str("\n    }")
+            if i + 1u64 < sig_count {
+                out.push_str(",")
+            }
+            out.push_str("\n")
+        }
+        out.push_str("  ]")
+    }
+    out.push_str(",\n  \"matches\": ")
+    let match_count: u64 = run.matches.len()
+    if match_count == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..match_count {
+            push_json_stream_match(mut out, run.matches[i])
+            if i + 1u64 < match_count {
+                out.push_str(",")
+            }
+            out.push_str("\n")
+        }
+        out.push_str("  ]")
+    }
+    out.push_str(",\n  \"alerts\": ")
+    let alert_count: u64 = run.alerts.len()
+    if alert_count == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..alert_count {
+            push_json_alert(mut out, run.alerts[i])
+            if i + 1u64 < alert_count {
+                out.push_str(",")
+            }
+            out.push_str("\n")
+        }
+        out.push_str("  ]")
+    }
+    out.push_str("\n}\n")
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}
+
 fn run_stream_scan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
     let signatures_path: Option<str> = .None
     let pcap_path: Option<str> = .None
+    let alerts_path: Option<str> = .None
+    let want_json: bool = false
     let i: u64 = 1u64
     while i < args.len() {
         let arg: str = args[i]
@@ -1080,8 +1283,28 @@ fn run_stream_scan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fai
                 usage()
                 return 2u8
             }
-            signatures_path = .Some(args[i + 1u64].clone())
+            let sig_value: str = args[i + 1u64]
+            if sig_value.len() > 1u64 && sig_value.byte(0) == '-' {
+                usage()
+                return 2u8
+            }
+            signatures_path = .Some(sig_value.clone())
             i += 2u64
+        } else if arg == "--alerts" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            let alert_value: str = args[i + 1u64]
+            if alert_value.len() > 1u64 && alert_value.byte(0) == '-' {
+                usage()
+                return 2u8
+            }
+            alerts_path = .Some(alert_value.clone())
+            i += 2u64
+        } else if arg == "--json" {
+            want_json = true
+            i += 1u64
         } else if arg.len() > 1u64 && arg.byte(0) == '-' {
             usage()
             return 2u8
@@ -1123,7 +1346,21 @@ fn run_stream_scan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fai
     let packets: Vec<Packet> = parse_pcap_bytes(data) catch {
         PcapError { msg } => fail CliError { msg: msg, code: 2u8 },
     }
-    let text: str = run_stream_scan_text(move signatures, move packets)
+    let run: StreamScanRun = stream_scan_run(move signatures, move packets)
+    if alerts_path is .Some(path) {
+        let jsonl: str = format_alerts_jsonl(run.alerts.view_of())
+        std.sys.write_text(path, jsonl) catch {
+            std.sys.IoError { .. } => fail CliError {
+                msg: "cannot write alerts file ${path}",
+                code: 1u8,
+            },
+        }
+    }
+    let text: str = if want_json {
+        render_stream_scan_json(run, pcap_file, signatures_file)
+    } else {
+        render_stream_scan_text(run)
+    }
     std.sys.Stdio.write_out(text) catch {
         std.sys.IoError { .. } => fail CliError {
             msg: "cannot write output",
