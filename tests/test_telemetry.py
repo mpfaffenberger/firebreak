@@ -456,3 +456,24 @@ def test_live_apply_cli_export_write_errors(tmp_path, capsys):
     assert rc == 1
     assert captured.out == ""
     assert "cannot write dashboard file" in captured.err
+
+
+def test_quarantine_metrics_are_exported():
+    class _AlwaysFault:
+        def classify_batch(self, frames):
+            raise RuntimeError("cuda error")
+
+    path = LivePath(_AlwaysFault(), max_consecutive_faults=1)
+    frames = _frames()[:2]
+    path.process_batch(frames)
+    path.process_batch(frames)
+    assert path.quarantined is True
+    samples = live_path_metrics(path.metrics(), engine="cpu-live")
+    text = render_prometheus(samples)
+    assert 'firebreak_live_quarantined{engine="cpu-live"} 1' in text
+    assert 'firebreak_live_quarantine_events_total{engine="cpu-live"} 1' in text
+    assert 'firebreak_live_quarantine_batches_total{engine="cpu-live"} 1' in text
+    assert 'firebreak_live_quarantine_packets_total{engine="cpu-live"} 2' in text
+    assert 'firebreak_live_quarantine_resets_total{engine="cpu-live"} 0' in text
+    assert 'firebreak_live_consecutive_faults{engine="cpu-live"} 1' in text
+    assert 'firebreak_live_max_consecutive_faults{engine="cpu-live"} 1' in text

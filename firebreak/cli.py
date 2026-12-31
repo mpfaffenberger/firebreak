@@ -40,6 +40,7 @@ from .flowtable import (
 from .ingest import IngestLoop, PcapSource
 from .threaded import ThreadedIngest
 from .livepath import (
+    REASON_QUARANTINE,
     CpuBatchClassifier,
     GpuBatchClassifier,
     LiveDecision,
@@ -353,6 +354,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="maximum queued batches before backpressure (default: 4)",
     )
     live_apply_parser.add_argument(
+        "--quarantine-after",
+        type=_positive_int,
+        default=None,
+        metavar="N",
+        help=(
+            "latch fail-closed quarantine after N consecutive classifier "
+            "faults (default: disabled)"
+        ),
+    )
+    live_apply_parser.add_argument(
         "--threads",
         type=_positive_int,
         default=256,
@@ -430,6 +441,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="maximum queued batches before backpressure (default: 4)",
     )
     ingest_parser.add_argument(
+        "--quarantine-after",
+        type=_positive_int,
+        default=None,
+        metavar="N",
+        help=(
+            "latch fail-closed quarantine after N consecutive classifier "
+            "faults (default: disabled)"
+        ),
+    )
+    ingest_parser.add_argument(
         "--pipeline",
         choices=("serial", "threaded"),
         default="serial",
@@ -484,6 +505,16 @@ def build_parser() -> argparse.ArgumentParser:
         default=4,
         metavar="N",
         help="maximum queued batches before backpressure (default: 4)",
+    )
+    xdp_parser.add_argument(
+        "--quarantine-after",
+        type=_positive_int,
+        default=None,
+        metavar="N",
+        help=(
+            "latch fail-closed quarantine after N consecutive classifier "
+            "faults (default: disabled)"
+        ),
     )
     xdp_parser.add_argument(
         "--chunk-size",
@@ -562,6 +593,16 @@ def build_parser() -> argparse.ArgumentParser:
         default=4,
         metavar="N",
         help="maximum queued batches before backpressure (default: 4)",
+    )
+    dpdk_parser.add_argument(
+        "--quarantine-after",
+        type=_positive_int,
+        default=None,
+        metavar="N",
+        help=(
+            "latch fail-closed quarantine after N consecutive classifier "
+            "faults (default: disabled)"
+        ),
     )
     dpdk_parser.add_argument(
         "--mbuf-size",
@@ -996,7 +1037,8 @@ def format_stream_match_text(
 
 
 def format_live_decision_text(decision: LiveDecision) -> str:
-    verdict_label = decision.verdict_action or "fault"
+    fallback = "quarantined" if decision.reason == REASON_QUARANTINE else "fault"
+    verdict_label = decision.verdict_action or fallback
     rule_label = decision.rule if decision.rule is not None else "-"
     text = f"{decision.index} {decision.action} {verdict_label} {rule_label}"
     if decision.log:
@@ -1028,6 +1070,15 @@ def format_live_metrics_lines(
         f"Faults: {metrics['fault_batches']} batches, "
         f"{metrics['fault_packets']} packets dropped "
         f"({metrics['recovered_batches']} batches processed after faults)"
+    )
+    lines.append(
+        f"Quarantine: {'latched' if metrics['quarantined'] else 'clear'} "
+        f"(threshold {metrics['max_consecutive_faults']}, "
+        f"consecutive faults {metrics['consecutive_faults']}, "
+        f"events {metrics['quarantine_events']}, "
+        f"{metrics['quarantine_batches']} batches / "
+        f"{metrics['quarantine_packets']} packets dropped, "
+        f"{metrics['quarantine_resets']} resets)"
     )
     lines.append(
         f"Fail-closed: {metrics['invalid_action_packets']} invalid actions, "
@@ -1757,7 +1808,11 @@ def _run_live_apply(args: argparse.Namespace) -> int:
         classifier = CpuBatchClassifier(ruleset)
         engine = "cpu-live"
 
-    path = LivePath(classifier, max_inflight_batches=args.max_inflight)
+    path = LivePath(
+        classifier,
+        max_inflight_batches=args.max_inflight,
+        max_consecutive_faults=args.quarantine_after,
+    )
     decisions = run_live(path, frames, batch_size=args.batch_size)
     metrics = path.metrics()
 
@@ -1814,6 +1869,7 @@ def _run_live_apply(args: argparse.Namespace) -> int:
             "rules": args.rules,
             "batch_size": args.batch_size,
             "max_inflight_batches": args.max_inflight,
+            "quarantine_after": args.quarantine_after,
             **metrics,
             "decisions": [decision.to_dict() for decision in decisions],
         }
@@ -1874,7 +1930,11 @@ def _run_ingest(args: argparse.Namespace) -> int:
         classifier = CpuBatchClassifier(ruleset)
         engine = "cpu-live"
 
-    path = LivePath(classifier, max_inflight_batches=args.max_inflight)
+    path = LivePath(
+        classifier,
+        max_inflight_batches=args.max_inflight,
+        max_consecutive_faults=args.quarantine_after,
+    )
     if args.pipeline == "threaded":
         loop: Any = ThreadedIngest(
             PcapSource(args.pcap),
@@ -1996,7 +2056,11 @@ def _run_xdp_replay(args: argparse.Namespace) -> int:
 
     source = XdpSource(socket, peer)
     sink = XdpVerdictSink(source)
-    path = LivePath(classifier, max_inflight_batches=args.max_inflight)
+    path = LivePath(
+        classifier,
+        max_inflight_batches=args.max_inflight,
+        max_consecutive_faults=args.quarantine_after,
+    )
     loop = IngestLoop(
         source,
         path,
@@ -2101,7 +2165,11 @@ def _run_dpdk_replay(args: argparse.Namespace) -> int:
 
     source = DpdkSource(port, peer)
     sink = DpdkVerdictSink(source)
-    path = LivePath(classifier, max_inflight_batches=args.max_inflight)
+    path = LivePath(
+        classifier,
+        max_inflight_batches=args.max_inflight,
+        max_consecutive_faults=args.quarantine_after,
+    )
     loop = IngestLoop(
         source,
         path,
