@@ -112,6 +112,13 @@ from .xdp import (
     pump_xdp,
     xdp_metrics,
 )
+from .xdpabi import (
+    XDP_COPY,
+    XdpSocketPlan,
+    parse_bind_flags,
+    parse_umem_flags,
+    reference_mmap_offsets,
+)
 from .xdpaction import (
     ShardedActionShim,
     ShardedVerdictMap,
@@ -177,6 +184,20 @@ def _reload_spec(value: str) -> tuple[int, str]:
             f"expected a non-negative packet index, got {index_text!r}"
         )
     return index, path
+
+
+def _bind_flags_arg(value: str) -> int:
+    try:
+        return parse_bind_flags(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _umem_flags_arg(value: str) -> int:
+    try:
+        return parse_umem_flags(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 def _serve_endpoint(value: str) -> tuple[str, int]:
@@ -740,6 +761,120 @@ def build_parser() -> argparse.ArgumentParser:
     _add_serve_arguments(xdp_apply_parser)
     xdp_apply_parser.add_argument(
         "pcap", metavar="PCAP", help="classic pcap file to replay"
+    )
+
+    xdp_config_parser = subparsers.add_parser(
+        "xdp-config",
+        help="plan an AF_XDP socket setup from the kernel UAPI ABI",
+    )
+    xdp_config_parser.add_argument(
+        "--ifindex",
+        type=_positive_int,
+        default=1,
+        metavar="N",
+        help="network interface index for bind (default: 1)",
+    )
+    xdp_config_parser.add_argument(
+        "--queue",
+        type=_nonnegative_int,
+        default=0,
+        metavar="N",
+        help="RX queue id for bind (default: 0)",
+    )
+    xdp_config_parser.add_argument(
+        "--chunk-size",
+        type=_positive_int,
+        default=2048,
+        metavar="N",
+        help="UMEM chunk size in bytes (default: 2048)",
+    )
+    xdp_config_parser.add_argument(
+        "--chunks",
+        type=_positive_int,
+        default=256,
+        metavar="N",
+        help="UMEM chunk count (default: 256)",
+    )
+    xdp_config_parser.add_argument(
+        "--headroom",
+        type=_nonnegative_int,
+        default=0,
+        metavar="N",
+        help="UMEM headroom in bytes (default: 0)",
+    )
+    xdp_config_parser.add_argument(
+        "--rx-ring-size",
+        type=_positive_int,
+        default=64,
+        metavar="N",
+        help="FILL/RX ring size, a power of two (default: 64)",
+    )
+    xdp_config_parser.add_argument(
+        "--tx-ring-size",
+        type=_positive_int,
+        default=64,
+        metavar="N",
+        help="TX/COMPLETION ring size, a power of two (default: 64)",
+    )
+    xdp_config_parser.add_argument(
+        "--umem-addr",
+        type=_nonnegative_int,
+        default=0,
+        metavar="ADDR",
+        help="UMEM base address, page aligned (default: 0)",
+    )
+    xdp_config_parser.add_argument(
+        "--page-size",
+        type=_positive_int,
+        default=4096,
+        metavar="N",
+        help="host page size, a power of two (default: 4096)",
+    )
+    xdp_config_parser.add_argument(
+        "--bind-flags",
+        type=_bind_flags_arg,
+        default=None,
+        metavar="FLAGS",
+        help=(
+            "comma-separated bind flags: shared-umem, copy, zerocopy, "
+            "need-wakeup, sg (default: copy)"
+        ),
+    )
+    xdp_config_parser.add_argument(
+        "--shared-umem-fd",
+        type=_nonnegative_int,
+        default=0,
+        metavar="FD",
+        help="shared UMEM socket fd for XDP_SHARED_UMEM (default: 0)",
+    )
+    xdp_config_parser.add_argument(
+        "--umem-flags",
+        type=_umem_flags_arg,
+        default=None,
+        metavar="FLAGS",
+        help=(
+            "comma-separated UMEM flags: unaligned, tx-sw-csum, "
+            "tx-metadata (default: none)"
+        ),
+    )
+    xdp_config_parser.add_argument(
+        "--tx-metadata-len",
+        type=_nonnegative_int,
+        default=0,
+        metavar="N",
+        help="per-chunk TX metadata bytes, multiple of 8 (default: 0)",
+    )
+    xdp_config_parser.add_argument(
+        "--umem-reg-version",
+        type=int,
+        choices=(1, 2),
+        default=2,
+        help="xdp_umem_reg struct version to encode (default: 2)",
+    )
+    xdp_config_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="emit one JSON document with the socket setup plan",
     )
 
     dpdk_parser = subparsers.add_parser(
@@ -1461,6 +1596,64 @@ def format_xdp_line(metrics: dict[str, Any]) -> str:
         f"{metrics['xdp_umem_chunks_in_use']} of {metrics['xdp_chunk_count']} "
         f"x {metrics['xdp_chunk_size']}-byte chunks in use"
     )
+
+
+def format_xdp_config_lines(document: dict[str, Any]) -> list[str]:
+    bind = document["bind"]
+    names = ",".join(bind["flag_names"]) or "none"
+    lines = [
+        f"AF_XDP plan: ifindex {document['ifindex']}, queue "
+        f"{document['queue_id']}, page size {document['page_size']}, "
+        f"bind flags {names} (0x{bind['flags']:x})"
+    ]
+    umem = document["umem"]
+    umem_names = ",".join(umem["flag_names"]) or "none"
+    lines.append(
+        f"UMEM: {umem['chunk_count']} x {umem['chunk_size']}-byte chunks = "
+        f"{umem['length']} bytes (allocation {umem['allocation_length']}), "
+        f"addr 0x{umem['addr']:x}, headroom {umem['headroom']}, umem flags "
+        f"{umem_names} (0x{umem['flags']:x}), tx metadata "
+        f"{umem['tx_metadata_len']}, xdp_umem_reg v{umem['reg_version']} "
+        f"({umem['reg_size']} bytes)"
+    )
+    lines.append("Setsockopt (SOL_XDP 283):")
+    for index, call in enumerate(document["setsockopt"], start=1):
+        lines.append(
+            f"  {index}. {call['name']} ({call['option']}): "
+            f"{call['length']} bytes"
+        )
+    getopt = document["getsockopt"]
+    lines.append(
+        f"Getsockopt: {getopt['name']} ({getopt['option']}): "
+        f"{getopt['length']} bytes"
+    )
+    offsets = document.get("mmap_offsets")
+    if offsets is not None:
+        for ring_name in ("rx", "tx", "fill", "completion"):
+            ring = offsets[ring_name]
+            extra = (
+                f" flags {ring['flags']}" if "flags" in ring else ""
+            )
+            lines.append(
+                f"  {ring_name}: producer {ring['producer']} "
+                f"consumer {ring['consumer']} desc {ring['desc']}{extra}"
+            )
+    lines.append(
+        f"Bind: sockaddr_xdp ({bind['length']} bytes) family "
+        f"{bind['family']}, ifindex {bind['ifindex']}, queue "
+        f"{bind['queue_id']}, flags 0x{bind['flags']:x} ({names}), "
+        f"shared umem fd {bind['shared_umem_fd']}"
+    )
+    regions = document.get("mmap_regions") or []
+    if regions:
+        source = document.get("mmap_offsets_source") or "kernel"
+        lines.append(f"Ring mmaps ({source} offsets):")
+        for region in regions:
+            lines.append(
+                f"  {region['name']}: offset 0x{region['offset']:x} "
+                f"(pgoff 0x{region['pgoff']:x}), {region['length']} bytes"
+            )
+    return lines
 
 
 def format_xdp_action_text(result: XdpActionResult) -> str:
@@ -2974,6 +3167,46 @@ def _run_xdp_apply(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_xdp_config(args: argparse.Namespace) -> int:
+    try:
+        plan = XdpSocketPlan(
+            ifindex=args.ifindex,
+            queue_id=args.queue,
+            chunk_size=args.chunk_size,
+            chunk_count=args.chunks,
+            rx_ring_size=args.rx_ring_size,
+            tx_ring_size=args.tx_ring_size,
+            headroom=args.headroom,
+            umem_addr=args.umem_addr,
+            bind_flags=(
+                XDP_COPY if args.bind_flags is None else args.bind_flags
+            ),
+            shared_umem_fd=args.shared_umem_fd,
+            umem_flags=(
+                0 if args.umem_flags is None else args.umem_flags
+            ),
+            tx_metadata_len=args.tx_metadata_len,
+            page_size=args.page_size,
+        )
+        offsets = reference_mmap_offsets(2)
+        document = plan.to_dict(
+            offsets=offsets,
+            umem_reg_version=args.umem_reg_version,
+            offsets_source="reference-v2",
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        json.dump(document, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+    else:
+        for line in format_xdp_config_lines(document):
+            print(line)
+    sys.stdout.flush()
+    return 0
+
+
 def format_dpdk_mq_line(metrics: dict[str, Any]) -> str:
     line = (
         f"DPDK-MQ: {metrics['dpdk_mq_frames_received']} received, "
@@ -3632,6 +3865,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_xdp_replay(args)
     if args.command == "xdp-apply":
         return _run_xdp_apply(args)
+    if args.command == "xdp-config":
+        return _run_xdp_config(args)
     if args.command == "dpdk-replay":
         return _run_dpdk_replay(args)
     if args.command == "dpdk-mq-replay":
