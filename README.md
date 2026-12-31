@@ -116,7 +116,14 @@ ordered load syscalls with the verdict-map slot mask; see
 instruction and license buffers, patches their real addresses into the plan,
 chains the map/program/link fds and rolls back on failure, and exposes
 slot-level verdict map updates on the open session; see
-[docs/bpf-exec.md](docs/bpf-exec.md). The Linux AF_XDP socket setup executor
+[docs/bpf-exec.md](docs/bpf-exec.md). The eBPF instruction model for the
+verdict program (`firebreak.xdpprogram`, `firebreak xdp-program`) encodes
+and decodes the 8-byte rBPF/eBPF subset the shim needs, assembles and
+disassembles it, encodes the 16-byte verdict map value, emits the
+23-instruction XDP verdict program mirroring `XdpActionShim`, and runs it
+in an in-process interpreter differentially tested against the shim;
+`--output FILE` writes bytes that `bpf-plan`/`bpf-exec --program` accept;
+see [docs/xdp-program.md](docs/xdp-program.md). The Linux AF_XDP socket setup executor
 (`firebreak.xdpexec`, `firebreak xdp-exec`) runs that socket plan: it allocates
 a page-aligned UMEM buffer when none is supplied and patches its address into
 `xdp_umem_reg`, opens the `AF_XDP` socket, issues the ordered `setsockopt`
@@ -152,15 +159,16 @@ builds, validates, and packs the `rte_eth_rss_reta_entry64` array for
 `rte_eth_dev_rss_reta_update` (round-robin or weighted tables, optional
 per-group masks) and returns the matching `DpdkRss` selector for steering
 checks; see [docs/dpdk-reta.md](docs/dpdk-reta.md).
-A live AF_XDP adapter loop over the ring pump (`firebreak.xdppump`) and a
-real DPDK packet pump loop, plus real eBPF/XDP program integration, remain
-open. See [docs/live-path.md](docs/live-path.md),
+A live AF_XDP adapter loop over the ring pump (`firebreak.xdppump`), a real
+DPDK packet pump loop, and loading the emitted eBPF verdict program into a
+real kernel remain open. See [docs/live-path.md](docs/live-path.md),
 [docs/ingest.md](docs/ingest.md), [docs/xdp.md](docs/xdp.md),
 [docs/xdp-abi.md](docs/xdp-abi.md), [docs/dpdk.md](docs/dpdk.md),
 [docs/xdp-actions.md](docs/xdp-actions.md),
 [docs/bpf-exec.md](docs/bpf-exec.md), [docs/xdp-exec.md](docs/xdp-exec.md),
 [docs/xdp-io.md](docs/xdp-io.md), [docs/xdp-pump.md](docs/xdp-pump.md),
-[docs/dpdk-init.md](docs/dpdk-init.md), and [docs/dpdk-exec.md](docs/dpdk-exec.md).
+[docs/dpdk-init.md](docs/dpdk-init.md), [docs/dpdk-exec.md](docs/dpdk-exec.md),
+and [docs/xdp-program.md](docs/xdp-program.md).
 
 Phase 5 has started with rule packs (`firebreak.rulepacks`, `firebreak rulepack`):
 a `pack.yaml` manifest bundles a named rules file with an optional signature file,
@@ -295,6 +303,10 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
 - [BPF syscall executor](docs/bpf-exec.md) — Phase 4 Linux `bpf()` load
   executor, fd session with rollback, verdict map slot updates, and
   `firebreak bpf-exec`.
+- [eBPF XDP verdict program](docs/xdp-program.md) — Phase 4 eBPF
+  instruction codecs, label-resolving assembler and disassembler, 16-byte
+  verdict map value, emitted XDP verdict program matching `XdpActionShim`,
+  in-process interpreter, and `firebreak xdp-program`.
 - [AF_XDP socket executor](docs/xdp-exec.md) — Phase 4 Linux AF_XDP socket
   setup executor: page-aligned UMEM allocation patched into `xdp_umem_reg`,
   ordered setsockopt calls, `XDP_MMAP_OFFSETS` decode, ring mmaps, bind,

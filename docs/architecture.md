@@ -112,8 +112,13 @@ Firebreak is an experimental GPU-accelerated packet classifier and intrusion-det
   pumps FILL/RX/TX/COMPLETION over the `firebreak.xdpio` rings with UMEM
   chunk ownership, TX backpressure, fail-closed descriptor validation, and
   differential CPU/RTX 3090 tests; see [xdp-pump.md](xdp-pump.md).
+- `firebreak.xdpprogram` models the eBPF verdict program the kernel would
+  run: 8-byte instruction codecs, a label-resolving assembler and
+  disassembler, the 16-byte verdict map value, the 23-instruction program
+  mirroring `XdpActionShim`, and an in-process interpreter; see
+  [xdp-program.md](xdp-program.md).
 - A live AF_XDP adapter loop over the ring pump, a real DPDK runtime, and
-  real eBPF/XDP program integration remain open.
+  loading the emitted eBPF verdict program into a real kernel remain open.
 
 ### Telemetry
 
@@ -946,3 +951,38 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     in `tests/test_dpdkexec.py` (51 tests); no GPU code changed, and the
     full suite including the RTX 3090 GPU tests passes. See
     [dpdk-exec.md](dpdk-exec.md).
+46. **Phase 4 eBPF XDP verdict program model and interpreter
+    (`firebreak.xdpprogram`, `firebreak xdp-program`).** Adds the bytecode
+    layer between the reference action shim (`firebreak.xdpaction`) and the
+    Linux `bpf()` load path (`firebreak.bpfabi`/`bpfexec`).
+    `BpfInstruction` plus `pack_instruction`/`unpack_instruction` and
+    `pack_program`/`unpack_program` encode and decode the 8-byte
+    little-endian eBPF instruction subset (`<BBhi`: code, dst/src nibbles,
+    signed 16-bit offset, signed 32-bit immediate). `assemble_bpf` is a small
+    assembler with labels, comments, `ld_map` two-slot pseudo-map-fd loads,
+    and line-numbered `BpfAssemblyError`s; `disassemble_bpf` renders numbered
+    `pc: mnemonic` lines with absolute jump targets. `pack_verdict_value` /
+    `unpack_verdict_value` encode `XdpVerdictEntry` as the 16-byte
+    little-endian value (action, frame, generation, flags), and `XdpMd` /
+    `pack_xdp_md` model the 24-byte `xdp_md` context with the frame key in
+    `data_meta` at offset 8. `build_verdict_program(map_fd, map_slots,
+    generation)` emits the 23-instruction (184-byte) XDP program mirroring
+    `XdpActionShim`: null context pointer, missing map entry, mismatched
+    frame (slot collision), stale generation, `XDP_DROP`, and every invalid
+    action code fail closed to `XDP_DROP`; only a matching `XDP_PASS` entry
+    returns `XDP_PASS`. `BpfInterpreter` executes the emitted bytes in process
+    against a `bpf_map_lookup_elem` callback (`verdict_map_lookup`), modelling
+    registers `r0`..`r10`, the 512-byte stack, `xdp_md` context, map value
+    regions, callee-saved registers across helper calls, and a step limit;
+    out-of-bounds accesses, unknown helpers/opcodes, division by zero, and
+    uninitialized-register reads raise `BpfMemoryError`, `BpfHelperError`,
+    or `BpfProgramError` instead of returning garbage. `firebreak xdp-program`
+    prints program size, map fd, slot mask, generation, and disassembly in
+    text or `--json`, and `--output FILE` writes raw instruction bytes for
+    `firebreak bpf-plan`/`bpf-exec --program`. Tested in
+    `tests/test_xdpprogram.py` (34 tests, including differential tests against
+    `XdpActionShim` and CLI/bpf-plan integration) and
+    `tests/test_gpu_xdpprogram.py` (3 real RTX 3090 tests feeding
+    `GpuBatchClassifier` decisions through the verdict map into the emitted
+    program); no GPU kernel code changed, and the full suite including GPU
+    tests passes. See [xdp-program.md](xdp-program.md).

@@ -11,8 +11,11 @@ its fail-closed rules can be tested offline on the CPU reference and the RTX
 3090, matching the offline-model approach used in [xdp.md](xdp.md) and
 [dpdk.md](dpdk.md).
 
-This is a reference model: it makes no BPF syscalls and loads no XDP program.
-Real eBPF map and XDP program integration on a Linux host remains open; see
+This is a reference model: it makes no BPF syscalls and loads no XDP
+program. The emitted eBPF verdict program and its in-process
+interpreter are modelled in `firebreak.xdpprogram` / `firebreak
+xdp-program` (see [xdp-program.md](xdp-program.md)); loading maps and
+attaching the program on a Linux host remains open, see
 [Follow-ups](#follow-ups). `firebreak xdp-apply` replays a pcap through
 `LivePath` -> verdict map -> action shim with the CPU reference or the GPU
 engine.
@@ -374,4 +377,7 @@ GeForce RTX 3090).
 ## Follow-ups
 
 - Real eBPF map loading and XDP program attachment (`libbpf`/`bcc` or an
-  AF_XDP TX path) on a Linux host; this model stays syscall-free.
+  AF_XDP TX path) on a Linux host; this model stays syscall-free. The
+  emitted program is produced by `firebreak.xdp-program --output FILE`
+  and accepted by `bpf-plan`/`bpf-exec --program FILE`; see
+  [xdp-program.md](xdp-program.md).

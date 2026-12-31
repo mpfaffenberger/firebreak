@@ -149,5 +149,6 @@ The `poll()`/`sendto()` wakeup and readiness I/O layer lives in
 loop lives in `firebreak.xdppump` (see [xdp-pump.md](xdp-pump.md)); a live
 Linux adapter loop attaching them to `XdpSource`/`XdpVerdictSink`,
 multi-queue AF_XDP, real AF_XDP syscalls against a live kernel from the
-Windows host (there is none), and the eBPF instruction model/interpreter
-(#80) remain out of scope.
+Windows host (there is none), and real kernel program loading remain out
+of scope; the eBPF instruction model/interpreter is in
+[xdp-program.md](xdp-program.md).

@@ -103,5 +103,6 @@ python -m pytest tests/test_gpu_xdppump.py -v
 
 A live AF_XDP adapter loop wired to `XdpSource`/`XdpVerdictSink`, running
 against a real Linux kernel/NIC from the Windows 3090 host (there is none),
-multi-queue sockets with `XDP_SHARED_UMEM`, the DPDK runtime behind
-`firebreak.dpdkexec`, and the eBPF instruction model/interpreter (#80).
+multi-queue sockets with `XDP_SHARED_UMEM`, and the DPDK runtime behind
+`firebreak.dpdkexec`; the eBPF instruction model/interpreter is in
+[xdp-program.md](xdp-program.md).
