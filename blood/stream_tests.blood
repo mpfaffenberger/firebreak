@@ -1,0 +1,508 @@
+namespace firebreak
+
+const ST_SYN: u8 = 0x02u8
+const ST_ACK: u8 = 0x10u8
+const ST_PSH_ACK: u8 = 0x18u8
+const ST_SYN_ACK: u8 = 0x12u8
+
+fn st_push_u16(mut out: Vec<u8>, x: u16) {
+    out.push(((x >> 8u16) & 255u16).to_u8())
+    out.push((x & 255u16).to_u8())
+}
+
+fn st_push_u32(mut out: Vec<u8>, x: u32) {
+    out.push(((x >> 24u32) & 255u32).to_u8())
+    out.push(((x >> 16u32) & 255u32).to_u8())
+    out.push(((x >> 8u32) & 255u32).to_u8())
+    out.push((x & 255u32).to_u8())
+}
+
+fn st_ipv4_frame(src_ip: u32, dst_ip: u32, proto: u8, l4: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..6 {
+        out.push(0x02u8)
+    }
+    for _ in 0..6 {
+        out.push(0x02u8)
+    }
+    out.push(0x08u8)
+    out.push(0x00u8)
+    out.push(0x45u8)
+    out.push(0x00u8)
+    st_push_u16(mut out, (20u64 + l4.len()).to_u16())
+    st_push_u16(mut out, 1u16)
+    st_push_u16(mut out, 0u16)
+    out.push(0x40u8)
+    out.push(proto)
+    st_push_u16(mut out, 0u16)
+    st_push_u32(mut out, src_ip)
+    st_push_u32(mut out, dst_ip)
+    std.Vec.push_bytes(mut out, l4)
+    out
+}
+
+fn st_tcp_l4(sport: u16, dport: u16, flags: u8, seq: u32, payload: [u8]) -> Vec<u8> {
+    let l4: Vec<u8> = []
+    st_push_u16(mut l4, sport)
+    st_push_u16(mut l4, dport)
+    st_push_u32(mut l4, seq)
+    st_push_u32(mut l4, 0u32)
+    l4.push(0x50u8)
+    l4.push(flags)
+    st_push_u16(mut l4, 0xffffu16)
+    st_push_u16(mut l4, 0u16)
+    st_push_u16(mut l4, 0u16)
+    std.Vec.push_bytes(mut l4, payload)
+    l4
+}
+
+fn st_packet(
+    index: u64,
+    ts_sec: u64,
+    ts_frac: u64,
+    src_ip: u32,
+    dst_ip: u32,
+    sport: u16,
+    dport: u16,
+    flags: u8,
+    seq: u32,
+    payload_text: str,
+) -> Packet {
+    let payload: Vec<u8> = std.bytes.of_str(payload_text)
+    let l4: Vec<u8> = st_tcp_l4(sport, dport, flags, seq, payload.view_of())
+    let frame: Vec<u8> = st_ipv4_frame(src_ip, dst_ip, 6u8, l4.view_of())
+    let len: u64 = frame.len()
+    parse_frame(frame, index, ts_sec, ts_frac, TS_RES_MICROS, len)
+}
+
+fn st_pkt(index: u64, flags: u8, seq: u32, payload_text: str) -> Packet {
+    st_packet(
+        index, 1000u64, 0u64,
+        0x0A000001u32, 0x0A000002u32, 1234u16, 80u16,
+        flags, seq, payload_text,
+    )
+}
+
+fn st_pkt_dport(index: u64, flags: u8, seq: u32, dport: u16, payload_text: str) -> Packet {
+    st_packet(
+        index, 1000u64, 0u64,
+        0x0A000001u32, 0x0A000002u32, 1234u16, dport,
+        flags, seq, payload_text,
+    )
+}
+
+fn st_pkt_reply(index: u64, flags: u8, seq: u32, payload_text: str) -> Packet {
+    st_packet(
+        index, 1000u64, 0u64,
+        0x0A000002u32, 0x0A000001u32, 80u16, 1234u16,
+        flags, seq, payload_text,
+    )
+}
+
+fn st_udp_packet(index: u64) -> Packet {
+    let payload: Vec<u8> = std.bytes.of_str("data")
+    let l4: Vec<u8> = []
+    st_push_u16(mut l4, 5353u16)
+    st_push_u16(mut l4, 9999u16)
+    st_push_u16(mut l4, 12u16)
+    st_push_u16(mut l4, 0u16)
+    std.Vec.push_bytes(mut l4, payload.view_of())
+    let frame: Vec<u8> = st_ipv4_frame(0x0A000001u32, 0x0A000002u32, 17u8, l4.view_of())
+    let len: u64 = frame.len()
+    parse_frame(frame, index, 1000u64, 0u64, TS_RES_MICROS, len)
+}
+
+fn st_arp_packet(index: u64) -> Packet {
+    let frame: Vec<u8> = []
+    for _ in 0..12 {
+        frame.push(0x00u8)
+    }
+    frame.push(0x08u8)
+    frame.push(0x06u8)
+    for _ in 0..28 {
+        frame.push(0x00u8)
+    }
+    let len: u64 = frame.len()
+    parse_frame(frame, index, 1000u64, 0u64, TS_RES_MICROS, len)
+}
+
+fn st_add(mut r: TcpReassembler, p: Packet) -> u64 {
+    let found: Option<u64> = TcpReassembler.add_packet(mut r, p)
+    match found {
+        .Some(i) => i,
+        .None => {
+            assert false
+            0u64
+        },
+    }
+}
+
+fn st_scan_one(mut s: StreamScanner, p: Packet) -> Option<u64> {
+    StreamScanner.scan_packet(mut s, p) catch {
+        StreamScannerError { .. } => .None,
+    }
+}
+
+fn st_scan_all(mut s: StreamScanner, packets: Vec<Packet>) -> Vec<StreamMatch> {
+    StreamScanner.scan(mut s, packets) catch {
+        StreamScannerError { .. } => [],
+    }
+}
+
+fn st_scan_fails(mut s: StreamScanner, p: Packet) -> bool {
+    let failed: bool = false
+    let _ = StreamScanner.scan_packet(mut s, p) catch {
+        StreamScannerError { .. } => {
+            failed = true
+            .None
+        },
+    }
+    failed
+}
+
+const ST_YAML: str = "version: 1\nsignatures:\n  - name: http-get\n    content: \"GET /\"\n    protocol: tcp\n    dst_port: 80\n    severity: high\n    description: HTTP request line\n  - name: split-marker\n    content: \"hello world\"\n    protocol: tcp\n    dst_port: 80\n  - name: ssh-banner\n    regex: '^SSH-2\\.0-'\n    protocol: tcp\n    dst_port: 22\n    severity: low\n  - name: magic\n    hex: \"de ad be ef\"\n"
+
+const ST_CLI_YAML: str = "version: 1\nsignatures:\n  - name: http-get\n    content: \"GET /\"\n    protocol: tcp\n    dst_port: 80\n    severity: high\n    description: HTTP request line\n  - name: ssh-banner\n    regex: '^SSH-2\\.0-'\n    protocol: tcp\n    dst_port: 22\n    severity: low\n"
+
+test "streams: tcp sequence, key and delta helpers" {
+    let packet = st_pkt(0u64, ST_PSH_ACK, 0x12345678u32, "x")
+    assert packet.parsed
+    assert packet.protocol == 6u8
+    match packet.tcp_seq {
+        .Some(s) => assert s == 0x12345678u32,
+        .None => assert false,
+    }
+    match packet.tcp_flags {
+        .Some(f) => assert f == ST_PSH_ACK,
+        .None => assert false,
+    }
+    assert std.text.from_utf8_lossy(packet.payload) == "x"
+    let key_opt: Option<StreamKey> = StreamKey.from_packet(packet)
+    let .Some(key) = key_opt else {
+        assert false
+        return
+    }
+    assert StreamKey.text(key) == "10.0.0.1:1234 -> 10.0.0.2:80"
+    assert StreamKey.text(StreamKey.reverse(key)) == "10.0.0.2:80 -> 10.0.0.1:1234"
+    assert StreamKey.reverse(StreamKey.reverse(key)) == key
+    assert StreamKey.from_packet(st_udp_packet(0u64)) is .None
+    assert stream_seq_delta(1u32, 0xFFFFFFFFu32) == 2i64
+    assert stream_seq_delta(0xFFFFFFFFu32, 1u32) == -2i64
+    assert stream_seq_delta(0u32, 0u32) == 0i64
+    assert stream_seq_delta(0u32, 0x80000000u32) == -2147483648i64
+    assert stream_seq_add(0xFFFFFFFFu32, 2u64) == 1u32
+}
+
+test "streams: in order segments after syn" {
+    let r = TcpReassembler.new()
+    let syn = st_pkt(0u64, ST_SYN, 100u32, "")
+    let idx: u64 = st_add(mut r, syn)
+    assert r.streams[idx].base_seq is .Some(101u32)
+    assert r.streams[idx].syn_seen
+    let _ = st_add(mut r, st_pkt(1u64, ST_PSH_ACK, 101u32, "GET "))
+    let _ = st_add(mut r, st_pkt(2u64, ST_PSH_ACK, 105u32, "/ HTTP/1.1"))
+    assert std.text.from_utf8_lossy(r.streams[idx].data) == "GET / HTTP/1.1"
+    assert r.streams[idx].next_offset == 14u64
+    assert r.streams[idx].packets == 3u64
+    assert r.streams[idx].payload_packets == 2u64
+    assert r.streams[idx].out_of_order_segments == 0u64
+    assert r.streams[idx].retransmitted_segments == 0u64
+    assert !r.streams[idx].has_gap()
+    let key_opt: Option<StreamKey> = StreamKey.from_packet(syn)
+    let .Some(key) = key_opt else {
+        assert false
+        return
+    }
+    let bytes: Vec<u8> = TcpReassembler.stream_bytes(r, key)
+    assert std.text.from_utf8_lossy(bytes) == "GET / HTTP/1.1"
+}
+
+test "streams: out of order segment buffered until gap fills" {
+    let r = TcpReassembler.new()
+    let idx: u64 = st_add(mut r, st_pkt(0u64, ST_SYN, 999u32, ""))
+    let _ = st_add(mut r, st_pkt(1u64, ST_PSH_ACK, 1000u32, "abc"))
+    let _ = st_add(mut r, st_pkt(2u64, ST_PSH_ACK, 1006u32, "ghi"))
+    assert std.text.from_utf8_lossy(r.streams[idx].data) == "abc"
+    assert r.streams[idx].next_offset == 3u64
+    assert r.streams[idx].pending.len() == 1u64
+    assert r.streams[idx].pending[0u64].offset == 6u64
+    assert r.streams[idx].buffered_bytes() == 3u64
+    assert r.streams[idx].has_gap()
+    assert r.streams[idx].out_of_order_segments == 1u64
+    let _ = st_add(mut r, st_pkt(3u64, ST_PSH_ACK, 1003u32, "def"))
+    assert std.text.from_utf8_lossy(r.streams[idx].data) == "abcdefghi"
+    assert r.streams[idx].next_offset == 9u64
+    assert r.streams[idx].pending.len() == 0u64
+    assert r.streams[idx].out_of_order_segments == 1u64
+    assert r.streams[idx].packet_for_offset(0u64).index == 1u64
+    assert r.streams[idx].packet_for_offset(4u64).index == 3u64
+    assert r.streams[idx].packet_for_offset(6u64).index == 2u64
+}
+
+test "streams: retransmissions and overlaps keep first seen bytes" {
+    let r = TcpReassembler.new()
+    let idx: u64 = st_add(mut r, st_pkt(0u64, ST_SYN, 100u32, ""))
+    let _ = st_add(mut r, st_pkt(1u64, ST_PSH_ACK, 101u32, "hello"))
+    let _ = st_add(mut r, st_pkt(2u64, ST_PSH_ACK, 101u32, "world"))
+    assert std.text.from_utf8_lossy(r.streams[idx].data) == "hello"
+    assert r.streams[idx].retransmitted_segments == 1u64
+    assert r.streams[idx].duplicate_bytes == 5u64
+    let _ = st_add(mut r, st_pkt(3u64, ST_PSH_ACK, 103u32, "lloT"))
+    assert std.text.from_utf8_lossy(r.streams[idx].data) == "helloT"
+    assert r.streams[idx].overlap_bytes == 3u64
+    assert r.streams[idx].retransmitted_segments == 1u64
+}
+
+test "streams: overlapping out of order segments trimmed on drain" {
+    let r = TcpReassembler.new()
+    let idx: u64 = st_add(mut r, st_pkt(0u64, ST_SYN, 0u32, ""))
+    let _ = st_add(mut r, st_pkt(1u64, ST_PSH_ACK, 1u32, "abc"))
+    let _ = st_add(mut r, st_pkt(2u64, ST_PSH_ACK, 5u32, "efghij"))
+    assert std.text.from_utf8_lossy(r.streams[idx].data) == "abc"
+    assert r.streams[idx].out_of_order_segments == 1u64
+    let _ = st_add(mut r, st_pkt(3u64, ST_PSH_ACK, 5u32, "efgh"))
+    assert r.streams[idx].retransmitted_segments == 1u64
+    assert r.streams[idx].duplicate_bytes == 4u64
+    let _ = st_add(mut r, st_pkt(4u64, ST_PSH_ACK, 4u32, "dX"))
+    assert std.text.from_utf8_lossy(r.streams[idx].data) == "abcdXfghij"
+    assert r.streams[idx].next_offset == 10u64
+    assert r.streams[idx].overlap_bytes == 1u64
+    assert r.streams[idx].out_of_order_segments == 1u64
+}
+
+test "streams: mid stream anchor and sequence wrap" {
+    let r = TcpReassembler.new()
+    let idx: u64 = st_add(mut r, st_pkt(0u64, ST_PSH_ACK, 500u32, "abc"))
+    assert r.streams[idx].base_seq is .Some(500u32)
+    assert !r.streams[idx].syn_seen
+    let _ = st_add(mut r, st_pkt(1u64, ST_PSH_ACK, 503u32, "def"))
+    assert std.text.from_utf8_lossy(r.streams[idx].data) == "abcdef"
+
+    let w = TcpReassembler.new()
+    let widx: u64 = st_add(mut w, st_pkt(0u64, ST_SYN, 0xFFFFFFFEu32, ""))
+    assert w.streams[widx].base_seq is .Some(0xFFFFFFFFu32)
+    let _ = st_add(mut w, st_pkt(1u64, ST_PSH_ACK, 0xFFFFFFFFu32, "AB"))
+    let _ = st_add(mut w, st_pkt(2u64, ST_PSH_ACK, 1u32, "CD"))
+    assert std.text.from_utf8_lossy(w.streams[widx].data) == "ABCD"
+    assert w.streams[widx].next_offset == 4u64
+}
+
+test "streams: data before base and trimmed segment" {
+    let r = TcpReassembler.new()
+    let idx: u64 = st_add(mut r, st_pkt(0u64, ST_SYN, 1000u32, ""))
+    let _ = st_add(mut r, st_pkt(1u64, ST_PSH_ACK, 500u32, "old"))
+    assert std.text.from_utf8_lossy(r.streams[idx].data) == ""
+    assert r.streams[idx].retransmitted_segments == 1u64
+    assert r.streams[idx].duplicate_bytes == 3u64
+
+    let t = TcpReassembler.new()
+    let tidx: u64 = st_add(mut t, st_pkt(0u64, ST_SYN, 1000u32, ""))
+    let _ = st_add(mut t, st_pkt(1u64, ST_PSH_ACK, 999u32, "xxxx"))
+    assert std.text.from_utf8_lossy(t.streams[tidx].data) == "xx"
+    assert t.streams[tidx].overlap_bytes == 2u64
+}
+
+test "streams: syn with payload starts at offset zero" {
+    let r = TcpReassembler.new()
+    let idx: u64 = st_add(mut r, st_pkt(0u64, ST_SYN, 100u32, "hi"))
+    assert r.streams[idx].base_seq is .Some(101u32)
+    assert std.text.from_utf8_lossy(r.streams[idx].data) == "hi"
+}
+
+test "streams: directions are independent streams" {
+    let r = TcpReassembler.new()
+    let ridx: u64 = st_add(mut r, st_pkt(0u64, ST_PSH_ACK, 100u32, "GET /"))
+    let qidx: u64 = st_add(mut r, st_pkt_reply(1u64, ST_PSH_ACK, 900u32, "HTTP/1.1 200\r\n"))
+    assert ridx != qidx
+    assert std.text.from_utf8_lossy(r.streams[ridx].data) == "GET /"
+    assert std.text.from_utf8_lossy(r.streams[qidx].data) == "HTTP/1.1 200\r\n"
+    assert StreamKey.text(r.streams[0u64].key) == "10.0.0.1:1234 -> 10.0.0.2:80"
+    assert StreamKey.text(r.streams[1u64].key) == "10.0.0.2:80 -> 10.0.0.1:1234"
+    let s: ReassemblySummary = TcpReassembler.summary(r)
+    assert s.streams == 2u64
+    assert s.packets == 2u64
+    assert s.payload_packets == 2u64
+    assert s.out_of_order_segments == 0u64
+    assert s.retransmitted_segments == 0u64
+    assert s.overlap_bytes == 0u64
+    assert s.duplicate_bytes == 0u64
+    assert s.reassembled_bytes == 19u64
+    assert s.buffered_bytes == 0u64
+    assert s.buffered_segments == 0u64
+    assert s.streams_with_gaps == 0u64
+}
+
+test "streams: reassembler ignores non tcp and unparsed packets" {
+    let r = TcpReassembler.new()
+    assert TcpReassembler.add_packet(mut r, st_udp_packet(0u64)) is .None
+    assert TcpReassembler.add_packet(mut r, st_arp_packet(1u64)) is .None
+    assert TcpReassembler.add_packet(mut r, st_pkt(2u64, ST_SYN, 1u32, "")) is .Some(0u64)
+    assert r.streams.len() == 1u64
+    assert r.tracked_packets == 1u64
+    let empty: Vec<u8> = TcpReassembler.stream_bytes(
+        r,
+        StreamKey { src_ip: 1u32, src_port: 1u16, dst_ip: 2u32, dst_port: 2u16 },
+    )
+    assert empty.len() == 0u64
+}
+
+test "streams: scanner finds split signature across segments" {
+    let sigs = parse_signatures_text(ST_YAML, "<test>")?
+    let s: StreamScanner = new_stream_scanner(sigs)
+    let packets: Vec<Packet> = []
+    packets.push(st_pkt(0u64, ST_SYN, 100u32, ""))
+    packets.push(st_pkt(1u64, ST_PSH_ACK, 101u32, "x GET"))
+    packets.push(st_pkt(2u64, ST_PSH_ACK, 106u32, " / HTTP/1.1\r\nHost: example"))
+    for i in 0..packets.len() {
+        let _ = st_scan_one(mut s, packets[i])
+    }
+    let matches: Vec<StreamMatch> = StreamScanner.finish(mut s)
+    assert matches.len() == 1u64
+    assert matches[0u64].signature == "http-get"
+    assert matches[0u64].kind == "content"
+    assert matches[0u64].offset == 2u64
+    assert matches[0u64].length == 5u64
+    assert StreamKey.text(matches[0u64].stream) == "10.0.0.1:1234 -> 10.0.0.2:80"
+    assert matches[0u64].packet.index == 1u64
+    let total: StreamScannerSummary = StreamScanner.summary(s)
+    assert total.packets == 3u64
+    assert total.tracked_packets == 3u64
+    assert total.streams == 1u64
+    assert total.streams_with_matches == 1u64
+    assert total.total_matches == 1u64
+    assert total.reassembly.reassembled_bytes == 31u64
+    assert total.signatures[0u64].matches == 1u64
+    assert total.signatures[0u64].severity == "high"
+    assert total.signatures[1u64].matches == 0u64
+}
+
+test "streams: scanner handles out of order and retransmission" {
+    let sigs = parse_signatures_text(ST_YAML, "<test>")?
+    let s: StreamScanner = new_stream_scanner(sigs)
+    let packets: Vec<Packet> = []
+    packets.push(st_pkt(0u64, ST_SYN, 10u32, ""))
+    packets.push(st_pkt(1u64, ST_PSH_ACK, 16u32, " world"))
+    packets.push(st_pkt(2u64, ST_PSH_ACK, 11u32, "hello"))
+    packets.push(st_pkt(3u64, ST_PSH_ACK, 11u32, "hello"))
+    packets.push(st_pkt(4u64, ST_PSH_ACK, 16u32, " world"))
+    let matches: Vec<StreamMatch> = st_scan_all(mut s, packets)
+    assert matches.len() == 1u64
+    assert matches[0u64].signature == "split-marker"
+    assert matches[0u64].offset == 0u64
+    assert matches[0u64].length == 11u64
+    assert matches[0u64].packet.index == 2u64
+    let total: StreamScannerSummary = StreamScanner.summary(s)
+    assert total.reassembly.reassembled_bytes == 11u64
+    assert total.reassembly.out_of_order_segments == 1u64
+    assert total.reassembly.retransmitted_segments == 2u64
+    assert total.reassembly.streams_with_gaps == 0u64
+}
+
+test "streams: header predicates are stream level" {
+    let sigs = parse_signatures_text(ST_YAML, "<test>")?
+    let s: StreamScanner = new_stream_scanner(sigs)
+    let packets: Vec<Packet> = []
+    packets.push(st_pkt(0u64, ST_SYN, 100u32, ""))
+    packets.push(st_pkt(1u64, ST_PSH_ACK, 101u32, "GET / HTTP/1.1"))
+    packets.push(st_pkt_reply(2u64, ST_PSH_ACK, 900u32, "GET / HTTP/1.1"))
+    for i in 0..packets.len() {
+        let _ = st_scan_one(mut s, packets[i])
+    }
+    let matches: Vec<StreamMatch> = StreamScanner.finish(mut s)
+    assert matches.len() == 1u64
+    assert StreamKey.text(matches[0u64].stream) == "10.0.0.1:1234 -> 10.0.0.2:80"
+    assert matches[0u64].signature == "http-get"
+}
+
+test "streams: flag predicate matches any packet in stream" {
+    let yaml: str = "version: 1\nsignatures:\n  - name: syn-then-banner\n    content: \"banner\"\n    protocol: tcp\n    tcp_flags: syn\n"
+    let sigs = parse_signatures_text(yaml, "<test>")?
+    let s: StreamScanner = new_stream_scanner(sigs)
+    let packets: Vec<Packet> = []
+    packets.push(st_pkt(0u64, ST_SYN, 100u32, ""))
+    packets.push(st_pkt(1u64, ST_PSH_ACK, 101u32, "x banner y"))
+    let matches: Vec<StreamMatch> = st_scan_all(mut s, packets)
+    assert matches.len() == 1u64
+    assert matches[0u64].signature == "syn-then-banner"
+    assert matches[0u64].offset == 2u64
+    assert matches[0u64].length == 6u64
+    assert matches[0u64].packet.index == 1u64
+}
+
+test "streams: earliest match and regex anchor at stream start" {
+    let sigs = parse_signatures_text(ST_YAML, "<test>")?
+    let s: StreamScanner = new_stream_scanner(sigs)
+    let packets: Vec<Packet> = []
+    packets.push(st_pkt(0u64, ST_SYN, 1u32, ""))
+    packets.push(st_pkt(1u64, ST_PSH_ACK, 2u32, "GET /one GET /two"))
+    let matches: Vec<StreamMatch> = st_scan_all(mut s, packets)
+    assert matches.len() == 1u64
+    assert matches[0u64].signature == "http-get"
+    assert matches[0u64].offset == 0u64
+    assert matches[0u64].length == 5u64
+
+    let a: StreamScanner = new_stream_scanner(sigs)
+    let anchor: Vec<Packet> = []
+    anchor.push(st_pkt_dport(0u64, ST_SYN, 1u32, 22u16, ""))
+    anchor.push(st_pkt_dport(1u64, ST_PSH_ACK, 2u32, 22u16, "SSH-2.0-OpenSSH\r\n"))
+    let amatches: Vec<StreamMatch> = st_scan_all(mut a, anchor)
+    assert amatches.len() == 1u64
+    assert amatches[0u64].signature == "ssh-banner"
+    assert amatches[0u64].offset == 0u64
+    assert amatches[0u64].length == 8u64
+
+    let b: StreamScanner = new_stream_scanner(sigs)
+    let prefixed: Vec<Packet> = []
+    prefixed.push(st_pkt_dport(0u64, ST_SYN, 1u32, 22u16, ""))
+    prefixed.push(st_pkt_dport(1u64, ST_PSH_ACK, 2u32, 22u16, "xxSSH-2.0-OpenSSH\r\n"))
+    let pmatches: Vec<StreamMatch> = st_scan_all(mut b, prefixed)
+    assert pmatches.len() == 0u64
+}
+
+test "streams: scanner ignores non tcp and unparsed packets" {
+    let sigs = parse_signatures_text(ST_YAML, "<test>")?
+    let s: StreamScanner = new_stream_scanner(sigs)
+    let packets: Vec<Packet> = []
+    packets.push(st_udp_packet(0u64))
+    packets.push(st_arp_packet(1u64))
+    packets.push(st_pkt(2u64, ST_SYN, 1u32, ""))
+    let matches: Vec<StreamMatch> = st_scan_all(mut s, packets)
+    assert matches.len() == 0u64
+    let total: StreamScannerSummary = StreamScanner.summary(s)
+    assert total.packets == 3u64
+    assert total.unparsed == 1u64
+    assert total.ignored == 1u64
+    assert total.tracked_packets == 1u64
+    assert total.streams == 1u64
+    assert total.total_matches == 0u64
+}
+
+test "streams: finish is idempotent and closed" {
+    let sigs = parse_signatures_text(ST_YAML, "<test>")?
+    let s: StreamScanner = new_stream_scanner(sigs)
+    let _ = st_scan_one(mut s, st_pkt(0u64, ST_PSH_ACK, 1u32, "GET /"))
+    let first: Vec<StreamMatch> = StreamScanner.finish(mut s)
+    let second: Vec<StreamMatch> = StreamScanner.finish(mut s)
+    assert first.len() == 1u64
+    assert second.len() == 1u64
+    let total: StreamScannerSummary = StreamScanner.summary(s)
+    assert total.total_matches == 1u64
+    assert st_scan_fails(mut s, st_pkt(1u64, ST_PSH_ACK, 6u32, "more"))
+}
+
+test "streams: text report matches python layout" {
+    let sigs = parse_signatures_text(ST_CLI_YAML, "<test>")?
+    let packets: Vec<Packet> = []
+    packets.push(st_packet(0u64, 1700000000u64, 1u64, 0x0A000001u32, 0x0A000002u32, 1234u16, 80u16, ST_SYN, 1000u32, ""))
+    packets.push(st_packet(1u64, 1700000000u64, 2u64, 0x0A000001u32, 0x0A000002u32, 1234u16, 80u16, ST_PSH_ACK, 1001u32, "GET"))
+    packets.push(st_packet(2u64, 1700000000u64, 3u64, 0x0A000001u32, 0x0A000002u32, 1234u16, 80u16, ST_PSH_ACK, 1004u32, " / HTTP/1.1\r\nHost: x"))
+    packets.push(st_packet(3u64, 1700000000u64, 4u64, 0x0A000002u32, 0x0A000001u32, 80u16, 1234u16, ST_SYN_ACK, 5000u32, ""))
+    packets.push(st_packet(4u64, 1700000000u64, 5u64, 0x0A000002u32, 0x0A000001u32, 80u16, 1234u16, ST_PSH_ACK, 5001u32, "SSH-2.0-OpenSSH\r\n"))
+    packets.push(st_packet(5u64, 1700000000u64, 6u64, 0x0A000001u32, 0x0A000002u32, 1235u16, 22u16, ST_SYN, 7000u32, ""))
+    packets.push(st_packet(6u64, 1700000000u64, 7u64, 0x0A000001u32, 0x0A000002u32, 1235u16, 22u16, ST_PSH_ACK, 7001u32, "SSH-2.0-OpenSSH\r\n"))
+    packets.push(st_udp_packet(7u64))
+    let text: str = run_stream_scan_text(sigs, packets)
+    let expected: str = "1 1700000000.000002 tcp 10.0.0.1:1234 -> 10.0.0.2:80 http-get content offset=0 len=5 severity=high\n6 1700000000.000007 tcp 10.0.0.1:1235 -> 10.0.0.2:22 ssh-banner regex offset=0 len=8 severity=low\n\nPackets: 8 (7 tracked TCP, 1 ignored, 0 unparsed)\nStreams: 3 (2 with matches), 57 bytes reassembled\nMatches: 2\nAlerts: 2 (info 0, low 1, medium 0, high 1, critical 0)\nSignature http-get (content, severity=high): 1 matches\nSignature ssh-banner (regex, severity=low): 1 matches\n"
+    assert text == expected
+}
+
