@@ -298,6 +298,8 @@ follow-ups.
 - [x] `stream-scan --json` document and `--alerts` JSON Lines output parity
       in `blood/main.blood` (Python differential fixtures and in-memory Blood
       tests).
+- [x] `stream-scan --prometheus FILE` metrics export (`blood/telemetry.blood`,
+      Python-oracle parity fixtures and in-memory Blood tests).
 - [ ] `scan --engine gpu`, `--dashboard` / `--otlp-file` / `--serve` exports.
 - [x] Phase 1: flow hash, flow table / TCP conntrack, idle-timeout expiry and
       `firebreak flows` text CLI in `blood/`.

@@ -1,0 +1,69 @@
+# HELP firebreak_stream_packets_total Packets submitted to the stream scanner.
+# TYPE firebreak_stream_packets_total counter
+firebreak_stream_packets_total{engine="cpu-stream-signatures"} 5
+# HELP firebreak_stream_unparsed_total Packets the stream scanner could not parse.
+# TYPE firebreak_stream_unparsed_total counter
+firebreak_stream_unparsed_total{engine="cpu-stream-signatures"} 0
+# HELP firebreak_stream_ignored_total Packets ignored by stream reassembly.
+# TYPE firebreak_stream_ignored_total counter
+firebreak_stream_ignored_total{engine="cpu-stream-signatures"} 2
+# HELP firebreak_stream_tracked_packets_total TCP packets tracked by stream reassembly.
+# TYPE firebreak_stream_tracked_packets_total counter
+firebreak_stream_tracked_packets_total{engine="cpu-stream-signatures"} 3
+# HELP firebreak_stream_streams TCP streams tracked by reassembly.
+# TYPE firebreak_stream_streams gauge
+firebreak_stream_streams{engine="cpu-stream-signatures"} 3
+# HELP firebreak_stream_streams_with_matches Streams with at least one signature match.
+# TYPE firebreak_stream_streams_with_matches gauge
+firebreak_stream_streams_with_matches{engine="cpu-stream-signatures"} 0
+# HELP firebreak_stream_matches_total Signature matches across all streams.
+# TYPE firebreak_stream_matches_total counter
+firebreak_stream_matches_total{engine="cpu-stream-signatures"} 0
+# HELP firebreak_stream_payload_packets_total Packets that delivered stream payload.
+# TYPE firebreak_stream_payload_packets_total counter
+firebreak_stream_payload_packets_total{engine="cpu-stream-signatures"} 0
+# HELP firebreak_stream_out_of_order_segments_total Out-of-order TCP segments buffered.
+# TYPE firebreak_stream_out_of_order_segments_total counter
+firebreak_stream_out_of_order_segments_total{engine="cpu-stream-signatures"} 0
+# HELP firebreak_stream_retransmitted_segments_total Retransmitted TCP segments merged.
+# TYPE firebreak_stream_retransmitted_segments_total counter
+firebreak_stream_retransmitted_segments_total{engine="cpu-stream-signatures"} 0
+# HELP firebreak_stream_overlap_bytes_total Overlapping stream bytes dropped.
+# TYPE firebreak_stream_overlap_bytes_total counter
+firebreak_stream_overlap_bytes_total{engine="cpu-stream-signatures"} 0
+# HELP firebreak_stream_duplicate_bytes_total Duplicate stream bytes dropped.
+# TYPE firebreak_stream_duplicate_bytes_total counter
+firebreak_stream_duplicate_bytes_total{engine="cpu-stream-signatures"} 0
+# HELP firebreak_stream_reassembled_bytes_total Contiguous stream bytes reassembled.
+# TYPE firebreak_stream_reassembled_bytes_total counter
+firebreak_stream_reassembled_bytes_total{engine="cpu-stream-signatures"} 0
+# HELP firebreak_stream_buffered_bytes Stream bytes waiting in the reassembly buffer.
+# TYPE firebreak_stream_buffered_bytes gauge
+firebreak_stream_buffered_bytes{engine="cpu-stream-signatures"} 0
+# HELP firebreak_stream_buffered_segments Segments waiting in the reassembly buffer.
+# TYPE firebreak_stream_buffered_segments gauge
+firebreak_stream_buffered_segments{engine="cpu-stream-signatures"} 0
+# HELP firebreak_stream_streams_with_gaps Streams with an unresolved sequence gap.
+# TYPE firebreak_stream_streams_with_gaps gauge
+firebreak_stream_streams_with_gaps{engine="cpu-stream-signatures"} 0
+# HELP firebreak_stream_signature_matches_total Matches reported for each signature.
+# TYPE firebreak_stream_signature_matches_total counter
+firebreak_stream_signature_matches_total{engine="cpu-stream-signatures",signature="web-admin-uri",kind="content",severity="high"} 0
+firebreak_stream_signature_matches_total{engine="cpu-stream-signatures",signature="login-password-nocase",kind="content",severity="medium"} 0
+firebreak_stream_signature_matches_total{engine="cpu-stream-signatures",signature="dns-admin-label",kind="hex",severity="low"} 0
+firebreak_stream_signature_matches_total{engine="cpu-stream-signatures",signature="icmp-ping-payload",kind="content",severity="info"} 0
+firebreak_stream_signature_matches_total{engine="cpu-stream-signatures",signature="tcp-to-https-secret",kind="content",severity="critical"} 0
+firebreak_stream_signature_matches_total{engine="cpu-stream-signatures",signature="pe-marker",kind="hex",severity="high"} 0
+firebreak_stream_signature_matches_total{engine="cpu-stream-signatures",signature="auth-basic-regex",kind="regex",severity="low"} 0
+firebreak_stream_signature_matches_total{engine="cpu-stream-signatures",signature="admin-area",kind="content",severity="medium"} 0
+firebreak_stream_signature_matches_total{engine="cpu-stream-signatures",signature="never-matches",kind="content",severity="info"} 0
+# HELP firebreak_stream_alerts_total Alert records emitted per severity.
+# TYPE firebreak_stream_alerts_total counter
+firebreak_stream_alerts_total{engine="cpu-stream-signatures",severity="info"} 0
+firebreak_stream_alerts_total{engine="cpu-stream-signatures",severity="low"} 0
+firebreak_stream_alerts_total{engine="cpu-stream-signatures",severity="medium"} 0
+firebreak_stream_alerts_total{engine="cpu-stream-signatures",severity="high"} 0
+firebreak_stream_alerts_total{engine="cpu-stream-signatures",severity="critical"} 0
+# HELP firebreak_build_info Firebreak build information.
+# TYPE firebreak_build_info gauge
+firebreak_build_info{version="0.1.0"} 1

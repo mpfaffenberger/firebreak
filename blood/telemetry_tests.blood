@@ -157,3 +157,198 @@ test "zero-match scan render keeps every signature and severity zero" {
     assert text.contains("firebreak_ids_alerts_total{engine=\"cpu-signatures\",severity=\"critical\"} 0\n")
     assert text.contains("firebreak_build_info{version=\"0.1.0\"} 1\n")
 }
+
+fn test_stream_summary() -> StreamScannerSummary {
+    let stats: Vec<SignatureStat> = []
+    stats.push(SignatureStat {
+        name: "web-admin-uri",
+        kind: "content",
+        pattern: "/admin",
+        severity: "high",
+        description: "Admin URI",
+        matches: 1u64,
+    })
+    stats.push(SignatureStat {
+        name: "never",
+        kind: "regex",
+        pattern: "nope",
+        severity: "low",
+        description: "",
+        matches: 0u64,
+    })
+    stats.push(SignatureStat {
+        name: "admin-area",
+        kind: "content",
+        pattern: "admin",
+        severity: "medium",
+        description: "",
+        matches: 2u64,
+    })
+    let reassembly: ReassemblySummary = ReassemblySummary {
+        streams: 3u64,
+        packets: 6u64,
+        payload_packets: 5u64,
+        out_of_order_segments: 1u64,
+        retransmitted_segments: 2u64,
+        overlap_bytes: 4u64,
+        duplicate_bytes: 6u64,
+        reassembled_bytes: 123u64,
+        buffered_bytes: 7u64,
+        buffered_segments: 2u64,
+        streams_with_gaps: 1u64,
+    }
+    StreamScannerSummary {
+        packets: 9u64,
+        unparsed: 1u64,
+        ignored: 2u64,
+        tracked_packets: 6u64,
+        streams: 3u64,
+        streams_with_matches: 2u64,
+        total_matches: 3u64,
+        reassembly: reassembly,
+        signatures: stats,
+    }
+}
+
+test "stream_metrics sample order and prometheus render match python" {
+    let summary: StreamScannerSummary = test_stream_summary()
+    let severity_counts: Vec<u64> = [0u64, 1u64, 0u64, 0u64, 2u64]
+    let samples: Vec<Metric> = stream_metrics(summary, severity_counts, STREAM_ENGINE)
+    assert samples.len() == 25u64
+    assert samples[0u64].name == "firebreak_stream_packets_total"
+    assert samples[0u64].value == 9u64
+    assert samples[0u64].labels[0u64].value == "cpu-stream-signatures"
+    assert samples[4u64].name == "firebreak_stream_streams"
+    assert metric_kind_text(samples[4u64].kind) == "gauge"
+    assert samples[7u64].name == "firebreak_stream_payload_packets_total"
+    assert samples[7u64].value == 5u64
+    assert samples[8u64].name == "firebreak_stream_out_of_order_segments_total"
+    assert samples[8u64].value == 1u64
+    assert samples[12u64].name == "firebreak_stream_reassembled_bytes_total"
+    assert samples[12u64].value == 123u64
+    assert samples[13u64].name == "firebreak_stream_buffered_bytes"
+    assert samples[13u64].value == 7u64
+    assert samples[14u64].value == 2u64
+    assert samples[15u64].name == "firebreak_stream_streams_with_gaps"
+    assert samples[15u64].value == 1u64
+    assert samples[16u64].name == STREAM_MATCH_METRIC_NAME
+    assert samples[16u64].labels[1u64].value == "web-admin-uri"
+    assert samples[16u64].labels[3u64].value == "high"
+    assert samples[18u64].value == 2u64
+    assert samples[19u64].name == STREAM_ALERT_METRIC_NAME
+    assert samples[19u64].labels[1u64].value == "info"
+    assert samples[20u64].value == 1u64
+    assert samples[23u64].labels[1u64].value == "critical"
+    assert samples[23u64].value == 2u64
+    assert samples[24u64].name == BUILD_INFO_NAME
+    assert samples[24u64].labels[0u64].value == "0.1.0"
+    let expected: str = r#"# HELP firebreak_stream_packets_total Packets submitted to the stream scanner.
+# TYPE firebreak_stream_packets_total counter
+firebreak_stream_packets_total{engine="cpu-stream-signatures"} 9
+# HELP firebreak_stream_unparsed_total Packets the stream scanner could not parse.
+# TYPE firebreak_stream_unparsed_total counter
+firebreak_stream_unparsed_total{engine="cpu-stream-signatures"} 1
+# HELP firebreak_stream_ignored_total Packets ignored by stream reassembly.
+# TYPE firebreak_stream_ignored_total counter
+firebreak_stream_ignored_total{engine="cpu-stream-signatures"} 2
+# HELP firebreak_stream_tracked_packets_total TCP packets tracked by stream reassembly.
+# TYPE firebreak_stream_tracked_packets_total counter
+firebreak_stream_tracked_packets_total{engine="cpu-stream-signatures"} 6
+# HELP firebreak_stream_streams TCP streams tracked by reassembly.
+# TYPE firebreak_stream_streams gauge
+firebreak_stream_streams{engine="cpu-stream-signatures"} 3
+# HELP firebreak_stream_streams_with_matches Streams with at least one signature match.
+# TYPE firebreak_stream_streams_with_matches gauge
+firebreak_stream_streams_with_matches{engine="cpu-stream-signatures"} 2
+# HELP firebreak_stream_matches_total Signature matches across all streams.
+# TYPE firebreak_stream_matches_total counter
+firebreak_stream_matches_total{engine="cpu-stream-signatures"} 3
+# HELP firebreak_stream_payload_packets_total Packets that delivered stream payload.
+# TYPE firebreak_stream_payload_packets_total counter
+firebreak_stream_payload_packets_total{engine="cpu-stream-signatures"} 5
+# HELP firebreak_stream_out_of_order_segments_total Out-of-order TCP segments buffered.
+# TYPE firebreak_stream_out_of_order_segments_total counter
+firebreak_stream_out_of_order_segments_total{engine="cpu-stream-signatures"} 1
+# HELP firebreak_stream_retransmitted_segments_total Retransmitted TCP segments merged.
+# TYPE firebreak_stream_retransmitted_segments_total counter
+firebreak_stream_retransmitted_segments_total{engine="cpu-stream-signatures"} 2
+# HELP firebreak_stream_overlap_bytes_total Overlapping stream bytes dropped.
+# TYPE firebreak_stream_overlap_bytes_total counter
+firebreak_stream_overlap_bytes_total{engine="cpu-stream-signatures"} 4
+# HELP firebreak_stream_duplicate_bytes_total Duplicate stream bytes dropped.
+# TYPE firebreak_stream_duplicate_bytes_total counter
+firebreak_stream_duplicate_bytes_total{engine="cpu-stream-signatures"} 6
+# HELP firebreak_stream_reassembled_bytes_total Contiguous stream bytes reassembled.
+# TYPE firebreak_stream_reassembled_bytes_total counter
+firebreak_stream_reassembled_bytes_total{engine="cpu-stream-signatures"} 123
+# HELP firebreak_stream_buffered_bytes Stream bytes waiting in the reassembly buffer.
+# TYPE firebreak_stream_buffered_bytes gauge
+firebreak_stream_buffered_bytes{engine="cpu-stream-signatures"} 7
+# HELP firebreak_stream_buffered_segments Segments waiting in the reassembly buffer.
+# TYPE firebreak_stream_buffered_segments gauge
+firebreak_stream_buffered_segments{engine="cpu-stream-signatures"} 2
+# HELP firebreak_stream_streams_with_gaps Streams with an unresolved sequence gap.
+# TYPE firebreak_stream_streams_with_gaps gauge
+firebreak_stream_streams_with_gaps{engine="cpu-stream-signatures"} 1
+# HELP firebreak_stream_signature_matches_total Matches reported for each signature.
+# TYPE firebreak_stream_signature_matches_total counter
+firebreak_stream_signature_matches_total{engine="cpu-stream-signatures",signature="web-admin-uri",kind="content",severity="high"} 1
+firebreak_stream_signature_matches_total{engine="cpu-stream-signatures",signature="never",kind="regex",severity="low"} 0
+firebreak_stream_signature_matches_total{engine="cpu-stream-signatures",signature="admin-area",kind="content",severity="medium"} 2
+# HELP firebreak_stream_alerts_total Alert records emitted per severity.
+# TYPE firebreak_stream_alerts_total counter
+firebreak_stream_alerts_total{engine="cpu-stream-signatures",severity="info"} 0
+firebreak_stream_alerts_total{engine="cpu-stream-signatures",severity="low"} 1
+firebreak_stream_alerts_total{engine="cpu-stream-signatures",severity="medium"} 0
+firebreak_stream_alerts_total{engine="cpu-stream-signatures",severity="high"} 0
+firebreak_stream_alerts_total{engine="cpu-stream-signatures",severity="critical"} 2
+# HELP firebreak_build_info Firebreak build information.
+# TYPE firebreak_build_info gauge
+firebreak_build_info{version="0.1.0"} 1
+"#
+    assert render_prometheus(samples) == expected
+}
+
+test "zero-match stream render keeps zero families and severities" {
+    let stats: Vec<SignatureStat> = []
+    stats.push(SignatureStat {
+        name: "never",
+        kind: "regex",
+        pattern: "nope",
+        severity: "low",
+        description: "",
+        matches: 0u64,
+    })
+    let reassembly: ReassemblySummary = ReassemblySummary {
+        streams: 0u64,
+        packets: 0u64,
+        payload_packets: 0u64,
+        out_of_order_segments: 0u64,
+        retransmitted_segments: 0u64,
+        overlap_bytes: 0u64,
+        duplicate_bytes: 0u64,
+        reassembled_bytes: 0u64,
+        buffered_bytes: 0u64,
+        buffered_segments: 0u64,
+        streams_with_gaps: 0u64,
+    }
+    let summary: StreamScannerSummary = StreamScannerSummary {
+        packets: 1u64,
+        unparsed: 0u64,
+        ignored: 0u64,
+        tracked_packets: 0u64,
+        streams: 0u64,
+        streams_with_matches: 0u64,
+        total_matches: 0u64,
+        reassembly: reassembly,
+        signatures: stats,
+    }
+    let severity_counts: Vec<u64> = [0u64, 0u64, 0u64, 0u64, 0u64]
+    let samples: Vec<Metric> = stream_metrics(summary, severity_counts, STREAM_ENGINE)
+    assert samples.len() == 23u64
+    let text: str = render_prometheus(samples)
+    assert text.contains("firebreak_stream_packets_total{engine=\"cpu-stream-signatures\"} 1\n")
+    assert text.contains("firebreak_stream_signature_matches_total{engine=\"cpu-stream-signatures\",signature=\"never\",kind=\"regex\",severity=\"low\"} 0\n")
+    assert text.contains("firebreak_stream_alerts_total{engine=\"cpu-stream-signatures\",severity=\"critical\"} 0\n")
+    assert text.contains("firebreak_build_info{version=\"0.1.0\"} 1\n")
+}

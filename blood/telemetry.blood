@@ -256,6 +256,195 @@ pub fn render_prometheus(metrics: Vec<Metric>) -> str {
     std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
 }
 
+/// Builder engine label value for the CPU stream scan stage.
+pub const STREAM_ENGINE: str = "cpu-stream-signatures"
+
+pub const STREAM_MATCH_METRIC_NAME: str = "firebreak_stream_signature_matches_total"
+pub const STREAM_ALERT_METRIC_NAME: str = "firebreak_stream_alerts_total"
+
+/// `(summary key, metric name, kind, help text)` specs for the stream stage,
+/// in the same order as `firebreak.telemetry.STREAM_METRIC_SPECS`.
+fn stream_metric_specs() -> Vec<MetricSpec> {
+    let specs: Vec<MetricSpec> = []
+    specs.push(MetricSpec {
+        name: "firebreak_stream_packets_total",
+        kind: .Counter,
+        help_text: "Packets submitted to the stream scanner.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_stream_unparsed_total",
+        kind: .Counter,
+        help_text: "Packets the stream scanner could not parse.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_stream_ignored_total",
+        kind: .Counter,
+        help_text: "Packets ignored by stream reassembly.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_stream_tracked_packets_total",
+        kind: .Counter,
+        help_text: "TCP packets tracked by stream reassembly.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_stream_streams",
+        kind: .Gauge,
+        help_text: "TCP streams tracked by reassembly.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_stream_streams_with_matches",
+        kind: .Gauge,
+        help_text: "Streams with at least one signature match.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_stream_matches_total",
+        kind: .Counter,
+        help_text: "Signature matches across all streams.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_stream_payload_packets_total",
+        kind: .Counter,
+        help_text: "Packets that delivered stream payload.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_stream_out_of_order_segments_total",
+        kind: .Counter,
+        help_text: "Out-of-order TCP segments buffered.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_stream_retransmitted_segments_total",
+        kind: .Counter,
+        help_text: "Retransmitted TCP segments merged.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_stream_overlap_bytes_total",
+        kind: .Counter,
+        help_text: "Overlapping stream bytes dropped.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_stream_duplicate_bytes_total",
+        kind: .Counter,
+        help_text: "Duplicate stream bytes dropped.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_stream_reassembled_bytes_total",
+        kind: .Counter,
+        help_text: "Contiguous stream bytes reassembled.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_stream_buffered_bytes",
+        kind: .Gauge,
+        help_text: "Stream bytes waiting in the reassembly buffer.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_stream_buffered_segments",
+        kind: .Gauge,
+        help_text: "Segments waiting in the reassembly buffer.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_stream_streams_with_gaps",
+        kind: .Gauge,
+        help_text: "Streams with an unresolved sequence gap.",
+    })
+    specs
+}
+
+/// Build the exporter samples for a `StreamScanner.summary()` + alert severity
+/// counts, matching `firebreak.telemetry.stream_metrics` in sample order:
+/// stream/reassembly specs, per-signature matches, per-severity alerts, then
+/// `firebreak_build_info`.
+pub fn stream_metrics(
+    summary: StreamScannerSummary,
+    severity_counts: Vec<u64>,
+    engine: str,
+) -> Vec<Metric> {
+    let samples: Vec<Metric> = []
+    let specs: Vec<MetricSpec> = stream_metric_specs()
+    let spec_values: Vec<u64> = [
+        summary.packets,
+        summary.unparsed,
+        summary.ignored,
+        summary.tracked_packets,
+        summary.streams,
+        summary.streams_with_matches,
+        summary.total_matches,
+        summary.reassembly.payload_packets,
+        summary.reassembly.out_of_order_segments,
+        summary.reassembly.retransmitted_segments,
+        summary.reassembly.overlap_bytes,
+        summary.reassembly.duplicate_bytes,
+        summary.reassembly.reassembled_bytes,
+        summary.reassembly.buffered_bytes,
+        summary.reassembly.buffered_segments,
+        summary.reassembly.streams_with_gaps,
+    ]
+    for i in 0..specs.len() {
+        samples.push(Metric {
+            name: specs[i].name.clone(),
+            kind: specs[i].kind,
+            help_text: specs[i].help_text.clone(),
+            labels: engine_label(engine),
+            value: spec_values[i],
+        })
+    }
+    let sig_count: u64 = summary.signatures.len()
+    for i in 0..sig_count {
+        let labels: Vec<MetricLabel> = engine_label(engine)
+        labels.push(MetricLabel {
+            key: "signature",
+            value: summary.signatures[i].name.clone(),
+        })
+        labels.push(MetricLabel {
+            key: "kind",
+            value: summary.signatures[i].kind.clone(),
+        })
+        labels.push(MetricLabel {
+            key: "severity",
+            value: summary.signatures[i].severity.clone(),
+        })
+        samples.push(Metric {
+            name: STREAM_MATCH_METRIC_NAME.clone(),
+            kind: .Counter,
+            help_text: SIGNATURE_MATCH_HELP_TEXT.clone(),
+            labels: labels,
+            value: summary.signatures[i].matches,
+        })
+    }
+    for level in 0..SEVERITY_COUNT {
+        let labels: Vec<MetricLabel> = engine_label(engine)
+        labels.push(MetricLabel {
+            key: "severity",
+            value: severity_name(level),
+        })
+        samples.push(Metric {
+            name: STREAM_ALERT_METRIC_NAME.clone(),
+            kind: .Counter,
+            help_text: SIGNATURE_ALERT_HELP_TEXT.clone(),
+            labels: labels,
+            value: severity_counts[level],
+        })
+    }
+    let build_labels: Vec<MetricLabel> = []
+    build_labels.push(MetricLabel {
+        key: "version",
+        value: FIREBREAK_VERSION.clone(),
+    })
+    samples.push(Metric {
+        name: BUILD_INFO_NAME.clone(),
+        kind: .Gauge,
+        help_text: BUILD_INFO_HELP.clone(),
+        labels: build_labels,
+        value: 1u64,
+    })
+    samples
+}
+
+/// Render the CPU stream-scan metrics document for one `StreamScanRun`.
+pub fn render_stream_scan_prometheus(run: StreamScanRun, engine: str) -> str {
+    let samples: Vec<Metric> = stream_metrics(run.summary, run.severity_counts, engine)
+    render_prometheus(samples)
+}
+
 /// Render the CPU signature-scan metrics document for one `ScanRun`.
 pub fn render_scan_prometheus(run: ScanRun, engine: str) -> str {
     let samples: Vec<Metric> = signature_metrics(run.summary, run.severity_counts, engine)
