@@ -144,7 +144,9 @@ records.
 
 ## Out of scope
 
-Pumping packets on `poll()`/`sendto()` (the packet I/O loop), attaching the
-socket to `XdpRingBuffer`/`XdpSource`/`XdpVerdictSink`, multi-queue AF_XDP,
-real AF_XDP syscalls against a live kernel from the Windows host (there is
-none), and the eBPF instruction model/interpreter (#80).
+The `poll()`/`sendto()` wakeup and readiness I/O layer lives in
+`firebreak.xdpio` (see [xdp-io.md](xdp-io.md)); the full packet pump loop,
+attaching the session to `XdpRingBuffer`/`XdpSource`/`XdpVerdictSink`,
+multi-queue AF_XDP, real AF_XDP syscalls against a live kernel from the
+Windows host (there is none), and the eBPF instruction model/interpreter
+(#80) remain out of scope.

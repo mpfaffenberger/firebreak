@@ -126,16 +126,21 @@ and binds, rolling back on failure; the open session also queries
 (`XdpSocketSession.statistics()`/`options()`,
 `xdp-exec --query-statistics --query-options`); see
 [docs/xdp-exec.md](docs/xdp-exec.md).
+The AF_XDP `poll()`/`sendto()` wakeup and readiness I/O layer
+(`firebreak.xdpio`) wraps that session with `kick()` wakeups, decoded
+`poll()` readiness, `XdpRingBuffer` views over the mapped rings, and
+`XDP_RING_NEED_WAKEUP`-aware kicks; see [docs/xdp-io.md](docs/xdp-io.md).
 The DPDK bring-up planner (`firebreak.dpdkinit`, `firebreak dpdk-plan`)
 validates EAL argv, mempool sizing, port offloads/RSS/queues, and renders the
 ordered ethdev bring-up steps; see [docs/dpdk-init.md](docs/dpdk-init.md).
-Real AF_XDP/DPDK packet pumping adapters (on `poll()`/`sendto()`) and real
-eBPF/XDP program integration remain
+Real AF_XDP/DPDK packet pumping loops (building on the `firebreak.xdpio`
+`poll()`/`sendto()` I/O layer) and real eBPF/XDP program integration remain
 open. See [docs/live-path.md](docs/live-path.md),
 [docs/ingest.md](docs/ingest.md), [docs/xdp.md](docs/xdp.md),
 [docs/xdp-abi.md](docs/xdp-abi.md), [docs/dpdk.md](docs/dpdk.md),
 [docs/xdp-actions.md](docs/xdp-actions.md), and
-[docs/bpf-exec.md](docs/bpf-exec.md), [docs/xdp-exec.md](docs/xdp-exec.md), and [docs/dpdk-init.md](docs/dpdk-init.md).
+[docs/bpf-exec.md](docs/bpf-exec.md), [docs/xdp-exec.md](docs/xdp-exec.md),
+[docs/xdp-io.md](docs/xdp-io.md), and [docs/dpdk-init.md](docs/dpdk-init.md).
 
 Phase 5 has started with rule packs (`firebreak.rulepacks`, `firebreak rulepack`):
 a `pack.yaml` manifest bundles a named rules file with an optional signature file,
@@ -273,6 +278,10 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
   ordered setsockopt calls, `XDP_MMAP_OFFSETS` decode, ring mmaps, bind,
   rollback and close, `XDP_STATISTICS`/`XDP_OPTIONS` session queries, and
   `firebreak xdp-exec`.
+- [AF_XDP I/O layer](docs/xdp-io.md) — Phase 4 AF_XDP `poll()` readiness
+  and `sendto()` wakeup I/O around the socket session: `XdpSocketIo` kicks
+  and poll results, `XdpRingBuffer` views over mapped rings, and
+  `kick_if_needed()` for `XDP_RING_NEED_WAKEUP`.
 - [DPDK model](docs/dpdk.md) — Phase 4 DPDK mbuf pool, RX/TX burst
   descriptor rings, partial bursts, fail-closed verdict sink, and
   `firebreak dpdk-replay`.

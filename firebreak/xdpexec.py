@@ -441,6 +441,11 @@ class XdpSocketSession:
         self.close()
         return False
 
+    @property
+    def syscall(self) -> Any:
+        """Return the syscall boundary used to set up the socket."""
+        return self._syscall
+
     def mapping(self, name: str) -> XdpMapping:
         """Return the mapped region called ``name`` (rx/tx/fill/completion)."""
         for mapping in self.mappings:
