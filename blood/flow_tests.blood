@@ -1,0 +1,49 @@
+namespace firebreak
+
+// Reference vectors match the Python oracle `flow_hash`.
+test "flow hash reference vectors" {
+    assert flow_hash(
+        .Some(0x0A000001u32), .Some(0x0A000002u32), .Some(6u8), .Some(1234u16), .Some(80u16),
+    ) == 0x30e16a44efade1f6u64
+    assert flow_hash(
+        .Some(0x0A000002u32), .Some(0x0A000001u32), .Some(6u8), .Some(80u16), .Some(1234u16),
+    ) == 0x480495ab46e63168u64
+    assert flow_hash(
+        .Some(0x0A000001u32), .Some(0x0A000002u32), .Some(1u8), .None, .None,
+    ) == 0x467e9c64e132d82fu64
+    assert flow_hash(
+        .Some(0x0A000001u32), .Some(0x0A010001u32), .Some(17u8), .Some(53000u16), .Some(53u16),
+    ) == 0xac02e8044eb4b421u64
+    assert flow_hash(
+        .Some(0x0A000001u32), .Some(0x0A000002u32), .Some(6u8), .Some(40000u16), .Some(80u16),
+    ) == 0x2dc73e433a0b2594u64
+}
+
+test "absent ports and zero words" {
+    let noports = flow_hash(
+        .Some(0x0A000001u32), .Some(0x0A000002u32), .Some(6u8), .None, .None,
+    )
+    let zeroports = flow_hash(
+        .Some(0x0A000001u32), .Some(0x0A000002u32), .Some(6u8), .Some(0u16), .Some(0u16),
+    )
+    let zero_none = flow_hash(
+        .Some(0x0A000001u32), .Some(0x0A000002u32), .Some(6u8), .Some(0u16), .None,
+    )
+    assert noports == 0x4961c564e61ad6dau64
+    assert zeroports == 0x2598ee44e617f564u64
+    assert zero_none == 0x4962d4b819e808e9u64
+    assert noports != zeroports
+    assert noports != zero_none
+    assert flow_hash(.Some(0u32), .Some(0u32), .Some(0u8), .None, .None) == 0x4894d865252ecac5u64
+    assert flow_hash(.None, .None, .None, .None, .None) == 0x4894d865252ecac5u64
+}
+
+test "flow hash is directional" {
+    let forward = flow_hash(
+        .Some(0x0A000001u32), .Some(0x0A000002u32), .Some(6u8), .Some(1234u16), .Some(80u16),
+    )
+    let reverse = flow_hash(
+        .Some(0x0A000002u32), .Some(0x0A000001u32), .Some(6u8), .Some(80u16), .Some(1234u16),
+    )
+    assert forward != reverse
+}

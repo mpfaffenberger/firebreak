@@ -1,0 +1,16 @@
+0 1700000000.000000001 udp 10.0.0.5:53000 -> 8.8.8.8:53 reverse new
+1 1700000001.000123456 tcp 10.0.1.2:40000 -> 93.184.216.34:443 forward new tcp=syn_sent
+2 1700000002.000999999 tcp 10.0.2.3:39999 -> 93.184.216.34:443 forward established tcp=established
+3 1700000003.000500000 tcp 10.0.3.4:5000 -> 1.2.3.4:22 reverse new tcp=syn_sent
+4 1700000004.000000007 icmp 10.0.0.1 -> 10.0.0.2 forward new
+
+Packets: 5 tracked, 0 unparsed
+Flows: 5 created, 5 active, 0 expired, 0 closed
+Active states: new 4, established 1, closing 0, closed 0
+
+Flows:
+udp 8.8.8.8:53 <-> 10.0.0.5:53000 state=new packets=1 (0/1) bytes=44 (0/44) hash=0x39baa25e5396ac08
+tcp 10.0.1.2:40000 <-> 93.184.216.34:443 state=new tcp=syn_sent packets=1 (1/0) bytes=54 (54/0) hash=0xa758ff8843d31980
+tcp 10.0.2.3:39999 <-> 93.184.216.34:443 state=established tcp=established packets=1 (1/0) bytes=54 (54/0) hash=0xc522b0701530b374
+tcp 1.2.3.4:22 <-> 10.0.3.4:5000 state=new tcp=syn_sent packets=1 (0/1) bytes=54 (0/54) hash=0xbbd5c1046a82f31f
+icmp 10.0.0.1 <-> 10.0.0.2 state=new packets=1 (1/0) bytes=42 (42/0) hash=0x467e9c64e132d82f

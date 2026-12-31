@@ -1,0 +1,680 @@
+/// CPU reference flow table and connection tracking model, ported to Blood.
+///
+/// Mirrors `firebreak/flowtable.py`: groups parsed packets into bidirectional
+/// flows keyed by a canonical 5-tuple, tracks connection state (a full
+/// initiator-side TCP state machine with half-close and TIME_WAIT states;
+/// new vs established for UDP/ICMP), and expires idle flows using packet
+/// timestamps as the clock.
+///
+/// The input is a `FlowPacket` carrying the parsed fields the flow table
+/// needs, so this module can be tested standalone until the pcap/rules Blood
+/// package lands; the core `Packet` adapts to it field for field.
+namespace firebreak
+
+pub const TCP_FIN: u8 = 0x01
+pub const TCP_SYN: u8 = 0x02
+pub const TCP_RST: u8 = 0x04
+pub const TCP_ACK: u8 = 0x10
+
+pub const PROTOCOL_ICMP: u8 = 1
+pub const PROTOCOL_TCP: u8 = 6
+pub const PROTOCOL_UDP: u8 = 17
+
+@derive(Copy, Eq, Hash)
+pub enum FlowState {
+    New,
+    Established,
+    Closing,
+    Closed,
+    Expired,
+}
+
+pub fn FlowState.text(state: FlowState) -> str {
+    match state {
+        .New => "new",
+        .Established => "established",
+        .Closing => "closing",
+        .Closed => "closed",
+        .Expired => "expired",
+    }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum TcpState {
+    SynSent,
+    SynReceived,
+    Established,
+    FinWait1,
+    FinWait2,
+    CloseWait,
+    Closing,
+    LastAck,
+    TimeWait,
+    Closed,
+}
+
+pub fn TcpState.text(state: TcpState) -> str {
+    match state {
+        .SynSent => "syn_sent",
+        .SynReceived => "syn_received",
+        .Established => "established",
+        .FinWait1 => "fin_wait_1",
+        .FinWait2 => "fin_wait_2",
+        .CloseWait => "close_wait",
+        .Closing => "closing",
+        .LastAck => "last_ack",
+        .TimeWait => "time_wait",
+        .Closed => "closed",
+    }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum Direction {
+    Forward,
+    Reverse,
+}
+
+pub fn Direction.text(direction: Direction) -> str {
+    match direction {
+        .Forward => "forward",
+        .Reverse => "reverse",
+    }
+}
+
+/// Map a TCP state to the coarse flow state reported for the flow.
+pub fn flow_state_for_tcp(tcp_state: TcpState) -> FlowState {
+    match tcp_state {
+        .SynSent => FlowState.New,
+        .SynReceived => FlowState.New,
+        .Established => FlowState.Established,
+        .FinWait1 => FlowState.Closing,
+        .FinWait2 => FlowState.Closing,
+        .CloseWait => FlowState.Closing,
+        .Closing => FlowState.Closing,
+        .LastAck => FlowState.Closed,
+        .TimeWait => FlowState.Closed,
+        .Closed => FlowState.Closed,
+    }
+}
+
+/// Teardown states that share the `tcp_closing` idle timeout.
+pub fn is_tcp_closing_state(tcp_state: TcpState) -> bool {
+    match tcp_state {
+        .FinWait1 => true,
+        .FinWait2 => true,
+        .CloseWait => true,
+        .Closing => true,
+        .LastAck => true,
+        .SynSent => false,
+        .SynReceived => false,
+        .Established => false,
+        .TimeWait => false,
+        .Closed => false,
+    }
+}
+
+/// Idle timeouts in seconds for flow states, keyed by protocol/state.
+@derive(Copy)
+pub struct FlowTimeouts {
+    pub tcp_new: f64,
+    pub tcp_established: f64,
+    pub tcp_closing: f64,
+    pub tcp_time_wait: f64,
+    pub tcp_closed: f64,
+    pub udp: f64,
+    pub icmp: f64,
+    pub other: f64,
+}
+
+pub fn FlowTimeouts.default() -> FlowTimeouts {
+    FlowTimeouts {
+        tcp_new: 60.0,
+        tcp_established: 300.0,
+        tcp_closing: 30.0,
+        tcp_time_wait: 120.0,
+        tcp_closed: 10.0,
+        udp: 30.0,
+        icmp: 30.0,
+        other: 30.0,
+    }
+}
+
+/// TCP `time_wait` has its own timeout; the other teardown states use
+/// `tcp_closing`, handshake states use `tcp_new`, and `closed` uses
+/// `tcp_closed`.
+pub fn FlowTimeouts.timeout_for(
+    timeouts: FlowTimeouts,
+    protocol: Option<u8>,
+    state: FlowState,
+    tcp_state: Option<TcpState>,
+) -> f64 {
+    if protocol == .Some(PROTOCOL_TCP) {
+        if tcp_state is .Some(ts) {
+            if ts == TcpState.TimeWait {
+                return timeouts.tcp_time_wait
+            }
+            if is_tcp_closing_state(ts) {
+                return timeouts.tcp_closing
+            }
+        }
+        match state {
+            .New => timeouts.tcp_new,
+            .Established => timeouts.tcp_established,
+            .Closing => timeouts.tcp_closing,
+            .Closed => timeouts.tcp_closed,
+            .Expired => timeouts.tcp_new,
+        }
+    } else if protocol == .Some(PROTOCOL_UDP) {
+        timeouts.udp
+    } else if protocol == .Some(PROTOCOL_ICMP) {
+        timeouts.icmp
+    } else {
+        timeouts.other
+    }
+}
+
+/// One side of a flow: IPv4 address as an integer plus optional port.
+@derive(Copy, Eq, Hash)
+pub struct Endpoint {
+    pub ip: u32,
+    pub port: Option<u16>,
+}
+
+/// Port sort key: absent ports sort before every real port (Python -1).
+pub fn Endpoint.sort_port(endpoint: Endpoint) -> i64 {
+    match endpoint.port {
+        .Some(port) => port.to_i64(),
+        .None => -1,
+    }
+}
+
+pub fn Endpoint.text(endpoint: Endpoint) -> str {
+    let ip = ipv4_text(endpoint.ip)
+    if endpoint.port is .Some(port) {
+        let p = port.to_u64()
+        "$ip:$p"
+    } else {
+        ip
+    }
+}
+
+/// Canonical bidirectional flow key: protocol plus ordered endpoints.
+/// `a` sorts before `b` by (IPv4 address, port) so forward and reverse packets
+/// map to the same key.
+@derive(Copy, Eq, Hash)
+pub struct FlowKey {
+    pub protocol: Option<u8>,
+    pub a: Endpoint,
+    pub b: Endpoint,
+}
+
+fn endpoint_sorts_before(a: Endpoint, b: Endpoint) -> bool {
+    if a.ip != b.ip {
+        return a.ip < b.ip
+    }
+    a.sort_port() <= b.sort_port()
+}
+
+pub fn FlowKey.canonical(protocol: Option<u8>, src: Endpoint, dst: Endpoint) -> FlowKey {
+    if endpoint_sorts_before(src, dst) {
+        FlowKey { protocol: protocol, a: src, b: dst }
+    } else {
+        FlowKey { protocol: protocol, a: dst, b: src }
+    }
+}
+
+/// Short protocol label for an optional protocol number ("unknown" when absent).
+pub fn flow_protocol_name(protocol: Option<u8>) -> str {
+    if protocol is .Some(p) {
+        protocol_name(p)
+    } else {
+        "unknown"
+    }
+}
+
+/// Parsed packet fields the flow table tracks. Mirrors the fields
+/// `firebreak.packet.Packet` exposes to `FlowKey` and `FlowTable`.
+@derive(Copy)
+pub struct FlowPacket {
+    pub index: u64,
+    pub timestamp: f64,
+    pub parsed: bool,
+    pub orig_len: u64,
+    pub protocol: Option<u8>,
+    pub src_ip: u32,
+    pub dst_ip: u32,
+    pub src_port: Option<u16>,
+    pub dst_port: Option<u16>,
+    pub tcp_flags: Option<u8>,
+}
+
+/// Adapt the core pcap `Packet` into the flow-table input struct.
+pub fn FlowPacket.from_packet(packet: Packet) -> FlowPacket {
+    let protocol: Option<u8> = if packet.parsed { .Some(packet.protocol) } else { .None }
+    FlowPacket {
+        index: packet.index,
+        timestamp: packet.ts_sec.to_f64() + (packet.ts_frac.to_f64() / packet.ts_resolution.to_f64()),
+        parsed: packet.parsed,
+        orig_len: packet.orig_len,
+        protocol: protocol,
+        src_ip: packet.src_ip,
+        dst_ip: packet.dst_ip,
+        src_port: packet.src_port,
+        dst_port: packet.dst_port,
+        tcp_flags: packet.tcp_flags,
+    }
+}
+
+pub fn FlowPacket.src_text(packet: FlowPacket) -> str {
+    let endpoint = Endpoint { ip: packet.src_ip, port: packet.src_port }
+    endpoint.text()
+}
+
+pub fn FlowPacket.dst_text(packet: FlowPacket) -> str {
+    let endpoint = Endpoint { ip: packet.dst_ip, port: packet.dst_port }
+    endpoint.text()
+}
+
+pub fn FlowKey.from_packet(packet: FlowPacket) -> FlowKey {
+    let src = Endpoint { ip: packet.src_ip, port: packet.src_port }
+    let dst = Endpoint { ip: packet.dst_ip, port: packet.dst_port }
+    FlowKey.canonical(packet.protocol, src, dst)
+}
+
+pub fn FlowKey.direction_of(key: FlowKey, packet: FlowPacket) -> Direction {
+    let src = Endpoint { ip: packet.src_ip, port: packet.src_port }
+    if src == key.a {
+        Direction.Forward
+    } else {
+        Direction.Reverse
+    }
+}
+
+/// Return the canonical 5-tuple hash (matches `flow_hash`).
+pub fn FlowKey.hash(key: FlowKey) -> u64 {
+    flow_hash(
+        .Some(key.a.ip),
+        .Some(key.b.ip),
+        key.protocol,
+        key.a.port,
+        key.b.port,
+    )
+}
+
+pub fn FlowKey.text(key: FlowKey) -> str {
+    let proto = flow_protocol_name(key.protocol)
+    let a = key.a.text()
+    let b = key.b.text()
+    "$proto $a <-> $b"
+}
+
+/// Mutable per-flow state, counters, and timing metadata.
+@derive(Copy)
+pub struct FlowEntry {
+    pub key: FlowKey,
+    pub initiator_forward: bool,
+    pub first_seen: f64,
+    pub last_seen: f64,
+    pub state: FlowState,
+    pub tcp_state: Option<TcpState>,
+    pub packets: u64,
+    pub forward_packets: u64,
+    pub reverse_packets: u64,
+    pub bytes: u64,
+    pub forward_bytes: u64,
+    pub reverse_bytes: u64,
+}
+
+pub fn FlowEntry.from_initiator(entry: FlowEntry, direction: Direction) -> bool {
+    (direction == Direction.Forward) == entry.initiator_forward
+}
+
+/// Result of processing one parsed packet for its flow. `expired` lists the
+/// keys expired just before this packet was tracked, in insertion order.
+pub struct FlowUpdate {
+    pub packet: FlowPacket,
+    pub key: FlowKey,
+    pub direction: Direction,
+    pub created: bool,
+    pub state: FlowState,
+    pub tcp_state: Option<TcpState>,
+    pub expired: Vec<FlowKey>,
+}
+
+/// Counters returned by `FlowTable.summary`, keyed like the Python dict.
+@derive(Eq)
+pub struct FlowSummary {
+    pub packets: u64,
+    pub unparsed: u64,
+    pub flows_created: u64,
+    pub flows_expired: u64,
+    pub flows_closed: u64,
+    pub flows_active: u64,
+    pub active_new: u64,
+    pub active_established: u64,
+    pub active_closing: u64,
+    pub active_closed: u64,
+}
+
+/// Bidirectional flow table with connection tracking. Time is driven by
+/// packet timestamps; before each packet is tracked, any active flow whose
+/// idle time exceeds its protocol/state timeout is expired. Expired entries
+/// leave `flows` (the active table) but stay in `all_flows` in creation order
+/// with state `expired`.
+pub struct FlowTable {
+    pub timeouts: FlowTimeouts,
+    pub flows: std.OrderedMap<FlowKey, u64>,
+    pub all_flows: Vec<FlowEntry>,
+    pub packets: u64,
+    pub unparsed: u64,
+    pub flows_created: u64,
+    pub flows_expired: u64,
+    pub flows_closed: u64,
+}
+
+pub fn FlowTable.new(timeouts: FlowTimeouts) -> FlowTable {
+    FlowTable {
+        timeouts: timeouts,
+        flows: std.OrderedMap.new(),
+        all_flows: Vec.new(),
+        packets: 0,
+        unparsed: 0,
+        flows_created: 0,
+        flows_expired: 0,
+        flows_closed: 0,
+    }
+}
+
+pub fn FlowTable.with_default_timeouts() -> FlowTable {
+    FlowTable.new(FlowTimeouts.default())
+}
+
+fn set_tcp(entry: FlowEntry, tcp_state: TcpState) -> (FlowEntry, u64) {
+    let new_state = flow_state_for_tcp(tcp_state)
+    let closed = if new_state == FlowState.Closed && entry.state != FlowState.Closed {
+        1u64
+    } else {
+        0u64
+    }
+    let updated = FlowEntry { tcp_state: .Some(tcp_state), state: new_state, ..entry }
+    (updated, closed)
+}
+
+fn is_fresh_syn(packet: FlowPacket) -> bool {
+    if packet.protocol != .Some(PROTOCOL_TCP) {
+        return false
+    }
+    let flags = packet.tcp_flags ?? 0u8
+    (flags & TCP_SYN) != 0u8 && (flags & TCP_ACK) == 0u8
+}
+
+fn new_entry(
+    key: FlowKey,
+    packet: FlowPacket,
+    direction: Direction,
+    now: f64,
+) -> (FlowEntry, u64) {
+    let entry = FlowEntry {
+        key: key,
+        initiator_forward: direction == Direction.Forward,
+        first_seen: now,
+        last_seen: now,
+        state: FlowState.New,
+        tcp_state: .None,
+        packets: 0,
+        forward_packets: 0,
+        reverse_packets: 0,
+        bytes: 0,
+        forward_bytes: 0,
+        reverse_bytes: 0,
+    }
+    if packet.protocol == .Some(PROTOCOL_TCP) {
+        let flags = packet.tcp_flags ?? 0u8
+        if (flags & TCP_RST) != 0u8 {
+            return set_tcp(entry, TcpState.Closed)
+        }
+        if (flags & TCP_FIN) != 0u8 {
+            return set_tcp(entry, TcpState.FinWait1)
+        }
+        if (flags & TCP_SYN) != 0u8 && (flags & TCP_ACK) == 0u8 {
+            return set_tcp(entry, TcpState.SynSent)
+        }
+        if (flags & TCP_SYN) != 0u8 && (flags & TCP_ACK) != 0u8 {
+            return set_tcp(entry, TcpState.SynReceived)
+        }
+        return set_tcp(entry, TcpState.Established)
+    }
+    (entry, 0u64)
+}
+
+fn advance_tcp(entry: FlowEntry, packet: FlowPacket, direction: Direction) -> (FlowEntry, u64) {
+    let flags = packet.tcp_flags ?? 0u8
+    if (flags & TCP_RST) != 0u8 {
+        return set_tcp(entry, TcpState.Closed)
+    }
+    let tcp_state = entry.tcp_state ?? TcpState.Established
+    if tcp_state == TcpState.Closed {
+        return (entry, 0u64)
+    }
+    let fin = (flags & TCP_FIN) != 0u8
+    let syn = (flags & TCP_SYN) != 0u8
+    let ack = (flags & TCP_ACK) != 0u8
+    let from_initiator = entry.from_initiator(direction)
+
+    if tcp_state == TcpState.SynSent {
+        if from_initiator {
+            return (entry, 0u64)
+        }
+        if syn && ack {
+            return set_tcp(entry, TcpState.SynReceived)
+        }
+        if ack && !syn {
+            return set_tcp(entry, TcpState.Established)
+        }
+        return (entry, 0u64)
+    }
+    if tcp_state == TcpState.SynReceived {
+        if from_initiator && ack && !syn {
+            return set_tcp(entry, TcpState.Established)
+        }
+        return (entry, 0u64)
+    }
+    if tcp_state == TcpState.Established {
+        if fin {
+            if from_initiator {
+                return set_tcp(entry, TcpState.FinWait1)
+            }
+            return set_tcp(entry, TcpState.CloseWait)
+        }
+        return (entry, 0u64)
+    }
+    if tcp_state == TcpState.FinWait1 {
+        if from_initiator {
+            return (entry, 0u64)
+        }
+        if fin {
+            if ack {
+                return set_tcp(entry, TcpState.TimeWait)
+            }
+            return set_tcp(entry, TcpState.Closing)
+        }
+        if ack && !syn {
+            return set_tcp(entry, TcpState.FinWait2)
+        }
+        return (entry, 0u64)
+    }
+    if tcp_state == TcpState.FinWait2 {
+        if !from_initiator && fin {
+            return set_tcp(entry, TcpState.TimeWait)
+        }
+        return (entry, 0u64)
+    }
+    if tcp_state == TcpState.CloseWait {
+        if from_initiator && fin {
+            return set_tcp(entry, TcpState.LastAck)
+        }
+        return (entry, 0u64)
+    }
+    if tcp_state == TcpState.Closing {
+        if !from_initiator && ack && !syn && !fin {
+            return set_tcp(entry, TcpState.TimeWait)
+        }
+        return (entry, 0u64)
+    }
+    if tcp_state == TcpState.LastAck {
+        if !from_initiator && ack && !syn && !fin {
+            return set_tcp(entry, TcpState.Closed)
+        }
+        return (entry, 0u64)
+    }
+    (entry, 0u64)
+}
+
+fn advance_entry(entry: FlowEntry, packet: FlowPacket, direction: Direction) -> (FlowEntry, u64) {
+    if entry.key.protocol == .Some(PROTOCOL_TCP) && entry.tcp_state is .Some(_ts) {
+        return advance_tcp(entry, packet, direction)
+    }
+    if entry.state == FlowState.New && !entry.from_initiator(direction) {
+        return (FlowEntry { state: FlowState.Established, ..entry }, 0u64)
+    }
+    (entry, 0u64)
+}
+
+fn account(entry: FlowEntry, packet: FlowPacket, direction: Direction, now: f64) -> FlowEntry {
+    let last = if now > entry.last_seen { now } else { entry.last_seen }
+    let size = packet.orig_len
+    let packets = entry.packets + 1
+    let bytes = entry.bytes + size
+    if direction == Direction.Forward {
+        FlowEntry {
+            last_seen: last,
+            packets: packets,
+            bytes: bytes,
+            forward_packets: entry.forward_packets + 1,
+            forward_bytes: entry.forward_bytes + size,
+            ..entry
+        }
+    } else {
+        FlowEntry {
+            last_seen: last,
+            packets: packets,
+            bytes: bytes,
+            reverse_packets: entry.reverse_packets + 1,
+            reverse_bytes: entry.reverse_bytes + size,
+            ..entry
+        }
+    }
+}
+
+/// Expire and return active flows idle longer than their timeout.
+pub fn FlowTable.expire(mut table: FlowTable, now: f64) -> Vec<FlowEntry> {
+    let expired: Vec<FlowEntry> = Vec.new()
+    let keys = table.flows.keys()
+    for key in keys {
+        let idx = table.flows.get(key) ?? 0u64
+        let entry = table.all_flows[idx]
+        let timeout = table.timeouts.timeout_for(entry.key.protocol, entry.state, entry.tcp_state)
+        if now - entry.last_seen > timeout {
+            let updated = FlowEntry { state: FlowState.Expired, ..entry }
+            table.all_flows.items.set(idx, updated)
+            table.flows.remove(key)
+            table.flows_expired += 1
+            expired.push(updated)
+        }
+    }
+    expired
+}
+
+/// Track one packet and return its flow update, or None if unparsed.
+pub fn FlowTable.process(mut table: FlowTable, packet: FlowPacket) -> Option<FlowUpdate> {
+    if !packet.parsed {
+        table.unparsed += 1
+        return Option.None
+    }
+    let now = packet.timestamp
+    let expired_entries = table.expire(now)
+    let key = FlowKey.from_packet(packet)
+    let direction = key.direction_of(packet)
+    let found = table.flows.get_cloned(key)
+    let idx: u64 = 0
+    let created: bool = false
+    let closed_delta: u64 = 0
+    if found is .Some(existing) {
+        let entry = table.all_flows[existing]
+        if entry.state == FlowState.Closed && is_fresh_syn(packet) {
+            // Same 5-tuple reused after teardown: start a new flow entry.
+            table.flows.remove(key)
+            let made = new_entry(key, packet, direction, now)
+            idx = table.all_flows.len()
+            table.all_flows.push(made.0)
+            table.flows.insert(key, idx)
+            table.flows_created += 1
+            closed_delta = made.1
+            created = true
+        } else {
+            let advanced = advance_entry(entry, packet, direction)
+            idx = existing
+            closed_delta = advanced.1
+            created = false
+            table.all_flows.items.set(idx, advanced.0)
+        }
+    } else {
+        let made = new_entry(key, packet, direction, now)
+        idx = table.all_flows.len()
+        table.all_flows.push(made.0)
+        table.flows.insert(key, idx)
+        table.flows_created += 1
+        closed_delta = made.1
+        created = true
+    }
+    table.flows_closed += closed_delta
+    let entry = table.all_flows[idx]
+    let updated = account(entry, packet, direction, now)
+    table.all_flows.items.set(idx, updated)
+    table.packets += 1
+    let expired = expired_entries.map { e => e.key }
+    Option.Some(FlowUpdate {
+        packet: packet,
+        key: key,
+        direction: direction,
+        created: created,
+        state: updated.state,
+        tcp_state: updated.tcp_state,
+        expired: expired,
+    })
+}
+
+/// Track one core pcap `Packet`; returns None for unparsed packets.
+pub fn FlowTable.process_packet(mut table: FlowTable, packet: Packet) -> Option<FlowUpdate> {
+    table.process(FlowPacket.from_packet(packet))
+}
+
+pub fn FlowTable.summary(table: FlowTable) -> FlowSummary {
+    let active_new: u64 = 0
+    let active_established: u64 = 0
+    let active_closing: u64 = 0
+    let active_closed: u64 = 0
+    for key in table.flows.keys() {
+        let idx = table.flows.get(key) ?? 0u64
+        let entry = table.all_flows[idx]
+        match entry.state {
+            .New => active_new += 1,
+            .Established => active_established += 1,
+            .Closing => active_closing += 1,
+            .Closed => active_closed += 1,
+            .Expired => (),
+        }
+    }
+    FlowSummary {
+        packets: table.packets,
+        unparsed: table.unparsed,
+        flows_created: table.flows_created,
+        flows_expired: table.flows_expired,
+        flows_closed: table.flows_closed,
+        flows_active: table.flows.len(),
+        active_new: active_new,
+        active_established: active_established,
+        active_closing: active_closing,
+        active_closed: active_closed,
+    }
+}

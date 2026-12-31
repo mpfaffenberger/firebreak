@@ -1,0 +1,52 @@
+/// Flow 5-tuple hashing shared by the CPU reference and GPU kernels.
+///
+/// Mirrors `firebreak/flow.py`: 64-bit FNV-1a over five 32-bit words
+/// (source address, destination address, protocol, source port, destination
+/// port). Absent addresses and protocols hash as 0; absent ports (ICMP,
+/// non-first fragments) hash as 0xFFFFFFFF. The hash is directional.
+namespace firebreak
+
+pub const FNV1A64_OFFSET: u64 = 0xcbf29ce484222325
+pub const FNV1A64_PRIME: u64 = 0x00000100000001b3
+pub const ABSENT_PORT_WORD: u64 = 0xffffffff
+
+fn flow_address_word(addr: Option<u32>) -> u64 {
+    match addr {
+        .Some(a) => a.to_u64(),
+        .None => 0u64,
+    }
+}
+
+fn flow_protocol_word(protocol: Option<u8>) -> u64 {
+    match protocol {
+        .Some(p) => p.to_u64(),
+        .None => 0u64,
+    }
+}
+
+fn flow_port_word(port: Option<u16>) -> u64 {
+    match port {
+        .Some(p) => p.to_u64(),
+        .None => ABSENT_PORT_WORD,
+    }
+}
+
+fn flow_mix_word(h: u64, word: u64) -> u64 {
+    (h ^ word).wrapping_mul(FNV1A64_PRIME)
+}
+
+/// Return the 64-bit FNV-1a hash of an IPv4 5-tuple.
+pub fn flow_hash(
+    src_ip: Option<u32>,
+    dst_ip: Option<u32>,
+    protocol: Option<u8>,
+    src_port: Option<u16>,
+    dst_port: Option<u16>,
+) -> u64 {
+    let h = FNV1A64_OFFSET
+    h = flow_mix_word(h, flow_address_word(src_ip))
+    h = flow_mix_word(h, flow_address_word(dst_ip))
+    h = flow_mix_word(h, flow_protocol_word(protocol))
+    h = flow_mix_word(h, flow_port_word(src_port))
+    flow_mix_word(h, flow_port_word(dst_port))
+}

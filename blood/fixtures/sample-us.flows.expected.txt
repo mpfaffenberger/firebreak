@@ -1,0 +1,34 @@
+0 1700000000.000001 udp 10.0.0.5:53000 -> 8.8.8.8:53 reverse new
+1 1700000001.123456 tcp 10.0.1.2:40000 -> 93.184.216.34:443 forward new tcp=syn_sent
+2 1700000002.999999 tcp 10.0.2.3:39999 -> 93.184.216.34:443 forward established tcp=established
+3 1700000003.500000 tcp 10.0.3.4:5000 -> 1.2.3.4:22 reverse new tcp=syn_sent
+4 1700000004.000007 icmp 10.0.0.1 -> 10.0.0.2 forward new
+5 1700000005.000042 tcp 192.168.1.1:1234 -> 192.168.99.9:22 forward closed tcp=closed
+7 1700000007.000100 tcp 10.0.0.5:5555 -> 8.8.8.8:81 reverse established tcp=established
+8 1700000008.000101 tcp 10.0.0.5 -> 8.8.8.8 reverse established tcp=established
+9 1700000009.000102 tcp 1.1.1.1:3333 -> 192.168.1.10:443 forward new tcp=syn_sent
+11 1700000011.000104 icmp 10.1.2.3 -> 172.16.0.1 forward new
+12 1700000012.000105 udp 10.0.0.5:53000 -> 9.9.9.9:5353 reverse new
+13 1700000013.000106 2 10.0.0.5 -> 224.0.0.1 forward new
+14 1700000014.000107 tcp 1.1.1.1:1000 -> 192.168.6.6:80 forward new tcp=syn_sent
+17 1700000017.000110 tcp 10.0.0.5:2000 -> 192.168.6.6:80 forward new tcp=syn_received
+
+Packets: 14 tracked, 4 unparsed
+Flows: 14 created, 13 active, 1 expired, 1 closed
+Active states: new 10, established 3, closing 0, closed 0
+
+Flows:
+udp 8.8.8.8:53 <-> 10.0.0.5:53000 state=new packets=1 (0/1) bytes=44 (0/44) hash=0x39baa25e5396ac08
+tcp 10.0.1.2:40000 <-> 93.184.216.34:443 state=new tcp=syn_sent packets=1 (1/0) bytes=54 (54/0) hash=0xa758ff8843d31980
+tcp 10.0.2.3:39999 <-> 93.184.216.34:443 state=established tcp=established packets=1 (1/0) bytes=54 (54/0) hash=0xc522b0701530b374
+tcp 1.2.3.4:22 <-> 10.0.3.4:5000 state=new tcp=syn_sent packets=1 (0/1) bytes=54 (0/54) hash=0xbbd5c1046a82f31f
+icmp 10.0.0.1 <-> 10.0.0.2 state=new packets=1 (1/0) bytes=42 (42/0) hash=0x467e9c64e132d82f
+tcp 192.168.1.1:1234 <-> 192.168.99.9:22 state=expired tcp=closed packets=1 (1/0) bytes=54 (54/0) hash=0x8c5b02d368baa867
+tcp 8.8.8.8:81 <-> 10.0.0.5:5555 state=established tcp=established packets=1 (0/1) bytes=62 (0/62) hash=0x88009e5e80365c40
+tcp 8.8.8.8 <-> 10.0.0.5 state=established tcp=established packets=1 (0/1) bytes=54 (0/54) hash=0xe8e644fc7f988f06
+tcp 1.1.1.1:3333 <-> 192.168.1.10:443 state=new tcp=syn_sent packets=1 (1/0) bytes=58 (58/0) hash=0x7d1464e798f9da60
+icmp 10.1.2.3 <-> 172.16.0.1 state=new packets=1 (1/0) bytes=42 (42/0) hash=0x55f1a0b8b84a2d0e
+udp 9.9.9.9:5353 <-> 10.0.0.5:53000 state=new packets=1 (0/1) bytes=42 (0/42) hash=0x8d7a9a3c71555daf
+2 10.0.0.5 <-> 224.0.0.1 state=new packets=1 (1/0) bytes=42 (42/0) hash=0x8adad17ebd077611
+tcp 1.1.1.1:1000 <-> 192.168.6.6:80 state=new tcp=syn_sent packets=1 (1/0) bytes=54 (54/0) hash=0xc937630b883e5b50
+tcp 10.0.0.5:2000 <-> 192.168.6.6:80 state=new tcp=syn_received packets=1 (1/0) bytes=54 (54/0) hash=0xfd3f5a78cd17963c

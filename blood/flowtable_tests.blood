@@ -1,0 +1,542 @@
+namespace firebreak
+
+// Scenarios mirror tests/test_flowtable.py and the Python oracle outputs.
+const SYN: u8 = 0x02
+const SYN_ACK: u8 = 0x12
+const ACK: u8 = 0x10
+const PSH_ACK: u8 = 0x18
+const FIN: u8 = 0x01
+const FIN_ACK: u8 = 0x11
+const RST_ACK: u8 = 0x14
+
+fn ip(a: u32, b: u32, c: u32, d: u32) -> u32 {
+    (a << 24) | (b << 16) | (c << 8) | d
+}
+
+fn tcp(
+    index: u64,
+    ts: f64,
+    src: u32,
+    dst: u32,
+    sport: u16,
+    dport: u16,
+    flags: u8,
+) -> FlowPacket {
+    tcp_n(index, ts, src, dst, sport, dport, flags, 60)
+}
+
+fn tcp_n(
+    index: u64,
+    ts: f64,
+    src: u32,
+    dst: u32,
+    sport: u16,
+    dport: u16,
+    flags: u8,
+    orig_len: u64,
+) -> FlowPacket {
+    FlowPacket {
+        index: index,
+        timestamp: ts,
+        parsed: true,
+        orig_len: orig_len,
+        protocol: .Some(6u8),
+        src_ip: src,
+        dst_ip: dst,
+        src_port: .Some(sport),
+        dst_port: .Some(dport),
+        tcp_flags: .Some(flags),
+    }
+}
+
+fn udp(
+    index: u64,
+    ts: f64,
+    src: u32,
+    dst: u32,
+    sport: u16,
+    dport: u16,
+) -> FlowPacket {
+    FlowPacket {
+        index: index,
+        timestamp: ts,
+        parsed: true,
+        orig_len: 60,
+        protocol: .Some(17u8),
+        src_ip: src,
+        dst_ip: dst,
+        src_port: .Some(sport),
+        dst_port: .Some(dport),
+        tcp_flags: .None,
+    }
+}
+
+fn icmp(index: u64, ts: f64, src: u32, dst: u32) -> FlowPacket {
+    FlowPacket {
+        index: index,
+        timestamp: ts,
+        parsed: true,
+        orig_len: 60,
+        protocol: .Some(1u8),
+        src_ip: src,
+        dst_ip: dst,
+        src_port: .None,
+        dst_port: .None,
+        tcp_flags: .None,
+    }
+}
+
+fn fragment(index: u64, ts: f64, src: u32, dst: u32) -> FlowPacket {
+    FlowPacket {
+        index: index,
+        timestamp: ts,
+        parsed: true,
+        orig_len: 34,
+        protocol: .Some(6u8),
+        src_ip: src,
+        dst_ip: dst,
+        src_port: .None,
+        dst_port: .None,
+        tcp_flags: .None,
+    }
+}
+
+fn unparsed(index: u64, ts: f64) -> FlowPacket {
+    FlowPacket {
+        index: index,
+        timestamp: ts,
+        parsed: false,
+        orig_len: 0,
+        protocol: .None,
+        src_ip: 0,
+        dst_ip: 0,
+        src_port: .None,
+        dst_port: .None,
+        tcp_flags: .None,
+    }
+}
+
+fn new_table() -> FlowTable {
+    FlowTable.with_default_timeouts()
+}
+
+fn empty_update() -> FlowUpdate {
+    FlowUpdate {
+        packet: unparsed(0, 0.0),
+        key: FlowKey {
+            protocol: .None,
+            a: Endpoint { ip: 0, port: .None },
+            b: Endpoint { ip: 0, port: .None },
+        },
+        direction: Direction.Forward,
+        created: false,
+        state: FlowState.New,
+        tcp_state: .None,
+        expired: [],
+    }
+}
+
+fn expect(
+    option: Option<FlowUpdate>,
+    created: bool,
+    direction: Direction,
+    state: FlowState,
+    tcp_state: Option<TcpState>,
+) -> FlowUpdate {
+    match option {
+        .Some(update) => {
+            assert update.created == created
+            assert update.direction == direction
+            assert update.state == state
+            assert update.tcp_state == tcp_state
+            update.clone()
+        },
+        .None => {
+            assert false
+            empty_update()
+        },
+    }
+}
+
+test "tcp handshake data and teardown" {
+    let table = new_table()
+    let h1 = ip(10, 0, 0, 1)
+    let h2 = ip(10, 0, 0, 2)
+    let u0 = expect(table.process(tcp_n(0, 1000.0, h1, h2, 40000, 80, SYN, 60)), true, Direction.Forward, FlowState.New, .Some(TcpState.SynSent))
+    let u1 = expect(table.process(tcp_n(1, 1000.1, h2, h1, 80, 40000, SYN_ACK, 60)), false, Direction.Reverse, FlowState.New, .Some(TcpState.SynReceived))
+    let _ = expect(table.process(tcp_n(2, 1000.2, h1, h2, 40000, 80, ACK, 54)), false, Direction.Forward, FlowState.Established, .Some(TcpState.Established))
+    let _ = expect(table.process(tcp_n(3, 1000.3, h1, h2, 40000, 80, PSH_ACK, 58)), false, Direction.Forward, FlowState.Established, .Some(TcpState.Established))
+    let _ = expect(table.process(tcp_n(4, 1000.4, h2, h1, 80, 40000, PSH_ACK, 66)), false, Direction.Reverse, FlowState.Established, .Some(TcpState.Established))
+    let _ = expect(table.process(tcp_n(5, 1000.5, h1, h2, 40000, 80, FIN_ACK, 54)), false, Direction.Forward, FlowState.Closing, .Some(TcpState.FinWait1))
+    let u6 = expect(table.process(tcp_n(6, 1000.6, h2, h1, 80, 40000, FIN_ACK, 54)), false, Direction.Reverse, FlowState.Closed, .Some(TcpState.TimeWait))
+    assert u0.key.text() == "tcp 10.0.0.1:40000 <-> 10.0.0.2:80"
+    assert u1.key == u0.key
+    assert u6.key == u0.key
+    assert u6.expired.len() == 0
+    let s = table.summary()
+    assert s.packets == 7
+    assert s.unparsed == 0
+    assert s.flows_created == 1
+    assert s.flows_expired == 0
+    assert s.flows_closed == 1
+    assert s.flows_active == 1
+    assert s.active_established == 0
+    assert s.active_closing == 0
+    assert s.active_closed == 1
+    let entry = table.all_flows[0]
+    assert entry.packets == 7
+    assert entry.forward_packets == 4
+    assert entry.reverse_packets == 3
+    assert entry.bytes == 406
+    assert entry.forward_bytes == 226
+    assert entry.reverse_bytes == 180
+    assert entry.first_seen == 1000.0
+    assert entry.last_seen == 1000.6
+    assert entry.key.a.text() == "10.0.0.1:40000"
+    assert entry.key.b.text() == "10.0.0.2:80"
+    assert entry.key.hash() == 0x2dc73e433a0b2594u64
+}
+
+test "initiator on second canonical endpoint" {
+    let table = new_table()
+    let h2 = ip(10, 0, 0, 2)
+    let h9 = ip(10, 0, 0, 9)
+    let _ = expect(table.process(tcp(0, 10.0, h9, h2, 55555, 443, SYN)), true, Direction.Reverse, FlowState.New, .Some(TcpState.SynSent))
+    let _ = expect(table.process(tcp(1, 10.1, h2, h9, 443, 55555, SYN_ACK)), false, Direction.Forward, FlowState.New, .Some(TcpState.SynReceived))
+    let u2 = expect(table.process(tcp(2, 10.2, h9, h2, 55555, 443, ACK)), false, Direction.Reverse, FlowState.Established, .Some(TcpState.Established))
+    assert u2.key.text() == "tcp 10.0.0.2:443 <-> 10.0.0.9:55555"
+    let entry = table.all_flows[0]
+    assert entry.initiator_forward == false
+    assert entry.key.b.text() == "10.0.0.9:55555"
+    assert entry.key.a.text() == "10.0.0.2:443"
+    assert entry.forward_packets == 1
+    assert entry.reverse_packets == 2
+    assert table.summary().active_established == 1
+}
+
+test "rst closes flow and syn reuses key" {
+    let table = new_table()
+    let h1 = ip(10, 0, 0, 1)
+    let h2 = ip(10, 0, 0, 2)
+    let first = expect(table.process(tcp(0, 20.0, h1, h2, 40000, 80, SYN)), true, Direction.Forward, FlowState.New, .Some(TcpState.SynSent))
+    let reset = expect(table.process(tcp(1, 20.1, h2, h1, 80, 40000, RST_ACK)), false, Direction.Reverse, FlowState.Closed, .Some(TcpState.Closed))
+    let reused = expect(table.process(tcp(2, 20.5, h1, h2, 40000, 80, SYN)), true, Direction.Forward, FlowState.New, .Some(TcpState.SynSent))
+    assert reset.key == first.key
+    assert reused.key == first.key
+    assert reset.expired.len() == 0
+    let s = table.summary()
+    assert s.flows_created == 2
+    assert s.flows_closed == 1
+    assert s.flows_active == 1
+    assert s.active_new == 1
+    assert s.active_established == 0
+    assert s.active_closed == 0
+    assert table.all_flows.len() == 2
+    assert table.all_flows[0].state == FlowState.Closed
+    assert table.all_flows[1].state == FlowState.New
+    assert table.all_flows[1].packets == 1
+}
+
+test "midstream tcp and syn retransmit" {
+    let table = new_table()
+    let h1 = ip(10, 0, 0, 1)
+    let h2 = ip(10, 0, 0, 2)
+    let h3 = ip(10, 0, 0, 3)
+    let h4 = ip(10, 0, 0, 4)
+    let u0 = expect(table.process(tcp(0, 30.0, h1, h2, 1234, 22, ACK)), true, Direction.Forward, FlowState.Established, .Some(TcpState.Established))
+    let u1 = expect(table.process(tcp(1, 31.0, h3, h4, 1234, 22, SYN)), true, Direction.Forward, FlowState.New, .Some(TcpState.SynSent))
+    let u2 = expect(table.process(tcp(2, 31.2, h3, h4, 1234, 22, SYN)), false, Direction.Forward, FlowState.New, .Some(TcpState.SynSent))
+    assert u0.key != u1.key
+    assert u2.key == u1.key
+    assert table.all_flows[0].packets == 1
+    assert table.all_flows[1].packets == 2
+    assert table.summary().flows_created == 2
+}
+
+test "fin in one direction stays closing until peer fin" {
+    let table = new_table()
+    let h1 = ip(10, 0, 0, 1)
+    let h2 = ip(10, 0, 0, 2)
+    let _ = expect(table.process(tcp(0, 35.0, h1, h2, 4000, 80, ACK)), true, Direction.Forward, FlowState.Established, .Some(TcpState.Established))
+    let _ = expect(table.process(tcp(1, 35.1, h1, h2, 4000, 80, FIN_ACK)), false, Direction.Forward, FlowState.Closing, .Some(TcpState.FinWait1))
+    let u2 = expect(table.process(tcp(2, 35.2, h2, h1, 80, 4000, ACK)), false, Direction.Reverse, FlowState.Closing, .Some(TcpState.FinWait2))
+    assert u2.expired.len() == 0
+    assert table.all_flows[0].state == FlowState.Closing
+    assert table.summary().flows_closed == 0
+}
+
+test "udp flow is established by a reply" {
+    let table = new_table()
+    let h1 = ip(10, 0, 0, 1)
+    let h101 = ip(10, 1, 0, 1)
+    let u0 = expect(table.process(udp(0, 40.0, h1, h101, 53000, 53)), true, Direction.Forward, FlowState.New, .None)
+    let u1 = expect(table.process(udp(1, 40.1, h1, h101, 53000, 53)), false, Direction.Forward, FlowState.New, .None)
+    let u2 = expect(table.process(udp(2, 40.2, h101, h1, 53, 53000)), false, Direction.Reverse, FlowState.Established, .None)
+    assert u0.key.text() == "udp 10.0.0.1:53000 <-> 10.1.0.1:53"
+    assert u1.key == u0.key
+    assert u2.key == u0.key
+    assert u0.key.hash() == 0xac02e8044eb4b421u64
+    let entry = table.all_flows[0]
+    assert entry.packets == 3
+    assert entry.forward_packets == 2
+    assert entry.reverse_packets == 1
+    assert entry.bytes == 180
+    assert entry.forward_bytes == 120
+    assert entry.reverse_bytes == 60
+    assert entry.key.a.text() == "10.0.0.1:53000"
+    assert entry.key.b.text() == "10.1.0.1:53"
+    assert entry.tcp_state is .None
+    assert entry.state == FlowState.Established
+    assert table.summary().active_established == 1
+}
+
+test "icmp flow without ports" {
+    let table = new_table()
+    let h1 = ip(10, 0, 0, 1)
+    let h2 = ip(10, 0, 0, 2)
+    let u0 = expect(table.process(icmp(0, 50.0, h1, h2)), true, Direction.Forward, FlowState.New, .None)
+    let u1 = expect(table.process(icmp(1, 50.1, h2, h1)), false, Direction.Reverse, FlowState.Established, .None)
+    assert u0.key.text() == "icmp 10.0.0.1 <-> 10.0.0.2"
+    assert u1.key == u0.key
+    assert u0.key.hash() == 0x467e9c64e132d82fu64
+    let entry = table.all_flows[0]
+    assert entry.packets == 2
+    assert entry.forward_packets == 1
+    assert entry.reverse_packets == 1
+    assert entry.bytes == 120
+    assert entry.key.a.text() == "10.0.0.1"
+    assert entry.key.b.text() == "10.0.0.2"
+}
+
+test "unparsed packets are skipped" {
+    let table = new_table()
+    let result = table.process(unparsed(0, 0.0))
+    assert result.is_none()
+    assert table.all_flows.len() == 0
+    let s = table.summary()
+    assert s.packets == 0
+    assert s.unparsed == 1
+    assert s.flows_created == 0
+    assert s.flows_active == 0
+}
+
+test "non-first fragment keys without ports" {
+    let table = new_table()
+    let h1 = ip(10, 0, 0, 1)
+    let h2 = ip(10, 0, 0, 2)
+    let u0 = expect(table.process(fragment(0, 60.0, h1, h2)), true, Direction.Forward, FlowState.Established, .Some(TcpState.Established))
+    let u1 = expect(table.process(fragment(1, 60.1, h2, h1)), false, Direction.Reverse, FlowState.Established, .Some(TcpState.Established))
+    assert u0.key.text() == "tcp 10.0.0.1 <-> 10.0.0.2"
+    assert u1.key == u0.key
+    assert u0.key.hash() == 0x4961c564e61ad6dau64
+    let entry = table.all_flows[0]
+    assert entry.packets == 2
+    assert entry.forward_packets == 1
+    assert entry.reverse_packets == 1
+    assert entry.bytes == 68
+    assert entry.forward_bytes == 34
+    assert entry.reverse_bytes == 34
+    assert table.summary().active_established == 1
+}
+
+test "idle timeouts expire flows using packet timestamps" {
+    let table = new_table()
+    let h1 = ip(10, 0, 0, 1)
+    let h2 = ip(10, 0, 0, 2)
+    let h3 = ip(10, 0, 0, 3)
+    let h4 = ip(10, 0, 0, 4)
+    let h5 = ip(10, 0, 0, 5)
+    let h6 = ip(10, 0, 0, 6)
+    let h7 = ip(10, 0, 0, 7)
+    let h8 = ip(10, 0, 0, 8)
+    let h9 = ip(10, 0, 0, 9)
+    let h10 = ip(10, 0, 0, 10)
+    let h11 = ip(10, 0, 0, 11)
+    let h12 = ip(10, 0, 0, 12)
+    let syn = expect(table.process(tcp(0, 100.0, h1, h2, 40000, 80, SYN)), true, Direction.Forward, FlowState.New, .Some(TcpState.SynSent))
+    let at_timeout = expect(table.process(udp(1, 160.0, h3, h4, 1111, 2222)), true, Direction.Forward, FlowState.New, .None)
+    assert at_timeout.expired.len() == 0
+    let past_timeout = expect(table.process(udp(2, 160.5, h5, h6, 1111, 2222)), true, Direction.Forward, FlowState.New, .None)
+    assert past_timeout.expired.len() == 1
+    assert past_timeout.expired[0] == syn.key
+    assert table.all_flows[0].state == FlowState.Expired
+    let hs0 = expect(table.process(tcp(3, 200.0, h7, h8, 40000, 443, SYN)), true, Direction.Forward, FlowState.New, .Some(TcpState.SynSent))
+    assert hs0.expired.len() == 2
+    let hs1 = expect(table.process(tcp(4, 200.1, h8, h7, 443, 40000, SYN_ACK)), false, Direction.Reverse, FlowState.New, .Some(TcpState.SynReceived))
+    assert hs1.expired.len() == 0
+    let _ = expect(table.process(tcp(5, 200.2, h7, h8, 40000, 443, ACK)), false, Direction.Forward, FlowState.Established, .Some(TcpState.Established))
+    let before = expect(table.process(udp(6, 500.2, h9, h10, 1111, 2222)), true, Direction.Forward, FlowState.New, .None)
+    assert before.expired.len() == 0
+    let after = expect(table.process(udp(7, 500.3, h11, h12, 1111, 2222)), true, Direction.Forward, FlowState.New, .None)
+    assert after.expired.len() == 1
+    assert after.expired[0] == hs0.key
+    assert table.all_flows[3].state == FlowState.Expired
+    assert table.all_flows[3].tcp_state == .Some(TcpState.Established)
+    let s = table.summary()
+    assert s.packets == 8
+    assert s.flows_created == 6
+    assert s.flows_expired == 4
+    assert s.flows_active == 2
+    assert s.active_new == 2
+    assert s.active_established == 0
+}
+
+test "custom timeouts and direct expire" {
+    let timeouts = FlowTimeouts {
+        tcp_new: 1.0,
+        tcp_established: 2.0,
+        tcp_closing: 1.0,
+        tcp_time_wait: 6.0,
+        tcp_closed: 1.0,
+        udp: 5.0,
+        icmp: 3.0,
+        other: 4.0,
+    }
+    assert timeouts.timeout_for(.Some(6u8), FlowState.New, .None) == 1.0
+    assert timeouts.timeout_for(.Some(6u8), FlowState.Established, .None) == 2.0
+    assert timeouts.timeout_for(.Some(6u8), FlowState.Closing, .None) == 1.0
+    assert timeouts.timeout_for(.Some(6u8), FlowState.Closed, .None) == 1.0
+    assert timeouts.timeout_for(.Some(6u8), FlowState.Closed, .Some(TcpState.TimeWait)) == 6.0
+    assert timeouts.timeout_for(.Some(6u8), FlowState.Closed, .Some(TcpState.LastAck)) == 1.0
+    assert timeouts.timeout_for(.Some(6u8), FlowState.Closing, .Some(TcpState.FinWait1)) == 1.0
+    assert timeouts.timeout_for(.Some(17u8), FlowState.New, .None) == 5.0
+    assert timeouts.timeout_for(.Some(1u8), FlowState.New, .None) == 3.0
+    assert timeouts.timeout_for(.Some(47u8), FlowState.New, .None) == 4.0
+    let table = FlowTable.new(timeouts)
+    let h1 = ip(10, 0, 0, 1)
+    let h2 = ip(10, 0, 0, 2)
+    let _ = expect(table.process(udp(0, 0.0, h1, h2, 1000, 2000)), true, Direction.Forward, FlowState.New, .None)
+    let early = table.expire(5.0)
+    assert early.len() == 0
+    let expired = table.expire(5.001)
+    assert expired.len() == 1
+    assert expired[0].state == FlowState.Expired
+    let s = table.summary()
+    assert s.flows_expired == 1
+    assert s.flows_active == 0
+}
+
+test "graceful close waits for time_wait timeout" {
+    let table = new_table()
+    let h1 = ip(10, 0, 0, 1)
+    let h2 = ip(10, 0, 0, 2)
+    let h9 = ip(10, 0, 0, 9)
+    let h10 = ip(10, 0, 0, 10)
+    let h11 = ip(10, 0, 0, 11)
+    let h12 = ip(10, 0, 0, 12)
+    let h13 = ip(10, 0, 0, 13)
+    let h14 = ip(10, 0, 0, 14)
+    let u0 = expect(table.process(tcp(0, 100.0, h1, h2, 40000, 80, SYN)), true, Direction.Forward, FlowState.New, .Some(TcpState.SynSent))
+    let _ = expect(table.process(tcp(1, 100.1, h2, h1, 80, 40000, SYN_ACK)), false, Direction.Reverse, FlowState.New, .Some(TcpState.SynReceived))
+    let _ = expect(table.process(tcp(2, 100.2, h1, h2, 40000, 80, ACK)), false, Direction.Forward, FlowState.Established, .Some(TcpState.Established))
+    let _ = expect(table.process(tcp(3, 100.3, h1, h2, 40000, 80, FIN_ACK)), false, Direction.Forward, FlowState.Closing, .Some(TcpState.FinWait1))
+    let _ = expect(table.process(tcp(4, 100.4, h2, h1, 80, 40000, ACK)), false, Direction.Reverse, FlowState.Closing, .Some(TcpState.FinWait2))
+    let u5 = expect(table.process(tcp(5, 100.5, h2, h1, 80, 40000, FIN_ACK)), false, Direction.Reverse, FlowState.Closed, .Some(TcpState.TimeWait))
+    let u6 = expect(table.process(udp(6, 110.6, h9, h10, 1111, 2222)), true, Direction.Forward, FlowState.New, .None)
+    assert u6.expired.len() == 0
+    let u7 = expect(table.process(udp(7, 220.5, h11, h12, 1111, 2222)), true, Direction.Forward, FlowState.New, .None)
+    assert u7.expired.len() == 1
+    assert u7.expired[0] == u6.key
+    assert u7.expired[0] != u0.key
+    let u8 = expect(table.process(udp(8, 220.6, h13, h14, 1111, 2222)), true, Direction.Forward, FlowState.New, .None)
+    assert u8.expired.len() == 1
+    assert u8.expired[0] == u0.key
+    assert u5.key == u0.key
+    assert table.all_flows[0].state == FlowState.Expired
+    assert table.all_flows[0].tcp_state == .Some(TcpState.TimeWait)
+    assert table.all_flows[0].packets == 6
+    let s = table.summary()
+    assert s.packets == 9
+    assert s.flows_created == 4
+    assert s.flows_expired == 2
+    assert s.flows_closed == 1
+    assert s.flows_active == 2
+    assert s.active_new == 2
+}
+
+test "simultaneous close reaches time_wait" {
+    let table = new_table()
+    let h1 = ip(10, 0, 0, 1)
+    let h2 = ip(10, 0, 0, 2)
+    let _ = expect(table.process(tcp(0, 200.0, h1, h2, 4000, 80, ACK)), true, Direction.Forward, FlowState.Established, .Some(TcpState.Established))
+    let _ = expect(table.process(tcp(1, 200.1, h1, h2, 4000, 80, FIN_ACK)), false, Direction.Forward, FlowState.Closing, .Some(TcpState.FinWait1))
+    let _ = expect(table.process(tcp(2, 200.2, h2, h1, 80, 4000, FIN)), false, Direction.Reverse, FlowState.Closing, .Some(TcpState.Closing))
+    let u3 = expect(table.process(tcp(3, 200.3, h2, h1, 80, 4000, ACK)), false, Direction.Reverse, FlowState.Closed, .Some(TcpState.TimeWait))
+    assert u3.expired.len() == 0
+    assert table.all_flows[0].state == FlowState.Closed
+    assert table.summary().flows_closed == 1
+    assert table.summary().active_closed == 1
+}
+
+test "passive close reaches closed and expires" {
+    let table = new_table()
+    let h1 = ip(10, 0, 0, 1)
+    let h2 = ip(10, 0, 0, 2)
+    let _ = expect(table.process(tcp(0, 300.0, h1, h2, 4000, 80, ACK)), true, Direction.Forward, FlowState.Established, .Some(TcpState.Established))
+    let _ = expect(table.process(tcp(1, 300.1, h2, h1, 80, 4000, FIN_ACK)), false, Direction.Reverse, FlowState.Closing, .Some(TcpState.CloseWait))
+    let _ = expect(table.process(tcp(2, 300.2, h1, h2, 4000, 80, FIN_ACK)), false, Direction.Forward, FlowState.Closed, .Some(TcpState.LastAck))
+    let _ = expect(table.process(tcp(3, 300.3, h2, h1, 80, 4000, ACK)), false, Direction.Reverse, FlowState.Closed, .Some(TcpState.Closed))
+    assert table.expire(310.3).len() == 0
+    let expired = table.expire(310.4)
+    assert expired.len() == 1
+    assert expired[0].state == FlowState.Expired
+    assert expired[0].tcp_state == .Some(TcpState.Closed)
+    assert table.all_flows[0].state == FlowState.Expired
+    assert table.all_flows[0].tcp_state == .Some(TcpState.Closed)
+    let s = table.summary()
+    assert s.flows_closed == 1
+    assert s.flows_expired == 1
+    assert s.flows_active == 0
+}
+
+test "fresh syn after time_wait creates a new flow" {
+    let table = new_table()
+    let h1 = ip(10, 0, 0, 1)
+    let h2 = ip(10, 0, 0, 2)
+    let u0 = expect(table.process(tcp(0, 400.0, h1, h2, 40000, 80, SYN)), true, Direction.Forward, FlowState.New, .Some(TcpState.SynSent))
+    let _ = expect(table.process(tcp(1, 400.1, h2, h1, 80, 40000, SYN_ACK)), false, Direction.Reverse, FlowState.New, .Some(TcpState.SynReceived))
+    let _ = expect(table.process(tcp(2, 400.2, h1, h2, 40000, 80, ACK)), false, Direction.Forward, FlowState.Established, .Some(TcpState.Established))
+    let _ = expect(table.process(tcp(3, 400.3, h1, h2, 40000, 80, FIN_ACK)), false, Direction.Forward, FlowState.Closing, .Some(TcpState.FinWait1))
+    let _ = expect(table.process(tcp(4, 400.4, h2, h1, 80, 40000, FIN_ACK)), false, Direction.Reverse, FlowState.Closed, .Some(TcpState.TimeWait))
+    let u5 = expect(table.process(tcp(5, 400.5, h1, h2, 40000, 80, SYN)), true, Direction.Forward, FlowState.New, .Some(TcpState.SynSent))
+    assert u5.key == u0.key
+    assert u5.expired.len() == 0
+    assert table.all_flows.len() == 2
+    assert table.all_flows[0].state == FlowState.Closed
+    assert table.all_flows[0].tcp_state == .Some(TcpState.TimeWait)
+    assert table.all_flows[1].state == FlowState.New
+    assert table.all_flows[1].packets == 1
+    let s = table.summary()
+    assert s.flows_created == 2
+    assert s.flows_closed == 1
+    assert s.flows_active == 1
+    assert s.active_new == 1
+}
+
+test "default timeout selection" {
+    let to = FlowTimeouts.default()
+    assert to.tcp_new == 60.0
+    assert to.tcp_established == 300.0
+    assert to.tcp_closing == 30.0
+    assert to.tcp_time_wait == 120.0
+    assert to.tcp_closed == 10.0
+    assert to.udp == 30.0
+    assert to.icmp == 30.0
+    assert to.other == 30.0
+    assert to.timeout_for(.Some(6u8), FlowState.New, .Some(TcpState.SynSent)) == 60.0
+    assert to.timeout_for(.Some(6u8), FlowState.New, .Some(TcpState.SynReceived)) == 60.0
+    assert to.timeout_for(.Some(6u8), FlowState.Established, .Some(TcpState.Established)) == 300.0
+    assert to.timeout_for(.Some(6u8), FlowState.Closing, .Some(TcpState.FinWait1)) == 30.0
+    assert to.timeout_for(.Some(6u8), FlowState.Closing, .Some(TcpState.FinWait2)) == 30.0
+    assert to.timeout_for(.Some(6u8), FlowState.Closing, .Some(TcpState.CloseWait)) == 30.0
+    assert to.timeout_for(.Some(6u8), FlowState.Closing, .Some(TcpState.Closing)) == 30.0
+    assert to.timeout_for(.Some(6u8), FlowState.Closed, .Some(TcpState.LastAck)) == 30.0
+    assert to.timeout_for(.Some(6u8), FlowState.Closed, .Some(TcpState.TimeWait)) == 120.0
+    assert to.timeout_for(.Some(6u8), FlowState.Closed, .Some(TcpState.Closed)) == 10.0
+    assert to.timeout_for(.Some(6u8), FlowState.Closed, .None) == 10.0
+    assert to.timeout_for(.Some(6u8), FlowState.Closing, .None) == 30.0
+    assert to.timeout_for(.Some(17u8), FlowState.New, .None) == 30.0
+    assert to.timeout_for(.Some(1u8), FlowState.New, .None) == 30.0
+    assert to.timeout_for(.Some(47u8), FlowState.New, .None) == 30.0
+    assert to.timeout_for(.None, FlowState.New, .None) == 30.0
+}

@@ -280,7 +280,9 @@ follow-ups.
       (`blood/fixtures/`, `tests/test_blood_port.py`).
 - [ ] `pcap --json` output and `--reload` parity.
 - [ ] Payload capture and signature scanner parity.
-- [ ] Flow table / conntrack / TCP state / NAT.
+- [x] Phase 1: flow hash, flow table / TCP conntrack, idle-timeout expiry and
+      `firebreak flows` text CLI in `blood/`.
+- [ ] NAT.
 - [ ] Live-path/executor models and GPU batch path.
 
 ## First three tasks
