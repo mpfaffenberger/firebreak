@@ -290,7 +290,10 @@ follow-ups.
 - [x] Payload capture on the core `Packet` and the CPU `firebreak scan`
       text/`--json`/`--alerts` JSON Lines CLI with alert records
       (`blood/alerts.blood`) and scan fixtures.
-- [ ] `scan --engine gpu` and stream-level scanning.
+- [x] Phase 3 CPU TCP stream reassembly and stream-level signature matching
+      (`blood/streams.blood`) with the `firebreak stream-scan` text CLI,
+      Python-oracle parity fixtures and in-memory Blood tests.
+- [ ] `scan --engine gpu`, `stream-scan --json` / `--alerts` JSONL.
 - [x] Phase 1: flow hash, flow table / TCP conntrack, idle-timeout expiry and
       `firebreak flows` text CLI in `blood/`.
 - [x] Phase 2: CPU reference NAT stage in `blood/nat.blood` (SNAT/DNAT

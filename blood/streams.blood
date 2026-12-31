@@ -1,0 +1,631 @@
+namespace firebreak
+
+/// Directional TCP stream key: source endpoint to destination endpoint.
+@derive(Copy, Eq)
+pub struct StreamKey {
+    pub src_ip: u32,
+    pub src_port: u16,
+    pub dst_ip: u32,
+    pub dst_port: u16,
+}
+
+/// Return the stream key for a trackable TCP packet, else None.
+pub fn StreamKey.from_packet(packet: Packet) -> Option<StreamKey> {
+    if !packet.parsed || packet.protocol != 6u8 {
+        return .None
+    }
+    if packet.src_port is .None || packet.dst_port is .None || packet.tcp_seq is .None {
+        return .None
+    }
+    let sp: u16 = match packet.src_port {
+        .Some(p) => p,
+        .None => 0u16,
+    }
+    let dp: u16 = match packet.dst_port {
+        .Some(p) => p,
+        .None => 0u16,
+    }
+    .Some(StreamKey {
+        src_ip: packet.src_ip,
+        src_port: sp,
+        dst_ip: packet.dst_ip,
+        dst_port: dp,
+    })
+}
+
+pub fn StreamKey.reverse(key: StreamKey) -> StreamKey {
+    StreamKey {
+        src_ip: key.dst_ip,
+        src_port: key.dst_port,
+        dst_ip: key.src_ip,
+        dst_port: key.src_port,
+    }
+}
+
+pub fn StreamKey.text(key: StreamKey) -> str {
+    let out: str = ""
+    out.push(ipv4_text(key.src_ip))
+    out.push(":")
+    out.push_u64(key.src_port.to_u64())
+    out.push(" -> ")
+    out.push(ipv4_text(key.dst_ip))
+    out.push(":")
+    out.push_u64(key.dst_port.to_u64())
+    out
+}
+
+/// Return the signed 32-bit sequence distance from `base` to `seq`.
+pub fn stream_seq_delta(seq: u32, base: u32) -> i64 {
+    let diff: u64 = if seq >= base {
+        seq.to_u64() - base.to_u64()
+    } else {
+        4294967296u64 - (base.to_u64() - seq.to_u64())
+    }
+    let signed: i64 = diff.to_i64()
+    if diff >= 2147483648u64 {
+        signed - 4294967296i64
+    } else {
+        signed
+    }
+}
+
+/// Add `inc` to a sequence number modulo 2^32.
+pub fn stream_seq_add(seq: u32, inc: u64) -> u32 {
+    ((seq.to_u64() + inc) % 4294967296u64).to_u32()
+}
+
+/// Packet metadata kept for delivered chunks and stream matches.
+@derive(Copy, Eq)
+pub struct StreamPacket {
+    pub index: u64,
+    pub ts_sec: u64,
+    pub ts_frac: u64,
+    pub ts_resolution: u64,
+}
+
+pub fn StreamPacket.from_packet(packet: Packet) -> StreamPacket {
+    StreamPacket {
+        index: packet.index,
+        ts_sec: packet.ts_sec,
+        ts_frac: packet.ts_frac,
+        ts_resolution: packet.ts_resolution,
+    }
+}
+
+pub fn StreamPacket.timestamp_text(p: StreamPacket) -> str {
+    let digits: u64 = if p.ts_resolution == TS_RES_NANOS { 9u64 } else { 6u64 }
+    let s = ""
+    s.push_u64(p.ts_sec)
+    s.push(".")
+    s.push_u64_pad_start(p.ts_frac, digits, std.text.Char(48))
+    s
+}
+
+/// Delivered offset range and the packet that delivered it.
+@derive(Copy, Eq)
+pub struct Chunk {
+    pub start: u64,
+    pub end: u64,
+    pub packet: StreamPacket,
+}
+
+/// Out-of-order segment buffered until the gap before it fills.
+pub struct PendingSegment {
+    pub offset: u64,
+    pub data: Vec<u8>,
+    pub packet: StreamPacket,
+}
+
+/// One directional TCP stream and its delivered bytes.
+pub struct TcpStream {
+    pub key: StreamKey,
+    pub base_seq: Option<u32>,
+    pub syn_seen: bool,
+    pub data: Vec<u8>,
+    pub next_offset: u64,
+    pub pending: Vec<PendingSegment>,
+    pub chunks: Vec<Chunk>,
+    pub packets: u64,
+    pub payload_packets: u64,
+    pub out_of_order_segments: u64,
+    pub retransmitted_segments: u64,
+    pub overlap_bytes: u64,
+    pub duplicate_bytes: u64,
+    pub first_packet: StreamPacket,
+    pub last_packet: StreamPacket,
+}
+
+/// Return the packet that delivered the byte at stream `offset`.
+pub fn TcpStream.packet_for_offset(stream: TcpStream, offset: u64) -> StreamPacket {
+    for i in 0..stream.chunks.len() {
+        if stream.chunks[i].start <= offset && offset < stream.chunks[i].end {
+            return stream.chunks[i].packet
+        }
+    }
+    stream.first_packet
+}
+
+pub fn TcpStream.buffered_bytes(stream: TcpStream) -> u64 {
+    let total: u64 = 0u64
+    for i in 0..stream.pending.len() {
+        total += stream.pending[i].data.len()
+    }
+    total
+}
+
+pub fn TcpStream.has_gap(stream: TcpStream) -> bool {
+    stream.pending.len() > 0u64
+}
+
+/// Take one pending segment out of the buffer without the failing call.
+priv fn stream_take_pending(
+    mut items: Vec<PendingSegment>,
+    index: u64,
+) -> Option<PendingSegment> {
+    let removed: PendingSegment = std.Vec.remove(mut items, index) catch {
+        std.NotFound { .. } => return .None,
+    }
+    .Some(removed)
+}
+
+/// Scalar directional TCP stream reassembler.
+pub struct TcpReassembler {
+    pub streams: Vec<TcpStream>,
+    pub tracked_packets: u64,
+}
+
+pub fn TcpReassembler.new() -> TcpReassembler {
+    TcpReassembler {
+        streams: Vec.new(),
+        tracked_packets: 0u64,
+    }
+}
+
+pub fn TcpReassembler.find_stream(r: TcpReassembler, key: StreamKey) -> Option<u64> {
+    for i in 0..r.streams.len() {
+        if r.streams[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Feed one packet to its directional stream; return the stream index.
+pub fn TcpReassembler.add_packet(mut r: TcpReassembler, packet: Packet) -> Option<u64> {
+    let key_opt: Option<StreamKey> = StreamKey.from_packet(packet)
+    let .Some(key) = key_opt else {
+        return .None
+    }
+    let info: StreamPacket = StreamPacket.from_packet(packet)
+    let existing: Option<u64> = TcpReassembler.find_stream(r, key)
+    let idx: u64 = match existing {
+        .Some(i) => i,
+        .None => {
+            r.streams.push(TcpStream {
+                key: key,
+                base_seq: .None,
+                syn_seen: false,
+                data: Vec.new(),
+                next_offset: 0u64,
+                pending: Vec.new(),
+                chunks: Vec.new(),
+                packets: 0u64,
+                payload_packets: 0u64,
+                out_of_order_segments: 0u64,
+                retransmitted_segments: 0u64,
+                overlap_bytes: 0u64,
+                duplicate_bytes: 0u64,
+                first_packet: info,
+                last_packet: info,
+            })
+            r.streams.len() - 1u64
+        },
+    }
+
+    r.streams[idx].packets += 1u64
+    r.streams[idx].last_packet = info
+    r.tracked_packets += 1u64
+    let flags: u8 = match packet.tcp_flags {
+        .Some(f) => f,
+        .None => 0u8,
+    }
+    let is_syn: bool = (flags & TCP_SYN) != 0u8
+    let seq: u32 = match packet.tcp_seq {
+        .Some(s) => s,
+        .None => 0u32,
+    }
+    let data_start: u32 = stream_seq_add(seq, if is_syn { 1u64 } else { 0u64 })
+    if r.streams[idx].base_seq is .None {
+        r.streams[idx].base_seq = .Some(data_start)
+        r.streams[idx].syn_seen = is_syn
+    }
+    let payload: [u8] = packet.payload.view_of()
+    if payload.len() == 0u64 {
+        return .Some(idx)
+    }
+    r.streams[idx].payload_packets += 1u64
+    let base: u32 = match r.streams[idx].base_seq {
+        .Some(b) => b,
+        .None => 0u32,
+    }
+    let offset: i64 = stream_seq_delta(data_start, base)
+    TcpReassembler.place(mut r, idx, offset, payload, info)
+    .Some(idx)
+}
+
+priv fn TcpReassembler.place(
+    mut r: TcpReassembler,
+    idx: u64,
+    offset: i64,
+    payload: [u8],
+    packet: StreamPacket,
+) {
+    let off: i64 = offset
+    let body: [u8] = payload
+    if off < 0i64 {
+        let skip: u64 = (0i64 - off).to_u64()
+        if skip >= body.len() {
+            r.streams[idx].retransmitted_segments += 1u64
+            r.streams[idx].duplicate_bytes += body.len()
+            return
+        }
+        r.streams[idx].overlap_bytes += skip
+        body = body[skip..]
+        off = 0i64
+    }
+    let start: u64 = off.to_u64()
+    let end: u64 = start + body.len()
+    if end <= r.streams[idx].next_offset {
+        r.streams[idx].retransmitted_segments += 1u64
+        r.streams[idx].duplicate_bytes += body.len()
+        return
+    }
+    let placed: u64 = start
+    if start < r.streams[idx].next_offset {
+        let overlap: u64 = r.streams[idx].next_offset - start
+        r.streams[idx].overlap_bytes += overlap
+        body = body[overlap..]
+        placed = r.streams[idx].next_offset
+    }
+    if placed == r.streams[idx].next_offset {
+        TcpReassembler.append(mut r, idx, body, packet)
+        TcpReassembler.drain(mut r, idx)
+        return
+    }
+    // First-seen bytes win for a repeated in-flight offset.
+    for i in 0..r.streams[idx].pending.len() {
+        if r.streams[idx].pending[i].offset == placed {
+            r.streams[idx].retransmitted_segments += 1u64
+            r.streams[idx].duplicate_bytes += body.len()
+            return
+        }
+    }
+    r.streams[idx].pending.push(PendingSegment {
+        offset: placed,
+        data: body.to_vec(),
+        packet: packet,
+    })
+    r.streams[idx].out_of_order_segments += 1u64
+}
+
+priv fn TcpReassembler.drain(mut r: TcpReassembler, idx: u64) {
+    while true {
+        let best: Option<u64> = .None
+        for i in 0..r.streams[idx].pending.len() {
+            if r.streams[idx].pending[i].offset <= r.streams[idx].next_offset {
+                if best is .None {
+                    best = .Some(i)
+                } else {
+                    let current: u64 = match best {
+                        .Some(b) => b,
+                        .None => 0u64,
+                    }
+                    if r.streams[idx].pending[i].offset < r.streams[idx].pending[current].offset {
+                        best = .Some(i)
+                    }
+                }
+            }
+        }
+        let .Some(selected) = best else {
+            return
+        }
+        let taken: Option<PendingSegment> = stream_take_pending(
+            mut r.streams[idx].pending,
+            selected,
+        )
+        let .Some(segment) = taken else {
+            return
+        }
+        let seg_offset: u64 = segment.offset
+        let data_len: u64 = segment.data.len()
+        let end: u64 = seg_offset + data_len
+        if end <= r.streams[idx].next_offset {
+            r.streams[idx].retransmitted_segments += 1u64
+            r.streams[idx].duplicate_bytes += data_len
+        } else {
+            let view: [u8] = segment.data.view_of()
+            let body: [u8] = view
+            if seg_offset < r.streams[idx].next_offset {
+                let overlap: u64 = r.streams[idx].next_offset - seg_offset
+                r.streams[idx].overlap_bytes += overlap
+                body = view[overlap..]
+            }
+            TcpReassembler.append(mut r, idx, body, segment.packet)
+        }
+    }
+}
+
+priv fn TcpReassembler.append(
+    mut r: TcpReassembler,
+    idx: u64,
+    data: [u8],
+    packet: StreamPacket,
+) {
+    if data.len() == 0u64 {
+        return
+    }
+    let start: u64 = r.streams[idx].next_offset
+    let end: u64 = start + data.len()
+    std.Vec.push_bytes(mut r.streams[idx].data, data)
+    r.streams[idx].next_offset = end
+    let chunk_count: u64 = r.streams[idx].chunks.len()
+    if chunk_count > 0u64 {
+        let last: u64 = chunk_count - 1u64
+        if r.streams[idx].chunks[last].packet == packet
+            && r.streams[idx].chunks[last].end == start {
+            r.streams[idx].chunks[last].end = end
+            return
+        }
+    }
+    r.streams[idx].chunks.push(Chunk { start: start, end: end, packet: packet })
+}
+
+/// Return the contiguous reassembled bytes delivered for a stream.
+pub fn TcpReassembler.stream_bytes(r: TcpReassembler, key: StreamKey) -> Vec<u8> {
+    let found: Option<u64> = TcpReassembler.find_stream(r, key)
+    match found {
+        .Some(idx) => r.streams[idx].data.clone(),
+        .None => Vec.new(),
+    }
+}
+
+/// Aggregate reassembly counters for a reassembler.
+pub struct ReassemblySummary {
+    pub streams: u64,
+    pub packets: u64,
+    pub payload_packets: u64,
+    pub out_of_order_segments: u64,
+    pub retransmitted_segments: u64,
+    pub overlap_bytes: u64,
+    pub duplicate_bytes: u64,
+    pub reassembled_bytes: u64,
+    pub buffered_bytes: u64,
+    pub buffered_segments: u64,
+    pub streams_with_gaps: u64,
+}
+
+pub fn TcpReassembler.summary(r: TcpReassembler) -> ReassemblySummary {
+    let payload_packets: u64 = 0u64
+    let out_of_order: u64 = 0u64
+    let retransmitted: u64 = 0u64
+    let overlap: u64 = 0u64
+    let duplicate: u64 = 0u64
+    let reassembled: u64 = 0u64
+    let buffered_bytes: u64 = 0u64
+    let buffered_segments: u64 = 0u64
+    let with_gaps: u64 = 0u64
+    for i in 0..r.streams.len() {
+        let s = r.streams[i]
+        payload_packets += s.payload_packets
+        out_of_order += s.out_of_order_segments
+        retransmitted += s.retransmitted_segments
+        overlap += s.overlap_bytes
+        duplicate += s.duplicate_bytes
+        reassembled += s.data.len()
+        buffered_bytes += s.buffered_bytes()
+        buffered_segments += s.pending.len()
+        if s.has_gap() {
+            with_gaps += 1u64
+        }
+    }
+    ReassemblySummary {
+        streams: r.streams.len(),
+        packets: r.tracked_packets,
+        payload_packets: payload_packets,
+        out_of_order_segments: out_of_order,
+        retransmitted_segments: retransmitted,
+        overlap_bytes: overlap,
+        duplicate_bytes: duplicate,
+        reassembled_bytes: reassembled,
+        buffered_bytes: buffered_bytes,
+        buffered_segments: buffered_segments,
+        streams_with_gaps: with_gaps,
+    }
+}
+
+/// Earliest match of one signature inside one reassembled stream.
+pub struct StreamMatch {
+    pub stream: StreamKey,
+    pub packet: StreamPacket,
+    pub signature: str,
+    pub kind: str,
+    pub offset: u64,
+    pub length: u64,
+}
+
+/// Raised when a finished stream scanner is fed another packet.
+pub struct StreamScannerError {
+    pub message: str,
+}
+
+/// Scan reassembled directional TCP streams for payload signatures.
+pub struct StreamScanner {
+    pub signatures: Vec<Signature>,
+    pub reassembler: TcpReassembler,
+    pub eligible: Vec<Vec<bool>>,
+    pub packets: u64,
+    pub unparsed: u64,
+    pub ignored: u64,
+    pub tracked_packets: u64,
+    pub streams_with_matches: u64,
+    pub total_matches: u64,
+    pub finished: bool,
+    pub matches: Vec<StreamMatch>,
+    pub signature_hits: Vec<u64>,
+}
+
+pub fn new_stream_scanner(set: SignatureSet) -> StreamScanner {
+    let sigs: Vec<Signature> = set.signatures.clone()
+    let hits: Vec<u64> = []
+    for _ in 0..sigs.len() {
+        hits.push(0u64)
+    }
+    StreamScanner {
+        signatures: sigs,
+        reassembler: TcpReassembler.new(),
+        eligible: Vec.new(),
+        packets: 0u64,
+        unparsed: 0u64,
+        ignored: 0u64,
+        tracked_packets: 0u64,
+        streams_with_matches: 0u64,
+        total_matches: 0u64,
+        finished: false,
+        matches: Vec.new(),
+        signature_hits: hits,
+    }
+}
+
+/// Track one packet and mark eligible signatures for its stream.
+pub fn StreamScanner.scan_packet(
+    mut s: StreamScanner,
+    packet: Packet,
+) -> Option<u64> fails { StreamScannerError } {
+    if s.finished {
+        fail StreamScannerError { message: "stream scanner is already finished" }
+    }
+    s.packets += 1u64
+    if !packet.parsed {
+        s.unparsed += 1u64
+        return .None
+    }
+    let stream_opt: Option<u64> = TcpReassembler.add_packet(mut s.reassembler, packet)
+    let .Some(stream_idx) = stream_opt else {
+        s.ignored += 1u64
+        return .None
+    }
+    s.tracked_packets += 1u64
+    while s.eligible.len() <= stream_idx {
+        let row: Vec<bool> = []
+        for _ in 0..s.signatures.len() {
+            row.push(false)
+        }
+        s.eligible.push(row)
+    }
+    let probe: SignaturePacket = SignaturePacket.from_packet(packet)
+    for i in 0..s.signatures.len() {
+        if !s.eligible[stream_idx][i] {
+            if header_matches(s.signatures[i].predicate, probe) {
+                s.eligible[stream_idx][i] = true
+            }
+        }
+    }
+    .Some(stream_idx)
+}
+
+/// Scan every reassembled stream and return all matches.
+pub fn StreamScanner.finish(mut s: StreamScanner) -> Vec<StreamMatch> {
+    if s.finished {
+        return s.matches.clone()
+    }
+    let matches: Vec<StreamMatch> = []
+    let stream_count: u64 = s.reassembler.streams.len()
+    for si in 0..stream_count {
+        if s.reassembler.streams[si].data.len() == 0u64 {
+            continue
+        }
+        let data_vec: Vec<u8> = s.reassembler.streams[si].data.clone()
+        let data: [u8] = data_vec.view_of()
+        let key: StreamKey = s.reassembler.streams[si].key
+        let stream_matched: bool = false
+        for sig_i in 0..s.signatures.len() {
+            if !s.eligible[si][sig_i] {
+                continue
+            }
+            let span_opt: Option<MatchSpan> = signature_find(s.signatures[sig_i], data)
+            if span_opt is .Some(span) {
+                let pkt: StreamPacket = TcpStream.packet_for_offset(
+                    s.reassembler.streams[si],
+                    span.offset,
+                )
+                s.signature_hits[sig_i] += 1u64
+                matches.push(StreamMatch {
+                    stream: key,
+                    packet: pkt,
+                    signature: s.signatures[sig_i].name.clone(),
+                    kind: kind_name(s.signatures[sig_i].kind),
+                    offset: span.offset,
+                    length: span.length,
+                })
+                stream_matched = true
+            }
+        }
+        if stream_matched {
+            s.streams_with_matches += 1u64
+        }
+    }
+    s.total_matches = matches.len()
+    s.matches = matches.clone()
+    s.finished = true
+    matches
+}
+
+/// Track a batch of packets in capture order and scan the streams.
+pub fn StreamScanner.scan(
+    mut s: StreamScanner,
+    packets: Vec<Packet>,
+) -> Vec<StreamMatch> fails { StreamScannerError } {
+    for i in 0..packets.len() {
+        let _stream: Option<u64> = StreamScanner.scan_packet(mut s, packets[i])?
+    }
+    StreamScanner.finish(mut s)
+}
+
+/// Summary of one stream scan, matching `StreamScanner.summary()`.
+pub struct StreamScannerSummary {
+    pub packets: u64,
+    pub unparsed: u64,
+    pub ignored: u64,
+    pub tracked_packets: u64,
+    pub streams: u64,
+    pub streams_with_matches: u64,
+    pub total_matches: u64,
+    pub reassembly: ReassemblySummary,
+    pub signatures: Vec<SignatureStat>,
+}
+
+pub fn StreamScanner.summary(s: StreamScanner) -> StreamScannerSummary {
+    let stats: Vec<SignatureStat> = []
+    for i in 0..s.signatures.len() {
+        stats.push(SignatureStat {
+            name: s.signatures[i].name.clone(),
+            kind: kind_name(s.signatures[i].kind),
+            pattern: s.signatures[i].pattern_text.clone(),
+            severity: s.signatures[i].severity.clone(),
+            description: s.signatures[i].description.clone(),
+            matches: s.signature_hits[i],
+        })
+    }
+    let reassembly: ReassemblySummary = TcpReassembler.summary(s.reassembler)
+    StreamScannerSummary {
+        packets: s.packets,
+        unparsed: s.unparsed,
+        ignored: s.ignored,
+        tracked_packets: s.tracked_packets,
+        streams: reassembly.streams,
+        streams_with_matches: s.streams_with_matches,
+        total_matches: s.total_matches,
+        reassembly: reassembly,
+        signatures: stats,
+    }
+}
