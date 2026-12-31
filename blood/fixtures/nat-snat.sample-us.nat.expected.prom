@@ -1,0 +1,38 @@
+# HELP firebreak_nat_packets_total Packets processed by the NAT stage.
+# TYPE firebreak_nat_packets_total counter
+firebreak_nat_packets_total{engine="cpu-nat"} 18
+# HELP firebreak_nat_unparsed_total Packets the NAT stage could not parse.
+# TYPE firebreak_nat_unparsed_total counter
+firebreak_nat_unparsed_total{engine="cpu-nat"} 4
+# HELP firebreak_nat_translated_total Packets translated by the NAT stage.
+# TYPE firebreak_nat_translated_total counter
+firebreak_nat_translated_total{engine="cpu-nat"} 5
+# HELP firebreak_nat_forward_total Forward packets translated by the NAT stage.
+# TYPE firebreak_nat_forward_total counter
+firebreak_nat_forward_total{engine="cpu-nat"} 5
+# HELP firebreak_nat_reverse_total Return packets reverse-translated by the NAT stage.
+# TYPE firebreak_nat_reverse_total counter
+firebreak_nat_reverse_total{engine="cpu-nat"} 0
+# HELP firebreak_nat_passthrough_total Packets left unchanged because no NAT rule matched.
+# TYPE firebreak_nat_passthrough_total counter
+firebreak_nat_passthrough_total{engine="cpu-nat"} 13
+# HELP firebreak_nat_exhausted_total Packets left unchanged because no mapping could be allocated.
+# TYPE firebreak_nat_exhausted_total counter
+firebreak_nat_exhausted_total{engine="cpu-nat"} 0
+# HELP firebreak_nat_mappings_created_total NAT mappings created.
+# TYPE firebreak_nat_mappings_created_total counter
+firebreak_nat_mappings_created_total{engine="cpu-nat"} 5
+# HELP firebreak_nat_mappings_active NAT mappings currently active.
+# TYPE firebreak_nat_mappings_active gauge
+firebreak_nat_mappings_active{engine="cpu-nat"} 5
+# HELP firebreak_nat_mappings_expired_total NAT mappings expired by idle timeout.
+# TYPE firebreak_nat_mappings_expired_total counter
+firebreak_nat_mappings_expired_total{engine="cpu-nat"} 0
+# HELP firebreak_nat_rule_translations_total Translations performed by each NAT rule.
+# TYPE firebreak_nat_rule_translations_total counter
+firebreak_nat_rule_translations_total{engine="cpu-nat",rule="egress-pool",action="snat"} 3
+firebreak_nat_rule_translations_total{engine="cpu-nat",rule="dns-udp",action="snat"} 1
+firebreak_nat_rule_translations_total{engine="cpu-nat",rule="ping",action="snat"} 1
+# HELP firebreak_build_info Firebreak build information.
+# TYPE firebreak_build_info gauge
+firebreak_build_info{version="0.1.0"} 1

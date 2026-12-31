@@ -307,7 +307,10 @@ follow-ups.
       (`blood/telemetry.blood`, Python-oracle parity fixtures and in-memory
       Blood tests).
 - [ ] `scan --engine gpu`, `--serve` / `--otlp-endpoint` exporter modes and the
-      NAT/stream telemetry exports.
+      stream telemetry exports.
+- [x] `nat --prometheus` / `--dashboard` / `--otlp-file` telemetry exports
+      (`blood/telemetry.blood`, Python-oracle parity fixtures and in-memory
+      Blood tests).
 - [x] Phase 1: flow hash, flow table / TCP conntrack, idle-timeout expiry and
       `firebreak flows` text CLI in `blood/`.
 - [x] Phase 2: CPU reference NAT stage in `blood/nat.blood` (SNAT/DNAT

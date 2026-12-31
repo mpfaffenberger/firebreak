@@ -36,6 +36,12 @@ pub const SIGNATURE_ENGINE: str = "cpu-signatures"
 /// Builder engine label value for the CPU flow-table stage.
 pub const FLOW_TABLE_ENGINE: str = "cpu-flow-table"
 
+/// Builder engine label value for the CPU NAT stage.
+pub const NAT_ENGINE: str = "cpu-nat"
+
+pub const NAT_RULE_METRIC_NAME: str = "firebreak_nat_rule_translations_total"
+pub const NAT_RULE_HELP_TEXT: str = "Translations performed by each NAT rule."
+
 pub const FLOW_STATE_METRIC_NAME: str = "firebreak_flow_state_active"
 pub const FLOW_STATE_HELP_TEXT: str = "Active flows in each flow state."
 
@@ -567,6 +573,124 @@ pub fn flow_table_metrics(summary: FlowSummary, engine: str) -> Vec<Metric> {
     samples
 }
 
+/// `(metric name, kind, help text)` specs for the NAT stage, in the same
+/// order as `firebreak.telemetry.NAT_METRIC_SPECS`.
+fn nat_metric_specs() -> Vec<MetricSpec> {
+    let specs: Vec<MetricSpec> = []
+    specs.push(MetricSpec {
+        name: "firebreak_nat_packets_total",
+        kind: .Counter,
+        help_text: "Packets processed by the NAT stage.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_nat_unparsed_total",
+        kind: .Counter,
+        help_text: "Packets the NAT stage could not parse.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_nat_translated_total",
+        kind: .Counter,
+        help_text: "Packets translated by the NAT stage.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_nat_forward_total",
+        kind: .Counter,
+        help_text: "Forward packets translated by the NAT stage.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_nat_reverse_total",
+        kind: .Counter,
+        help_text: "Return packets reverse-translated by the NAT stage.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_nat_passthrough_total",
+        kind: .Counter,
+        help_text: "Packets left unchanged because no NAT rule matched.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_nat_exhausted_total",
+        kind: .Counter,
+        help_text: "Packets left unchanged because no mapping could be allocated.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_nat_mappings_created_total",
+        kind: .Counter,
+        help_text: "NAT mappings created.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_nat_mappings_active",
+        kind: .Gauge,
+        help_text: "NAT mappings currently active.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_nat_mappings_expired_total",
+        kind: .Counter,
+        help_text: "NAT mappings expired by idle timeout.",
+    })
+    specs
+}
+
+/// Build the exporter samples for a `NatTable.summary()`, matching
+/// `firebreak.telemetry.nat_metrics` in sample order: the ten NAT counter and
+/// gauge specs, one `firebreak_nat_rule_translations_total{engine,rule,action}`
+/// counter per rule in ruleset order, then `firebreak_build_info`.
+pub fn nat_metrics(summary: NatSummary, engine: str) -> Vec<Metric> {
+    let samples: Vec<Metric> = []
+    let specs: Vec<MetricSpec> = nat_metric_specs()
+    let spec_values: Vec<u64> = [
+        summary.packets,
+        summary.unparsed,
+        summary.translated,
+        summary.forward,
+        summary.reverse,
+        summary.passthrough,
+        summary.exhausted,
+        summary.mappings_created,
+        summary.mappings_active,
+        summary.mappings_expired,
+    ]
+    for i in 0..specs.len() {
+        samples.push(Metric {
+            name: specs[i].name.clone(),
+            kind: specs[i].kind,
+            help_text: specs[i].help_text.clone(),
+            labels: engine_label(engine),
+            value: spec_values[i],
+        })
+    }
+    let rule_count: u64 = summary.rules.len()
+    for i in 0..rule_count {
+        let labels: Vec<MetricLabel> = engine_label(engine)
+        labels.push(MetricLabel {
+            key: "rule",
+            value: summary.rules[i].name.clone(),
+        })
+        labels.push(MetricLabel {
+            key: "action",
+            value: summary.rules[i].action.text(),
+        })
+        samples.push(Metric {
+            name: NAT_RULE_METRIC_NAME.clone(),
+            kind: .Counter,
+            help_text: NAT_RULE_HELP_TEXT.clone(),
+            labels: labels,
+            value: summary.rules[i].translations,
+        })
+    }
+    let build_labels: Vec<MetricLabel> = []
+    build_labels.push(MetricLabel {
+        key: "version",
+        value: FIREBREAK_VERSION.clone(),
+    })
+    samples.push(Metric {
+        name: BUILD_INFO_NAME.clone(),
+        kind: .Gauge,
+        help_text: BUILD_INFO_HELP.clone(),
+        labels: build_labels,
+        value: 1u64,
+    })
+    samples
+}
 
 /// Escape HTML text the way Python's `html.escape(text, quote=True)` does.
 pub fn html_escape(text: str) -> str {

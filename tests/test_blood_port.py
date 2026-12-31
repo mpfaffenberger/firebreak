@@ -2234,3 +2234,246 @@ def test_blood_cli_flows_empty_export_paths_are_skipped_like_python(
         assert _normalize_newlines(result.stdout.decode("utf-8")) == (
             _expected_flows("sample-us.pcap")
         )
+NAT_EXPORT_KINDS = ("prom", "html", "otlp")
+
+
+def _expected_nat_export(rules_name: str, pcap_name: str, kind: str) -> str:
+    suffix = {
+        "prom": "prom",
+        "html": "html",
+        "otlp": "otlp.json",
+    }[kind]
+    path = FIXTURES / f"{rules_name}.{pcap_name}.nat.expected.{suffix}"
+    return _normalize_newlines(path.read_text(encoding="utf-8"))
+
+
+def _nat_export_args(
+    rules_name: str,
+    pcap_name: str,
+    prom_path,
+    dashboard_path,
+    otlp_path,
+    json_output: bool = False,
+):
+    args = [
+        "nat",
+        "--nat",
+        f"blood/fixtures/{rules_name}.yaml",
+        "--prometheus",
+        str(prom_path),
+        "--dashboard",
+        str(dashboard_path),
+        "--otlp-file",
+        str(otlp_path),
+    ]
+    if json_output:
+        args.append("--json")
+    args.append(f"blood/fixtures/{pcap_name}.pcap")
+    return args
+
+
+@pytest.mark.parametrize(("rules_name", "pcap_name"), NAT_CASES)
+def test_blood_cli_nat_telemetry_exports_match_python_reference(
+    rules_name, pcap_name, tmp_path, blood_exe
+):
+    blood_paths = {
+        "prom": tmp_path / "blood.prom",
+        "html": tmp_path / "blood.html",
+        "otlp": tmp_path / "blood.otlp.json",
+    }
+    python_paths = {
+        "prom": tmp_path / "python.prom",
+        "html": tmp_path / "python.html",
+        "otlp": tmp_path / "python.otlp.json",
+    }
+    blood_result = subprocess.run(
+        [str(blood_exe)]
+        + _nat_export_args(
+            rules_name,
+            pcap_name,
+            blood_paths["prom"],
+            blood_paths["html"],
+            blood_paths["otlp"],
+        ),
+        cwd=ROOT,
+        capture_output=True,
+    )
+    python_result = subprocess.run(
+        [sys.executable, "-m", "firebreak"]
+        + _nat_export_args(
+            rules_name,
+            pcap_name,
+            python_paths["prom"],
+            python_paths["html"],
+            python_paths["otlp"],
+        ),
+        cwd=ROOT,
+        capture_output=True,
+    )
+    assert blood_result.returncode == 0, blood_result.stderr.decode(
+        "utf-8", errors="replace"
+    )
+    assert python_result.returncode == 0, python_result.stderr.decode(
+        "utf-8", errors="replace"
+    )
+    for kind, normalizer in (
+        ("prom", _normalize_newlines),
+        ("html", _normalize_scan_dashboard),
+        ("otlp", _normalize_scan_otlp),
+    ):
+        expected = _expected_nat_export(rules_name, pcap_name, kind)
+        blood_text = normalizer(blood_paths[kind].read_text(encoding="utf-8"))
+        python_text = normalizer(python_paths[kind].read_text(encoding="utf-8"))
+        assert blood_text == expected
+        assert python_text == expected
+        assert blood_text == python_text
+        assert "\r\n" not in blood_paths[kind].read_text(encoding="utf-8")
+    assert blood_paths["prom"].read_text(encoding="utf-8").endswith("\n")
+    assert blood_paths["html"].read_text(encoding="utf-8").endswith("</html>\n")
+    assert blood_paths["otlp"].read_text(encoding="utf-8").endswith("}\n")
+    assert _normalize_newlines(blood_result.stdout.decode("utf-8")) == (
+        _normalize_newlines(python_result.stdout.decode("utf-8"))
+    )
+
+
+def test_blood_cli_nat_all_exports_with_json_match_python_reference(
+    tmp_path, blood_exe
+):
+    outputs = {}
+    for label in ("blood", "python"):
+        outputs[label] = {
+            "prom": tmp_path / f"{label}.prom",
+            "html": tmp_path / f"{label}.html",
+            "otlp": tmp_path / f"{label}.otlp.json",
+        }
+    results = {}
+    for label, prefix in (
+        ("blood", [str(blood_exe)]),
+        ("python", [sys.executable, "-m", "firebreak"]),
+    ):
+        paths = outputs[label]
+        results[label] = subprocess.run(
+            prefix
+            + _nat_export_args(
+                "nat-snat",
+                "nat-sample",
+                paths["prom"],
+                paths["html"],
+                paths["otlp"],
+                json_output=True,
+            ),
+            cwd=ROOT,
+            capture_output=True,
+        )
+    for label in ("blood", "python"):
+        assert results[label].returncode == 0, results[label].stderr.decode(
+            "utf-8", errors="replace"
+        )
+        assert _normalize_newlines(results[label].stdout.decode("utf-8")) == (
+            _nat_expected("nat-snat", "nat-sample", True)
+        )
+        paths = outputs[label]
+        assert _normalize_newlines(paths["prom"].read_text(encoding="utf-8")) == (
+            _expected_nat_export("nat-snat", "nat-sample", "prom")
+        )
+        assert _normalize_scan_dashboard(
+            paths["html"].read_text(encoding="utf-8")
+        ) == _expected_nat_export("nat-snat", "nat-sample", "html")
+        assert _normalize_scan_otlp(
+            paths["otlp"].read_text(encoding="utf-8")
+        ) == _expected_nat_export("nat-snat", "nat-sample", "otlp")
+
+
+def test_blood_cli_nat_export_errors_match_python(tmp_path, blood_exe):
+    nat = "blood/fixtures/nat-snat.yaml"
+    pcap = "blood/fixtures/nat-sample.pcap"
+    missing = str(tmp_path / "missing")
+    cases = [
+        (
+            [
+                "nat",
+                "--nat",
+                nat,
+                "--prometheus",
+                missing + "/metrics.prom",
+                pcap,
+            ],
+            1,
+            "cannot write metrics file",
+        ),
+        (
+            [
+                "nat",
+                "--nat",
+                nat,
+                "--dashboard",
+                missing + "/dash.html",
+                pcap,
+            ],
+            1,
+            "cannot write dashboard file",
+        ),
+        (
+            [
+                "nat",
+                "--nat",
+                nat,
+                "--otlp-file",
+                missing + "/otlp.json",
+                pcap,
+            ],
+            1,
+            "cannot write OTLP file",
+        ),
+        (["nat", "--nat", nat, "--prometheus"], 2, "usage:"),
+        (["nat", "--nat", nat, "--prometheus", "--json", pcap], 2, "usage:"),
+        (["nat", "--nat", nat, "--dashboard"], 2, "usage:"),
+        (["nat", "--nat", nat, "--dashboard", "--json", pcap], 2, "usage:"),
+        (["nat", "--nat", nat, "--otlp-file"], 2, "usage:"),
+        (["nat", "--nat", nat, "--otlp-file", "--json", pcap], 2, "usage:"),
+    ]
+    for args, expected_code, fragment in cases:
+        blood_result = subprocess.run(
+            [str(blood_exe)] + args, cwd=ROOT, capture_output=True
+        )
+        assert blood_result.returncode == expected_code, args
+        assert blood_result.stdout == b"", args
+        assert fragment in blood_result.stderr.decode("utf-8", errors="replace"), (
+            args,
+            blood_result.stderr,
+        )
+        reference = subprocess.run(
+            [sys.executable, "-m", "firebreak"] + args, cwd=ROOT, capture_output=True
+        )
+        assert reference.returncode == expected_code, args
+        assert reference.stdout == b"", args
+        assert fragment in reference.stderr.decode("utf-8", errors="replace"), args
+
+
+def test_blood_cli_nat_empty_export_paths_are_skipped_like_python(
+    tmp_path, blood_exe
+):
+    nat = "blood/fixtures/nat-snat.yaml"
+    pcap = "blood/fixtures/nat-sample.pcap"
+    outputs = []
+    for prefix in ([str(blood_exe)], [sys.executable, "-m", "firebreak"]):
+        result = subprocess.run(
+            prefix
+            + [
+                "nat",
+                "--nat",
+                nat,
+                "--prometheus",
+                "",
+                "--dashboard",
+                "",
+                "--otlp-file",
+                "",
+                pcap,
+            ],
+            cwd=ROOT,
+            capture_output=True,
+        )
+        assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+        outputs.append(_normalize_newlines(result.stdout.decode("utf-8")))
+    assert outputs[0] == outputs[1] == _nat_expected("nat-snat", "nat-sample", False)

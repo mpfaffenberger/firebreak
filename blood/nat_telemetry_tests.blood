@@ -1,0 +1,182 @@
+namespace firebreak
+
+fn nat_telemetry_summary() -> NatSummary {
+    let rules: Vec<NatRuleSummary> = Vec.new()
+    rules.push(NatRuleSummary {
+        name: "snat-web",
+        action: NatAction.Snat,
+        translations: 3u64,
+    })
+    rules.push(NatRuleSummary {
+        name: "dnat-app",
+        action: NatAction.Dnat,
+        translations: 1u64,
+    })
+    NatSummary {
+        packets: 9u64,
+        unparsed: 1u64,
+        translated: 4u64,
+        forward: 3u64,
+        reverse: 1u64,
+        passthrough: 3u64,
+        exhausted: 1u64,
+        mappings_created: 2u64,
+        mappings_active: 1u64,
+        mappings_expired: 1u64,
+        rules: rules,
+    }
+}
+
+fn nat_telemetry_zero_summary() -> NatSummary {
+    let rules: Vec<NatRuleSummary> = Vec.new()
+    NatSummary {
+        packets: 0u64,
+        unparsed: 0u64,
+        translated: 0u64,
+        forward: 0u64,
+        reverse: 0u64,
+        passthrough: 0u64,
+        exhausted: 0u64,
+        mappings_created: 0u64,
+        mappings_active: 0u64,
+        mappings_expired: 0u64,
+        rules: rules,
+    }
+}
+
+test "nat telemetry sample order and prometheus render match python" {
+    let summary: NatSummary = nat_telemetry_summary()
+    let samples: Vec<Metric> = nat_metrics(summary, NAT_ENGINE)
+    assert samples.len() == 13u64
+    assert samples[0u64].name == "firebreak_nat_packets_total"
+    assert samples[0u64].kind == .Counter
+    assert samples[0u64].value == 9u64
+    assert samples[0u64].labels[0u64].key == "engine"
+    assert samples[0u64].labels[0u64].value == "cpu-nat"
+    assert samples[1u64].name == "firebreak_nat_unparsed_total"
+    assert samples[1u64].value == 1u64
+    assert samples[2u64].name == "firebreak_nat_translated_total"
+    assert samples[2u64].value == 4u64
+    assert samples[3u64].name == "firebreak_nat_forward_total"
+    assert samples[3u64].value == 3u64
+    assert samples[4u64].name == "firebreak_nat_reverse_total"
+    assert samples[4u64].value == 1u64
+    assert samples[5u64].name == "firebreak_nat_passthrough_total"
+    assert samples[5u64].value == 3u64
+    assert samples[6u64].name == "firebreak_nat_exhausted_total"
+    assert samples[6u64].value == 1u64
+    assert samples[7u64].name == "firebreak_nat_mappings_created_total"
+    assert samples[7u64].value == 2u64
+    assert samples[8u64].name == "firebreak_nat_mappings_active"
+    assert samples[8u64].kind == .Gauge
+    assert samples[8u64].value == 1u64
+    assert samples[9u64].name == "firebreak_nat_mappings_expired_total"
+    assert samples[9u64].value == 1u64
+    assert samples[10u64].name == NAT_RULE_METRIC_NAME
+    assert samples[10u64].labels[1u64].key == "rule"
+    assert samples[10u64].labels[1u64].value == "snat-web"
+    assert samples[10u64].labels[2u64].key == "action"
+    assert samples[10u64].labels[2u64].value == "snat"
+    assert samples[10u64].value == 3u64
+    assert samples[11u64].labels[1u64].value == "dnat-app"
+    assert samples[11u64].labels[2u64].value == "dnat"
+    assert samples[11u64].value == 1u64
+    assert samples[12u64].name == BUILD_INFO_NAME
+    assert samples[12u64].labels[0u64].value == "0.1.0"
+    assert samples[12u64].value == 1u64
+    let expected: str = r#"# HELP firebreak_nat_packets_total Packets processed by the NAT stage.
+# TYPE firebreak_nat_packets_total counter
+firebreak_nat_packets_total{engine="cpu-nat"} 9
+# HELP firebreak_nat_unparsed_total Packets the NAT stage could not parse.
+# TYPE firebreak_nat_unparsed_total counter
+firebreak_nat_unparsed_total{engine="cpu-nat"} 1
+# HELP firebreak_nat_translated_total Packets translated by the NAT stage.
+# TYPE firebreak_nat_translated_total counter
+firebreak_nat_translated_total{engine="cpu-nat"} 4
+# HELP firebreak_nat_forward_total Forward packets translated by the NAT stage.
+# TYPE firebreak_nat_forward_total counter
+firebreak_nat_forward_total{engine="cpu-nat"} 3
+# HELP firebreak_nat_reverse_total Return packets reverse-translated by the NAT stage.
+# TYPE firebreak_nat_reverse_total counter
+firebreak_nat_reverse_total{engine="cpu-nat"} 1
+# HELP firebreak_nat_passthrough_total Packets left unchanged because no NAT rule matched.
+# TYPE firebreak_nat_passthrough_total counter
+firebreak_nat_passthrough_total{engine="cpu-nat"} 3
+# HELP firebreak_nat_exhausted_total Packets left unchanged because no mapping could be allocated.
+# TYPE firebreak_nat_exhausted_total counter
+firebreak_nat_exhausted_total{engine="cpu-nat"} 1
+# HELP firebreak_nat_mappings_created_total NAT mappings created.
+# TYPE firebreak_nat_mappings_created_total counter
+firebreak_nat_mappings_created_total{engine="cpu-nat"} 2
+# HELP firebreak_nat_mappings_active NAT mappings currently active.
+# TYPE firebreak_nat_mappings_active gauge
+firebreak_nat_mappings_active{engine="cpu-nat"} 1
+# HELP firebreak_nat_mappings_expired_total NAT mappings expired by idle timeout.
+# TYPE firebreak_nat_mappings_expired_total counter
+firebreak_nat_mappings_expired_total{engine="cpu-nat"} 1
+# HELP firebreak_nat_rule_translations_total Translations performed by each NAT rule.
+# TYPE firebreak_nat_rule_translations_total counter
+firebreak_nat_rule_translations_total{engine="cpu-nat",rule="snat-web",action="snat"} 3
+firebreak_nat_rule_translations_total{engine="cpu-nat",rule="dnat-app",action="dnat"} 1
+# HELP firebreak_build_info Firebreak build information.
+# TYPE firebreak_build_info gauge
+firebreak_build_info{version="0.1.0"} 1
+"#
+    assert render_prometheus(samples) == expected
+}
+
+test "nat telemetry zero summary prometheus render matches python" {
+    let samples: Vec<Metric> = nat_metrics(
+        nat_telemetry_zero_summary(),
+        NAT_ENGINE,
+    )
+    let expected: str = r#"# HELP firebreak_nat_packets_total Packets processed by the NAT stage.
+# TYPE firebreak_nat_packets_total counter
+firebreak_nat_packets_total{engine="cpu-nat"} 0
+# HELP firebreak_nat_unparsed_total Packets the NAT stage could not parse.
+# TYPE firebreak_nat_unparsed_total counter
+firebreak_nat_unparsed_total{engine="cpu-nat"} 0
+# HELP firebreak_nat_translated_total Packets translated by the NAT stage.
+# TYPE firebreak_nat_translated_total counter
+firebreak_nat_translated_total{engine="cpu-nat"} 0
+# HELP firebreak_nat_forward_total Forward packets translated by the NAT stage.
+# TYPE firebreak_nat_forward_total counter
+firebreak_nat_forward_total{engine="cpu-nat"} 0
+# HELP firebreak_nat_reverse_total Return packets reverse-translated by the NAT stage.
+# TYPE firebreak_nat_reverse_total counter
+firebreak_nat_reverse_total{engine="cpu-nat"} 0
+# HELP firebreak_nat_passthrough_total Packets left unchanged because no NAT rule matched.
+# TYPE firebreak_nat_passthrough_total counter
+firebreak_nat_passthrough_total{engine="cpu-nat"} 0
+# HELP firebreak_nat_exhausted_total Packets left unchanged because no mapping could be allocated.
+# TYPE firebreak_nat_exhausted_total counter
+firebreak_nat_exhausted_total{engine="cpu-nat"} 0
+# HELP firebreak_nat_mappings_created_total NAT mappings created.
+# TYPE firebreak_nat_mappings_created_total counter
+firebreak_nat_mappings_created_total{engine="cpu-nat"} 0
+# HELP firebreak_nat_mappings_active NAT mappings currently active.
+# TYPE firebreak_nat_mappings_active gauge
+firebreak_nat_mappings_active{engine="cpu-nat"} 0
+# HELP firebreak_nat_mappings_expired_total NAT mappings expired by idle timeout.
+# TYPE firebreak_nat_mappings_expired_total counter
+firebreak_nat_mappings_expired_total{engine="cpu-nat"} 0
+# HELP firebreak_build_info Firebreak build information.
+# TYPE firebreak_build_info gauge
+firebreak_build_info{version="0.1.0"} 1
+"#
+    assert render_prometheus(samples) == expected
+}
+
+test "nat telemetry custom engine label reaches counters and rule samples" {
+    let samples: Vec<Metric> = nat_metrics(
+        nat_telemetry_summary(),
+        "gpu-nat",
+    )
+    for i in 0..12u64 {
+        assert samples[i].labels[0u64].key == "engine"
+        assert samples[i].labels[0u64].value == "gpu-nat"
+    }
+    assert samples[10u64].labels[1u64].key == "rule"
+    assert samples[10u64].labels[2u64].key == "action"
+    assert samples[12u64].labels[0u64].key == "version"
+}

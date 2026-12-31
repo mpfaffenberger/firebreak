@@ -1029,21 +1029,40 @@ pub fn format_nat_mapping_text(mapping: NatMapping) -> str {
     s
 }
 
-/// Full text report for a NAT replay (outcome lines, counters, mappings).
-pub fn run_nat_text(move nat_rules: NatRuleSet, move packets: Vec<Packet>) -> str {
+/// A completed NAT replay: the table state plus the per-packet outcomes in
+/// packet order.
+pub struct NatRun {
+    pub table: NatTable
+    pub outcomes: Vec<NatOutcome>
+}
+
+/// Replay packets through a default-timeout NAT table, keeping the table and
+/// the per-packet outcomes for text/JSON output and metrics exports.
+pub fn nat_run(move nat_rules: NatRuleSet, move packets: Vec<Packet>) -> NatRun {
     let table: NatTable = NatTable.with_default_timeouts(nat_rules)
-    let out: str = ""
+    let outcomes: Vec<NatOutcome> = Vec.new()
     let count: u64 = packets.len()
     for i in 0..count {
-        let packet: Packet = packets[i]
-        let outcome: NatOutcome = table.process(packet)
-        out.push(format_nat_outcome_text(outcome))
+        outcomes.push(table.process(packets[i]))
+    }
+    NatRun {
+        table: table,
+        outcomes: outcomes,
+    }
+}
+
+/// Full text report for a NAT replay (outcome lines, counters, mappings).
+pub fn render_nat_text(run: NatRun) -> str {
+    let out: str = ""
+    let count: u64 = run.outcomes.len()
+    for i in 0..count {
+        out.push(format_nat_outcome_text(run.outcomes[i]))
         out.push("\n")
     }
     if count > 0u64 {
         out.push("\n")
     }
-    let summary: NatSummary = table.summary()
+    let summary: NatSummary = run.table.summary()
     out.push("Packets: ")
     out.push_u64(summary.packets)
     out.push(" (")
@@ -1074,16 +1093,20 @@ pub fn run_nat_text(move nat_rules: NatRuleSet, move packets: Vec<Packet>) -> st
         out.push_u64(summary.rules[i].translations)
         out.push(" translations\n")
     }
-    let mapping_count: u64 = table.all_mappings.len()
+    let mapping_count: u64 = run.table.all_mappings.len()
     if mapping_count > 0u64 {
         out.push("\n")
         out.push("Mappings:\n")
         for i in 0..mapping_count {
-            out.push(format_nat_mapping_text(table.all_mappings[i]))
+            out.push(format_nat_mapping_text(run.table.all_mappings[i]))
             out.push("\n")
         }
     }
     out
+}
+
+pub fn run_nat_text(move nat_rules: NatRuleSet, move packets: Vec<Packet>) -> str {
+    render_nat_text(nat_run(move nat_rules, move packets))
 }
 
 fn push_json_nat_endpoint(mut out: std.bytes.Bytes, endpoint: Endpoint) {
@@ -1202,20 +1225,8 @@ fn push_json_nat_mapping(mut out: std.bytes.Bytes, mapping: NatMapping) {
 
 /// Offline NAT replay JSON document matching `firebreak nat --json`
 /// (pretty-printed with two-space indents).
-pub fn run_nat_json(
-    move nat_rules: NatRuleSet,
-    move packets: Vec<Packet>,
-    pcap_path: str,
-    nat_path: str,
-) -> str {
-    let table: NatTable = NatTable.with_default_timeouts(nat_rules)
-    let outcomes: Vec<NatOutcome> = Vec.new()
-    let count: u64 = packets.len()
-    for i in 0..count {
-        let packet: Packet = packets[i]
-        outcomes.push(table.process(packet))
-    }
-    let summary: NatSummary = table.summary()
+pub fn render_nat_json(run: NatRun, pcap_path: str, nat_path: str) -> str {
+    let summary: NatSummary = run.table.summary()
     let out = std.bytes.Bytes.new()
     out.push_str("{\n  \"engine\": \"cpu-nat\",\n  \"pcap\": ")
     push_json_string(mut out, pcap_path)
@@ -1261,13 +1272,13 @@ pub fn run_nat_json(
         out.push_str("  ]")
     }
     out.push_str(",\n  \"outcomes\": ")
-    let outcome_count: u64 = outcomes.len()
+    let outcome_count: u64 = run.outcomes.len()
     if outcome_count == 0u64 {
         out.push_str("[]")
     } else {
         out.push_str("[\n")
         for i in 0..outcome_count {
-            push_json_nat_outcome(mut out, outcomes[i])
+            push_json_nat_outcome(mut out, run.outcomes[i])
             if i + 1u64 < outcome_count {
                 out.push_str(",")
             }
@@ -1276,13 +1287,13 @@ pub fn run_nat_json(
         out.push_str("  ]")
     }
     out.push_str(",\n  \"mappings\": ")
-    let mapping_count: u64 = table.all_mappings.len()
+    let mapping_count: u64 = run.table.all_mappings.len()
     if mapping_count == 0u64 {
         out.push_str("[]")
     } else {
         out.push_str("[\n")
         for i in 0..mapping_count {
-            push_json_nat_mapping(mut out, table.all_mappings[i])
+            push_json_nat_mapping(mut out, run.table.all_mappings[i])
             if i + 1u64 < mapping_count {
                 out.push_str(",")
             }
@@ -1292,4 +1303,13 @@ pub fn run_nat_json(
     }
     out.push_str("\n}\n")
     std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}
+
+pub fn run_nat_json(
+    move nat_rules: NatRuleSet,
+    move packets: Vec<Packet>,
+    pcap_path: str,
+    nat_path: str,
+) -> str {
+    render_nat_json(nat_run(move nat_rules, move packets), pcap_path, nat_path)
 }
