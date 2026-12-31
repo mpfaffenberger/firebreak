@@ -101,12 +101,22 @@ def _write_fixtures(tmp_path: Path):
     return rules_path, pcap_path
 
 
-def _run_dpdk(classifier, frames):
+def _run_dpdk(
+    classifier,
+    frames,
+    *,
+    mbuf_size=256,
+    pool_size=8,
+    rx_desc_size=4,
+    tx_desc_size=4,
+    max_segments=1,
+):
     port = DpdkPort(
-        mbuf_size=256,
-        pool_size=8,
-        rx_desc_size=4,
-        tx_desc_size=4,
+        mbuf_size=mbuf_size,
+        pool_size=pool_size,
+        rx_desc_size=rx_desc_size,
+        tx_desc_size=tx_desc_size,
+        max_segments=max_segments,
     )
     peer = DpdkPeer(port, frames, capture_tx=True)
     source = DpdkSource(port, peer)
@@ -284,3 +294,167 @@ def test_dpdk_cli_gpu_unavailable(tmp_path, capsys, monkeypatch):
     captured = capsys.readouterr()
     assert rc == 2
     assert "error:" in captured.err
+
+
+def _jumbo_frame(dport: int, payload: bytes, protocol: int = 6) -> bytes:
+    if protocol == 6:
+        transport = pcapgen.tcp(40000, dport, payload=payload)
+    else:
+        transport = pcapgen.udp(5353, dport, payload=payload)
+    return pcapgen.ethernet(
+        pcapgen.ipv4("10.0.0.1", "10.0.0.2", protocol, transport)
+    )
+
+
+def _multi_segment_frames():
+    data = [
+        _jumbo_frame(80, b"P" * 600),
+        _jumbo_frame(53, b"M" * 300, protocol=17),
+        _jumbo_frame(23, b"D" * 600),
+        _frames(1)[0].data,
+        _frames(1)[4].data,
+    ]
+    return [_raw_frame(frame, index) for index, frame in enumerate(data)]
+
+
+@requires_gpu
+def test_gpu_dpdk_multi_segment_pipeline_matches_cpu():
+    ruleset = parse_rules_text(RULES)
+    frames = _multi_segment_frames()
+    kwargs = {
+        "mbuf_size": 256,
+        "pool_size": 16,
+        "rx_desc_size": 4,
+        "tx_desc_size": 4,
+        "max_segments": 3,
+    }
+    cpu = _run_dpdk(CpuBatchClassifier(ruleset), frames, **kwargs)
+    gpu = _run_dpdk(GpuBatchClassifier(ruleset), frames, **kwargs)
+    assert _decisions_without_generation(gpu[0]) == _decisions_without_generation(
+        cpu[0]
+    )
+    assert all(decision.generation == 1 for decision in gpu[0])
+    assert gpu[4].captured_tx == cpu[4].captured_tx
+    expected_tx = [
+        frame.data
+        for frame, decision in zip(frames, gpu[0])
+        if decision.passed
+    ]
+    assert gpu[4].captured_tx == expected_tx
+    assert len(expected_tx) == 3
+    for key in (
+        "packets",
+        "passed",
+        "dropped",
+        "logged",
+        "marked",
+        "unparsed_frames",
+        "fault_batches",
+    ):
+        assert gpu[1].metrics()[key] == cpu[1].metrics()[key], key
+    for key in (
+        "dpdk_frames_received",
+        "dpdk_enforced_passed",
+        "dpdk_enforced_dropped",
+        "dpdk_tx_full_drops",
+        "dpdk_unmatched_decisions",
+        "dpdk_frames_in_flight",
+        "dpdk_peer_delivered",
+        "dpdk_peer_tx_consumed",
+        "dpdk_rx_consumed",
+        "dpdk_mbufs_in_use",
+        "dpdk_mbufs_allocated",
+        "dpdk_mbufs_freed",
+        "dpdk_mbuf_segments",
+        "dpdk_segmented_frames",
+    ):
+        assert gpu[3][key] == cpu[3][key], key
+    assert gpu[3]["dpdk_mbuf_segments"] == 3
+    assert gpu[3]["dpdk_segmented_frames"] == 3
+    assert gpu[3]["dpdk_frames_in_flight"] == 0
+    assert gpu[5].pool.in_use == 0
+    assert gpu[5].pool.allocated == gpu[5].pool.freed
+
+
+@requires_gpu
+def test_gpu_dpdk_cli_mbuf_segments_matches_cpu(tmp_path, capsys):
+    rules_path = tmp_path / "rules.yaml"
+    rules_path.write_text(RULES, encoding="utf-8")
+    frames = _multi_segment_frames()
+    pcap_path = tmp_path / "jumbo.pcap"
+    pcap_path.write_bytes(
+        pcapgen.pcap(
+            [(frame.ts_sec, frame.ts_frac, frame.data) for frame in frames]
+        )
+    )
+    common = [
+        "--rules",
+        str(rules_path),
+        "--batch-size",
+        "2",
+        "--mbuf-size",
+        "256",
+        "--mbuf-segments",
+        "3",
+        "--pool-size",
+        "16",
+        "--rx-desc-size",
+        "4",
+        "--tx-desc-size",
+        "4",
+        "--json",
+        str(pcap_path),
+    ]
+    rc = main(["dpdk-replay", *common])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.err == ""
+    cpu_doc = json.loads(captured.out)
+
+    rc = main(["dpdk-replay", "--engine", "gpu", *common])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.err == ""
+    gpu_doc = json.loads(captured.out)
+    assert gpu_doc["engine"] == "gpu-live"
+    assert gpu_doc["gpu"] and "RTX 3090" in gpu_doc["gpu"]
+    for doc in (cpu_doc, gpu_doc):
+        for decision in doc["decisions"]:
+            decision.pop("generation", None)
+    assert gpu_doc["decisions"] == cpu_doc["decisions"]
+    for key in (
+        "batch_size",
+        "ring_capacity",
+        "ring_enqueued",
+        "ring_dequeued",
+        "ring_peak_occupancy",
+        "ring_full_events",
+        "source_frames",
+        "batches_submitted",
+        "frames_submitted",
+        "live_backpressure_retries",
+        "packets",
+        "passed",
+        "dropped",
+        "fault_batches",
+        "dpdk_mbuf_size",
+        "dpdk_mbuf_segments",
+        "dpdk_segmented_frames",
+        "dpdk_pool_size",
+        "dpdk_rx_desc_size",
+        "dpdk_tx_desc_size",
+        "dpdk_frames_received",
+        "dpdk_enforced_passed",
+        "dpdk_enforced_dropped",
+        "dpdk_tx_full_drops",
+        "dpdk_unmatched_decisions",
+        "dpdk_frames_in_flight",
+        "dpdk_peer_delivered",
+        "dpdk_peer_tx_consumed",
+        "dpdk_rx_consumed",
+        "dpdk_mbufs_in_use",
+        "dpdk_mbufs_allocated",
+        "dpdk_mbufs_freed",
+    ):
+        assert gpu_doc[key] == cpu_doc[key], key
+    assert gpu_doc["dpdk_segmented_frames"] == 3

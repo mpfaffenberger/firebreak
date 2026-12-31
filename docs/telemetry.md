@@ -299,10 +299,12 @@ include_build_info=True)` builds samples from a `dpdk_metrics()` mapping
 | Summary key | Prometheus metric | Type |
 | --- | --- | --- |
 | `dpdk_mbuf_size` | `firebreak_dpdk_mbuf_size` | gauge |
+| `dpdk_mbuf_segments` | `firebreak_dpdk_mbuf_segments` | gauge |
 | `dpdk_pool_size` | `firebreak_dpdk_pool_size` | gauge |
 | `dpdk_rx_desc_size` | `firebreak_dpdk_rx_desc_size` | gauge |
 | `dpdk_tx_desc_size` | `firebreak_dpdk_tx_desc_size` | gauge |
 | `dpdk_frames_received` | `firebreak_dpdk_frames_received_total` | counter |
+| `dpdk_segmented_frames` | `firebreak_dpdk_segmented_frames_total` | counter |
 | `dpdk_frames_in_flight` | `firebreak_dpdk_frames_in_flight` | gauge |
 | `dpdk_synthetic_metadata` | `firebreak_dpdk_synthetic_metadata_total` | counter |
 | `dpdk_mbufs_in_use` | `firebreak_dpdk_mbufs_in_use` | gauge |

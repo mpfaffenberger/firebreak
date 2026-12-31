@@ -59,7 +59,8 @@ Firebreak is an experimental GPU-accelerated packet classifier and intrusion-det
   fail-closed TX handling; `firebreak xdp-replay` replays a pcap through
   it; see [xdp.md](xdp.md).
 - **Phase 4 model:** `firebreak.dpdk` models the DPDK mbuf pool and RX/TX
-  burst descriptor rings, `DpdkPeer` plays the PMD/NIC side, and
+  burst descriptor rings (with multi-segment mbuf chains for jumbo frames),
+  `DpdkPeer` plays the PMD/NIC side, and
   `DpdkSource`/`DpdkVerdictSink` plug into the ingest contract with
   fail-closed TX handling; `firebreak dpdk-replay` replays a pcap through
   it; see [dpdk.md](dpdk.md).
@@ -462,7 +463,8 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     emits decisions, live/ingest/DPDK metrics; `--json` adds every `dpdk_*`
     counter. Exact semantics are in [dpdk.md](dpdk.md); multi-queue RSS
     ingress is covered by decision 31, while real DPDK/EAL adapters,
-    multi-segment mbufs, and kernel verdict application remain open; threaded execution is in `firebreak.threaded` (see
+    offload flags, hardware descriptor status, and kernel verdict application
+    remain open; threaded execution is in `firebreak.threaded` (see
     [threaded-ingest.md](threaded-ingest.md)).
 
 23. **Phase 4 threaded ingestion: producer/consumer pipeline (`firebreak.threaded`,

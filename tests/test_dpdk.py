@@ -9,6 +9,7 @@ import pytest
 
 from firebreak.cli import main
 from firebreak.dpdk import (
+    DEFAULT_MAX_SEGMENTS,
     DEFAULT_MBUF_SIZE,
     DEFAULT_POOL_SIZE,
     DEFAULT_RX_DESC_SIZE,
@@ -111,6 +112,7 @@ def _alloc_payload(port: DpdkPort, payload: bytes) -> DpdkDescriptor:
 
 
 def test_defaults():
+    assert DEFAULT_MAX_SEGMENTS == 1
     assert DEFAULT_MBUF_SIZE == 2048
     assert DEFAULT_POOL_SIZE == 256
     assert DEFAULT_RX_DESC_SIZE == 64
@@ -823,6 +825,317 @@ def test_dpdk_cli_errors(tmp_path, capsys):
                 "--rules",
                 str(rules_path),
                 "--pool-size",
+                "0",
+                str(pcap_path),
+            ]
+        )
+
+
+def _jumbo_frame(dport: int, payload: bytes, protocol: int = 6) -> bytes:
+    if protocol == 6:
+        transport = pcapgen.tcp(40000, dport, payload=payload)
+    else:
+        transport = pcapgen.udp(5353, dport, payload=payload)
+    return pcapgen.ethernet(
+        pcapgen.ipv4("10.0.0.1", "10.0.0.2", protocol, transport)
+    )
+
+
+def test_mbuf_pool_chains_allocate_write_read_free():
+    pool = MbufPool(mbuf_size=4, pool_size=5)
+    head = pool.alloc_chain(3)
+    assert head is not None
+    assert pool.in_use == 3
+    assert pool.free_mbufs == 2
+    chain = pool.chain(head)
+    assert chain[0] == head
+    assert pool.chain_length(head) == 3
+    assert pool.capacity(head) == 12
+    payload = b"abcdefghij"
+    assert pool.write_chain(head, payload) == 10
+    assert pool.read_chain(head, 10) == payload
+    assert pool.read_chain(head, 4) == b"abcd"
+    assert pool.read_chain(head, 0) == b""
+    assert pool.read(chain[0], 4) == b"abcd"
+    assert pool.read(chain[1], 4) == b"efgh"
+    assert pool.read(chain[2], 2) == b"ij"
+    with pytest.raises(ValueError):
+        pool.free(head)
+    with pytest.raises(ValueError):
+        pool.write_chain(head, b"x" * 13)
+    with pytest.raises(ValueError):
+        pool.read_chain(head, 13)
+    with pytest.raises(ValueError):
+        pool.read_chain(head, -1)
+    pool.free_chain(head)
+    assert pool.in_use == 0
+    assert pool.free_mbufs == 5
+    assert pool.allocated == 3
+    assert pool.freed == 3
+
+
+def test_mbuf_pool_alloc_chain_atomic_failure_and_validation():
+    pool = MbufPool(mbuf_size=8, pool_size=3)
+    one = pool.alloc()
+    assert one is not None
+    assert pool.alloc_chain(3) is None
+    assert pool.in_use == 1
+    assert pool.free_mbufs == 2
+    assert pool.alloc_failures == 1
+    head = pool.alloc_chain(2)
+    assert head is not None
+    assert pool.in_use == 3
+    assert pool.free_mbufs == 0
+    pool.free_chain(head)
+    pool.free(one)
+    assert pool.in_use == 0
+    with pytest.raises(ValueError):
+        pool.alloc_chain(0)
+    with pytest.raises(IndexError):
+        pool.chain(7)
+    unallocated = pool.alloc()
+    assert unallocated is not None
+    pool.free(unallocated)
+    with pytest.raises(ValueError):
+        pool.chain(unallocated)
+
+
+def test_mbuf_pool_link_validation():
+    pool = MbufPool(mbuf_size=8, pool_size=3)
+    a, b, c = pool.alloc(), pool.alloc(), pool.alloc()
+    assert a is not None and b is not None and c is not None
+    with pytest.raises(ValueError):
+        pool.link(a, a)
+    with pytest.raises(IndexError):
+        pool.link(a, 9)
+    pool.link(a, b)
+    with pytest.raises(ValueError):
+        pool.link(a, c)
+    with pytest.raises(ValueError):
+        pool.link(b, a)
+    pool.link(b, c)
+    assert pool.chain(a) == (a, b, c)
+    assert pool.capacity(a) == 24
+    with pytest.raises(ValueError):
+        pool.link(c, c)
+    pool.free_chain(a)
+    assert pool.in_use == 0
+
+
+def test_peer_multi_segment_delivery_source_and_tx():
+    port = DpdkPort(
+        mbuf_size=16,
+        pool_size=10,
+        rx_desc_size=4,
+        tx_desc_size=4,
+        max_segments=3,
+    )
+    assert port.max_frame_bytes == 48
+    frames = [
+        _raw_frame(b"A" * 40, 0),
+        _raw_frame(b"B" * 16, 1),
+        _raw_frame(b"C" * 17, 2),
+    ]
+    peer = DpdkPeer(port, frames, capture_tx=True)
+    source = DpdkSource(port, peer)
+    sink = DpdkVerdictSink(source)
+    received = source.receive(8)
+    assert [f.index for f in received] == [0, 1, 2]
+    assert [f.data for f in received] == [f.data for f in frames]
+    assert peer.segmented_frames == 2
+    metrics = dpdk_metrics(port, peer, source, sink)
+    assert metrics["dpdk_mbuf_segments"] == 3
+    assert metrics["dpdk_segmented_frames"] == 2
+    assert metrics["dpdk_mbufs_in_use"] == 6
+    sink.emit(_decision(0, "pass", "allow"))
+    sink.emit(_decision(1, "drop", None))
+    sink.emit(_decision(2, "pass", "allow"))
+    peer.poll_tx()
+    assert peer.captured_tx == [frames[0].data, frames[2].data]
+    assert sink.transmitted == 2
+    assert sink.dropped_freed == 1
+    assert port.pool.in_use == 0
+    assert port.pool.free_mbufs == 10
+    assert port.pool.allocated == port.pool.freed
+
+
+def test_peer_multi_segment_limit_and_dry_pool():
+    port = DpdkPort(
+        mbuf_size=16,
+        pool_size=3,
+        rx_desc_size=2,
+        tx_desc_size=1,
+        max_segments=2,
+    )
+    assert port.max_frame_bytes == 32
+    peer = DpdkPeer(port)
+    with pytest.raises(ValueError):
+        peer.offer(_raw_frame(b"x" * 33, 0))
+    assert peer.frames_pending == 0
+
+    port = DpdkPort(
+        mbuf_size=16,
+        pool_size=1,
+        rx_desc_size=1,
+        tx_desc_size=1,
+        max_segments=2,
+    )
+    peer = DpdkPeer(port, [_raw_frame(b"y" * 20, 0)])
+    assert peer.deliver() == 0
+    assert peer.rx_nombuf == 1
+    assert peer.frames_pending == 1
+    assert peer.segmented_frames == 0
+    assert port.pool.in_use == 1
+    assert port.pool.alloc_failures == 1
+
+
+def test_sink_frees_whole_chain_on_drop_and_tx_full(monkeypatch):
+    port = DpdkPort(
+        mbuf_size=16,
+        pool_size=8,
+        rx_desc_size=2,
+        tx_desc_size=1,
+        max_segments=3,
+    )
+    frames = [_raw_frame(b"D" * 40, 0), _raw_frame(b"E" * 40, 1)]
+    peer = DpdkPeer(port, frames, capture_tx=True)
+    source = DpdkSource(port, peer)
+    sink = DpdkVerdictSink(source)
+    assert len(source.receive(8)) == 2
+    assert port.pool.in_use == 6
+    sink.emit(_decision(0, "pass", "allow"))
+    original_poll_tx = peer.poll_tx
+    monkeypatch.setattr(peer, "poll_tx", lambda max_frames=None: 0)
+    sink.emit(_decision(1, "pass", "allow"))
+    assert sink.transmitted == 1
+    assert sink.tx_full_drops == 1
+    assert port.pool.in_use == 3
+    monkeypatch.setattr(peer, "poll_tx", original_poll_tx)
+    peer.poll_tx()
+    assert peer.captured_tx == [frames[0].data]
+    assert port.pool.in_use == 0
+    assert port.pool.allocated == port.pool.freed
+
+    port = DpdkPort(
+        mbuf_size=16,
+        pool_size=4,
+        rx_desc_size=1,
+        tx_desc_size=1,
+        max_segments=3,
+    )
+    peer = DpdkPeer(port, [_raw_frame(b"F" * 40, 0)])
+    source = DpdkSource(port, peer)
+    sink = DpdkVerdictSink(source)
+    assert len(source.receive(4)) == 1
+    assert port.pool.in_use == 3
+    sink.emit(_decision(0, "drop", None))
+    assert port.pool.in_use == 0
+    assert port.pool.allocated == port.pool.freed
+
+
+def test_dpdk_pipeline_multi_segment_matches_reference():
+    ruleset = parse_rules_text(RULES)
+    frames = [
+        _raw_frame(_jumbo_frame(80, b"P" * 100), 0),
+        _raw_frame(_jumbo_frame(53, b"M" * 90, protocol=17), 1),
+        _raw_frame(_jumbo_frame(23, b"D" * 100), 2),
+        _raw_frame(_frames(1)[0].data, 3),
+    ]
+    reference = run_live(
+        LivePath(CpuBatchClassifier(ruleset)), frames, batch_size=2
+    )
+    port = DpdkPort(
+        mbuf_size=64,
+        pool_size=16,
+        rx_desc_size=4,
+        tx_desc_size=4,
+        max_segments=3,
+    )
+    peer = DpdkPeer(port, frames, capture_tx=True)
+    source = DpdkSource(port, peer)
+    sink = DpdkVerdictSink(source)
+    path = LivePath(CpuBatchClassifier(ruleset))
+    loop = IngestLoop(
+        source, path, ring_capacity=8, batch_size=2, sink=sink
+    )
+    decisions = pump_dpdk(loop, source)
+    assert [d.to_dict() for d in decisions] == [
+        d.to_dict() for d in reference
+    ]
+    passed_payloads = [
+        frame.data
+        for frame, decision in zip(frames, decisions)
+        if decision.passed
+    ]
+    assert peer.captured_tx == passed_payloads
+    metrics = dpdk_metrics(port, peer, source, sink)
+    assert metrics["dpdk_mbuf_segments"] == 3
+    assert metrics["dpdk_segmented_frames"] == 3
+    assert metrics["dpdk_frames_received"] == 4
+    assert metrics["dpdk_peer_rx_nombuf"] == 0
+    assert metrics["dpdk_frames_in_flight"] == 0
+    assert port.pool.in_use == 0
+    assert port.pool.allocated == port.pool.freed
+    assert source.exhausted
+
+
+def test_dpdk_cli_mbuf_segments(tmp_path, capsys):
+    rules_path = tmp_path / "rules.yaml"
+    rules_path.write_text(RULES, encoding="utf-8")
+    frames = [
+        _raw_frame(_jumbo_frame(80, b"P" * 100), 0),
+        _raw_frame(_jumbo_frame(23, b"D" * 100), 1),
+    ]
+    pcap_path = _write_pcap(tmp_path, frames)
+    common = [
+        "--rules",
+        str(rules_path),
+        "--mbuf-size",
+        "64",
+        "--pool-size",
+        "12",
+    ]
+    rc = main(
+        [
+            "dpdk-replay",
+            *common,
+            "--mbuf-segments",
+            "3",
+            "--json",
+            str(pcap_path),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.err == ""
+    document = json.loads(captured.out)
+    assert document["dpdk_mbuf_size"] == 64
+    assert document["dpdk_mbuf_segments"] == 3
+    assert document["dpdk_segmented_frames"] == 2
+    assert document["dpdk_frames_received"] == 2
+    assert document["dpdk_enforced_passed"] == 1
+    assert document["dpdk_enforced_dropped"] == 1
+    assert document["dpdk_mbufs_in_use"] == 0
+
+    rc = main(
+        ["dpdk-replay", *common, "--mbuf-segments", "3", str(pcap_path)]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.err == ""
+    assert any(line.endswith(", 2 segmented") for line in captured.out.splitlines())
+
+    rc = main(["dpdk-replay", *common, str(pcap_path)])
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "mbuf" in captured.err
+
+    with pytest.raises(SystemExit):
+        main(
+            [
+                "dpdk-replay",
+                *common,
+                "--mbuf-segments",
                 "0",
                 str(pcap_path),
             ]

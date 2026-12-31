@@ -2,7 +2,8 @@
 
 Phase 4's next unchecked item is AF_XDP or DPDK ingestion. `firebreak.xdp`
 models the AF_XDP socket side; `firebreak.dpdk` models the DPDK side in
-platform-independent Python: a fixed-size mbuf pool, RX/TX descriptor rings
+platform-independent Python: a fixed-size mbuf pool with optional
+multi-segment chains for jumbo frames, RX/TX descriptor rings
 with burst semantics, a simulated NIC/PMD peer, and an ingest adapter that
 plugs into `firebreak.ingest.FrameSource` / `VerdictSink`. It runs offline on
 the same CPU reference and RTX 3090 GPU engines as the rest of the project.
@@ -26,6 +27,22 @@ are explicitly allocated from and freed back to the pool:
   mbuf and reject payloads or lengths outside `mbuf_size`.
 - `is_allocated(index)` and `stats()` expose ownership and counters
   (`in_use`, `free_mbufs`, `allocated`, `freed`, `alloc_failures`).
+
+Mbufs can also form multi-segment chains for jumbo frames:
+
+- `alloc_chain(segments)` allocates all segments atomically; if fewer than
+  `segments` mbufs are free it returns `None`, increments `alloc_failures`,
+  and allocates nothing.
+- `link(head, tail)` links an allocated tail (a single mbuf or chain) after
+  an allocated head; it rejects unallocated indexes, self-links, a head that
+  already has a next segment, and cycles.
+- `chain(head)` returns the mbuf indexes in the chain, while
+  `chain_length(head)` and `capacity(head)` report segment count and total
+  payload bytes.
+- `write_chain(head, payload)` and `read_chain(head, length)` write and read
+  across segment boundaries with capacity validation.
+- `free_chain(head)` clears links and frees every segment. Calling `free()`
+  on a chain head raises so a head cannot leak its tails.
 
 ## Descriptor rings
 
@@ -60,75 +77,86 @@ and the ring's counters.
 
 ## Port and peer
 
-`DpdkPort(mbuf_size=2048, pool_size=256, rx_desc_size=64, tx_desc_size=64)`
-pairs one `MbufPool` with an RX ring and a TX ring.
+`DpdkPort(mbuf_size=2048, pool_size=256, rx_desc_size=64, tx_desc_size=64,
+max_segments=1)` pairs one `MbufPool` with an RX ring and a TX ring.
+`max_segments` caps how many mbufs a single frame may chain, so the maximum
+frame size is `mbuf_size * max_segments` (`max_frame_bytes`); the default
+`1` keeps the single-mbuf behavior.
 
 - `refill_rx(count)` allocates up to `count` pool mbufs into empty RX
   descriptors (the PMD refill path); a request that cannot be satisfied from
   an empty pool increments `refill_shortfalls`.
 - `rx_burst(max_packets)` returns up to that many ready RX descriptors,
   matching `rte_eth_rx_burst`.
-- `tx_burst(descriptors)` validates that every mbuf is allocated and the
-  length fits, then enqueues the prefix that fits and returns the accepted
-  count.
+- `tx_burst(descriptors)` validates that every mbuf is allocated, its chain
+  does not exceed `max_segments`, and the length fits the chain capacity,
+  then enqueues the prefix that fits and returns the accepted count.
 
 `DpdkPeer(port, frames, capture_tx=False)` simulates the NIC/PMD side. Offered
 frames wait until `deliver(max_frames=None)` can refill an RX descriptor, write
-the payload into its mbuf, and mark it ready. If the RX ring is full of ready
-descriptors, `deliver` increments `rx_missed` and stops; if the mempool is dry,
-it increments `rx_nombuf` and stops without dropping the pending frame. Replay
-metadata (frame index, timestamps) is keyed by mbuf index so `DpdkSource` can
-rebuild the original `RawFrame`; without metadata it builds a synthetic frame
-and counts `dpdk_synthetic_metadata`. Frames larger than `mbuf_size` are
-rejected by `offer` with `ValueError`. `poll_tx(max_frames=None)` consumes TX
-descriptors, records transmitted payloads when `capture_tx` is set, and frees
-each mbuf back to the pool.
+the payload into its mbuf, and mark it ready. A frame needs
+`ceil(len(data) / mbuf_size)` segments; `deliver` allocates the extra tail
+segments from the shared pool, links them behind the descriptor's head mbuf,
+writes across the chain, and counts `segmented_frames` when the frame spans
+more than one mbuf. If the RX ring is full of ready descriptors, `deliver`
+increments `rx_missed` and stops; if the mempool is dry (including for the
+extra segments of a chain), it increments `rx_nombuf` and stops without
+dropping the pending frame. Replay metadata (frame index, timestamps) is keyed
+by the head mbuf index so `DpdkSource` can rebuild the original `RawFrame`;
+without metadata it builds a synthetic frame and counts
+`dpdk_synthetic_metadata`. Frames larger than `max_frame_bytes` are rejected
+by `offer` with `ValueError`. `poll_tx(max_frames=None)` consumes TX
+descriptors, reads and records transmitted payloads when `capture_tx` is set,
+and frees each whole chain back to the pool.
 
 ## Ingest adapter and fail-closed sink
 
 `DpdkSource(port, peer)` implements `firebreak.ingest.FrameSource`. Each
 `receive(max_frames)` call pumps the peer (drain TX descriptors, freeing their
 mbufs, then deliver pending frames into RX), takes up to `max_frames`
-descriptors with `rx_burst`, copies payload bytes out of the pool, and records
-`(mbuf, length)` ownership per in-flight frame index. Duplicate in-flight
-indexes raise `ValueError`. `exhausted` is true once the peer has no pending
-frames and RX has no ready descriptors. When in-flight frames hold every mbuf,
+descriptors with `rx_burst`, reads payload bytes across each descriptor's mbuf
+chain, and records `(head mbuf, length)` ownership per in-flight frame index.
+Duplicate in-flight indexes raise `ValueError`. `exhausted` is true once the
+peer has no pending frames and RX has no ready descriptors. When in-flight
+frames hold every mbuf (or a chain cannot allocate its extra segments),
 `receive` returns `[]` while not exhausted; the caller runs `IngestLoop` again
 after the live path drains.
 
 `DpdkVerdictSink(source)` implements `firebreak.ingest.VerdictSink`:
 
 - `pass`: burst the frame onto TX for reinjection.
-- `drop`: free the mbuf immediately.
+- `drop`: free the whole mbuf chain immediately.
 - TX ring full: backpressure first. The sink drains queued TX descriptors
   through the peer (freeing their mbufs) and retries the burst once.
-- Still full: fail closed. The mbuf is freed and the decision is counted in
-  `tx_full_drops`; it is never transmitted.
+- Still full: fail closed. The whole mbuf chain is freed and the decision is
+  counted in `tx_full_drops`; it is never transmitted.
 - Decisions whose frame index is not in flight are counted in
   `unmatched_decisions` and closed; `dpdk_logged`/`dpdk_marked` count log/mark
   flags.
 
 `pump_dpdk(loop, source)` runs `IngestLoop.run()` until the source is
 exhausted, repeating after temporary mbuf starvation, then drains queued TX
-descriptors so every transmitted mbuf returns to the pool. After shutdown all
-mbufs are free: `dpdk_mbufs_in_use == 0`, RX and TX rings are empty, and
-`allocated == freed`.
+descriptors so every transmitted mbuf chain returns to the pool. After
+shutdown all mbufs are free: `dpdk_mbufs_in_use == 0`, RX and TX rings are
+empty, and `allocated == freed`.
 
 ## CLI
 
 ```
 firebreak dpdk-replay --rules RULES.yaml [--engine cpu|gpu] [--batch-size N]
     [--ring-capacity N] [--max-inflight N] [--quarantine-after N]
-    [--mbuf-size N] [--pool-size N]
+    [--mbuf-size N] [--mbuf-segments N] [--pool-size N]
     [--rx-desc-size N] [--tx-desc-size N] [--threads N] [--json]
     [--serve [HOST:]PORT [--serve-seconds N]] PCAP
 ```
 
 Defaults: `--engine cpu`, `--batch-size 256`, `--ring-capacity 1024`,
 `--max-inflight 4`, `--quarantine-after` disabled, `--mbuf-size 2048`,
-`--pool-size 256`,
+`--mbuf-segments 1`, `--pool-size 256`,
 `--rx-desc-size 64`, `--tx-desc-size 64`, `--threads 256`. Descriptor sizes
-must be powers of two; all sizes/counts must be positive. The CLI loads the
+must be powers of two; all sizes/counts must be positive. `--mbuf-segments N`
+allows jumbo frames up to `N * mbuf-size` bytes by chaining up to `N` mbufs;
+the default `1` rejects larger frames. The CLI loads the
 pcap into a `DpdkPeer`, runs `DpdkSource -> IngestRing -> LivePath ->
 DpdkVerdictSink`, and prints the same decision lines and live metrics as
 `firebreak live-apply`, the ingest ring line, then a DPDK line:
@@ -136,6 +164,9 @@ DpdkVerdictSink`, and prints the same decision lines and live metrics as
 ```
 DPDK: 5 received, 3 transmitted, 2 dropped, 0 tx-full drops, 0 of 8 x 256-byte mbufs in use
 ```
+
+When any frame was delivered as a multi-segment chain, the line ends with
+`, N segmented`.
 
 With `--json`, one document is printed with `engine`, `gpu`, `pcap`, `rules`,
 `batch_size`, every `dpdk_*` counter, every ingest metric, every live-path
@@ -148,7 +179,8 @@ The pipeline metric samples can also be served over HTTP with `--serve [HOST:]PO
 `live-apply --serve`; see [telemetry.md](telemetry.md).
 
 Exit codes: `0` success, `1` file I/O error, `2` invalid rules, invalid pcap,
-invalid ring/pool/mbuf settings, a frame larger than the mbuf, GPU
+invalid ring/pool/mbuf settings, a frame larger than the configured mbuf
+capacity, GPU
 unavailable, or usage error.
 
 ## Metrics
@@ -157,9 +189,10 @@ unavailable, or usage error.
 
 | Key | Meaning |
 | --- | --- |
-| `dpdk_mbuf_size`, `dpdk_pool_size` | Mbuf pool configuration |
+| `dpdk_mbuf_size`, `dpdk_mbuf_segments`, `dpdk_pool_size` | Mbuf pool and chain configuration |
 | `dpdk_rx_desc_size`, `dpdk_tx_desc_size` | Descriptor ring sizes |
 | `dpdk_frames_received` | Frames received by `DpdkSource` |
+| `dpdk_segmented_frames` | Frames delivered as multi-segment mbuf chains |
 | `dpdk_frames_in_flight` | Received frames still awaiting a verdict |
 | `dpdk_synthetic_metadata` | Frames rebuilt without peer metadata |
 | `dpdk_mbufs_in_use`, `dpdk_mbufs_free` | Current mbuf ownership |
@@ -184,12 +217,16 @@ unavailable, or usage error.
   ring refill/mark/consume and partial-burst wraparound, ring/port validation,
   peer RX-missed/no-mbuf stalls, TX capture and mbuf release, synthetic and
   duplicate-index handling, TX-full retry and fail-closed fallback, unmatched
-  decisions, and the full pipeline against `run_live` on the CPU reference
-  across small pool and ring configurations, plus CLI text/JSON/error paths.
+  decisions, mbuf-chain allocation/linking/read/write/free and atomic
+  allocation failure, multi-segment delivery/TX/drop and oversize rejection,
+  and the full pipeline against `run_live` on the CPU reference across small
+  pool and ring configurations, plus CLI text/JSON/error paths including
+  `--mbuf-segments`.
 - `tests/test_gpu_dpdk.py` runs the same pipeline and `firebreak dpdk-replay
   --engine gpu` on the NVIDIA GeForce RTX 3090 and compares decisions, live
   metrics, DPDK counters, transmitted payloads, and mbuf ownership with the
-  CPU reference.
+  CPU reference, including a multi-segment jumbo-frame pipeline and CLI run
+  (6 passed on 2026-12-30, GPU: NVIDIA GeForce RTX 3090).
 
 `firebreak dpdk-replay` accepts `--prometheus FILE`, `--dashboard FILE`, and
 `--otlp-file FILE` to export the live-path, ingest, and `dpdk_model_metrics`
@@ -204,11 +241,12 @@ reference and the RTX 3090.
   `rte_eth_rx_burst`/`rte_eth_tx_burst` instead of `DpdkPeer`.
 - Multi-queue RSS ingress is modelled in `firebreak.dpdkqueue` /
   `firebreak dpdk-mq-replay` (see [dpdk-multiqueue.md](dpdk-multiqueue.md));
-  multi-segment mbufs, offload flags, and hardware RX/TX descriptor status
-  remain open; kernel verdict application is modelled offline in
+  offload flags and hardware RX/TX descriptor status remain open; kernel
+  verdict application is modelled offline in
   `firebreak.xdpaction` / [xdp-actions.md](xdp-actions.md).
 - Threaded producer/consumer execution is in `firebreak.threaded` /
   `firebreak ingest --pipeline threaded` (see
   [threaded-ingest.md](threaded-ingest.md)); feeding `DpdkSource` from a
   threaded pipeline stays compatible with the same `FrameSource` contract.
-- Jumbo frames via larger `--mbuf-size`.
+- Multi-segment mbuf chains cover jumbo frames; a larger `--mbuf-size` still
+  avoids the extra segment links and pool allocations.

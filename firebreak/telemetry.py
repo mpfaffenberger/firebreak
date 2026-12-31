@@ -1099,6 +1099,8 @@ XDP_ACTION_METRIC_SPECS: tuple[tuple[str, str, str, str], ...] = (
 DPDK_METRIC_SPECS: tuple[tuple[str, str, str, str], ...] = (
     ("dpdk_mbuf_size", "firebreak_dpdk_mbuf_size", GAUGE,
      "Mbuf data size in bytes."),
+    ("dpdk_mbuf_segments", "firebreak_dpdk_mbuf_segments", GAUGE,
+     "Maximum mbuf segments chained per frame."),
     ("dpdk_pool_size", "firebreak_dpdk_pool_size", GAUGE,
      "Mbuf pool size."),
     ("dpdk_rx_desc_size", "firebreak_dpdk_rx_desc_size", GAUGE,
@@ -1107,6 +1109,9 @@ DPDK_METRIC_SPECS: tuple[tuple[str, str, str, str], ...] = (
      "TX descriptor ring size."),
     ("dpdk_frames_received", "firebreak_dpdk_frames_received_total", COUNTER,
      "Frames received from the DPDK RX burst port."),
+    ("dpdk_segmented_frames",
+     "firebreak_dpdk_segmented_frames_total", COUNTER,
+     "Frames delivered as multi-segment mbuf chains."),
     ("dpdk_frames_in_flight", "firebreak_dpdk_frames_in_flight", GAUGE,
      "Frames classified but not yet enforced."),
     ("dpdk_synthetic_metadata", "firebreak_dpdk_synthetic_metadata_total",

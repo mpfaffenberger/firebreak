@@ -57,7 +57,8 @@ rings, chunk ownership, TX backpressure, fail-closed verdict sink) is
 implemented and tested offline in `firebreak.xdp` / `firebreak xdp-replay`
 against the CPU reference and the RTX 3090 GPU engine (see [xdp.md](xdp.md)).
 The DPDK mbuf pool and RX/TX burst-port reference model (descriptor refill,
-partial TX bursts, mbuf ownership, fail-closed verdict sink) is implemented
+partial TX bursts, mbuf ownership, multi-segment mbuf chains for jumbo
+frames, fail-closed verdict sink) is implemented
 and tested offline in `firebreak.dpdk` / `firebreak dpdk-replay` against the
 CPU reference and the RTX 3090 GPU engine (see [dpdk.md](dpdk.md)).
 Multi-queue RSS ingress with a shared mbuf pool, per-queue RX/TX rings,

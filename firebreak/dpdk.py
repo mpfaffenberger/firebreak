@@ -5,8 +5,9 @@ socket side (UMEM chunks and FILL/RX/TX/COMPLETION rings); this module models
 the DPDK side in platform-independent Python:
 
 - ``MbufPool`` is the packet buffer pool: fixed-size mbufs addressed by mbuf
-  index, allocated and freed explicitly, with size validation and alloc/free
-  counters.
+  index, allocated and freed explicitly, with optional multi-segment mbuf
+  chains (a head mbuf linked to tail segments) for jumbo frames, size
+  validation, and alloc/free counters.
 - ``DpdkRxRing`` / ``DpdkTxRing`` are fixed-size descriptor rings with
   free-running head/tail indexes and slot wraparound. RX descriptors are
   refilled with mbufs from the pool and become ready when the peer writes a
@@ -15,8 +16,9 @@ the DPDK side in platform-independent Python:
   AF_XDP's all-or-nothing reserve.
 - ``DpdkPort`` pairs a pool with an RX and a TX descriptor ring.
 - ``DpdkPeer`` is the simulated NIC/PMD side: it refills RX descriptors from
-  the pool, delivers pending frames into ready RX descriptors, consumes TX
-  descriptors, frees transmitted mbufs, and captures payloads.
+  the pool, delivers pending frames into ready RX descriptors (chaining extra
+  mbufs when a frame spans segments), consumes TX descriptors, frees
+  transmitted mbufs/chains, and captures payloads.
 - ``DpdkSource`` implements ``firebreak.ingest.FrameSource`` over RX bursts and
   tracks mbuf ownership per in-flight frame.
 - ``DpdkVerdictSink`` implements ``firebreak.ingest.VerdictSink``: ``pass``
@@ -41,6 +43,7 @@ from .pcap import RawFrame
 
 DEFAULT_MBUF_SIZE = 2048
 DEFAULT_POOL_SIZE = 256
+DEFAULT_MAX_SEGMENTS = 1
 DEFAULT_RX_DESC_SIZE = 64
 DEFAULT_TX_DESC_SIZE = 64
 
@@ -70,8 +73,11 @@ class MbufPool:
     Mbuf ``i`` has address ``i * mbuf_size``. Mbufs are allocated and freed
     explicitly; writing or reading only succeeds for an allocated mbuf, and a
     payload larger than ``mbuf_size`` is rejected. A DPDK mempool can run dry,
-    which returns ``None`` from ``alloc`` and increments ``alloc_failures`` so
-    RX refill code can surface no-mbuf conditions instead of crashing.
+    which returns ``None`` from ``alloc``/``alloc_chain`` and increments
+    ``alloc_failures`` so RX refill code can surface no-mbuf conditions instead
+    of crashing. Mbufs can be linked into multi-segment chains (``link``,
+    ``alloc_chain``) for jumbo frames; the chain's head carries the identity
+    while ``write_chain``/``read_chain``/``free_chain`` span all segments.
     """
 
     def __init__(
@@ -86,6 +92,7 @@ class MbufPool:
         self._data = bytearray(mbuf_size * pool_size)
         self._free_mbufs: deque[int] = deque(range(pool_size))
         self._in_use = [False] * pool_size
+        self._next: list[int | None] = [None] * pool_size
         self.in_use = 0
         self.allocated = 0
         self.freed = 0
@@ -131,10 +138,120 @@ class MbufPool:
         self._check_index(index)
         if not self._in_use[index]:
             raise ValueError(f"mbuf {index} is not allocated")
+        if self._next[index] is not None:
+            raise ValueError(
+                f"mbuf {index} heads a multi-segment chain; free the chain"
+            )
         self._in_use[index] = False
         self._free_mbufs.append(index)
         self.in_use -= 1
         self.freed += 1
+
+    def link(self, head: int, tail: int) -> None:
+        """Link an allocated tail mbuf/chain after an allocated head mbuf."""
+        self._check_index(head)
+        self._check_index(tail)
+        if not self._in_use[head] or not self._in_use[tail]:
+            raise ValueError("cannot link unallocated mbufs")
+        if head == tail:
+            raise ValueError("cannot link an mbuf to itself")
+        if self._next[head] is not None:
+            raise ValueError(f"mbuf {head} already has a next segment")
+        cursor: int | None = tail
+        while cursor is not None:
+            if cursor == head:
+                raise ValueError("linking would create an mbuf chain cycle")
+            cursor = self._next[cursor]
+        self._next[head] = tail
+
+    def alloc_chain(self, segments: int) -> int | None:
+        """Allocate an atomic chain of ``segments`` mbufs; return its head."""
+        _check_positive("segments", segments)
+        if segments > self.free_mbufs:
+            self.alloc_failures += 1
+            return None
+        mbufs: list[int] = []
+        for _ in range(segments):
+            mbuf = self.alloc()
+            if mbuf is None:  # pragma: no cover - guarded by free_mbufs
+                raise RuntimeError("mbuf pool ran dry during chain allocation")
+            mbufs.append(mbuf)
+        for left, right in zip(mbufs, mbufs[1:]):
+            self._next[left] = right
+        return mbufs[0]
+
+    def chain(self, head: int) -> tuple[int, ...]:
+        """Return the mbuf indexes of the chain starting at ``head``."""
+        self._check_index(head)
+        if not self._in_use[head]:
+            raise ValueError(f"mbuf {head} is not allocated")
+        chain = [head]
+        cursor = self._next[head]
+        while cursor is not None:
+            if cursor in chain or len(chain) >= self.pool_size:
+                raise RuntimeError("mbuf chain is cyclic")
+            self._check_index(cursor)
+            if not self._in_use[cursor]:
+                raise RuntimeError(
+                    f"mbuf {cursor} in chain is not allocated"
+                )
+            chain.append(cursor)
+            cursor = self._next[cursor]
+        return tuple(chain)
+
+    def chain_length(self, head: int) -> int:
+        return len(self.chain(head))
+
+    def capacity(self, head: int) -> int:
+        """Total payload bytes across the chain starting at ``head``."""
+        return self.chain_length(head) * self.mbuf_size
+
+    def write_chain(self, head: int, payload: bytes) -> int:
+        """Write ``payload`` across the chain starting at ``head``."""
+        chain = self.chain(head)
+        capacity = len(chain) * self.mbuf_size
+        if len(payload) > capacity:
+            raise ValueError(
+                f"payload of {len(payload)} bytes does not fit in a "
+                f"{len(chain)}-segment x {self.mbuf_size}-byte mbuf chain"
+            )
+        offset = 0
+        for index in chain:
+            if offset >= len(payload):
+                break
+            chunk = payload[offset:offset + self.mbuf_size]
+            start = index * self.mbuf_size
+            self._data[start:start + len(chunk)] = chunk
+            offset += len(chunk)
+        return len(payload)
+
+    def read_chain(self, head: int, length: int) -> bytes:
+        """Read ``length`` payload bytes across the chain at ``head``."""
+        chain = self.chain(head)
+        capacity = len(chain) * self.mbuf_size
+        if length < 0 or length > capacity:
+            raise ValueError(
+                f"read length {length} outside mbuf chain capacity "
+                f"{capacity}"
+            )
+        out = bytearray()
+        remaining = length
+        for index in chain:
+            if remaining <= 0:
+                break
+            take = min(remaining, self.mbuf_size)
+            start = index * self.mbuf_size
+            out += self._data[start:start + take]
+            remaining -= take
+        return bytes(out)
+
+    def free_chain(self, head: int) -> None:
+        """Free every mbuf in the chain starting at ``head``."""
+        chain = self.chain(head)
+        for index in chain:
+            self._next[index] = None
+        for index in chain:
+            self.free(index)
 
     def write(self, index: int, payload: bytes) -> int:
         self._check_index(index)
@@ -367,10 +484,12 @@ class DpdkPort:
     """DPDK port model: an mbuf pool plus RX and TX descriptor rings.
 
     The RX ring is sized by ``rx_desc_size`` and the TX ring by
-    ``tx_desc_size`` (both powers of two). Userspace calls ``rx_burst`` and
-    ``tx_burst``; the driver/NIC side is simulated by ``DpdkPeer``. ``refill_rx``
-    allocates pool mbufs into empty RX descriptors the way a PMD refills its RX
-    ring.
+    ``tx_desc_size`` (both powers of two). ``max_segments`` caps how many mbufs
+    a frame may chain (default 1, so frames fit in a single mbuf); a port's
+    maximum frame size is ``mbuf_size * max_segments``. Userspace calls
+    ``rx_burst`` and ``tx_burst``; the driver/NIC side is simulated by
+    ``DpdkPeer``. ``refill_rx`` allocates pool mbufs into empty RX descriptors
+    the way a PMD refills its RX ring.
     """
 
     def __init__(
@@ -380,13 +499,20 @@ class DpdkPort:
         pool_size: int = DEFAULT_POOL_SIZE,
         rx_desc_size: int = DEFAULT_RX_DESC_SIZE,
         tx_desc_size: int = DEFAULT_TX_DESC_SIZE,
+        max_segments: int = DEFAULT_MAX_SEGMENTS,
     ) -> None:
+        _check_positive("max_segments", max_segments)
+        self.max_segments = max_segments
         self.pool = MbufPool(mbuf_size, pool_size)
         self.rx = DpdkRxRing(rx_desc_size, "rx")
         self.tx = DpdkTxRing(tx_desc_size, "tx")
         self.rx_burst_packets = 0
         self.tx_burst_packets = 0
         self.refill_shortfalls = 0
+
+    @property
+    def max_frame_bytes(self) -> int:
+        return self.pool.mbuf_size * self.max_segments
 
     def rings(self) -> tuple[DpdkRxRing, DpdkTxRing]:
         return (self.rx, self.tx)
@@ -423,14 +549,17 @@ class DpdkPort:
     def tx_burst(self, descriptors: Sequence[DpdkDescriptor]) -> int:
         """Enqueue as many descriptors as fit; return the accepted count."""
         for descriptor in descriptors:
-            if descriptor.mbuf < 0 or descriptor.mbuf >= self.pool.pool_size:
-                raise IndexError(f"mbuf index {descriptor.mbuf} out of range")
-            if not self.pool.is_allocated(descriptor.mbuf):
-                raise ValueError(f"mbuf {descriptor.mbuf} is not allocated")
-            if descriptor.length < 0 or descriptor.length > self.pool.mbuf_size:
+            chain = self.pool.chain(descriptor.mbuf)
+            if len(chain) > self.max_segments:
                 raise ValueError(
-                    f"TX length {descriptor.length} outside mbuf size "
-                    f"{self.pool.mbuf_size}"
+                    f"TX mbuf chain of {len(chain)} segments exceeds "
+                    f"max_segments {self.max_segments}"
+                )
+            capacity = len(chain) * self.pool.mbuf_size
+            if descriptor.length < 0 or descriptor.length > capacity:
+                raise ValueError(
+                    f"TX length {descriptor.length} outside mbuf chain "
+                    f"capacity {capacity}"
                 )
         accepted = self.tx.enqueue(descriptors)
         self.tx_burst_packets += accepted
@@ -467,6 +596,7 @@ class DpdkPeer:
         self._rx_meta: dict[int, RawFrame] = {}
         self.offered = 0
         self.delivered = 0
+        self.segmented_frames = 0
         self.tx_consumed = 0
         self.transmitted_bytes = 0
         self.rx_missed = 0
@@ -476,10 +606,12 @@ class DpdkPeer:
 
     def offer(self, frame: RawFrame) -> None:
         """Queue one frame for delivery into the RX ring."""
-        if len(frame.data) > self.port.pool.mbuf_size:
+        if len(frame.data) > self.port.max_frame_bytes:
             raise ValueError(
                 f"frame {frame.index} is {len(frame.data)} bytes, larger than "
-                f"the {self.port.pool.mbuf_size}-byte mbuf"
+                f"the {self.port.max_frame_bytes}-byte mbuf capacity "
+                f"({self.port.pool.mbuf_size} bytes x "
+                f"{self.port.max_segments} segments)"
             )
         self._pending.append(frame)
         self.offered += 1
@@ -508,12 +640,26 @@ class DpdkPeer:
                     raise RuntimeError(
                         "RX refill did not provide an empty descriptor"
                     )
-            frame = self._pending.popleft()
-            self.port.pool.write(mbuf, frame.data)
+            frame = self._pending[0]
+            segments = max(
+                1,
+                (len(frame.data) + self.port.pool.mbuf_size - 1)
+                // self.port.pool.mbuf_size,
+            )
+            if segments > 1:
+                extra = self.port.pool.alloc_chain(segments - 1)
+                if extra is None:
+                    self.rx_nombuf += 1
+                    break
+                self.port.pool.link(mbuf, extra)
+            self._pending.popleft()
+            self.port.pool.write_chain(mbuf, frame.data)
             marked = rx.mark_ready(len(frame.data))
             if marked != mbuf:  # pragma: no cover - state is consistent
                 raise RuntimeError("RX mark_ready did not match empty descriptor")
             self._rx_meta[mbuf] = frame
+            if segments > 1:
+                self.segmented_frames += 1
             self.delivered += 1
             delivered += 1
         return delivered
@@ -534,11 +680,13 @@ class DpdkPeer:
             if not descriptors:
                 break
             descriptor = descriptors[0]
-            payload = pool.read(descriptor.mbuf, descriptor.length)
+            payload = pool.read_chain(
+                descriptor.mbuf, descriptor.length
+            )
             if self.capture_tx:
                 self.captured_tx.append(payload)
             self.transmitted_bytes += len(payload)
-            pool.free(descriptor.mbuf)
+            pool.free_chain(descriptor.mbuf)
             self.tx_consumed += 1
             consumed += 1
         return consumed
@@ -547,6 +695,7 @@ class DpdkPeer:
         return {
             "dpdk_peer_offered": self.offered,
             "dpdk_peer_delivered": self.delivered,
+            "dpdk_segmented_frames": self.segmented_frames,
             "dpdk_peer_pending": self.frames_pending,
             "dpdk_peer_tx_consumed": self.tx_consumed,
             "dpdk_peer_tx_bytes": self.transmitted_bytes,
@@ -597,7 +746,9 @@ class DpdkSource:
         descriptors = self.port.rx_burst(max_frames)
         frames: list[RawFrame] = []
         for descriptor in descriptors:
-            payload = self.port.pool.read(descriptor.mbuf, descriptor.length)
+            payload = self.port.pool.read_chain(
+                descriptor.mbuf, descriptor.length
+            )
             meta = self.peer.take_rx_metadata(descriptor.mbuf)
             if meta is None:
                 self.synthetic_metadata += 1
@@ -698,10 +849,10 @@ class DpdkVerdictSink:
                 self.transmitted += 1
             else:
                 self.tx_full_drops += 1
-                port.pool.free(mbuf)
+                port.pool.free_chain(mbuf)
         else:
             self.dropped_freed += 1
-            port.pool.free(mbuf)
+            port.pool.free_chain(mbuf)
         if decision.log:
             self.logged += 1
         if decision.mark:
@@ -727,6 +878,7 @@ def dpdk_metrics(
     """Flatten the DPDK model configuration and counters for reports."""
     metrics: dict[str, Any] = {
         "dpdk_mbuf_size": port.pool.mbuf_size,
+        "dpdk_mbuf_segments": port.max_segments,
         "dpdk_pool_size": port.pool.pool_size,
         "dpdk_rx_desc_size": port.rx.size,
         "dpdk_tx_desc_size": port.tx.size,
