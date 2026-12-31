@@ -32,9 +32,14 @@ from __future__ import annotations
 import ctypes
 from collections import deque
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Sequence
 
-from .xdpabi import XdpDescriptor, XdpRingBuffer
+from .xdpabi import (
+    XDP_PKT_CONTD,
+    XDP_USE_SG,
+    XdpDescriptor,
+    XdpRingBuffer,
+)
 from .xdpexec import XdpExecError, XdpSocketSession
 from .xdpio import POLLIN, XdpPollResult, XdpSocketIo, XdpWakeupRecord
 
@@ -50,13 +55,51 @@ def _positive_int(name: str, value: int) -> int:
 
 
 @dataclass(frozen=True)
+class XdpRxSegment:
+    """One RX descriptor's UMEM chunk within a frame."""
+
+    addr: int
+    length: int
+    options: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "addr": self.addr,
+            "length": self.length,
+            "options": self.options,
+        }
+
+
+@dataclass(frozen=True)
 class XdpRxFrame:
-    """One frame read from the RX ring together with its UMEM chunk."""
+    """One frame read from the RX ring together with its UMEM chunk(s).
+
+    A single-buffer frame has one segment and ``addr``/``length`` name that
+    chunk. A multi-buffer frame (``XDP_USE_SG``) is assembled from several
+    consecutive RX descriptors whose ``options`` carry ``XDP_PKT_CONTD`` on
+    every descriptor except the last: ``data`` is the concatenated payload,
+    ``length`` the total byte count, ``addr``/``options`` come from the first
+    descriptor, and ``segments`` lists every chunk in order.
+    """
 
     addr: int
     length: int
     options: int
     data: bytes
+    segments: tuple[XdpRxSegment, ...] = ()
+
+    @property
+    def all_segments(self) -> tuple[XdpRxSegment, ...]:
+        if self.segments:
+            return self.segments
+        return (XdpRxSegment(self.addr, self.length, self.options),)
+
+    @property
+    def segment_count(self) -> int:
+        return len(self.all_segments)
+
+    def chunk_addrs(self) -> tuple[int, ...]:
+        return tuple(segment.addr for segment in self.all_segments)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -64,6 +107,10 @@ class XdpRxFrame:
             "length": self.length,
             "options": self.options,
             "data_length": len(self.data),
+            "segment_count": self.segment_count,
+            "segments": [
+                segment.to_dict() for segment in self.all_segments
+            ],
         }
 
 
@@ -107,6 +154,7 @@ class XdpRingPump:
         self.plan = plan
         self.chunk_size = plan.chunk_size
         self.chunk_count = plan.chunk_count
+        self.use_sg = bool(plan.bind_flags & XDP_USE_SG)
         self.umem_addr = session.umem_addr
         if self.umem_addr <= 0:
             raise ValueError(
@@ -132,6 +180,11 @@ class XdpRingPump:
         self.chunks_freed = 0
         self.alloc_failures = 0
         self.poll_ready = 0
+        self.rx_frames = 0
+        self.rx_segmented_frames = 0
+        self.tx_frames = 0
+        self.tx_descriptors = 0
+        self.tx_segmented_frames = 0
 
     @property
     def kicks(self) -> int:
@@ -207,22 +260,50 @@ class XdpRingPump:
             self.poll_ready += 1
         return result
 
+    def _validate_rx_options(self, addr: int, options: int) -> None:
+        if (
+            isinstance(options, bool)
+            or not isinstance(options, int)
+            or options < 0
+            or options > 0xFFFFFFFF
+        ):
+            raise ValueError(
+                f"RX descriptor for UMEM chunk {addr} has invalid options "
+                f"{options!r}"
+            )
+        if options & ~XDP_PKT_CONTD:
+            raise ValueError(
+                f"RX descriptor for UMEM chunk {addr} has unsupported "
+                f"options 0x{options:x}"
+            )
+        if options & XDP_PKT_CONTD and not self.use_sg:
+            raise ValueError(
+                "RX descriptor sets XDP_PKT_CONTD but bind_flags does not "
+                "include XDP_USE_SG"
+            )
+
+    def _validate_rx_descriptor(
+        self, descriptor: XdpDescriptor, seen: set[int]
+    ) -> None:
+        addr = self.chunk_offset(descriptor.addr)
+        self._validate_rx_options(addr, descriptor.options)
+        self._check_length(descriptor.length, "RX descriptor length")
+        owner = self._owners.get(addr)
+        if owner != "fill":
+            raise ValueError(
+                f"RX descriptor for UMEM chunk {addr} is not owned "
+                f"by the kernel (owner: {owner or 'free'})"
+            )
+        if addr in seen:
+            raise ValueError(
+                f"duplicate RX descriptor for UMEM chunk {addr}"
+            )
+        seen.add(addr)
+
     def _validate_rx(self, descriptors: list[XdpDescriptor]) -> None:
         seen: set[int] = set()
         for descriptor in descriptors:
-            addr = self.chunk_offset(descriptor.addr)
-            self._check_length(descriptor.length, "RX descriptor length")
-            owner = self._owners.get(addr)
-            if owner != "fill":
-                raise ValueError(
-                    f"RX descriptor for UMEM chunk {addr} is not owned "
-                    f"by the kernel (owner: {owner or 'free'})"
-                )
-            if addr in seen:
-                raise ValueError(
-                    f"duplicate RX descriptor for UMEM chunk {addr}"
-                )
-            seen.add(addr)
+            self._validate_rx_descriptor(descriptor, seen)
 
     def _validate_completions(self, addresses: list[int]) -> None:
         seen: set[int] = set()
@@ -265,41 +346,84 @@ class XdpRingPump:
         return available
 
     def consume_rx(self, max_frames: int) -> list[XdpRxFrame]:
-        """Peek, read, and release up to ``max_frames`` RX descriptors.
+        """Peek, read, and release up to ``max_frames`` RX frames.
 
-        Every descriptor is validated first: its address must be a UMEM
-        chunk boundary this pump posted on the FILL ring and its length
-        must fit the chunk. The whole batch is checked before any chunk
-        changes owner or data is copied. A malformed batch discards the
-        peeked descriptors (so the ring stays usable) and raises
+        RX descriptors are grouped into frames: with ``XDP_USE_SG`` and
+        ``XDP_PKT_CONTD`` set on a descriptor, the frame continues in the next
+        descriptor until one arrives without the flag. Every consumed
+        descriptor is validated first: its address must be a UMEM chunk
+        boundary this pump posted on the FILL ring, its length must fit the
+        chunk, and its options may only carry ``XDP_PKT_CONTD`` (and only with
+        ``XDP_USE_SG``). The whole selected batch is checked before any chunk
+        changes owner or data is copied. A malformed or incomplete batch
+        discards the peeked descriptors (so the ring stays usable) and raises
         ``ValueError``; the chunks it names stay out of the free pool.
+        Descriptors beyond the frame that reaches ``max_frames`` stay on the
+        RX ring for the next call.
         """
         self._require_open("consume_rx")
         _positive_int("max_frames", max_frames)
-        start, count = self.rx.peek(max_frames)
+        chains: list[list[XdpDescriptor]] = []
+        current: list[XdpDescriptor] = []
+        seen: set[int] = set()
+        count = 0
+        try:
+            while len(chains) < max_frames:
+                start, available = self.rx.peek(1)
+                if available == 0:
+                    break
+                descriptor = self.rx.read_descs(start, 1)[0]
+                count += 1
+                self._validate_rx_descriptor(descriptor, seen)
+                current.append(descriptor)
+                if not (descriptor.options & XDP_PKT_CONTD):
+                    chains.append(current)
+                    current = []
+            if current:
+                raise ValueError(
+                    "incomplete multi-buffer RX chain: descriptor for UMEM "
+                    f"chunk {current[-1].addr} sets XDP_PKT_CONTD with no "
+                    "continuation"
+                )
+        except ValueError:
+            if count:
+                self.rx.release(count)
+            raise
         if count == 0:
             return []
-        descriptors = self.rx.read_descs(start, count)
-        try:
-            self._validate_rx(descriptors)
-        except ValueError:
-            self.rx.release(count)
-            raise
         frames: list[XdpRxFrame] = []
-        for descriptor in descriptors:
-            addr = descriptor.addr
-            self._owners[addr] = "rx"
-            data = self._read_umem(addr, descriptor.length)
+        consumed = 0
+        for chain in chains:
+            segments: list[XdpRxSegment] = []
+            parts: list[bytes] = []
+            for descriptor in chain:
+                addr = descriptor.addr
+                self._owners[addr] = "rx"
+                parts.append(self._read_umem(addr, descriptor.length))
+                segments.append(
+                    XdpRxSegment(
+                        addr=addr,
+                        length=descriptor.length,
+                        options=descriptor.options,
+                    )
+                )
+            consumed += len(chain)
+            first = chain[0]
             frames.append(
                 XdpRxFrame(
-                    addr=addr,
-                    length=descriptor.length,
-                    options=descriptor.options,
-                    data=data,
+                    addr=first.addr,
+                    length=sum(seg.length for seg in segments),
+                    options=first.options,
+                    data=b"".join(parts),
+                    segments=tuple(segments),
                 )
             )
         self.rx.release(count)
         self.rx_consumed += count
+        self.rx_frames += len(frames)
+        self.rx_segmented_frames += sum(
+            1 for frame in frames if frame.segment_count > 1
+        )
         self.rx_bytes += sum(len(frame.data) for frame in frames)
         return frames
 
@@ -369,9 +493,101 @@ class XdpRingPump:
         self.tx.submit(1)
         self._owners[addr] = "tx"
         self.tx_submitted += 1
+        self.tx_descriptors += 1
+        self.tx_frames += 1
         self.tx_bytes += length
         self.io.kick(reason="tx")
         return True
+
+    def transmit_chunks(
+        self, chunks: Sequence[tuple[int, int]]
+    ) -> bool:
+        """Queue one TX frame made of one or more UMEM chunks.
+
+        Each item is ``(addr, length)`` for an RX- or app-owned chunk. A
+        single-chunk frame is submitted like ``transmit``; a multi-chunk frame
+        requires ``XDP_USE_SG`` in the bind flags and writes
+        ``XDP_PKT_CONTD`` on every descriptor except the last. All descriptors
+        are reserved atomically: if the TX ring lacks room for the whole
+        frame, nothing is written and ``False`` is returned with chunk
+        ownership unchanged so the caller can recycle completions and retry.
+        """
+        self._require_open("transmit_chunks")
+        if isinstance(chunks, (str, bytes, bytearray)):
+            raise ValueError("chunks must be (addr, length) pairs")
+        items = list(chunks)
+        if not items:
+            raise ValueError(
+                "transmit_chunks requires at least one UMEM chunk"
+            )
+        validated: list[tuple[int, int]] = []
+        seen: set[int] = set()
+        for item in items:
+            try:
+                raw_addr, length = item
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    "each TX chunk must be an (addr, length) pair"
+                ) from exc
+            addr = self.chunk_offset(raw_addr)
+            if addr in seen:
+                raise ValueError(
+                    f"duplicate UMEM chunk {addr} in TX frame"
+                )
+            owner = self._owners.get(addr)
+            if owner not in ("rx", "app"):
+                raise ValueError(
+                    f"UMEM chunk at {addr} is not owned by userspace "
+                    f"(owner: {owner or 'free'})"
+                )
+            _positive_int("TX length", length)
+            self._check_length(length, "TX length")
+            seen.add(addr)
+            validated.append((addr, length))
+        if len(validated) > 1 and not self.use_sg:
+            raise ValueError(
+                "multi-buffer TX requires XDP_USE_SG in bind_flags"
+            )
+        start = self.tx.reserve(len(validated))
+        if start is None:
+            return False
+        descriptors = [
+            XdpDescriptor(
+                addr=addr,
+                length=length,
+                options=(
+                    XDP_PKT_CONTD
+                    if index < len(validated) - 1
+                    else 0
+                ),
+            )
+            for index, (addr, length) in enumerate(validated)
+        ]
+        self.tx.write_descs(start, descriptors)
+        self.tx.submit(len(descriptors))
+        for addr, _length in validated:
+            self._owners[addr] = "tx"
+        self.tx_submitted += len(validated)
+        self.tx_descriptors += len(validated)
+        self.tx_frames += 1
+        if len(validated) > 1:
+            self.tx_segmented_frames += 1
+        self.tx_bytes += sum(length for _addr, length in validated)
+        self.io.kick(reason="tx")
+        return True
+
+    def transmit_frame(self, frame: XdpRxFrame) -> bool:
+        """Queue a received frame (including multi-buffer chains) on TX."""
+        if not isinstance(frame, XdpRxFrame):
+            raise ValueError(
+                f"expected XdpRxFrame, got {type(frame).__name__}"
+            )
+        return self.transmit_chunks(
+            [
+                (segment.addr, segment.length)
+                for segment in frame.all_segments
+            ]
+        )
 
     def release_chunk(self, addr: int) -> None:
         """Return a dropped RX or app-owned chunk to the free pool."""
@@ -386,6 +602,41 @@ class XdpRingPump:
         del self._owners[addr]
         self._free.append(addr)
         self.chunks_freed += 1
+
+    def release_chunks(self, addresses: Sequence[int]) -> None:
+        """Return a multi-buffer frame's chunks to the free pool.
+
+        Every address is validated before any chunk is freed, so a bad
+        address leaves ownership untouched.
+        """
+        self._require_open("release_chunks")
+        if isinstance(addresses, (str, bytes, bytearray)):
+            raise ValueError("addresses must be a sequence of UMEM offsets")
+        items = list(addresses)
+        if not items:
+            raise ValueError(
+                "release_chunks requires at least one UMEM chunk"
+            )
+        validated: list[int] = []
+        seen: set[int] = set()
+        for raw_addr in items:
+            addr = self.chunk_offset(raw_addr)
+            if addr in seen:
+                raise ValueError(
+                    f"duplicate UMEM chunk {addr} in release_chunks"
+                )
+            owner = self._owners.get(addr)
+            if owner not in ("rx", "app"):
+                raise ValueError(
+                    f"UMEM chunk at {addr} is not owned by userspace "
+                    f"(owner: {owner or 'free'})"
+                )
+            seen.add(addr)
+            validated.append(addr)
+        for addr in validated:
+            del self._owners[addr]
+            self._free.append(addr)
+        self.chunks_freed += len(validated)
 
     def recycle_completions(self) -> int:
         """Free completed TX chunks listed on the COMPLETION ring.
@@ -420,10 +671,16 @@ class XdpRingPump:
             "umem_addr": self.umem_addr,
             "free_chunks": self.free_chunks,
             "owned_chunks": self.owned_chunks,
+            "use_sg": self.use_sg,
             "fill_posted": self.fill_posted,
             "rx_consumed": self.rx_consumed,
+            "rx_frames": self.rx_frames,
+            "rx_segmented_frames": self.rx_segmented_frames,
             "rx_bytes": self.rx_bytes,
             "tx_submitted": self.tx_submitted,
+            "tx_descriptors": self.tx_descriptors,
+            "tx_frames": self.tx_frames,
+            "tx_segmented_frames": self.tx_segmented_frames,
             "tx_bytes": self.tx_bytes,
             "completions_recycled": self.completions_recycled,
             "chunks_freed": self.chunks_freed,

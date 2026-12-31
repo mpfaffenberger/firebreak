@@ -185,7 +185,7 @@ adapter metric exports (`--prometheus`/`--dashboard`/`--otlp-file`) and
 boundaries (`run_xdp_adapter(..., reloads=...)`,
 `xdp-adapter --reload INDEX=FILE`) with per-decision generations and
 generation-tagged verdict map entries; see
-[docs/xdp-adapter.md](docs/xdp-adapter.md).
+[docs/xdp-adapter.md](docs/xdp-adapter.md). The AF_XDP multi-buffer data path (`XDP_USE_SG` / `XDP_PKT_CONTD`) is implemented in the ring pump, simulated kernel, pump adapter, and `xdp-adapter --segment-bytes N`: a frame can span several UMEM chunks on RX and TX (jumbo frames or bounded segment sizes), with atomic TX chain reservation, fail-closed incomplete-chain validation, per-segment ownership accounting, and CPU/RTX 3090 tests; see [docs/xdp-multibuffer.md](docs/xdp-multibuffer.md).
 The DPDK bring-up planner (`firebreak.dpdkinit`, `firebreak dpdk-plan`)
 validates EAL argv, mempool sizing, port offloads/RSS/queues, and renders the
 ordered ethdev bring-up steps; see [docs/dpdk-init.md](docs/dpdk-init.md).
@@ -288,6 +288,7 @@ python -m firebreak xdp-replay --rules path\to\rules.yaml --chunk-size 2048 path
 python -m firebreak xdp-apply --rules path\to\rules.yaml path\to\trace.pcap
 python -m firebreak xdp-apply --engine gpu --rules path\to\rules.yaml --map-slots 256 path\to\trace.pcap
 python -m firebreak xdp-adapter --rules path\to\rules.yaml --reload 2=path\to\strict.yaml path\to\trace.pcap
+python -m firebreak xdp-adapter --rules path\to\rules.yaml --segment-bytes 512 path\to\trace.pcap
 python -m firebreak xdp-config --rx-ring-size 128 --tx-ring-size 32
 python -m firebreak bpf-plan --ifindex 2 --map-slots 256 --value-size 24
 python -m firebreak bpf-exec --program prog.bin --ifindex 2 --dry-run
@@ -400,6 +401,10 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
   `firebreak xdp-adapter --verdict-program`, fail-closed stale-generation
   behavior, `ReloadableProgramVerdictPath` / `--reload` per-generation
   program reloads, and CPU/RTX 3090 tests.
+- [AF_XDP multi-buffer](docs/xdp-multibuffer.md) — Phase 4 AF_XDP
+  `XDP_USE_SG` / `XDP_PKT_CONTD` multi-chunk frames in the ring pump,
+  simulated kernel, adapter, and `xdp-adapter --segment-bytes`, with
+  CPU/RTX 3090 tests.
 - [DPDK model](docs/dpdk.md) — Phase 4 DPDK mbuf pool, RX/TX burst
   descriptor rings, partial bursts, fail-closed verdict sink, and
   `firebreak dpdk-replay`.

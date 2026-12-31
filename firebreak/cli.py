@@ -148,6 +148,7 @@ from .xdp import (
 )
 from .xdpabi import (
     XDP_COPY,
+    XDP_USE_SG,
     XdpSocketPlan,
     parse_bind_flags,
     parse_umem_flags,
@@ -1181,6 +1182,16 @@ def build_parser() -> argparse.ArgumentParser:
         default=64,
         metavar="N",
         help="TX/COMPLETION ring size, a power of two (default: 64)",
+    )
+    xdp_adapter_parser.add_argument(
+        "--segment-bytes",
+        type=_positive_int,
+        default=None,
+        metavar="N",
+        help=(
+            "enable AF_XDP multi-buffer (XDP_USE_SG) and deliver each RX "
+            "frame in UMEM chunks of at most N bytes (default: disabled)"
+        ),
     )
     xdp_adapter_parser.add_argument(
         "--threads",
@@ -4556,13 +4567,21 @@ def _run_xdp_adapter(args: argparse.Namespace) -> int:
             return 2
 
     try:
+        bind_flags = XDP_COPY
+        if args.segment_bytes is not None:
+            bind_flags |= XDP_USE_SG
         plan = XdpSocketPlan(
             chunk_size=args.chunk_size,
             chunk_count=args.chunks,
             rx_ring_size=args.rx_ring_size,
             tx_ring_size=args.tx_ring_size,
+            bind_flags=bind_flags,
         )
-        kernel = SimulatedXdpKernel(plan, [frame.data for frame in frames])
+        kernel = SimulatedXdpKernel(
+            plan,
+            [frame.data for frame in frames],
+            segment_bytes=args.segment_bytes,
+        )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -4693,6 +4712,7 @@ def _run_xdp_adapter(args: argparse.Namespace) -> int:
             "batch_size": args.batch_size,
             "max_polls": args.max_polls,
             "idle_polls": args.idle_polls,
+            "segment_bytes": args.segment_bytes,
             "closed": session.closed,
             "source": source_stats,
             "sink": sink_metrics,
@@ -4733,6 +4753,23 @@ def _run_xdp_adapter(args: argparse.Namespace) -> int:
             f"{pump_stats['free_chunks']} free / "
             f"{pump_stats['owned_chunks']} owned"
         )
+        if (
+            args.segment_bytes is not None
+            or pump_stats["rx_segmented_frames"]
+            or pump_stats["tx_segmented_frames"]
+        ):
+            segment_label = (
+                f"{args.segment_bytes} bytes/chunk"
+                if args.segment_bytes is not None
+                else "multi-buffer"
+            )
+            print(
+                f"Segments: {segment_label}, "
+                f"{pump_stats['rx_frames']} RX frames "
+                f"({pump_stats['rx_segmented_frames']} segmented), "
+                f"{pump_stats['tx_frames']} TX frames "
+                f"({pump_stats['tx_segmented_frames']} segmented)"
+            )
         print(
             f"Simulated kernel: {kernel_stats['delivered']} delivered, "
             f"{kernel_stats['tx_consumed']} TX consumed, "

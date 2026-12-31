@@ -159,7 +159,7 @@ verdict-map entries. The adapter can also be replayed from the CLI over the reus
 kernel (`firebreak.xdpsim.SimulatedXdpKernel`, `firebreak xdp-adapter`)
 against the CPU reference and the RTX 3090, and exports live-path plus
 `xdp_adapter_metrics(source, sink, pump, kernel)` families with
-`--prometheus`/`--dashboard`/`--otlp-file` and serves them with `--serve`.
+`--prometheus`/`--dashboard`/`--otlp-file` and serves them with `--serve`. The ring pump, simulated kernel, pump adapter, and `firebreak xdp-adapter --segment-bytes N` also model AF_XDP multi-buffer frames (`XDP_USE_SG` / `XDP_PKT_CONTD`) spanning several UMEM chunks on RX and TX (jumbo frames and bounded segment sizes), with atomic TX chain reservation, fail-closed incomplete-chain validation, per-segment ownership accounting, and CPU/RTX 3090 tests (see [xdp-multibuffer.md](xdp-multibuffer.md)).
 The eBPF instruction model for the verdict
 program is implemented in `firebreak.xdpprogram` / `firebreak xdp-program`
 (see [xdp-program.md](xdp-program.md)): 8-byte rBPF/eBPF instruction codecs,

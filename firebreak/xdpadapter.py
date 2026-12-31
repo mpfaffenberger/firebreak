@@ -9,15 +9,17 @@ live adapter plugs into. This module is the glue between the two:
   :class:`~firebreak.xdppump.XdpRingPump`. Each ``receive`` recycles TX
   completions, tops up the FILL ring, polls the socket for readiness
   (raising :class:`XdpAdapterError` on ``POLLERR``/``POLLHUP``/``POLLNVAL``),
-  consumes up to ``max_frames`` RX descriptors, and returns ``RawFrame``s
-  with sequential indexes while tracking each frame's UMEM chunk
-  ``(addr, length)`` in flight. ``idle_polls=N`` marks the source exhausted
+  consumes up to ``max_frames`` RX frames (single- or multi-buffer), and
+  returns ``RawFrame``s with sequential indexes while tracking each frame's
+  UMEM chunk segment list ``((addr, length), ...)`` in flight.
+  ``idle_polls=N`` marks the source exhausted
   after ``N`` consecutive empty receives (offline/trace drain); ``None``
   keeps the live-socket semantics and leaves the bound to the loop.
 - :class:`XdpPumpSink` implements ``VerdictSink``: a ``pass`` decision
-  transmits the received chunk (recycling completions and retrying once when
-  the TX ring is full, then failing closed by releasing the chunk), a
-  ``drop`` releases it, and unmatched decision indexes are counted and left
+  transmits the received frame's chunk(s) as one TX chain (multi-buffer
+  chains carry ``XDP_PKT_CONTD``; recycling completions and retrying once
+  when the TX ring is full, then failing closed by releasing every chunk), a
+  ``drop`` releases every chunk, and unmatched decision indexes are counted and left
   in flight rather than guessed at. With an optional ``verdict_path``
   (``xdpaction.VerdictShimPath`` or ``xdpload.ProgramVerdictPath``) each
   matched decision is first published into the XDP verdict map stamped
@@ -71,10 +73,12 @@ class XdpPumpSource:
 
     ``receive(max_frames)`` recycles completed TX chunks, posts free chunks on
     the FILL ring, polls the socket for ``poll_timeout_ms``, consumes up to
-    ``max_frames`` RX descriptors, and returns them as :class:`RawFrame`s
-    numbered sequentially from zero. Chunk ownership is recorded per frame
-    index so :class:`XdpPumpSink` can transmit or release the chunk after
-    classification; ``take_in_flight(index)`` removes one entry.
+    ``max_frames`` RX frames, and returns them as :class:`RawFrame`s numbered
+    sequentially from zero. Chunk ownership is recorded per frame index as a
+    tuple of ``(addr, length)`` segments (one entry for single-buffer frames,
+    several for ``XDP_USE_SG`` multi-buffer chains) so :class:`XdpPumpSink`
+    can transmit or release every chunk after classification;
+    ``take_in_flight(index)`` removes one entry.
 
     A closed session reads as exhausted. With ``idle_polls=N`` the source also
     turns ``exhausted`` after ``N`` consecutive receives that returned no
@@ -141,11 +145,13 @@ class XdpPumpSource:
         self.idle_polls = idle_polls
         self.ts_sec = ts_sec
         self.ts_resolution = ts_resolution
-        self._in_flight: dict[int, tuple[int, int]] = {}
+        self._in_flight: dict[int, tuple[tuple[int, int], ...]] = {}
         self._next_index = 0
         self._exhausted = False
         self.receives = 0
         self.frames_received = 0
+        self.segments_received = 0
+        self.segmented_frames = 0
         self.empty_receives = 0
         self.idle_streak = 0
         self.poll_ready = 0
@@ -160,8 +166,10 @@ class XdpPumpSource:
     def in_flight(self) -> int:
         return len(self._in_flight)
 
-    def take_in_flight(self, index: int) -> tuple[int, int] | None:
-        """Remove and return ``(addr, length)`` for one classified frame."""
+    def take_in_flight(
+        self, index: int
+    ) -> tuple[tuple[int, int], ...] | None:
+        """Remove and return the ``(addr, length)`` segments of a frame."""
         return self._in_flight.pop(index, None)
 
     def _poll_error(self, result: Any) -> XdpAdapterError | None:
@@ -211,7 +219,14 @@ class XdpPumpSource:
                     data=rx.data,
                 )
             )
-            self._in_flight[index] = (rx.addr, rx.length)
+            segments = tuple(
+                (segment.addr, segment.length)
+                for segment in rx.all_segments
+            )
+            self._in_flight[index] = segments
+            self.segments_received += len(segments)
+            if len(segments) > 1:
+                self.segmented_frames += 1
         self.frames_received += len(frames)
         if frames:
             self.idle_streak = 0
@@ -229,6 +244,8 @@ class XdpPumpSource:
         return {
             "receives": self.receives,
             "frames_received": self.frames_received,
+            "segments_received": self.segments_received,
+            "segmented_frames": self.segmented_frames,
             "empty_receives": self.empty_receives,
             "idle_streak": self.idle_streak,
             "idle_polls": self.idle_polls,
@@ -246,11 +263,13 @@ class XdpPumpSource:
 class XdpPumpSink:
     """``VerdictSink`` that applies live decisions to pump chunk ownership.
 
-    A ``pass`` decision transmits the received chunk on the TX ring; when
-    that ring is full the sink recycles completions and retries once, and if
-    it is still full the frame cannot be enforced so the sink fails closed:
-    the chunk is released and counted in ``tx_full_drops``. A ``drop``
-    decision releases the chunk immediately. Decisions whose frame index is
+    A ``pass`` decision transmits the received frame's chunks on the TX ring
+    (a single descriptor for a single-buffer frame, or one ``XDP_PKT_CONTD``
+    chain for a multi-buffer frame); when that ring lacks room for the whole
+    frame the sink recycles completions and retries once, and if it is still
+    full the frame cannot be enforced so the sink fails closed: every chunk
+    is released and counted in ``tx_full_drops``. A ``drop`` decision
+    releases every chunk immediately. Decisions whose frame index is
     not in flight are counted in ``unmatched_decisions`` and otherwise
     ignored, so an unknown index never transmits or frees memory the pump
     does not own.
@@ -301,6 +320,7 @@ class XdpPumpSink:
         self.dropped_freed = 0
         self.tx_full_drops = 0
         self.unmatched_decisions = 0
+        self.segmented_frames = 0
         self.logged = 0
         self.marked = 0
 
@@ -309,7 +329,10 @@ class XdpPumpSink:
         if entry is None:
             self.unmatched_decisions += 1
             return
-        addr, length = entry
+        segments = entry
+        addresses = [addr for addr, _length in segments]
+        if len(segments) > 1:
+            self.segmented_frames += 1
         passed = decision.passed
         log = decision.log
         mark = decision.mark
@@ -321,22 +344,28 @@ class XdpPumpSink:
             log = result.log
             mark = result.mark
         if passed:
-            sent = self.pump.transmit(addr, length)
+            sent = self._transmit(segments)
             if not sent:
                 self.pump.recycle_completions()
-                sent = self.pump.transmit(addr, length)
+                sent = self._transmit(segments)
             if sent:
                 self.transmitted += 1
             else:
                 self.tx_full_drops += 1
-                self.pump.release_chunk(addr)
+                self.pump.release_chunks(addresses)
         else:
             self.dropped_freed += 1
-            self.pump.release_chunk(addr)
+            self.pump.release_chunks(addresses)
         if log:
             self.logged += 1
         if mark:
             self.marked += 1
+
+    def _transmit(self, segments: Sequence[tuple[int, int]]) -> bool:
+        if len(segments) == 1:
+            addr, length = segments[0]
+            return self.pump.transmit(addr, length)
+        return self.pump.transmit_chunks(segments)
 
     def metrics(self) -> dict[str, int]:
         metrics = {
@@ -344,6 +373,7 @@ class XdpPumpSink:
             "adapter_dropped_freed": self.dropped_freed,
             "adapter_tx_full_drops": self.tx_full_drops,
             "adapter_unmatched_decisions": self.unmatched_decisions,
+            "adapter_segmented_frames": self.segmented_frames,
             "adapter_logged": self.logged,
             "adapter_marked": self.marked,
         }

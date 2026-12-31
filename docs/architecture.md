@@ -1233,3 +1233,25 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     RTX 3090 GPU-vs-CPU reload parity through the verdict shim and
     `--engine gpu --reload`); full suite green. See
     [xdp-adapter.md](xdp-adapter.md).
+
+54. **Phase 4 AF_XDP multi-buffer frames (`XDP_USE_SG` / `XDP_PKT_CONTD`).**
+    Adds scatter-gather frames to `firebreak.xdppump`, `firebreak.xdpsim`,
+    `firebreak.xdpadapter`, and `firebreak xdp-adapter`. `XdpRxFrame` carries
+    `segments: tuple[XdpRxSegment, ...]` (also `all_segments`,
+    `segment_count`, `chunk_addrs()`, and JSON `segments`), with `addr`,
+    `length`, `options`, and `data` keeping single-buffer compatibility.
+    `consume_rx(max_frames)` counts frames, peeks descriptors individually,
+    groups chains until a descriptor without `XDP_PKT_CONTD`, and leaves extra
+    descriptors on the RX ring; unsupported RX options, continuation without
+    `XDP_USE_SG`, duplicate/foreign chunks, and incomplete chains fail closed.
+    `transmit_chunks`/`transmit_frame` reserve a whole TX chain atomically and
+    write `XDP_PKT_CONTD` on all but the last descriptor;
+    `release_chunks` validates before freeing. `SimulatedXdpKernel(...)
+    segment_bytes=N` splits RX frames across chunks and reassembles TX chains,
+    validating chunk/RX-ring capacity; the CLI adds `--segment-bytes N` (sets
+    `XDP_USE_SG`), a `Segments:` text line, JSON `segment_bytes`, and new
+    source/sink/pump/kernel segment metrics exported through
+    `xdp_adapter_metrics`. Tested in `tests/test_xdppump.py`,
+    `tests/test_xdpsim.py`, `tests/test_xdpadapter.py`, and on the RTX 3090 in
+    `tests/test_gpu_xdpadapter.py` (GPU-vs-CPU multi-buffer loop and CLI
+    parity); full suite green. See [xdp-multibuffer.md](xdp-multibuffer.md).
