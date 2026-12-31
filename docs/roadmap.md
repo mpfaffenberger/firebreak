@@ -96,8 +96,13 @@ into `DpdkQueueVerdictSink` (`dpdk-mq-replay --verdict-map-slots N`),
 tested on the CPU reference and the RTX 3090. `ingest`, `xdp-replay`, `xdp-apply`, `dpdk-replay`, and `dpdk-mq-replay` also serve
 their combined metric samples over HTTP with `--serve [HOST:]PORT` /
 `--serve-seconds N` (the same `/metrics`, `/`, and `/healthz` routes as
-`live-apply --serve`; see [telemetry.md](telemetry.md)). Attaching either
-model to real AF_XDP/DPDK sockets and real eBPF/XDP program integration are
+`live-apply --serve`; see [telemetry.md](telemetry.md)). The AF_XDP UAPI ABI layer and socket setup planner is implemented in
+`firebreak.xdpabi` / `firebreak xdp-config` (see [xdp-abi.md](xdp-abi.md)):
+`if_xdp.h` structure codecs, a validated plan of ordered setsockopt
+payloads, kernel-reported ring offsets, page-aligned ring mmap regions and
+the bind sockaddr, plus `XdpRingBuffer` for byte-level access to
+kernel-mapped rings. Attaching either model to real AF_XDP/DPDK sockets
+(the Linux syscall/mmap adapter) and real eBPF/XDP program integration are
 still open.
 
 ## Phase 5 — Ecosystem

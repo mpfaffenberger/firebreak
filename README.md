@@ -99,10 +99,17 @@ metric families over HTTP with `--serve [HOST:]PORT` /
 `--serve-seconds N` (the same `/metrics`, `/`, and `/healthz` routes as
 `live-apply --serve`), and `flows`, `nat`, `scan`, and `stream-scan` do the
 same for their stage metric families.
-Real AF_XDP/DPDK socket adapters and real eBPF/XDP program integration remain
+The AF_XDP UAPI ABI layer (`firebreak.xdpabi`, `firebreak xdp-config`)
+encodes and decodes the `if_xdp.h` structures, validates and plans a socket
+setup (ordered setsockopt payloads, kernel-reported ring offsets,
+page-aligned ring mmap regions, bind sockaddr), and provides
+`XdpRingBuffer`, a byte-level view of a kernel-mapped ring at the offsets
+the kernel reports; see [docs/xdp-abi.md](docs/xdp-abi.md). Real
+AF_XDP/DPDK socket adapters and real eBPF/XDP program integration remain
 open. See [docs/live-path.md](docs/live-path.md),
 [docs/ingest.md](docs/ingest.md), [docs/xdp.md](docs/xdp.md),
-[docs/dpdk.md](docs/dpdk.md), and [docs/xdp-actions.md](docs/xdp-actions.md).
+[docs/xdp-abi.md](docs/xdp-abi.md), [docs/dpdk.md](docs/dpdk.md), and
+[docs/xdp-actions.md](docs/xdp-actions.md).
 
 Phase 5 has started with rule packs (`firebreak.rulepacks`, `firebreak rulepack`):
 a `pack.yaml` manifest bundles a named rules file with an optional signature file,
@@ -170,6 +177,7 @@ python -m firebreak ingest --rules path\to\rules.yaml --pipeline threaded path\t
 python -m firebreak xdp-replay --rules path\to\rules.yaml --chunk-size 2048 path\to\trace.pcap
 python -m firebreak xdp-apply --rules path\to\rules.yaml path\to\trace.pcap
 python -m firebreak xdp-apply --engine gpu --rules path\to\rules.yaml --map-slots 256 path\to\trace.pcap
+python -m firebreak xdp-config --rx-ring-size 128 --tx-ring-size 32
 python -m firebreak ingest --rules path\to\rules.yaml --serve 127.0.0.1:9105 --serve-seconds 5 path\to\trace.pcap
 python -m firebreak dpdk-replay --rules path\to\rules.yaml --mbuf-size 2048 path\to\trace.pcap
 python -m firebreak dpdk-replay --rules path\to\rules.yaml --mbuf-size 2048 --mbuf-segments 4 path\to\trace.pcap
@@ -221,6 +229,9 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
 - [AF_XDP model](docs/xdp.md) — Phase 4 AF_XDP UMEM and descriptor-ring
   reference model, chunk ownership, fail-closed verdict sink, and
   `firebreak xdp-replay`.
+- [AF_XDP ABI](docs/xdp-abi.md) — Phase 4 AF_XDP UAPI structure
+  codecs, socket setup plan, kernel-layout ring buffer view, and
+  `firebreak xdp-config`.
 - [DPDK model](docs/dpdk.md) — Phase 4 DPDK mbuf pool, RX/TX burst
   descriptor rings, partial bursts, fail-closed verdict sink, and
   `firebreak dpdk-replay`.

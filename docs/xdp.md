@@ -232,7 +232,9 @@ reference and the RTX 3090.
 
 - A real AF_XDP socket adapter on a Linux host: create the socket, register
   UMEM, `mmap` the four rings, and drive `XdpSource`/`XdpVerdictSink` from
-  `poll()`/`recvfrom()` instead of `XdpPeer`.
+  `poll()`/`recvfrom()` instead of `XdpPeer`. The UAPI structure codecs,
+  validated socket setup plan, and kernel-layout ring view for that adapter
+  are in `firebreak.xdpabi` / [xdp-abi.md](xdp-abi.md).
 - Kernel verdict application (XDP action shim or AF_XDP TX) and zero-copy
   UMEM sharing; the XDP verdict map and action shim reference model is in
   `firebreak.xdpaction` / [xdp-actions.md](xdp-actions.md) and the sink can

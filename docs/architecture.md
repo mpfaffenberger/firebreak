@@ -688,3 +688,29 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     segmented (default behavior unchanged). Tested in `tests/test_dpdkqueue.py`
     and differentially on the RTX 3090 in `tests/test_gpu_dpdkqueue.py`. See
     [dpdk-multiqueue.md](dpdk-multiqueue.md).
+
+35. **Phase 4 AF_XDP UAPI ABI layer and socket setup plan
+    (`firebreak.xdpabi`, `firebreak xdp-config`).** Implements the
+    `include/uapi/linux/if_xdp.h` boundary a real AF_XDP adapter needs without
+    making syscalls, so it is testable on the Windows RTX 3090 host. Byte-exact
+    codecs cover `xdp_umem_reg` (24-byte v1 and 32-byte v2 with flags/tx metadata,
+    decoding shorter buffers as v1 like the kernel), `xdp_ring_offset` /
+    `xdp_mmap_offsets` (96-byte v1 and 128-byte v2 with per-ring flags, version
+    picked from the returned length), `sockaddr_xdp` (rejects non-AF_XDP family),
+    and `xdp_desc`. `XdpSocketPlan` validates ifindex, page/chunk/ring sizes,
+    UMEM alignment and headroom, bind flags (COPY/ZEROCOPY exclusive, SHARED_UMEM
+    fd coupling), UMEM flags, and tx metadata length; it produces the five
+    ordered `SOL_XDP` setsockopt payloads (`XDP_UMEM_REG`, FILL/COMPLETION/RX/TX
+    ring sizes), the `XDP_MMAP_OFFSETS` getsockopt length, page-aligned ring
+    `mmap` regions (offsets `XDP_PGOFF_*`, pgoff, length from kernel-reported
+    desc offsets, FILL sized like RX and COMPLETION like TX), and the bind
+    `sockaddr_xdp`. `XdpRingBuffer` is a byte-level view of a kernel-mapped ring:
+    producer/consumer counters, optional ring flags, and 16-byte desc or 8-byte
+    UMEM-address slots at the kernel-reported offsets, with `XdpRing`-style
+    reserve/write/submit, repeatable peek/read/partial release, dual-view
+    simulation, backpressure counters, and inconsistent-counter checks.
+    `firebreak xdp-config` prints the plan as text or `--json` (payload hex,
+    reference offsets labeled `reference-v2`, mmap regions), exiting `2` with
+    `error: ...` on stderr for invalid configs. Tested in
+    `tests/test_xdpabi.py` (51 tests); the full suite and RTX 3090 GPU tests
+    also pass. See [xdp-abi.md](xdp-abi.md).
