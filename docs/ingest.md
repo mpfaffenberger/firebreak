@@ -134,6 +134,12 @@ Because `IngestLoop` pulls only what fits and drains on live-path backpressure,
 a real adapter can map ring full and submit failures onto the same signals
 without silently losing frames.
 
+`firebreak ingest` accepts `--prometheus FILE`, `--dashboard FILE`, and
+`--otlp-file FILE` to export the live-path counters together with the
+`ingest_metrics` families (ring, source, submission, and, with `--pipeline
+threaded`, the threaded producer/consumer counters); see
+[telemetry.md](telemetry.md).
+
 ## Follow-ups
 
 - AF_XDP or DPDK socket adapters implementing `FrameSource` (the offline
@@ -146,5 +152,3 @@ without silently losing frames.
   [threaded-ingest.md](threaded-ingest.md). Real socket-backed producers remain
   open.
 - Live rule reload wiring inside `LivePath`.
-- Prometheus/HTML metric families for the ingestion ring (currently the
-  exporters cover the live-path counters; see [telemetry.md](telemetry.md)).

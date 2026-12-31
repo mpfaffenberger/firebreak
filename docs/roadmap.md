@@ -65,7 +65,11 @@ double-buffered rule reloads (`LivePath.stage`/`activate`/`rollback`,
 policies take effect only at a batch boundary, every decision carries the
 generation that produced it, and policy generation/reload/rollback/staged
 metrics are exported; tested on the CPU reference and the RTX 3090.
-Attaching either model to real AF_XDP/DPDK sockets and kernel verdict
+Ingestion pipeline metric families (`ingest_metrics`, `xdp_model_metrics`,
+`dpdk_model_metrics`) and `--prometheus`/`--dashboard`/`--otlp-file`
+exports on `ingest`, `xdp-replay`, and `dpdk-replay` expose the ring,
+threaded, AF_XDP, and DPDK counters through the same telemetry writers
+(see [telemetry.md](telemetry.md)). Attaching either model to real AF_XDP/DPDK sockets and kernel verdict
 application are still open.
 
 ## Phase 5 — Ecosystem

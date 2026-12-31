@@ -19,7 +19,11 @@ external assets (`--dashboard FILE`);
   scanner, and TCP stream scanner (`flow_table_metrics`, `nat_metrics`,
   `signature_metrics`, `stream_metrics`), exported by `firebreak flows`,
   `firebreak nat`, `firebreak scan`, and `firebreak stream-scan` with the same
-  writers.
+  writers;
+- **pipeline metric families** for the bounded ingress ring, threaded
+  pipeline, AF_XDP model, and DPDK model (`ingest_metrics`,
+  `xdp_model_metrics`, `dpdk_model_metrics`), exported by `firebreak
+  ingest`, `firebreak xdp-replay`, and `firebreak dpdk-replay`.
 
 All exports are generated from the same metric samples, so the numbers in the
 dashboard, the scraped file, and the HTTP endpoint always agree.
@@ -212,6 +216,125 @@ slower latency) and omitted when the baseline was zero and the fraction is
 `null` in the JSON result. Non-mapping results, missing fields, non-boolean
 flags, and non-numeric values raise `ValueError`.
 
+### Ingestion pipelines (Phase 4)
+
+`ingest_metrics(summary, *, engine="cpu-live", version=None,
+include_build_info=True)` builds samples from an `IngestLoop.metrics()`
+mapping. Ring, source, and submission counters all carry the classifier
+`engine` label. A `ThreadedIngest.metrics()` mapping (`threaded: true`)
+also requires and emits the threaded producer/consumer families.
+
+| Summary key | Prometheus metric | Type |
+| --- | --- | --- |
+| `ring_capacity` | `firebreak_ingest_ring_capacity` | gauge |
+| `ring_enqueued` | `firebreak_ingest_ring_enqueued_total` | counter |
+| `ring_dequeued` | `firebreak_ingest_ring_dequeued_total` | counter |
+| `ring_occupancy` | `firebreak_ingest_ring_occupancy` | gauge |
+| `ring_peak_occupancy` | `firebreak_ingest_ring_peak_occupancy` | gauge |
+| `ring_full_events` | `firebreak_ingest_ring_full_events_total` | counter |
+| `source_frames` | `firebreak_ingest_source_frames_total` | counter |
+| `batches_submitted` | `firebreak_ingest_batches_submitted_total` | counter |
+| `frames_submitted` | `firebreak_ingest_frames_submitted_total` | counter |
+| `live_backpressure_retries` | `firebreak_ingest_live_backpressure_retries_total` | counter |
+
+Threaded additions (`ThreadedIngest.metrics()` with `threaded: true`):
+
+| Summary key | Prometheus metric | Type |
+| --- | --- | --- |
+| `producer_waits` | `firebreak_ingest_producer_waits_total` | counter |
+| `consumer_waits` | `firebreak_ingest_consumer_waits_total` | counter |
+| `idle_polls` | `firebreak_ingest_idle_polls_total` | counter |
+| `stopped_early` | `firebreak_ingest_stopped_early` | gauge |
+| `remaining_ring` | `firebreak_ingest_remaining_ring` | gauge |
+
+`xdp_model_metrics(summary, *, engine="cpu-live", version=None,
+include_build_info=True)` builds samples from an `xdp_metrics()` mapping
+(UMEM configuration, source, simulated peer, and fail-closed verdict sink):
+
+| Summary key | Prometheus metric | Type |
+| --- | --- | --- |
+| `xdp_chunk_size` | `firebreak_xdp_chunk_size` | gauge |
+| `xdp_chunk_count` | `firebreak_xdp_chunk_count` | gauge |
+| `xdp_fill_ring_size` | `firebreak_xdp_fill_ring_size` | gauge |
+| `xdp_rx_ring_size` | `firebreak_xdp_rx_ring_size` | gauge |
+| `xdp_tx_ring_size` | `firebreak_xdp_tx_ring_size` | gauge |
+| `xdp_completion_ring_size` | `firebreak_xdp_completion_ring_size` | gauge |
+| `xdp_frames_received` | `firebreak_xdp_frames_received_total` | counter |
+| `xdp_frames_in_flight` | `firebreak_xdp_frames_in_flight` | gauge |
+| `xdp_synthetic_metadata` | `firebreak_xdp_synthetic_metadata_total` | counter |
+| `xdp_umem_chunks_in_use` | `firebreak_xdp_umem_chunks_in_use` | gauge |
+| `xdp_umem_free_chunks` | `firebreak_xdp_umem_free_chunks` | gauge |
+| `xdp_umem_allocated` | `firebreak_xdp_umem_allocated_total` | counter |
+| `xdp_umem_freed` | `firebreak_xdp_umem_freed_total` | counter |
+| `xdp_umem_alloc_failures` | `firebreak_xdp_umem_alloc_failures_total` | counter |
+| `xdp_fill_posted` | `firebreak_xdp_fill_posted_total` | counter |
+| `xdp_rx_consumed` | `firebreak_xdp_rx_consumed_total` | counter |
+| `xdp_tx_submitted` | `firebreak_xdp_tx_submitted_total` | counter |
+| `xdp_completions_recycled` | `firebreak_xdp_completions_recycled_total` | counter |
+| `xdp_fill_reserve_failures` | `firebreak_xdp_fill_reserve_failures_total` | counter |
+| `xdp_rx_reserve_failures` | `firebreak_xdp_rx_reserve_failures_total` | counter |
+| `xdp_tx_reserve_failures` | `firebreak_xdp_tx_reserve_failures_total` | counter |
+| `xdp_completion_reserve_failures` | `firebreak_xdp_completion_reserve_failures_total` | counter |
+| `xdp_peer_offered` | `firebreak_xdp_peer_offered_total` | counter |
+| `xdp_peer_delivered` | `firebreak_xdp_peer_delivered_total` | counter |
+| `xdp_peer_pending` | `firebreak_xdp_peer_pending` | gauge |
+| `xdp_peer_tx_consumed` | `firebreak_xdp_peer_tx_consumed_total` | counter |
+| `xdp_peer_tx_bytes` | `firebreak_xdp_peer_tx_bytes_total` | counter |
+| `xdp_peer_completions_posted` | `firebreak_xdp_peer_completions_posted_total` | counter |
+| `xdp_peer_pending_completions` | `firebreak_xdp_peer_pending_completions` | gauge |
+| `xdp_enforced_passed` | `firebreak_xdp_enforced_passed_total` | counter |
+| `xdp_enforced_dropped` | `firebreak_xdp_enforced_dropped_total` | counter |
+| `xdp_tx_full_drops` | `firebreak_xdp_tx_full_drops_total` | counter |
+| `xdp_unmatched_decisions` | `firebreak_xdp_unmatched_decisions_total` | counter |
+| `xdp_logged` | `firebreak_xdp_logged_total` | counter |
+| `xdp_marked` | `firebreak_xdp_marked_total` | counter |
+
+`dpdk_model_metrics(summary, *, engine="cpu-live", version=None,
+include_build_info=True)` builds samples from a `dpdk_metrics()` mapping
+(mbuf pool/ring configuration, source, simulated peer, and sink):
+
+| Summary key | Prometheus metric | Type |
+| --- | --- | --- |
+| `dpdk_mbuf_size` | `firebreak_dpdk_mbuf_size` | gauge |
+| `dpdk_pool_size` | `firebreak_dpdk_pool_size` | gauge |
+| `dpdk_rx_desc_size` | `firebreak_dpdk_rx_desc_size` | gauge |
+| `dpdk_tx_desc_size` | `firebreak_dpdk_tx_desc_size` | gauge |
+| `dpdk_frames_received` | `firebreak_dpdk_frames_received_total` | counter |
+| `dpdk_frames_in_flight` | `firebreak_dpdk_frames_in_flight` | gauge |
+| `dpdk_synthetic_metadata` | `firebreak_dpdk_synthetic_metadata_total` | counter |
+| `dpdk_mbufs_in_use` | `firebreak_dpdk_mbufs_in_use` | gauge |
+| `dpdk_mbufs_free` | `firebreak_dpdk_mbufs_free` | gauge |
+| `dpdk_mbufs_allocated` | `firebreak_dpdk_mbufs_allocated_total` | counter |
+| `dpdk_mbufs_freed` | `firebreak_dpdk_mbufs_freed_total` | counter |
+| `dpdk_mbuf_alloc_failures` | `firebreak_dpdk_mbuf_alloc_failures_total` | counter |
+| `dpdk_rx_refilled` | `firebreak_dpdk_rx_refilled_total` | counter |
+| `dpdk_rx_consumed` | `firebreak_dpdk_rx_consumed_total` | counter |
+| `dpdk_tx_enqueued` | `firebreak_dpdk_tx_enqueued_total` | counter |
+| `dpdk_tx_dequeued` | `firebreak_dpdk_tx_dequeued_total` | counter |
+| `dpdk_tx_short_bursts` | `firebreak_dpdk_tx_short_bursts_total` | counter |
+| `dpdk_tx_full_events` | `firebreak_dpdk_tx_full_events_total` | counter |
+| `dpdk_refill_shortfalls` | `firebreak_dpdk_refill_shortfalls_total` | counter |
+| `dpdk_rx_burst_packets` | `firebreak_dpdk_rx_burst_packets_total` | counter |
+| `dpdk_tx_burst_packets` | `firebreak_dpdk_tx_burst_packets_total` | counter |
+| `dpdk_peer_offered` | `firebreak_dpdk_peer_offered_total` | counter |
+| `dpdk_peer_delivered` | `firebreak_dpdk_peer_delivered_total` | counter |
+| `dpdk_peer_pending` | `firebreak_dpdk_peer_pending` | gauge |
+| `dpdk_peer_tx_consumed` | `firebreak_dpdk_peer_tx_consumed_total` | counter |
+| `dpdk_peer_tx_bytes` | `firebreak_dpdk_peer_tx_bytes_total` | counter |
+| `dpdk_peer_rx_missed` | `firebreak_dpdk_peer_rx_missed_total` | counter |
+| `dpdk_peer_rx_nombuf` | `firebreak_dpdk_peer_rx_nombuf_total` | counter |
+| `dpdk_enforced_passed` | `firebreak_dpdk_enforced_passed_total` | counter |
+| `dpdk_enforced_dropped` | `firebreak_dpdk_enforced_dropped_total` | counter |
+| `dpdk_tx_full_drops` | `firebreak_dpdk_tx_full_drops_total` | counter |
+| `dpdk_unmatched_decisions` | `firebreak_dpdk_unmatched_decisions_total` | counter |
+| `dpdk_logged` | `firebreak_dpdk_logged_total` | counter |
+| `dpdk_marked` | `firebreak_dpdk_marked_total` | counter |
+
+All three builders validate their input (`ValueError` naming every missing
+key or non-numeric value; `stopped_early` must be a boolean), tag every
+sample with the `engine` label, and add `firebreak_build_info` unless
+`include_build_info=False`.
+
 ### Stage CLI exports
 
 `firebreak flows`, `firebreak nat`, `firebreak scan`, and `firebreak
@@ -224,6 +347,21 @@ firebreak scan --signatures FILE [--alerts FILE] [--json] [--prometheus FILE] [-
 firebreak stream-scan --signatures FILE [--alerts FILE] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAP
 firebreak bench-suite --suite FILE [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE]
 ```
+
+`firebreak ingest`, `firebreak xdp-replay`, and `firebreak dpdk-replay`
+accept the same export flags:
+
+```
+firebreak ingest --rules FILE [--pipeline serial|threaded] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAP
+firebreak xdp-replay --rules FILE [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAP
+firebreak dpdk-replay --rules FILE [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAP
+```
+
+A pipeline export combines the live-path families (so
+`firebreak_live_gpu_info` and one `firebreak_build_info` are included when
+relevant) with the ingest families, plus the XDP or DPDK families for the
+two model commands, all labeled with the classifier `engine` (`cpu-live` or
+`gpu-live`).
 
 `firebreak bench-suite` writes the `bench_suite_metrics` samples for the
 gate result with the same flags. A failed suite still writes its exports
@@ -486,3 +624,5 @@ server.stop()
   replay run, and per-stage HTTP endpoints.
 - StatsD shipping and multi-run time-series history.
 - Grafana dashboard JSON built on the metric names above.
+- A `/metrics` endpoint for the ingestion pipelines (the file exports on
+  `ingest`, `xdp-replay`, and `dpdk-replay` are already available).

@@ -521,3 +521,22 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     `--otlp-file` exports with the same error/exit-code behavior as the stage
     commands; a failed suite still writes its metrics before exiting `1`. See
     [telemetry.md](telemetry.md) and [bench-suite.md](bench-suite.md).
+
+28. **Phase 4/5 telemetry: pipeline metric families (`firebreak.telemetry`,
+    `firebreak ingest`, `firebreak xdp-replay`, `firebreak dpdk-replay`).**
+    `ingest_metrics` maps an `IngestLoop.metrics()` mapping (ring capacity,
+    enqueued/dequeued, occupancy/peak, full events, source and submission
+    counters, live backpressure retries) to `firebreak_ingest_*` samples and,
+    when `threaded` is true, adds the threaded producer/consumer families
+    (`producer_waits`, `consumer_waits`, `idle_polls`, `stopped_early`,
+    `remaining_ring`). `xdp_model_metrics` and `dpdk_model_metrics` map
+    `xdp_metrics()` / `dpdk_metrics()` to `firebreak_xdp_*` and
+    `firebreak_dpdk_*` families covering ring/mbuf configuration gauges and
+    source, simulated peer, and fail-closed verdict sink counters. Every
+    sample carries the classifier `engine` label; builders validate input
+    and accept `include_build_info=False` for combined scrapes. The three
+    CLI commands gain `--prometheus`/`--dashboard`/`--otlp-file` exports that
+    combine live-path, ingest, and XDP/DPDK samples with a single
+    `firebreak_build_info`. Tested on the CPU reference and the RTX 3090
+    (`tests/test_telemetry_pipeline.py`, `tests/test_gpu_pipeline_export.py`).
+    Exact semantics are in [telemetry.md](telemetry.md).

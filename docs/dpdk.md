@@ -186,6 +186,12 @@ unavailable, or usage error.
   metrics, DPDK counters, transmitted payloads, and mbuf ownership with the
   CPU reference.
 
+`firebreak dpdk-replay` accepts `--prometheus FILE`, `--dashboard FILE`, and
+`--otlp-file FILE` to export the live-path, ingest, and `dpdk_model_metrics`
+families (see [telemetry.md](telemetry.md)); `tests/test_telemetry_pipeline.py`
+and `tests/test_gpu_pipeline_export.py` cover the exports on the CPU
+reference and the RTX 3090.
+
 ## Follow-ups
 
 - A real DPDK/EAL adapter on a Linux host: create the mbuf pool and port,
@@ -197,5 +203,4 @@ unavailable, or usage error.
   `firebreak ingest --pipeline threaded` (see
   [threaded-ingest.md](threaded-ingest.md)); feeding `DpdkSource` from a
   threaded pipeline stays compatible with the same `FrameSource` contract.
-- Prometheus/HTML metric families for the DPDK counters and jumbo frames via
-  larger `--mbuf-size`.
+- Jumbo frames via larger `--mbuf-size`.
