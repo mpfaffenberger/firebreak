@@ -1,0 +1,10 @@
+version: 1
+default_action: accept
+rules:
+  - name: block-admin
+    action: drop
+    src: 10.0.0.0/8
+  - name: allow-dns
+    action: accept
+    protocol: udp
+    dst_port: 53

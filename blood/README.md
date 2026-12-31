@@ -2,7 +2,7 @@
 
 This directory is the Blood workspace for the Firebreak rewrite. The Python package at the repository root remains the **reference oracle** until the Blood port reaches parity; do not add new Python features here.
 
-## What is ported (Phase 0 and Phase 1)
+## What is ported (Phase 0, Phase 1 and rule reload)
 
 | Python module | Blood file | Status |
 | --- | --- | --- |
@@ -13,8 +13,12 @@ This directory is the Blood workspace for the Firebreak rewrite. The Python pack
 | `firebreak.flow` | `flow.blood` | 64-bit FNV-1a 5-tuple flow hash |
 | `firebreak.flowtable` | `flowtable.blood` | bidirectional flow table, TCP state machine, idle-timeout expiry |
 | `firebreak.signatures` | `signatures.blood` | signature YAML model/parser/validation, literal `content`/`hex` and byte-regex matching with `nocase`, header predicates, scanner counters and summary; verified against Python `firebreak.signatures` by unit + generated parity tests |
+| `firebreak.policy` | `policy.blood` | double-buffered policy: active/staging generations, `stage`/`activate`/`reload`/`rollback`, reload events, per-generation summaries and `ReloadableClassifier` counters |
+| `firebreak.cli` (`pcap --reload`, text + `--json`) | `main.blood` | `--reload INDEX=FILE` (repeatable) sorted by index, staged/activated at packet boundaries, ` generation=N` verdict suffix and per-generation summary block in text mode; reload JSON document (`generation`, `generations`, `reloads`, per-verdict `generation`) with `--json` |
 
-Not ported yet: `--reload`, NAT, payload capture and signature-scanner CLI/alert wiring, stream/live-path/GPU slices, `bench`, `doctor`, and the rest of the CLI. See [`docs/blood-rewrite.md`](../docs/blood-rewrite.md) for the phase plan and follow-ups.
+Not ported yet: `flows --json`, the Python `prepare` reload hook, NAT, payload capture and signature-scanner CLI/alert wiring, stream/live-path/GPU slices, `bench`, `doctor`, and the rest of the CLI. The Blood policy model is single-threaded. See [`docs/blood-rewrite.md`](../docs/blood-rewrite.md) for the phase plan and follow-ups.
+
+`blood-lint.json` allows `unwired_export`: the binary wires the `pcap --reload` path, while the rest of the ported `firebreak.policy` API (rollback, generation summaries, `reloadable_reload`) is exercised by `blood test`.
 
 ## Run it
 
@@ -46,6 +50,8 @@ The `yaml` dependency is pinned to Blood `v0.0.28` in `package.lock`. On non-Win
 - `fixtures/*.expected.txt` — exact Python `firebreak pcap` text output (LF-normalized)
 - `fixtures/*.flows.expected.txt` — exact Python `firebreak flows` text output (LF-normalized)
 - `fixtures/*.expected.json` — exact Python `firebreak pcap --json` output (LF-normalized)
+- `fixtures/reload-rules-a.yaml`, `fixtures/reload-rules-b.yaml` — alternate rule sets for `--reload` runs
+- `fixtures/*.reload*.expected.txt` / `*.reload*.expected.json` — exact Python `firebreak pcap --reload` text and `--json` output (out-of-order reloads, reload at packet 0, big-endian ns pcap)
 
 With Blood installed, `python -m pytest tests/test_blood_port.py -q` runs `blood check`/`test`/`lint`, builds the binary, and compares its output against the Python oracle. Set `BLOOD_BIN` if `blood` is not on `PATH`.
 

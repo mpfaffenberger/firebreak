@@ -5,6 +5,19 @@ pub struct CliError {
     pub code: u8
 }
 
+/// One `--reload INDEX=FILE` option, in sorted activation order.
+pub struct ReloadSpec {
+    pub index: u64
+    pub path: str
+}
+
+/// A parsed reload rule set together with the packet index it activates at.
+pub struct LoadedReload {
+    pub index: u64
+    pub path: str
+    pub ruleset: RuleSet
+}
+
 fn endpoint_text(ip: u32, port: Option<u16>) -> str {
     let s = ""
     s.push(ipv4_text(ip))
@@ -15,8 +28,8 @@ fn endpoint_text(ip: u32, port: Option<u16>) -> str {
     s
 }
 
-/// One text verdict line, matching `firebreak pcap` text output.
-pub fn format_verdict(verdict: Verdict, packet: Packet, ruleset: RuleSet) -> str {
+/// `<index> <timestamp> <proto> <src> -> <dst>` prefix shared by verdict lines.
+fn verdict_prefix(packet: Packet) -> str {
     let line = ""
     line.push_u64(packet.index)
     line.push(" ")
@@ -32,6 +45,12 @@ pub fn format_verdict(verdict: Verdict, packet: Packet, ruleset: RuleSet) -> str
         line.push("unparsed - -> -")
     }
     line.push(" ")
+    line
+}
+
+/// One text verdict line, matching `firebreak pcap` text output.
+pub fn format_verdict(verdict: Verdict, packet: Packet, ruleset: RuleSet) -> str {
+    let line: str = verdict_prefix(packet)
     line.push(action_name(verdict.action))
     line.push(" ")
     if verdict.rule_index is .Some(ri) {
@@ -40,6 +59,67 @@ pub fn format_verdict(verdict: Verdict, packet: Packet, ruleset: RuleSet) -> str
         line.push("default")
     }
     line
+}
+
+/// One text verdict line of a `--reload` run: the verdict line plus the
+/// ` generation=N` suffix that Python appends when reloads are enabled.
+pub fn format_reload_verdict(verdict: ReloadableVerdict, packet: Packet) -> str {
+    let line: str = verdict_prefix(packet)
+    line.push(action_name(verdict.action))
+    line.push(" ")
+    if verdict.rule_name is .Some(name) {
+        line.push(name)
+    } else {
+        line.push("default")
+    }
+    line.push(" generation=")
+    line.push_u64(verdict.generation)
+    line
+}
+
+/// Source label for a generation summary (`-` when there is no source).
+fn source_label(value: Option<str>) -> str {
+    if value is .Some(s) {
+        if s.len() == 0u64 {
+            "-"
+        } else {
+            s.clone()
+        }
+    } else {
+        "-"
+    }
+}
+
+/// Append the per-generation summary block for one generation.
+fn append_generation_summary(mut out: str, summary: GenerationSummary) {
+    let rule_word: str = if summary.rules.len() == 1u64 { "rule" } else { "rules" }
+    out.push("Generation ")
+    out.push_u64(summary.generation)
+    out.push(" (")
+    out.push_u64(summary.rules.len())
+    out.push(" ")
+    out.push(rule_word)
+    out.push(", default ")
+    out.push(action_name(summary.default_action))
+    out.push(", ")
+    out.push(source_label(summary.source))
+    out.push("): ")
+    out.push_u64(summary.packets)
+    out.push(" packets, default (")
+    out.push(action_name(summary.default_action))
+    out.push(") ")
+    out.push_u64(summary.default_hits)
+    out.push("\n")
+    let n: u64 = summary.rules.len()
+    for i in 0..n {
+        out.push("  Rule ")
+        out.push(summary.rules[i].name)
+        out.push(" (")
+        out.push(action_name(summary.rules[i].action))
+        out.push("): ")
+        out.push_u64(summary.rules[i].hits)
+        out.push("\n")
+    }
 }
 
 /// Full text report for a pcap run (verdict lines, blank line, counters).
@@ -76,9 +156,107 @@ pub fn run_text(move ruleset: RuleSet, move packets: Vec<Packet>) -> str {
     out
 }
 
+/// Full text report for a `--reload` pcap run: verdict lines carry the
+/// generation that produced them and the report ends with one summary block
+/// per activated generation, in activation order.
+pub fn run_text_reload(
+    rules_file: str,
+    move ruleset: RuleSet,
+    move packets: Vec<Packet>,
+    move reloads: Vec<LoadedReload>,
+) -> str {
+    let policy: DoubleBufferedPolicy = new_policy(move ruleset, .Some(rules_file.clone()))
+    let rc = new_reloadable(move policy)
+    let out: str = ""
+    let count: u64 = packets.len()
+    for i in 0..count {
+        while reloads.len() > 0u64 && reloads[0].index <= packets[i].index {
+            let pending: Option<LoadedReload> = std.Vec.try_remove(mut reloads, 0u64)
+            if pending is .Some(loaded) {
+                let _staged: u64 = reloadable_stage(mut rc, move loaded.ruleset, .Some(loaded.path))
+                let _activated: Option<u64> = reloadable_activate(mut rc, .Some(packets[i].index))
+            }
+        }
+        let verdict: ReloadableVerdict = classify_reloadable(mut rc, packets[i])
+        out.push(format_reload_verdict(verdict, packets[i]))
+        out.push("\n")
+    }
+    if count > 0u64 {
+        out.push("\n")
+    }
+    out.push("Packets: ")
+    out.push_u64(count)
+    out.push("\n")
+    let summaries: Vec<GenerationSummary> = reloadable_all_summaries(rc)
+    let n: u64 = summaries.len()
+    for i in 0..n {
+        append_generation_summary(mut out, summaries[i])
+    }
+    out
+}
+
+/// Parse one `--reload INDEX=FILE` value; errors match the Python CLI's
+/// validation messages and exit code (2).
+fn parse_reload_spec(value: str) -> ReloadSpec fails { CliError } {
+    let eq: u64 = std.text.find(value, "=") catch {
+        NotFound { .. } => fail CliError {
+            msg: "expected INDEX=FILE, got '${value}'",
+            code: 2u8,
+        },
+    }
+    let index_text: str = std.text.trim(value[0u64..eq])
+    let path: str = value[eq + 1u64..value.len()]
+    if index_text.len() == 0u64 || path.len() == 0u64 {
+        fail CliError {
+            msg: "expected INDEX=FILE, got '${value}'",
+            code: 2u8,
+        }
+    }
+    let digits: str = if index_text.byte(0) == '+' {
+        index_text[1u64..index_text.len()]
+    } else {
+        index_text
+    }
+    let valid: bool = digits.len() > 0u64
+    for i in 0..digits.len() {
+        if !std.text.is_ascii_digit(digits.byte(i)) {
+            valid = false
+        }
+    }
+    if !valid {
+        fail CliError {
+            msg: "expected a non-negative packet index, got '${index_text}'",
+            code: 2u8,
+        }
+    }
+    let index: u64 = std.text.parse_u64(digits) catch {
+        std.Malformed { .. } => fail CliError {
+            msg: "expected a non-negative packet index, got '${index_text}'",
+            code: 2u8,
+        },
+        std.Overflow { .. } => fail CliError {
+            msg: "expected a non-negative packet index, got '${index_text}'",
+            code: 2u8,
+        },
+    }
+    ReloadSpec { index: index, path: path.clone() }
+}
+
+/// Stable insertion sort of reload specs by packet index (Python's sorted).
+fn sort_reload_specs(mut specs: Vec<ReloadSpec>) {
+    let n: u64 = specs.len()
+    for i in 1..n {
+        let j: u64 = i
+        while j > 0u64 && specs[j - 1u64].index > specs[j].index {
+            specs.swap(j - 1u64, j)
+            j = j - 1u64
+        }
+    }
+}
+
 fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(
-        "usage: firebreak pcap --rules RULES.yaml [--json] PCAPFILE\n       firebreak flows PCAPFILE"
+        "usage: firebreak pcap --rules RULES.yaml [--json] [--reload INDEX=FILE]... PCAPFILE\n       firebreak flows PCAPFILE"
     )
 }
 
@@ -247,6 +425,7 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CliErro
     let rules_path: Option<str> = .None
     let pcap_path: Option<str> = .None
     let want_json: bool = false
+    let specs: Vec<ReloadSpec> = []
     let i: u64 = 1u64
     while i < args.len() {
         let arg: str = args[i]
@@ -256,6 +435,14 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CliErro
                 return 2u8
             }
             rules_path = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if arg == "--reload" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            let spec: ReloadSpec = parse_reload_spec(args[i + 1u64])?
+            specs.push(spec)
             i += 2u64
         } else if arg == "--json" {
             want_json = true
@@ -296,6 +483,30 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CliErro
         RuleError { msg } => fail CliError { msg: msg, code: 2u8 },
     }
 
+    sort_reload_specs(mut specs)
+    let loaded: Vec<LoadedReload> = []
+    let spec_count: u64 = specs.len()
+    for k in 0..spec_count {
+        let reload_text: str = std.sys.Fs.read_text(specs[k].path) catch {
+            std.sys.IoError { .. } => fail CliError {
+                msg: "cannot read rules file ${specs[k].path}",
+                code: 1u8,
+            },
+            std.Malformed { .. } => fail CliError {
+                msg: "rules file ${specs[k].path} is not valid UTF-8",
+                code: 1u8,
+            },
+        }
+        let reload_ruleset: RuleSet = parse_rules_text(reload_text, specs[k].path) catch {
+            RuleError { msg } => fail CliError { msg: msg, code: 2u8 },
+        }
+        loaded.push(LoadedReload {
+            index: specs[k].index,
+            path: specs[k].path.clone(),
+            ruleset: reload_ruleset,
+        })
+    }
+
     let data: Vec<u8> = std.sys.Fs.read(pcap_file) catch {
         std.sys.IoError { .. } => fail CliError {
             msg: "cannot read pcap file ${pcap_file}",
@@ -307,7 +518,23 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CliErro
         PcapError { msg } => fail CliError { msg: msg, code: 2u8 },
     }
 
-    let text: str = if want_json {
+    let packet_count: u64 = packets.len()
+    for k in 0..loaded.len() {
+        if loaded[k].index >= packet_count {
+            fail CliError {
+                msg: "reload index ${loaded[k].index} is out of range for ${packet_count} packets",
+                code: 2u8,
+            }
+        }
+    }
+
+    let text: str = if loaded.len() > 0u64 {
+        if want_json {
+            run_json_reload(rules_file, move ruleset, move packets, move loaded)
+        } else {
+            run_text_reload(rules_file, move ruleset, move packets, move loaded)
+        }
+    } else if want_json {
         run_json(move ruleset, move packets)
     } else {
         run_text(move ruleset, move packets)
@@ -486,6 +713,266 @@ pub fn run_json(move ruleset: RuleSet, move packets: Vec<Packet>) -> str {
                 out.push_str(",")
             }
             out.push_str("\n")
+        }
+        out.push_str("  ]")
+    }
+    out.push_str("\n}\n")
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}
+
+fn push_json_spaces(mut out: std.bytes.Bytes, count: u64) {
+    for i in 0..count {
+        out.push_byte(32u8)
+    }
+}
+
+fn push_json_opt_string(mut out: std.bytes.Bytes, value: Option<str>) {
+    if value is .Some(s) {
+        push_json_string(mut out, s)
+    } else {
+        out.push_str("null")
+    }
+}
+
+/// `rules` array of a summary; `indent` is the column of the key that owns it.
+fn push_json_summary_rules(
+    mut out: std.bytes.Bytes,
+    rules: Vec<RuleHitSummary>,
+    indent: u64,
+) {
+    let n: u64 = rules.len()
+    if n == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..n {
+            push_json_spaces(mut out, indent + 2u64)
+            out.push_str("{\n")
+            push_json_spaces(mut out, indent + 4u64)
+            out.push_str("\"name\": ")
+            push_json_string(mut out, rules[i].name)
+            out.push_str(",\n")
+            push_json_spaces(mut out, indent + 4u64)
+            out.push_str("\"action\": ")
+            push_json_string(mut out, action_name(rules[i].action))
+            out.push_str(",\n")
+            push_json_spaces(mut out, indent + 4u64)
+            out.push_str("\"hits\": ")
+            out.push_u64(rules[i].hits)
+            out.push_byte(10u8)
+            push_json_spaces(mut out, indent + 2u64)
+            out.push_str("}")
+            if i + 1u64 < n {
+                out.push_str(",")
+            }
+            out.push_byte(10u8)
+        }
+        push_json_spaces(mut out, indent)
+        out.push_str("]")
+    }
+}
+
+fn push_json_generations(mut out: std.bytes.Bytes, summaries: Vec<GenerationSummary>) {
+    let n: u64 = summaries.len()
+    if n == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..n {
+            push_json_spaces(mut out, 4u64)
+            out.push_str("{\n")
+            push_json_spaces(mut out, 6u64)
+            out.push_str("\"packets\": ")
+            out.push_u64(summaries[i].packets)
+            out.push_str(",\n")
+            push_json_spaces(mut out, 6u64)
+            out.push_str("\"default_action\": ")
+            push_json_string(mut out, action_name(summaries[i].default_action))
+            out.push_str(",\n")
+            push_json_spaces(mut out, 6u64)
+            out.push_str("\"default_hits\": ")
+            out.push_u64(summaries[i].default_hits)
+            out.push_str(",\n")
+            push_json_spaces(mut out, 6u64)
+            out.push_str("\"rules\": ")
+            push_json_summary_rules(mut out, summaries[i].rules, 6u64)
+            out.push_str(",\n")
+            push_json_spaces(mut out, 6u64)
+            out.push_str("\"generation\": ")
+            out.push_u64(summaries[i].generation)
+            out.push_str(",\n")
+            push_json_spaces(mut out, 6u64)
+            out.push_str("\"source\": ")
+            push_json_opt_string(mut out, summaries[i].source)
+            out.push_byte(10u8)
+            push_json_spaces(mut out, 4u64)
+            out.push_str("}")
+            if i + 1u64 < n {
+                out.push_str(",")
+            }
+            out.push_byte(10u8)
+        }
+        push_json_spaces(mut out, 2u64)
+        out.push_str("]")
+    }
+}
+
+fn push_json_reloads(mut out: std.bytes.Bytes, events: Vec<ReloadEvent>) {
+    let n: u64 = events.len()
+    if n == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..n {
+            push_json_spaces(mut out, 4u64)
+            out.push_str("{\n")
+            push_json_spaces(mut out, 6u64)
+            out.push_str("\"generation\": ")
+            out.push_u64(events[i].generation)
+            out.push_str(",\n")
+            push_json_spaces(mut out, 6u64)
+            out.push_str("\"previous_generation\": ")
+            out.push_u64(events[i].previous_generation)
+            out.push_str(",\n")
+            push_json_spaces(mut out, 6u64)
+            out.push_str("\"rule_count\": ")
+            out.push_u64(events[i].rule_count)
+            out.push_str(",\n")
+            push_json_spaces(mut out, 6u64)
+            out.push_str("\"default_action\": ")
+            push_json_string(mut out, action_name(events[i].default_action))
+            out.push_str(",\n")
+            push_json_spaces(mut out, 6u64)
+            out.push_str("\"source\": ")
+            push_json_opt_string(mut out, events[i].source)
+            out.push_str(",\n")
+            push_json_spaces(mut out, 6u64)
+            out.push_str("\"activated_at\": ")
+            if events[i].activated_at is .Some(at) {
+                out.push_u64(at)
+            } else {
+                out.push_str("null")
+            }
+            out.push_byte(10u8)
+            push_json_spaces(mut out, 4u64)
+            out.push_str("}")
+            if i + 1u64 < n {
+                out.push_str(",")
+            }
+            out.push_byte(10u8)
+        }
+        push_json_spaces(mut out, 2u64)
+        out.push_str("]")
+    }
+}
+
+fn push_json_reload_verdict(
+    mut out: std.bytes.Bytes,
+    verdict: ReloadableVerdict,
+    packet: Packet,
+) {
+    out.push_str("    {\n      \"index\": ")
+    out.push_u64(packet.index)
+    out.push_str(",\n      \"timestamp\": ")
+    push_json_string(mut out, timestamp_text(packet))
+    out.push_str(",\n      \"parsed\": ")
+    if packet.parsed {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+    out.push_str(",\n      \"protocol\": ")
+    if packet.parsed {
+        push_json_string(mut out, protocol_name(packet.protocol))
+    } else {
+        push_json_string(mut out, "unparsed")
+    }
+    out.push_str(",\n      \"src\": ")
+    if packet.parsed {
+        push_json_string(mut out, ipv4_text(packet.src_ip))
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\n      \"src_port\": ")
+    push_json_port(mut out, packet.src_port)
+    out.push_str(",\n      \"dst\": ")
+    if packet.parsed {
+        push_json_string(mut out, ipv4_text(packet.dst_ip))
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\n      \"dst_port\": ")
+    push_json_port(mut out, packet.dst_port)
+    out.push_str(",\n      \"tcp_flags\": ")
+    if packet.tcp_flags is .Some(flags) {
+        out.push_u64(flags.to_u64())
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\n      \"action\": ")
+    push_json_string(mut out, action_name(verdict.action))
+    out.push_str(",\n      \"rule\": ")
+    if verdict.rule_name is .Some(name) {
+        push_json_string(mut out, name)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\n      \"generation\": ")
+    out.push_u64(verdict.generation)
+    out.push_str("\n    }")
+}
+
+/// Offline replay of `--json --reload`: Python's reload JSON document adds
+/// the active `generation`, per-generation summaries, reload events and a
+/// `generation` stamp on every verdict.
+pub fn run_json_reload(
+    rules_file: str,
+    move ruleset: RuleSet,
+    move packets: Vec<Packet>,
+    move reloads: Vec<LoadedReload>,
+) -> str {
+    let policy: DoubleBufferedPolicy = new_policy(move ruleset, .Some(rules_file.clone()))
+    let rc = new_reloadable(move policy)
+    let verdicts: Vec<ReloadableVerdict> = []
+    let count: u64 = packets.len()
+    for i in 0..count {
+        while reloads.len() > 0u64 && reloads[0].index <= packets[i].index {
+            let pending: Option<LoadedReload> = std.Vec.try_remove(mut reloads, 0u64)
+            if pending is .Some(loaded) {
+                let _staged: u64 = reloadable_stage(mut rc, move loaded.ruleset, .Some(loaded.path))
+                let _activated: Option<u64> = reloadable_activate(mut rc, .Some(packets[i].index))
+            }
+        }
+        verdicts.push(classify_reloadable(mut rc, packets[i]))
+    }
+    let summary: GenerationSummary = reloadable_summary(rc)
+    let summaries: Vec<GenerationSummary> = reloadable_all_summaries(rc)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"packets\": ")
+    out.push_u64(count)
+    out.push_str(",\n  \"generation\": ")
+    out.push_u64(summary.generation)
+    out.push_str(",\n  \"default_action\": ")
+    push_json_string(mut out, action_name(summary.default_action))
+    out.push_str(",\n  \"default_hits\": ")
+    out.push_u64(summary.default_hits)
+    out.push_str(",\n  \"rules\": ")
+    push_json_summary_rules(mut out, summary.rules, 2u64)
+    out.push_str(",\n  \"generations\": ")
+    push_json_generations(mut out, summaries)
+    out.push_str(",\n  \"reloads\": ")
+    push_json_reloads(mut out, rc.policy.reloads)
+    out.push_str(",\n  \"verdicts\": ")
+    if count == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..count {
+            push_json_reload_verdict(mut out, verdicts[i], packets[i])
+            if i + 1u64 < count {
+                out.push_str(",")
+            }
+            out.push_byte(10u8)
         }
         out.push_str("  ]")
     }

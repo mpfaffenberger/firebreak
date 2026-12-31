@@ -143,3 +143,126 @@ def test_blood_checks_clean(blood_bin):
             + result.stdout.decode("utf-8", errors="replace")
             + result.stderr.decode("utf-8", errors="replace")
         )
+
+
+RELOAD_CASES = [
+    (
+        "sample-us.pcap",
+        [(9, "reload-rules-b.yaml"), (3, "reload-rules-a.yaml"), (12, "reload-rules-b.yaml")],
+        "sample-us.reload.expected.txt",
+    ),
+    (
+        "sample-us.pcap",
+        [(0, "reload-rules-a.yaml")],
+        "sample-us.reload0.expected.txt",
+    ),
+    (
+        "sample-ns-be.pcap",
+        [(1, "reload-rules-a.yaml")],
+        "sample-ns-be.reload.expected.txt",
+    ),
+]
+
+
+def _reload_args(reloads):
+    args = []
+    for index, name in reloads:
+        args.extend(["--reload", f"{index}=blood/fixtures/{name}"])
+    return args
+
+
+def _expected_text(name: str) -> str:
+    return _normalize_newlines((FIXTURES / name).read_text(encoding="utf-8"))
+
+
+def _run_reload(cmd, pcap_name: str, reloads):
+    return subprocess.run(
+        cmd
+        + ["pcap", "--rules", "blood/fixtures/rules.yaml"]
+        + _reload_args(reloads)
+        + [f"blood/fixtures/{pcap_name}"],
+        cwd=ROOT,
+        capture_output=True,
+    )
+
+
+@pytest.mark.parametrize("pcap_name,reloads,expected_name", RELOAD_CASES)
+def test_blood_reload_fixture_matches_python_reference(
+    pcap_name, reloads, expected_name
+):
+    result = _run_reload([sys.executable, "-m", "firebreak"], pcap_name, reloads)
+    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+    actual = _normalize_newlines(result.stdout.decode("utf-8"))
+    assert actual == _expected_text(expected_name)
+
+
+@pytest.mark.parametrize("pcap_name,reloads,expected_name", RELOAD_CASES)
+def test_blood_cli_reload_matches_python_reference(
+    pcap_name, reloads, expected_name, blood_exe
+):
+    result = _run_reload([str(blood_exe)], pcap_name, reloads)
+    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+    actual = _normalize_newlines(result.stdout.decode("utf-8"))
+    assert actual == _expected_text(expected_name)
+
+
+@pytest.mark.parametrize(
+    "reload_args,expected_code",
+    [
+        (["--reload", "99=blood/fixtures/reload-rules-a.yaml"], 2),
+        (["--reload", "bad"], 2),
+        (["--reload", "2=blood/fixtures/missing.yaml"], 1),
+    ],
+)
+def test_blood_cli_reload_errors_match_python_exit_code(
+    reload_args, expected_code, blood_exe
+):
+    for cmd in (
+        [sys.executable, "-m", "firebreak", "pcap", "--rules", "blood/fixtures/rules.yaml"]
+        + reload_args
+        + ["blood/fixtures/sample-us.pcap"],
+        [str(blood_exe), "pcap", "--rules", "blood/fixtures/rules.yaml"]
+        + reload_args
+        + ["blood/fixtures/sample-us.pcap"],
+    ):
+        result = subprocess.run(cmd, cwd=ROOT, capture_output=True)
+        assert result.returncode == expected_code
+        assert result.stdout == b""
+        assert result.stderr.strip() != b""
+
+
+RELOAD_JSON_CASES = [
+    (pcap_name, reloads, expected_name.replace(".expected.txt", ".expected.json"))
+    for pcap_name, reloads, expected_name in RELOAD_CASES
+]
+
+
+def _run_reload_json(cmd, pcap_name: str, reloads):
+    return subprocess.run(
+        cmd
+        + ["pcap", "--rules", "blood/fixtures/rules.yaml", "--json"]
+        + _reload_args(reloads)
+        + [f"blood/fixtures/{pcap_name}"],
+        cwd=ROOT,
+        capture_output=True,
+    )
+
+
+@pytest.mark.parametrize("pcap_name,reloads,expected_name", RELOAD_JSON_CASES)
+def test_blood_reload_json_matches_python_reference(
+    pcap_name, reloads, expected_name
+):
+    result = _run_reload_json([sys.executable, "-m", "firebreak"], pcap_name, reloads)
+    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+    actual = _normalize_newlines(result.stdout.decode("utf-8"))
+    assert actual == _expected_text(expected_name)
+
+
+@pytest.mark.parametrize("pcap_name,reloads,expected_name", RELOAD_JSON_CASES)
+def test_blood_cli_reload_json_matches_python_reference(
+    pcap_name, reloads, expected_name, blood_exe
+):
+    result = _run_reload_json([str(blood_exe)], pcap_name, reloads)
+    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+    actual = _normalize_newlines(result.stdout.decode("utf-8"))
+    assert actual == _expected_text(expected_name)

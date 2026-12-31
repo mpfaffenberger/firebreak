@@ -1,0 +1,381 @@
+{
+  "packets": 18,
+  "generation": 4,
+  "default_action": "log",
+  "default_hits": 4,
+  "rules": [
+    {
+      "name": "allow-tcp",
+      "action": "accept",
+      "hits": 2
+    }
+  ],
+  "generations": [
+    {
+      "packets": 3,
+      "default_action": "drop",
+      "default_hits": 0,
+      "rules": [
+        {
+          "name": "allow-dns",
+          "action": "accept",
+          "hits": 1
+        },
+        {
+          "name": "allow-web",
+          "action": "accept",
+          "hits": 1
+        },
+        {
+          "name": "allow-ack-psh",
+          "action": "log",
+          "hits": 1
+        },
+        {
+          "name": "from-admin",
+          "action": "mark",
+          "hits": 0
+        },
+        {
+          "name": "deny-icmp",
+          "action": "drop",
+          "hits": 0
+        },
+        {
+          "name": "catch-tail",
+          "action": "log",
+          "hits": 0
+        }
+      ],
+      "generation": 1,
+      "source": "blood/fixtures/rules.yaml"
+    },
+    {
+      "packets": 6,
+      "default_action": "accept",
+      "default_hits": 2,
+      "rules": [
+        {
+          "name": "block-admin",
+          "action": "drop",
+          "hits": 4
+        },
+        {
+          "name": "allow-dns",
+          "action": "accept",
+          "hits": 0
+        }
+      ],
+      "generation": 2,
+      "source": "blood/fixtures/reload-rules-a.yaml"
+    },
+    {
+      "packets": 3,
+      "default_action": "log",
+      "default_hits": 2,
+      "rules": [
+        {
+          "name": "allow-tcp",
+          "action": "accept",
+          "hits": 1
+        }
+      ],
+      "generation": 3,
+      "source": "blood/fixtures/reload-rules-b.yaml"
+    },
+    {
+      "packets": 6,
+      "default_action": "log",
+      "default_hits": 4,
+      "rules": [
+        {
+          "name": "allow-tcp",
+          "action": "accept",
+          "hits": 2
+        }
+      ],
+      "generation": 4,
+      "source": "blood/fixtures/reload-rules-b.yaml"
+    }
+  ],
+  "reloads": [
+    {
+      "generation": 2,
+      "previous_generation": 1,
+      "rule_count": 2,
+      "default_action": "accept",
+      "source": "blood/fixtures/reload-rules-a.yaml",
+      "activated_at": 3
+    },
+    {
+      "generation": 3,
+      "previous_generation": 2,
+      "rule_count": 1,
+      "default_action": "log",
+      "source": "blood/fixtures/reload-rules-b.yaml",
+      "activated_at": 9
+    },
+    {
+      "generation": 4,
+      "previous_generation": 3,
+      "rule_count": 1,
+      "default_action": "log",
+      "source": "blood/fixtures/reload-rules-b.yaml",
+      "activated_at": 12
+    }
+  ],
+  "verdicts": [
+    {
+      "index": 0,
+      "timestamp": "1700000000.000001",
+      "parsed": true,
+      "protocol": "udp",
+      "src": "10.0.0.5",
+      "src_port": 53000,
+      "dst": "8.8.8.8",
+      "dst_port": 53,
+      "tcp_flags": null,
+      "action": "accept",
+      "rule": "allow-dns",
+      "generation": 1
+    },
+    {
+      "index": 1,
+      "timestamp": "1700000001.123456",
+      "parsed": true,
+      "protocol": "tcp",
+      "src": "10.0.1.2",
+      "src_port": 40000,
+      "dst": "93.184.216.34",
+      "dst_port": 443,
+      "tcp_flags": 2,
+      "action": "accept",
+      "rule": "allow-web",
+      "generation": 1
+    },
+    {
+      "index": 2,
+      "timestamp": "1700000002.999999",
+      "parsed": true,
+      "protocol": "tcp",
+      "src": "10.0.2.3",
+      "src_port": 39999,
+      "dst": "93.184.216.34",
+      "dst_port": 443,
+      "tcp_flags": 24,
+      "action": "log",
+      "rule": "allow-ack-psh",
+      "generation": 1
+    },
+    {
+      "index": 3,
+      "timestamp": "1700000003.500000",
+      "parsed": true,
+      "protocol": "tcp",
+      "src": "10.0.3.4",
+      "src_port": 5000,
+      "dst": "1.2.3.4",
+      "dst_port": 22,
+      "tcp_flags": 2,
+      "action": "drop",
+      "rule": "block-admin",
+      "generation": 2
+    },
+    {
+      "index": 4,
+      "timestamp": "1700000004.000007",
+      "parsed": true,
+      "protocol": "icmp",
+      "src": "10.0.0.1",
+      "src_port": null,
+      "dst": "10.0.0.2",
+      "dst_port": null,
+      "tcp_flags": null,
+      "action": "drop",
+      "rule": "block-admin",
+      "generation": 2
+    },
+    {
+      "index": 5,
+      "timestamp": "1700000005.000042",
+      "parsed": true,
+      "protocol": "tcp",
+      "src": "192.168.1.1",
+      "src_port": 1234,
+      "dst": "192.168.99.9",
+      "dst_port": 22,
+      "tcp_flags": 4,
+      "action": "accept",
+      "rule": null,
+      "generation": 2
+    },
+    {
+      "index": 6,
+      "timestamp": "1700000006.000000",
+      "parsed": false,
+      "protocol": "unparsed",
+      "src": null,
+      "src_port": null,
+      "dst": null,
+      "dst_port": null,
+      "tcp_flags": null,
+      "action": "accept",
+      "rule": null,
+      "generation": 2
+    },
+    {
+      "index": 7,
+      "timestamp": "1700000007.000100",
+      "parsed": true,
+      "protocol": "tcp",
+      "src": "10.0.0.5",
+      "src_port": 5555,
+      "dst": "8.8.8.8",
+      "dst_port": 81,
+      "tcp_flags": 16,
+      "action": "drop",
+      "rule": "block-admin",
+      "generation": 2
+    },
+    {
+      "index": 8,
+      "timestamp": "1700000008.000101",
+      "parsed": true,
+      "protocol": "tcp",
+      "src": "10.0.0.5",
+      "src_port": null,
+      "dst": "8.8.8.8",
+      "dst_port": null,
+      "tcp_flags": null,
+      "action": "drop",
+      "rule": "block-admin",
+      "generation": 2
+    },
+    {
+      "index": 9,
+      "timestamp": "1700000009.000102",
+      "parsed": true,
+      "protocol": "tcp",
+      "src": "1.1.1.1",
+      "src_port": 3333,
+      "dst": "192.168.1.10",
+      "dst_port": 443,
+      "tcp_flags": 2,
+      "action": "accept",
+      "rule": "allow-tcp",
+      "generation": 3
+    },
+    {
+      "index": 10,
+      "timestamp": "1700000010.000103",
+      "parsed": false,
+      "protocol": "unparsed",
+      "src": null,
+      "src_port": null,
+      "dst": null,
+      "dst_port": null,
+      "tcp_flags": null,
+      "action": "log",
+      "rule": null,
+      "generation": 3
+    },
+    {
+      "index": 11,
+      "timestamp": "1700000011.000104",
+      "parsed": true,
+      "protocol": "icmp",
+      "src": "10.1.2.3",
+      "src_port": null,
+      "dst": "172.16.0.1",
+      "dst_port": null,
+      "tcp_flags": null,
+      "action": "log",
+      "rule": null,
+      "generation": 3
+    },
+    {
+      "index": 12,
+      "timestamp": "1700000012.000105",
+      "parsed": true,
+      "protocol": "udp",
+      "src": "10.0.0.5",
+      "src_port": 53000,
+      "dst": "9.9.9.9",
+      "dst_port": 5353,
+      "tcp_flags": null,
+      "action": "log",
+      "rule": null,
+      "generation": 4
+    },
+    {
+      "index": 13,
+      "timestamp": "1700000013.000106",
+      "parsed": true,
+      "protocol": "2",
+      "src": "10.0.0.5",
+      "src_port": null,
+      "dst": "224.0.0.1",
+      "dst_port": null,
+      "tcp_flags": null,
+      "action": "log",
+      "rule": null,
+      "generation": 4
+    },
+    {
+      "index": 14,
+      "timestamp": "1700000014.000107",
+      "parsed": true,
+      "protocol": "tcp",
+      "src": "1.1.1.1",
+      "src_port": 1000,
+      "dst": "192.168.6.6",
+      "dst_port": 80,
+      "tcp_flags": 2,
+      "action": "accept",
+      "rule": "allow-tcp",
+      "generation": 4
+    },
+    {
+      "index": 15,
+      "timestamp": "1700000015.000108",
+      "parsed": false,
+      "protocol": "unparsed",
+      "src": null,
+      "src_port": null,
+      "dst": null,
+      "dst_port": null,
+      "tcp_flags": null,
+      "action": "log",
+      "rule": null,
+      "generation": 4
+    },
+    {
+      "index": 16,
+      "timestamp": "1700000016.000109",
+      "parsed": false,
+      "protocol": "unparsed",
+      "src": null,
+      "src_port": null,
+      "dst": null,
+      "dst_port": null,
+      "tcp_flags": null,
+      "action": "log",
+      "rule": null,
+      "generation": 4
+    },
+    {
+      "index": 17,
+      "timestamp": "1700000017.000110",
+      "parsed": true,
+      "protocol": "tcp",
+      "src": "10.0.0.5",
+      "src_port": 2000,
+      "dst": "192.168.6.6",
+      "dst_port": 80,
+      "tcp_flags": 18,
+      "action": "accept",
+      "rule": "allow-tcp",
+      "generation": 4
+    }
+  ]
+}

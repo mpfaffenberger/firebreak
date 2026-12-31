@@ -30,11 +30,34 @@ Parity verification:
 
 Known scope differences for this slice (all deliberate):
 
-- only the `pcap` subcommand is ported (text and `--json` output); `--reload` and the other CLI commands are follow-ups
-- pcapng and non-Ethernet link types remain unsupported, as in Python
+- only the `pcap` subcommand is ported (text and `--json` output, with `--reload`
+  generations in the reload slice below) and `flows` (text only); `flows --json`
+  and the other CLI commands are follow-ups- pcapng and non-Ethernet link types remain unsupported, as in Python
 - rule-validation error wording and `--help` text differ from Python's argparse/loader messages, while exit codes (1 for I/O, 2 for usage/format errors) match
 - YAML parsing uses Blood's YAML 1.2 package; PyYAML's YAML 1.1 booleans (`yes`/`no`/`on`/`off`) are not treated as booleans, so those quoted-as-bare strings are accepted where Python would reject them as non-strings
 - `--json` output reproduces Python's two-space pretty JSON byte-for-byte for ASCII data; strings are JSON-escaped (quotes, backslashes, control chars) but non-ASCII bytes stay UTF-8 instead of Python's `\uXXXX` escapes
+
+## Rule reload — double-buffered policy (done)
+
+On top of the Phase 0 path, the Blood package ports the double-buffered rule reload model from `firebreak.policy` (`blood/policy.blood`) and wires it into `firebreak pcap --reload INDEX=FILE` (`blood/main.blood`):
+
+- `PolicySnapshot` / `ReloadEvent` / `DoubleBufferedPolicy`: active + staging buffers, `stage` (replaces a pending stage and counts `discarded_pending`, generation = active + 1), `activate` (single-step swap, no-op when nothing is staged), `reload` (stage + activate), `rollback` (re-activates the previous rule set as a new generation), plus history, reload events and `reload_count`
+- `ReloadableClassifier`: one `Classifier` (per-rule and default counters) per generation, verdicts stamped with the generation that produced them, and `summary` / `generation_summary` / `all_summaries`
+- `firebreak pcap --reload INDEX=FILE` (repeatable): reload specs are validated up front (bad `INDEX=FILE` or invalid reload rules exit 2, unreadable file exit 1, nothing on stdout), sorted stably by packet index, staged and activated before the packet at that index, and text output gains the ` generation=N` verdict suffix plus one summary block per generation; with `--json` it emits Python's reload JSON document (`generation`, `generations`, `reloads` and a `generation` stamp on every verdict)
+
+Parity verification:
+
+- `fixtures/sample-us.pcap` and `fixtures/sample-ns-be.pcap` with `fixtures/reload-rules-a.yaml` / `fixtures/reload-rules-b.yaml` (out-of-order multiple reloads, reload at packet 0, big-endian nanosecond pcap) produce byte-identical LF-normalized text and `--json` output from the Blood binary and `python -m firebreak pcap --reload ...` (`fixtures/*.reload*.expected.txt` / `.expected.json`)
+- `blood/policy_tests.blood` mirrors the `tests/test_policy.py` scenarios: buffer swaps, replacing a pending stage, alternating generations, rollback, per-generation counters and summaries, unused-generation summary, unknown generation error
+- `tests/test_blood_port.py` runs the reload differential fixtures and checks error exit codes against the Python CLI
+
+Known scope differences for this slice:
+
+- the Blood policy model is single-threaded; the Python concurrent-reload test is not ported
+- the Python `prepare` compile hook (compile/upload off the fast path) has no Blood equivalent yet and is left out
+- `pcap --json --reload` reproduces the Python reload JSON document byte-for-byte for ASCII data (same escaping/ordering caveats as the non-reload `--json` output)
+- `--reload` argument error wording differs from Python's argparse message (exit code 2 and empty stdout match), and the unreadable-rules message omits Python's OS detail (`[Errno 2] ...`)
+- `blood/blood-lint.json` allows `blood lint`'s `unwired_export` rule: the binary target wires the `pcap --reload` path, while the rest of the ported policy API (rollback, generation summaries, `reloadable_reload`) is exercised by `blood test`
 
 ## Phase 1 — flow hash, flow table and `flows` CLI (done)
 
@@ -81,8 +104,7 @@ Parity verification:
 
 ## Next Blood slices
 
-1. `flows --json` output and `--reload` reload/rollback semantics
-2. Payload capture, wiring the signature scanner to the core `Packet`/pcap/CLI and
+1. `flows --json` output2. Payload capture, wiring the signature scanner to the core `Packet`/pcap/CLI and
    alert output, and stream-level scanning (`firebreak.scanner`)
 3. NAT and stream helpers on top of the flow table
 4. Live-path/executor models and the GPU batch path (`gpu-parse`, `gpu-classify`, `bench`)

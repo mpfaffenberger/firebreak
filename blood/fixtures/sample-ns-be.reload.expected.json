@@ -1,0 +1,160 @@
+{
+  "packets": 5,
+  "generation": 2,
+  "default_action": "accept",
+  "default_hits": 0,
+  "rules": [
+    {
+      "name": "block-admin",
+      "action": "drop",
+      "hits": 4
+    },
+    {
+      "name": "allow-dns",
+      "action": "accept",
+      "hits": 0
+    }
+  ],
+  "generations": [
+    {
+      "packets": 1,
+      "default_action": "drop",
+      "default_hits": 0,
+      "rules": [
+        {
+          "name": "allow-dns",
+          "action": "accept",
+          "hits": 1
+        },
+        {
+          "name": "allow-web",
+          "action": "accept",
+          "hits": 0
+        },
+        {
+          "name": "allow-ack-psh",
+          "action": "log",
+          "hits": 0
+        },
+        {
+          "name": "from-admin",
+          "action": "mark",
+          "hits": 0
+        },
+        {
+          "name": "deny-icmp",
+          "action": "drop",
+          "hits": 0
+        },
+        {
+          "name": "catch-tail",
+          "action": "log",
+          "hits": 0
+        }
+      ],
+      "generation": 1,
+      "source": "blood/fixtures/rules.yaml"
+    },
+    {
+      "packets": 4,
+      "default_action": "accept",
+      "default_hits": 0,
+      "rules": [
+        {
+          "name": "block-admin",
+          "action": "drop",
+          "hits": 4
+        },
+        {
+          "name": "allow-dns",
+          "action": "accept",
+          "hits": 0
+        }
+      ],
+      "generation": 2,
+      "source": "blood/fixtures/reload-rules-a.yaml"
+    }
+  ],
+  "reloads": [
+    {
+      "generation": 2,
+      "previous_generation": 1,
+      "rule_count": 2,
+      "default_action": "accept",
+      "source": "blood/fixtures/reload-rules-a.yaml",
+      "activated_at": 1
+    }
+  ],
+  "verdicts": [
+    {
+      "index": 0,
+      "timestamp": "1700000000.000000001",
+      "parsed": true,
+      "protocol": "udp",
+      "src": "10.0.0.5",
+      "src_port": 53000,
+      "dst": "8.8.8.8",
+      "dst_port": 53,
+      "tcp_flags": null,
+      "action": "accept",
+      "rule": "allow-dns",
+      "generation": 1
+    },
+    {
+      "index": 1,
+      "timestamp": "1700000001.000123456",
+      "parsed": true,
+      "protocol": "tcp",
+      "src": "10.0.1.2",
+      "src_port": 40000,
+      "dst": "93.184.216.34",
+      "dst_port": 443,
+      "tcp_flags": 2,
+      "action": "drop",
+      "rule": "block-admin",
+      "generation": 2
+    },
+    {
+      "index": 2,
+      "timestamp": "1700000002.000999999",
+      "parsed": true,
+      "protocol": "tcp",
+      "src": "10.0.2.3",
+      "src_port": 39999,
+      "dst": "93.184.216.34",
+      "dst_port": 443,
+      "tcp_flags": 24,
+      "action": "drop",
+      "rule": "block-admin",
+      "generation": 2
+    },
+    {
+      "index": 3,
+      "timestamp": "1700000003.000500000",
+      "parsed": true,
+      "protocol": "tcp",
+      "src": "10.0.3.4",
+      "src_port": 5000,
+      "dst": "1.2.3.4",
+      "dst_port": 22,
+      "tcp_flags": 2,
+      "action": "drop",
+      "rule": "block-admin",
+      "generation": 2
+    },
+    {
+      "index": 4,
+      "timestamp": "1700000004.000000007",
+      "parsed": true,
+      "protocol": "icmp",
+      "src": "10.0.0.1",
+      "src_port": null,
+      "dst": "10.0.0.2",
+      "dst_port": null,
+      "tcp_flags": null,
+      "action": "drop",
+      "rule": "block-admin",
+      "generation": 2
+    }
+  ]
+}
