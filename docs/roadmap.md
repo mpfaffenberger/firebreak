@@ -152,7 +152,10 @@ into the ingest contract (`XdpPumpSource`/`XdpPumpSink`/
 `run_xdp_adapter`), tested against the `firebreak.xdp` reference model and
 on the RTX 3090; `XdpPumpSink` can also route decisions through the kernel
 verdict shim (`verdict_path=...`, generation-tagged entries,
-`adapter_verdict_*` counters). The adapter can also be replayed from the CLI over the reusable simulated
+`adapter_verdict_*` counters). `run_xdp_adapter(..., reloads=...)` and
+`firebreak xdp-adapter --reload INDEX=FILE` also apply staged rule reloads at
+adapter batch boundaries, with per-decision generations and generation-tagged
+verdict-map entries. The adapter can also be replayed from the CLI over the reusable simulated
 kernel (`firebreak.xdpsim.SimulatedXdpKernel`, `firebreak xdp-adapter`)
 against the CPU reference and the RTX 3090, and exports live-path plus
 `xdp_adapter_metrics(source, sink, pump, kernel)` families with

@@ -26,8 +26,9 @@ live adapter plugs into. This module is the glue between the two:
 - :func:`run_xdp_adapter` drives a :class:`~firebreak.livepath.LivePath`
   over the adapter: pull a batch, honor ``LivePath.submit`` backpressure by
   draining and retrying, drain after each batch so decisions reach the sink
-  and in-flight chunks stay bounded, then drain once more and return every
-  decision in order.
+  and in-flight chunks stay bounded, apply optional staged rule reloads at
+  adapter batch boundaries, then drain once more and return every decision
+  in order.
 
 The syscall boundary stays injectable, so the whole adapter runs offline on
 any host (including the Windows RTX 3090 host) against a simulated kernel
@@ -36,10 +37,12 @@ with real ring and UMEM memory. See docs/xdp-adapter.md.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 from .livepath import LiveDecision, LivePath
 from .pcap import RawFrame
+from .rules import RuleSet
 from .xdpaction import VerdictShimPath, verdict_shim_metrics
 from .xdpexec import XdpExecError
 from .xdpio import POLLIN, POLLOUT
@@ -329,6 +332,30 @@ class XdpPumpSink:
         return metrics
 
 
+def _validate_reloads(
+    reloads: Sequence[tuple[int, RuleSet, str | None]] | None,
+) -> list[tuple[int, RuleSet, str | None]]:
+    pending: list[tuple[int, RuleSet, str | None]] = []
+    for entry in reloads or ():
+        try:
+            index, ruleset, source = entry
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "each reload must be (packet_index, ruleset, source)"
+            ) from exc
+        if isinstance(index, bool) or not isinstance(index, int):
+            raise ValueError(
+                f"reload index must be an integer, got {index!r}"
+            )
+        if index < 0:
+            raise ValueError(
+                f"reload index must be non-negative, got {index}"
+            )
+        pending.append((index, ruleset, source))
+    pending.sort(key=lambda item: item[0])
+    return pending
+
+
 def run_xdp_adapter(
     source: XdpPumpSource,
     sink: XdpPumpSink,
@@ -336,6 +363,7 @@ def run_xdp_adapter(
     *,
     batch_size: int = 256,
     max_polls: int | None = 1000,
+    reloads: Sequence[tuple[int, RuleSet, str | None]] | None = None,
 ) -> list[LiveDecision]:
     """Drive ``path`` from an AF_XDP pump adapter until the source stops.
 
@@ -348,6 +376,17 @@ def run_xdp_adapter(
     receives) or when ``max_polls`` receives have run (``None`` means no
     bound). A final drain returns any queued decision first; every decision
     is returned in order.
+
+    ``reloads`` is an optional sequence of ``(packet_index, ruleset, source)``
+    entries applied in index order, mirroring ``livepath.run_live``: before a
+    received batch is submitted, queued decisions are drained (so they keep
+    the generation that produced them), then every reload whose
+    ``packet_index`` is at or before the last frame of that batch is staged
+    and activated, so the whole batch containing ``packet_index`` uses the
+    newest rules. Multiple reloads in the same batch apply in order and the
+    last one wins. Invalid reload indexes raise ``ValueError``; a reload that
+    is never reached before the source stops raises ``ValueError`` after the
+    remaining decisions are drained.
     """
     if not isinstance(source, XdpPumpSource):
         raise ValueError(
@@ -362,6 +401,7 @@ def run_xdp_adapter(
     _positive_int("batch_size", batch_size)
     if max_polls is not None:
         _positive_int("max_polls", max_polls)
+    pending = _validate_reloads(reloads)
 
     decisions: list[LiveDecision] = []
 
@@ -371,6 +411,7 @@ def run_xdp_adapter(
             sink.emit(decision)
 
     receives = 0
+    received_frames = 0
     while not source.exhausted and (
         max_polls is None or receives < max_polls
     ):
@@ -378,8 +419,23 @@ def run_xdp_adapter(
         frames = source.receive(batch_size)
         if not frames:
             continue
+        received_frames += len(frames)
+        due: list[tuple[int, RuleSet, str | None]] = []
+        while pending and pending[0][0] <= frames[-1].index:
+            due.append(pending.pop(0))
+        if due:
+            emit(path.drain())
+            for _index, ruleset, reload_source in due:
+                path.stage(ruleset, source=reload_source)
+                path.activate()
         while not path.submit(frames):
             emit(path.drain())
         emit(path.drain())
     emit(path.drain())
+    if pending:
+        frame_label = "frame" if received_frames == 1 else "frames"
+        raise ValueError(
+            f"reload index {pending[0][0]} is out of range for "
+            f"{received_frames} received {frame_label}"
+        )
     return decisions

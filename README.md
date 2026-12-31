@@ -167,7 +167,11 @@ counters); the adapter can also be replayed from the CLI over a reusable
 simulated kernel (`firebreak.xdpsim.SimulatedXdpKernel`, `firebreak
 xdp-adapter`) with CPU or RTX 3090 GPU classification, plus live-path and
 adapter metric exports (`--prometheus`/`--dashboard`/`--otlp-file`) and
-`--serve`; see [docs/xdp-adapter.md](docs/xdp-adapter.md).
+`--serve`; the adapter also applies staged rule reloads at adapter batch
+boundaries (`run_xdp_adapter(..., reloads=...)`,
+`xdp-adapter --reload INDEX=FILE`) with per-decision generations and
+generation-tagged verdict map entries; see
+[docs/xdp-adapter.md](docs/xdp-adapter.md).
 The DPDK bring-up planner (`firebreak.dpdkinit`, `firebreak dpdk-plan`)
 validates EAL argv, mempool sizing, port offloads/RSS/queues, and renders the
 ordered ethdev bring-up steps; see [docs/dpdk-init.md](docs/dpdk-init.md).
@@ -268,6 +272,7 @@ python -m firebreak ingest --rules path\to\rules.yaml --pipeline threaded path\t
 python -m firebreak xdp-replay --rules path\to\rules.yaml --chunk-size 2048 path\to\trace.pcap
 python -m firebreak xdp-apply --rules path\to\rules.yaml path\to\trace.pcap
 python -m firebreak xdp-apply --engine gpu --rules path\to\rules.yaml --map-slots 256 path\to\trace.pcap
+python -m firebreak xdp-adapter --rules path\to\rules.yaml --reload 2=path\to\strict.yaml path\to\trace.pcap
 python -m firebreak xdp-config --rx-ring-size 128 --tx-ring-size 32
 python -m firebreak bpf-plan --ifindex 2 --map-slots 256 --value-size 24
 python -m firebreak bpf-exec --program prog.bin --ifindex 2 --dry-run

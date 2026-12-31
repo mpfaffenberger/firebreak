@@ -123,6 +123,12 @@ policy and the whole batch containing `index` uses the newest one (with
 batch apply in order and the last one wins for that batch. `index` must
 refer to an existing frame.
 
+The AF_XDP pump adapter applies the same staged reload contract at adapter
+batch boundaries: `run_xdp_adapter(..., reloads=[(index, ruleset, source), ...])`
+and `firebreak xdp-adapter --reload INDEX=FILE` drain queued decisions, then
+stage and activate before submitting the batch containing the index (see
+[xdp-adapter.md](xdp-adapter.md)).
+
 ## Metrics
 
 `LivePath.metrics()` returns:

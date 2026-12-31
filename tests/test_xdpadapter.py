@@ -36,6 +36,7 @@ from firebreak.xdpexec import XdpExecError, execute_xdp_socket
 from firebreak.xdpio import POLLERR
 from firebreak.xdppump import XdpRingPump
 from tests.test_xdppump import (
+    RELOAD_RULES,
     RULES,
     FakeRingKernel,
     make_plan,
@@ -640,3 +641,233 @@ def test_adapter_verdict_path_follows_live_policy_reload():
     assert metrics["adapter_verdict_stale_verdicts"] == 0
     assert sink.transmitted == 3
     assert sink.dropped_freed == 2
+
+
+def test_run_xdp_adapter_applies_staged_reload_at_batch_boundary():
+    payloads = sample_payloads()
+    first_rules = parse_rules_text(RULES)
+    reload_rules = parse_rules_text(RELOAD_RULES)
+    source, sink, _pump, kernel, _session = make_adapter(payloads)
+    path = LivePath(CpuBatchClassifier(first_rules), max_inflight_batches=2)
+    decisions = run_xdp_adapter(
+        source,
+        sink,
+        path,
+        batch_size=2,
+        max_polls=50,
+        reloads=[(2, reload_rules, "reload.yaml")],
+    )
+
+    assert [d.index for d in decisions] == [0, 1, 2, 3, 4]
+    assert [d.generation for d in decisions] == [1, 1, 2, 2, 2]
+    assert [d.rule for d in decisions] == [
+        "allow-web",
+        None,
+        None,
+        "allow-icmp",
+        None,
+    ]
+    assert [d.verdict_action for d in decisions] == [
+        "accept",
+        "drop",
+        "accept",
+        "accept",
+        "accept",
+    ]
+    assert [d.action for d in decisions] == [
+        "pass",
+        "drop",
+        "pass",
+        "pass",
+        "drop",
+    ]
+    assert [d.log for d in decisions] == [False, False, False, False, True]
+    assert [d.mark for d in decisions] == [False, False, False, False, False]
+    assert decisions[4].reason == "unparsed-frame"
+    assert kernel.captured_tx == [payloads[0], payloads[2], payloads[3]]
+
+    metrics = path.metrics()
+    assert metrics["policy_generation"] == 2
+    assert metrics["policy_reloads"] == 1
+    assert metrics["policy_rollbacks"] == 0
+    assert metrics["staged_policy"] == 0
+    assert metrics["reloads"] == [
+        {
+            "generation": 2,
+            "previous_generation": 1,
+            "rule_count": 2,
+            "default_action": "accept",
+            "source": "reload.yaml",
+            "activated_at": 1,
+        }
+    ]
+    assert sink.transmitted == 3
+    assert sink.dropped_freed == 2
+    assert sink.logged == 1
+    assert sink.marked == 0
+    assert source.in_flight == 0
+
+
+def test_run_xdp_adapter_reload_before_first_frame_applies_to_all():
+    payloads = sample_payloads()
+    first_rules = parse_rules_text(RULES)
+    reload_rules = parse_rules_text(RELOAD_RULES)
+    source, sink, _pump, kernel, _session = make_adapter(payloads)
+    path = LivePath(CpuBatchClassifier(first_rules), max_inflight_batches=2)
+    decisions = run_xdp_adapter(
+        source,
+        sink,
+        path,
+        batch_size=2,
+        max_polls=50,
+        reloads=[(0, reload_rules, "reload.yaml")],
+    )
+
+    assert [d.generation for d in decisions] == [2, 2, 2, 2, 2]
+    assert [d.rule for d in decisions] == [
+        None,
+        "block-telnet",
+        None,
+        "allow-icmp",
+        None,
+    ]
+    assert [d.action for d in decisions] == [
+        "pass",
+        "drop",
+        "pass",
+        "pass",
+        "drop",
+    ]
+    assert [d.mark for d in decisions] == [False, False, False, False, False]
+    assert [d.log for d in decisions] == [False, False, False, False, True]
+    assert kernel.captured_tx == [payloads[0], payloads[2], payloads[3]]
+    metrics = path.metrics()
+    assert metrics["policy_generation"] == 2
+    assert metrics["policy_reloads"] == 1
+    assert metrics["reloads"][0]["activated_at"] == 0
+    assert sink.transmitted == 3
+    assert sink.dropped_freed == 2
+    assert sink.logged == 1
+    assert sink.marked == 0
+
+
+def test_run_xdp_adapter_applies_multiple_reloads_in_same_batch():
+    payloads = sample_payloads()
+    first_rules = parse_rules_text(RULES)
+    reload_rules = parse_rules_text(RELOAD_RULES)
+    source, sink, _pump, _kernel, _session = make_adapter(payloads)
+    path = LivePath(CpuBatchClassifier(first_rules), max_inflight_batches=2)
+    decisions = run_xdp_adapter(
+        source,
+        sink,
+        path,
+        batch_size=2,
+        max_polls=50,
+        reloads=[
+            (1, first_rules, "second.yaml"),
+            (0, reload_rules, "first.yaml"),
+        ],
+    )
+
+    assert [d.generation for d in decisions] == [3, 3, 3, 3, 3]
+    assert [d.rule for d in decisions] == [
+        "allow-web",
+        None,
+        "dns-mark",
+        "log-icmp",
+        None,
+    ]
+    assert [d.mark for d in decisions] == [False, False, True, False, False]
+    assert [d.log for d in decisions] == [False, False, False, True, True]
+    metrics = path.metrics()
+    assert metrics["policy_generation"] == 3
+    assert metrics["policy_reloads"] == 2
+    assert [event["source"] for event in metrics["reloads"]] == [
+        "first.yaml",
+        "second.yaml",
+    ]
+    assert [event["generation"] for event in metrics["reloads"]] == [2, 3]
+    assert [event["activated_at"] for event in metrics["reloads"]] == [0, 0]
+
+
+def test_run_xdp_adapter_reload_tags_verdict_map_generations():
+    payloads = sample_payloads()
+    first_rules = parse_rules_text(RULES)
+    reload_rules = parse_rules_text(RELOAD_RULES)
+    verdict_path = VerdictShimPath(slots=64)
+    source, sink, _pump, kernel, _session = make_adapter(
+        payloads, verdict_path=verdict_path
+    )
+    path = LivePath(CpuBatchClassifier(first_rules), max_inflight_batches=2)
+    decisions = run_xdp_adapter(
+        source,
+        sink,
+        path,
+        batch_size=2,
+        max_polls=50,
+        reloads=[(2, reload_rules, "reload.yaml")],
+    )
+
+    assert [d.generation for d in decisions] == [1, 1, 2, 2, 2]
+    for index, decision in enumerate(decisions):
+        entry = verdict_path.verdict_map.get(index)
+        assert entry is not None
+        assert entry.frame == index
+        assert entry.generation == decision.generation
+    assert verdict_path.stats()["fail_closed_drops"] == 0
+    assert verdict_path.stats()["stale_verdicts"] == 0
+    assert sink.metrics()["adapter_verdict_published"] == 5
+    assert sink.metrics()["adapter_verdict_fail_closed_drops"] == 0
+    assert kernel.captured_tx == [payloads[0], payloads[2], payloads[3]]
+    assert sink.transmitted == 3
+    assert sink.dropped_freed == 2
+
+
+def test_run_xdp_adapter_reload_validation():
+    payloads = sample_payloads()[:1]
+    ruleset = parse_rules_text(RULES)
+    source, sink, _pump, _kernel, _session = make_adapter(payloads)
+    path = LivePath(CpuBatchClassifier(ruleset), max_inflight_batches=2)
+    for reloads in (
+        [(1,)],
+        [(-1, ruleset, None)],
+        [(True, ruleset, None)],
+        [("0", ruleset, "reload.yaml")],
+    ):
+        with pytest.raises(ValueError):
+            run_xdp_adapter(
+                source, sink, path, batch_size=2, reloads=reloads
+            )
+    assert source.stats()["receives"] == 0
+    with pytest.raises(ValueError, match="out of range for 1 received frame"):
+        run_xdp_adapter(
+            source,
+            sink,
+            path,
+            batch_size=2,
+            reloads=[(5, ruleset, None)],
+        )
+    assert source.stats()["frames_received"] == 1
+    assert source.in_flight == 0
+
+
+def test_run_xdp_adapter_reload_requires_reloadable_classifier():
+    class PlainClassifier:
+        engine = "cpu-live"
+        generation = 1
+
+        def classify_batch(self, frames):
+            return []
+
+    payloads = sample_payloads()[:1]
+    ruleset = parse_rules_text(RULES)
+    source, sink, _pump, _kernel, _session = make_adapter(payloads)
+    path = LivePath(PlainClassifier(), max_inflight_batches=2)
+    with pytest.raises(TypeError, match="does not support live rule reload"):
+        run_xdp_adapter(
+            source,
+            sink,
+            path,
+            batch_size=2,
+            reloads=[(0, ruleset, None)],
+        )

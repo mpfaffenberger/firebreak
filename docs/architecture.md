@@ -132,7 +132,8 @@ Firebreak is an experimental GPU-accelerated packet classifier and intrusion-det
   counting, and an optional `verdict_path` that publishes each decision
   into the XDP verdict map stamped with its policy generation and applies
   it through the kernel action shim), and `run_xdp_adapter` (drives
-  `LivePath` with backpressure retry and per-batch drain); see
+  `LivePath` with backpressure retry, per-batch drain, and optional staged
+  rule reloads at adapter batch boundaries); see
   [xdp-adapter.md](xdp-adapter.md).
 - A live Linux AF_XDP socket beyond that offline adapter, a real DPDK
   runtime, and running the verdict program loader against a real Linux
@@ -1163,3 +1164,25 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     with the patched map fd, 10- and 40-frame GPU batches matching the CPU
     reference, tampered exit rejected); full suite green. See
     [xdp-verify.md](xdp-verify.md).
+
+52. **Phase 4 AF_XDP pump adapter staged rule reloads (`firebreak.xdpadapter`,
+    `firebreak xdp-adapter`).** Adds optional
+    `reloads=[(packet_index, ruleset, source), ...]` to `run_xdp_adapter` and
+    repeatable `--reload INDEX=FILE` to `firebreak xdp-adapter`. Before
+    submitting a received batch, queued decisions are drained and every reload
+    whose index is at or before the batch's last frame is staged and activated
+    through `LivePath`, matching `run_live`: earlier batches keep the old
+    generation, the whole batch containing the index uses the newest rules,
+    and multiple reloads in one batch apply in order with the last winning.
+    Invalid or unreached indexes raise `ValueError`; the CLI validates reload
+    files and indexes up front. Text output adds `generation=N` when
+    `--reload` is set; JSON carries `reloads`/`policy_*` metrics and
+    per-decision generations, and the verdict-shim path tags map entries with
+    the producing generation across reloads. Tested in
+    `tests/test_xdpadapter.py` (staged reloads, reload before frame 0,
+    multiple same-batch reloads, verdict-map generations, validation,
+    non-reloadable classifier), `tests/test_xdpsim.py` (CLI
+    text/JSON/multiple/error paths), and `tests/test_gpu_xdpadapter.py` (real
+    RTX 3090 GPU-vs-CPU reload parity through the verdict shim and
+    `--engine gpu --reload`); full suite green. See
+    [xdp-adapter.md](xdp-adapter.md).
