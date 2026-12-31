@@ -130,6 +130,56 @@ Consequences:
   entries fails closed with `stale-verdict`.
 - Empty input returns an empty list.
 
+## Kernel-shim path in the AF_XDP and DPDK pumps
+
+`VerdictShimPath(verdict_map=None, shim=None, *, slots=None, generation=0)`
+in `firebreak.xdpaction` pairs an `XdpVerdictMap`, its `VerdictMapSink`
+publisher, and an `XdpActionShim` for per-decision use inside the live pumps.
+`apply(decision)` publishes the decision stamped with `generation` and
+immediately applies that frame's entry through the shim, returning the
+`XdpActionResult`; because each decision is applied right after it is
+published, a later frame reusing a slot counts a map overwrite but never
+clobbers an unapplied verdict, so any slot count is safe. `stats()` exposes
+the unprefixed map/publisher/shim counters, and `verdict_shim_metrics(prefix,
+path)` prefixes them (`xdp_verdict_*` or `dpdk_verdict_*`) or returns zeros
+when the path is disabled.
+
+`XdpVerdictSink(source, verdict_path=None)` and
+`DpdkVerdictSink(source, verdict_path=None)` accept an optional
+`VerdictShimPath`. With it set, each matched decision is published into the
+map and applied through the shim, and enforcement follows the shim result
+(`XDP_PASS` -> TX reinjection, `XDP_DROP` -> free the UMEM chunk or mbuf
+chain); shim fail-closed drops use the log flag, never the mark flag, and
+are counted. Unmatched decisions are counted without being published. With
+the path disabled every `*_verdict_*` counter is 0 and behavior is unchanged.
+
+`firebreak xdp-replay --verdict-map-slots N` and `firebreak dpdk-replay
+--verdict-map-slots N` enable the path with N map slots (default off), print
+a `Verdict shim:` summary line in text output, include the `xdp_verdict_*` /
+`dpdk_verdict_*` counters in `--json`, and export them through the existing
+`xdp_model_metrics` / `dpdk_model_metrics` families:
+
+| Counter | Meaning |
+| --- | --- |
+| `*_verdict_map_slots` | Verdict map slots (0 when disabled) |
+| `*_verdict_published` | Decisions published into the map |
+| `*_verdict_map_overwrites` | Writes that replaced an occupied slot |
+| `*_verdict_invalid_decisions` | Decisions mapped fail-closed by the publisher |
+| `*_verdict_fail_closed_drops` | Frames the shim dropped fail-closed |
+| `*_verdict_missing_verdicts` | `missing-verdict` fail-closed drops |
+| `*_verdict_stale_verdicts` | `stale-verdict` fail-closed drops |
+| `*_verdict_mismatched_verdicts` | `mismatched-verdict` fail-closed drops |
+| `*_verdict_invalid_actions` | `invalid-action` fail-closed drops |
+
+Example:
+
+```
+firebreak xdp-replay --rules rules.yaml --verdict-map-slots 64 trace.pcap
+firebreak dpdk-replay --rules rules.yaml --verdict-map-slots 64 trace.pcap
+
+Verdict shim: 64 slots, 5 published, 0 overwrites, 0 invalid decisions, 0 fail-closed drops (0 missing, 0 stale, 0 mismatched, 0 invalid actions)
+```
+
 ## CLI: `firebreak xdp-apply`
 
 ```
@@ -236,10 +286,16 @@ python -m flake8 firebreak tests
 On the Windows RTX 3090 host (`Aureole`) all 24 new tests pass (20 CPU + 4
 GPU) and flake8 is clean.
 
+The kernel-shim path is covered by `tests/test_xdp.py`,
+`tests/test_dpdk.py`, and `tests/test_xdpaction.py` (parity with the direct
+sink, small-map overwrites, every shim fail-closed reason, invalid and
+unmatched decisions, generation validation, and CLI text/JSON/validation)
+plus RTX 3090 differential tests in `tests/test_gpu_xdp.py` and
+`tests/test_gpu_dpdk.py`; the full suite (765 tests) passes and flake8 is
+clean.
+
 ## Follow-ups
 
 - Real eBPF map loading and XDP program attachment (`libbpf`/`bcc` or an
   AF_XDP TX path) on a Linux host; this model stays syscall-free.
 - Per-RX-queue sharded verdict maps for DPDK multi-queue ingestion.
-- Using `VerdictMapSink`/`XdpActionShim` as an alternative kernel-shim path
-  inside the AF_XDP/DPDK pumps.

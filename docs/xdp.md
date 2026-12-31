@@ -11,8 +11,9 @@ This is a reference model, not a Linux AF_XDP socket: it makes no
 `AF_XDP`/`XDP` syscalls, needs no privileges or XDP-capable NIC, and has no
 zero-copy mapping. Real socket adapters and real eBPF/XDP program integration
 remain open; the kernel verdict-application boundary (verdict map + XDP
-action shim) is modelled in [xdp-actions.md](xdp-actions.md). See
-[Follow-ups](#follow-ups).
+action shim) is modelled in [xdp-actions.md](xdp-actions.md) and can be
+wired into the pump as an opt-in verdict shim path
+(`xdp-replay --verdict-map-slots N`). See [Follow-ups](#follow-ups).
 
 ## UMEM chunks
 
@@ -111,6 +112,18 @@ be called again after the live path drains.
   `unmatched_decisions` and closed. `xdp_logged`/`xdp_marked` count decisions
   carrying the log/mark flags.
 
+With a `verdict_path` (`firebreak.xdpaction.VerdictShimPath`), each matched
+decision is first published into an XDP verdict map and applied through the
+kernel-side action shim, and enforcement follows the shim's `XDP_PASS` /
+`XDP_DROP` result instead of the raw decision. A shim fail-closed result
+(missing, stale, or mismatched entry, or a non-pass/drop action) drops the
+frame with the log flag and is counted in `xdp_verdict_fail_closed_drops` and
+the matching reason counter; decisions with unknown actions are published
+fail-closed (counted in `xdp_verdict_invalid_decisions`) and unmatched
+decisions are counted without being published. Because the path publishes and
+applies one decision at a time, any slot count is safe: a frame that reuses
+an earlier frame's slot only bumps `xdp_verdict_map_overwrites`.
+
 `pump_xdp(loop, source)` drives `IngestLoop.run()` until the source is
 exhausted (repeating after temporary chunk starvation), then drains the TX
 ring and recycles completions so every transmitted chunk returns to the UMEM
@@ -123,7 +136,7 @@ after shutdown is `umem.in_use == fill.available` and
 ```
 firebreak xdp-replay --rules RULES.yaml [--engine cpu|gpu] [--batch-size N]
     [--ring-capacity N] [--max-inflight N] [--quarantine-after N]
-    [--chunk-size N] [--chunks N]
+    [--chunk-size N] [--chunks N] [--verdict-map-slots N]
     [--rx-ring-size N] [--tx-ring-size N] [--threads N] [--json]
     [--serve [HOST:]PORT [--serve-seconds N]] PCAP
 ```
@@ -131,14 +144,22 @@ firebreak xdp-replay --rules RULES.yaml [--engine cpu|gpu] [--batch-size N]
 Defaults: `--engine cpu`, `--batch-size 256`, `--ring-capacity 1024`,
 `--max-inflight 4`, `--quarantine-after` disabled, `--chunk-size 2048`,
 `--chunks 256`, `--rx-ring-size 64`,
-`--tx-ring-size 64`, `--threads 256`. Ring sizes must be powers of two; ring
-sizes, chunk size, and chunk count must be positive. The CLI loads the pcap
+`--tx-ring-size 64`, `--threads 256`, `--verdict-map-slots` disabled. Ring
+sizes must be powers of two; ring sizes, chunk size, and chunk count must be
+positive. The CLI loads the pcap
 into an `XdpPeer`, runs `XdpSource -> IngestRing -> LivePath ->
 XdpVerdictSink`, and prints the same decision lines and live metrics as
 `firebreak live-apply`, the ingest ring line, then an XDP line:
 
 ```
 XDP: 5 received, 3 transmitted, 2 dropped, 0 tx-full drops, 3 completions recycled, 4 of 8 x 256-byte chunks in use
+```
+
+With `--verdict-map-slots N`, decisions also pass through the verdict map and
+action shim and a second summary line is printed after the XDP line:
+
+```
+Verdict shim: 256 slots, 5 published, 0 overwrites, 0 invalid decisions, 0 fail-closed drops (0 missing, 0 stale, 0 mismatched, 0 invalid actions)
 ```
 
 With `--json`, one document is printed with `engine`, `gpu`, `pcap`, `rules`,
@@ -181,6 +202,10 @@ unavailable, or usage error.
 | `xdp_tx_full_drops` | Passed frames dropped because TX stayed full after backpressure |
 | `xdp_unmatched_decisions` | Decisions with no in-flight chunk |
 | `xdp_logged`, `xdp_marked` | Decisions carrying log/mark flags |
+| `xdp_verdict_map_slots`, `xdp_verdict_map_overwrites`, `xdp_verdict_published` | Verdict shim path map configuration and publish counters (slots 0 when disabled) |
+| `xdp_verdict_invalid_decisions` | Decisions with an unknown enforcement action mapped fail-closed |
+| `xdp_verdict_fail_closed_drops` | Frames the verdict shim dropped fail-closed (sum of the next four) |
+| `xdp_verdict_missing_verdicts`, `xdp_verdict_stale_verdicts`, `xdp_verdict_mismatched_verdicts`, `xdp_verdict_invalid_actions` | Fail-closed drop reasons of the verdict shim path |
 
 ## Verification
 
@@ -188,11 +213,14 @@ unavailable, or usage error.
   and validation, UMEM alloc/free bounds, socket ring round trips, peer
   capacity limits, TX-full backpressure and fail-closed fallback, unmatched
   decisions, chunk starvation with repeated `pump_xdp` runs, and the full
-  pipeline against `run_live` on the CPU reference, plus CLI text/JSON/error
-  paths.
+  pipeline against `run_live` on the CPU reference, verdict shim path parity
+  with the direct sink, small-map overwrites, every shim fail-closed reason,
+  invalid/unmatched decisions, and CLI text/JSON/validation paths including
+  `--verdict-map-slots`.
 - `tests/test_gpu_xdp.py` runs the same pipeline and `firebreak xdp-replay
   --engine gpu` on the NVIDIA GeForce RTX 3090 and compares decisions, live
-  metrics, XDP counters, and transmitted payloads with the CPU reference.
+  metrics, XDP counters, and transmitted payloads with the CPU reference,
+  including the verdict shim path (`--verdict-map-slots`).
 
 `firebreak xdp-replay` accepts `--prometheus FILE`, `--dashboard FILE`, and
 `--otlp-file FILE` to export the live-path, ingest, and `xdp_model_metrics`
@@ -207,7 +235,8 @@ reference and the RTX 3090.
   `poll()`/`recvfrom()` instead of `XdpPeer`.
 - Kernel verdict application (XDP action shim or AF_XDP TX) and zero-copy
   UMEM sharing; the XDP verdict map and action shim reference model is in
-  `firebreak.xdpaction` / [xdp-actions.md](xdp-actions.md), real BPF/XDP
+  `firebreak.xdpaction` / [xdp-actions.md](xdp-actions.md) and the sink can
+  route decisions through it with `--verdict-map-slots`, but real BPF/XDP
   program attachment remains open.
 - A real DPDK adapter on a Linux host; the DPDK mbuf/ring ownership rules
   are now modelled in `firebreak.dpdk` (see [dpdk.md](dpdk.md)).

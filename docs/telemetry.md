@@ -291,6 +291,15 @@ include_build_info=True)` builds samples from an `xdp_metrics()` mapping
 | `xdp_unmatched_decisions` | `firebreak_xdp_unmatched_decisions_total` | counter |
 | `xdp_logged` | `firebreak_xdp_logged_total` | counter |
 | `xdp_marked` | `firebreak_xdp_marked_total` | counter |
+| `xdp_verdict_map_slots` | `firebreak_xdp_verdict_map_slots` | gauge |
+| `xdp_verdict_published` | `firebreak_xdp_verdict_published_total` | counter |
+| `xdp_verdict_map_overwrites` | `firebreak_xdp_verdict_map_overwrites_total` | counter |
+| `xdp_verdict_invalid_decisions` | `firebreak_xdp_verdict_invalid_decisions_total` | counter |
+| `xdp_verdict_fail_closed_drops` | `firebreak_xdp_verdict_fail_closed_drops_total` | counter |
+| `xdp_verdict_missing_verdicts` | `firebreak_xdp_verdict_missing_verdicts_total` | counter |
+| `xdp_verdict_stale_verdicts` | `firebreak_xdp_verdict_stale_verdicts_total` | counter |
+| `xdp_verdict_mismatched_verdicts` | `firebreak_xdp_verdict_mismatched_verdicts_total` | counter |
+| `xdp_verdict_invalid_actions` | `firebreak_xdp_verdict_invalid_actions_total` | counter |
 
 `dpdk_model_metrics(summary, *, engine="cpu-live", version=None,
 include_build_info=True)` builds samples from a `dpdk_metrics()` mapping
@@ -334,6 +343,15 @@ include_build_info=True)` builds samples from a `dpdk_metrics()` mapping
 | `dpdk_unmatched_decisions` | `firebreak_dpdk_unmatched_decisions_total` | counter |
 | `dpdk_logged` | `firebreak_dpdk_logged_total` | counter |
 | `dpdk_marked` | `firebreak_dpdk_marked_total` | counter |
+| `dpdk_verdict_map_slots` | `firebreak_dpdk_verdict_map_slots` | gauge |
+| `dpdk_verdict_published` | `firebreak_dpdk_verdict_published_total` | counter |
+| `dpdk_verdict_map_overwrites` | `firebreak_dpdk_verdict_map_overwrites_total` | counter |
+| `dpdk_verdict_invalid_decisions` | `firebreak_dpdk_verdict_invalid_decisions_total` | counter |
+| `dpdk_verdict_fail_closed_drops` | `firebreak_dpdk_verdict_fail_closed_drops_total` | counter |
+| `dpdk_verdict_missing_verdicts` | `firebreak_dpdk_verdict_missing_verdicts_total` | counter |
+| `dpdk_verdict_stale_verdicts` | `firebreak_dpdk_verdict_stale_verdicts_total` | counter |
+| `dpdk_verdict_mismatched_verdicts` | `firebreak_dpdk_verdict_mismatched_verdicts_total` | counter |
+| `dpdk_verdict_invalid_actions` | `firebreak_dpdk_verdict_invalid_actions_total` | counter |
 
 `dpdk_queue_model_metrics(summary, *, engine="cpu-live", version=None,
 include_build_info=True)` builds samples from a `dpdk_queue_metrics()`
@@ -434,9 +452,9 @@ export flags:
 
 ```
 firebreak ingest --rules FILE [--pipeline serial|threaded] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT [--serve-seconds N]] PCAP
-firebreak xdp-replay --rules FILE [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT [--serve-seconds N]] PCAP
+firebreak xdp-replay --rules FILE [--verdict-map-slots N] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT [--serve-seconds N]] PCAP
 firebreak xdp-apply --rules FILE [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT [--serve-seconds N]] PCAP
-firebreak dpdk-replay --rules FILE [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT [--serve-seconds N]] PCAP
+firebreak dpdk-replay --rules FILE [--verdict-map-slots N] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT [--serve-seconds N]] PCAP
 firebreak dpdk-mq-replay --rules FILE [--rx-queues N] [--tx-queues N] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAP
 ```
 
