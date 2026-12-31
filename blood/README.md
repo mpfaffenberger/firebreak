@@ -9,13 +9,12 @@ This directory is the Blood workspace for the Firebreak rewrite. The Python pack
 | `firebreak.rules` | `rules.blood`, `rules_yaml.blood` | v1 YAML rule model, validation, CIDR / port-range / protocol / TCP-flag parsing |
 | `firebreak.pcap` | `pcap.blood` | classic pcap reader (all four magics, little/big endian, us/ns timestamps) + Ethernet / stacked VLAN / IPv4 / TCP / UDP / ICMP frame parser |
 | `firebreak.classifier` | `classifier.blood` | CPU first-match classifier with per-rule and default counters |
-| `firebreak.cli` (`pcap` text mode) | `main.blood` | `pcap --rules RULES.yaml PCAPFILE` text output (verdict lines + counters) |
+| `firebreak.cli` (`pcap` text + `--json` mode, `flows` text mode) | `main.blood` | `pcap --rules RULES.yaml [--json] PCAPFILE` text output (verdict lines + counters) and JSON verdict document; `flows PCAPFILE` text output (update lines, counters, active states, flows) |
 | `firebreak.flow` | `flow.blood` | 64-bit FNV-1a 5-tuple flow hash |
 | `firebreak.flowtable` | `flowtable.blood` | bidirectional flow table, TCP state machine, idle-timeout expiry |
-| `firebreak.cli` (`flows` text mode) | `main.blood` | `flows PCAPFILE` text output (update lines, counters, active states, flows) |
 | `firebreak.signatures` | `signatures.blood` | signature YAML model/parser/validation, literal `content`/`hex` and byte-regex matching with `nocase`, header predicates, scanner counters and summary; verified against Python `firebreak.signatures` by unit + generated parity tests |
 
-Not ported yet: `--json` output, `--reload`, NAT, payload capture and signature-scanner CLI/alert wiring, stream/live-path/GPU slices, `bench`, `doctor`, and the rest of the CLI. See [`docs/blood-rewrite.md`](../docs/blood-rewrite.md) for the phase plan and follow-ups.
+Not ported yet: `--reload`, NAT, payload capture and signature-scanner CLI/alert wiring, stream/live-path/GPU slices, `bench`, `doctor`, and the rest of the CLI. See [`docs/blood-rewrite.md`](../docs/blood-rewrite.md) for the phase plan and follow-ups.
 
 ## Run it
 
@@ -46,6 +45,7 @@ The `yaml` dependency is pinned to Blood `v0.0.28` in `package.lock`. On non-Win
 - `fixtures/sample-ns-be.pcap` — big-endian nanosecond-timestamp pcap
 - `fixtures/*.expected.txt` — exact Python `firebreak pcap` text output (LF-normalized)
 - `fixtures/*.flows.expected.txt` — exact Python `firebreak flows` text output (LF-normalized)
+- `fixtures/*.expected.json` — exact Python `firebreak pcap --json` output (LF-normalized)
 
 With Blood installed, `python -m pytest tests/test_blood_port.py -q` runs `blood check`/`test`/`lint`, builds the binary, and compares its output against the Python oracle. Set `BLOOD_BIN` if `blood` is not on `PATH`.
 

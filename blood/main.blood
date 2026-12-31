@@ -78,7 +78,7 @@ pub fn run_text(move ruleset: RuleSet, move packets: Vec<Packet>) -> str {
 
 fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(
-        "usage: firebreak pcap --rules RULES.yaml PCAPFILE\n       firebreak flows PCAPFILE"
+        "usage: firebreak pcap --rules RULES.yaml [--json] PCAPFILE\n       firebreak flows PCAPFILE"
     )
 }
 
@@ -246,6 +246,7 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CliErro
 
     let rules_path: Option<str> = .None
     let pcap_path: Option<str> = .None
+    let want_json: bool = false
     let i: u64 = 1u64
     while i < args.len() {
         let arg: str = args[i]
@@ -257,10 +258,8 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CliErro
             rules_path = .Some(args[i + 1u64].clone())
             i += 2u64
         } else if arg == "--json" {
-            fail CliError {
-                msg: "--json is not supported by the Blood CLI yet",
-                code: 2u8,
-            }
+            want_json = true
+            i += 1u64
         } else if arg.len() > 1u64 && arg.byte(0) == '-' && arg.byte(1) == '-' {
             usage()
             return 2u8
@@ -308,7 +307,11 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CliErro
         PcapError { msg } => fail CliError { msg: msg, code: 2u8 },
     }
 
-    let text: str = run_text(move ruleset, move packets)
+    let text: str = if want_json {
+        run_json(move ruleset, move packets)
+    } else {
+        run_text(move ruleset, move packets)
+    }
     std.sys.Stdio.write_out(text) catch {
         std.sys.IoError { .. } => fail CliError {
             msg: "cannot write output",
@@ -327,4 +330,165 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
             code
         },
     }
+}
+
+/// Push a JSON string literal, escaping quotes, backslashes and control bytes
+/// the same way Python's json.dumps does (non-ASCII stays UTF-8).
+fn push_json_string(mut out: std.bytes.Bytes, value: str) {
+    out.push_byte(34u8)
+    let n: u64 = value.len()
+    for i in 0..n {
+        let c: u8 = value.byte(i)
+        if c == 34u8 {
+            out.push_byte(92u8)
+            out.push_byte(34u8)
+        } else if c == 92u8 {
+            out.push_byte(92u8)
+            out.push_byte(92u8)
+        } else if c == 10u8 {
+            out.push_byte(92u8)
+            out.push_byte(110u8)
+        } else if c == 13u8 {
+            out.push_byte(92u8)
+            out.push_byte(114u8)
+        } else if c == 9u8 {
+            out.push_byte(92u8)
+            out.push_byte(116u8)
+        } else if c == 8u8 {
+            out.push_byte(92u8)
+            out.push_byte(98u8)
+        } else if c == 12u8 {
+            out.push_byte(92u8)
+            out.push_byte(102u8)
+        } else if c < 32u8 {
+            out.push_byte(92u8)
+            out.push_byte(117u8)
+            out.push_byte(48u8)
+            out.push_byte(48u8)
+            let digits: str = "0123456789abcdef"
+            out.push_byte(digits.byte((c >> 4u8).to_u64()))
+            out.push_byte(digits.byte((c & 15u8).to_u64()))
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+fn push_json_port(mut out: std.bytes.Bytes, port: Option<u16>) {
+    if port is .Some(p) {
+        out.push_u64(p.to_u64())
+    } else {
+        out.push_str("null")
+    }
+}
+
+fn push_json_verdict(
+    mut out: std.bytes.Bytes,
+    verdict: Verdict,
+    packet: Packet,
+    ruleset: RuleSet,
+) {
+    out.push_str("    {\n      \"index\": ")
+    out.push_u64(packet.index)
+    out.push_str(",\n      \"timestamp\": ")
+    push_json_string(mut out, timestamp_text(packet))
+    out.push_str(",\n      \"parsed\": ")
+    if packet.parsed {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+    out.push_str(",\n      \"protocol\": ")
+    if packet.parsed {
+        push_json_string(mut out, protocol_name(packet.protocol))
+    } else {
+        push_json_string(mut out, "unparsed")
+    }
+    out.push_str(",\n      \"src\": ")
+    if packet.parsed {
+        push_json_string(mut out, ipv4_text(packet.src_ip))
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\n      \"src_port\": ")
+    push_json_port(mut out, packet.src_port)
+    out.push_str(",\n      \"dst\": ")
+    if packet.parsed {
+        push_json_string(mut out, ipv4_text(packet.dst_ip))
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\n      \"dst_port\": ")
+    push_json_port(mut out, packet.dst_port)
+    out.push_str(",\n      \"tcp_flags\": ")
+    if packet.tcp_flags is .Some(flags) {
+        out.push_u64(flags.to_u64())
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\n      \"action\": ")
+    push_json_string(mut out, action_name(verdict.action))
+    out.push_str(",\n      \"rule\": ")
+    if verdict.rule_index is .Some(ri) {
+        push_json_string(mut out, ruleset.rules[ri].name)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str("\n    }")
+}
+
+/// Offline replay with the `--json` document shape of the Python reference
+/// (`firebreak pcap --json`, pretty-printed with two-space indents).
+pub fn run_json(move ruleset: RuleSet, move packets: Vec<Packet>) -> str {
+    let classifier: Classifier = new_classifier(move ruleset)
+    let verdicts: Vec<Verdict> = []
+    let count: u64 = packets.len()
+    for i in 0..count {
+        verdicts.push(classify_packet(mut classifier, packets[i]))
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"packets\": ")
+    out.push_u64(classifier.total)
+    out.push_str(",\n  \"default_action\": ")
+    push_json_string(mut out, action_name(classifier.ruleset.default_action))
+    out.push_str(",\n  \"default_hits\": ")
+    out.push_u64(classifier.default_hits)
+    out.push_str(",\n  \"rules\": ")
+    let n: u64 = classifier.ruleset.rules.len()
+    if n == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..n {
+            out.push_str("    {\n      \"name\": ")
+            push_json_string(mut out, classifier.ruleset.rules[i].name)
+            out.push_str(",\n      \"action\": ")
+            push_json_string(mut out, action_name(classifier.ruleset.rules[i].action))
+            out.push_str(",\n      \"hits\": ")
+            out.push_u64(classifier.hits[i])
+            out.push_str("\n    }")
+            if i + 1u64 < n {
+                out.push_str(",")
+            }
+            out.push_str("\n")
+        }
+        out.push_str("  ]")
+    }
+    out.push_str(",\n  \"verdicts\": ")
+    if count == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..count {
+            push_json_verdict(mut out, verdicts[i], packets[i], classifier.ruleset)
+            if i + 1u64 < count {
+                out.push_str(",")
+            }
+            out.push_str("\n")
+        }
+        out.push_str("  ]")
+    }
+    out.push_str("\n}\n")
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
 }
