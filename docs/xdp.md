@@ -124,7 +124,8 @@ after shutdown is `umem.in_use == fill.available` and
 firebreak xdp-replay --rules RULES.yaml [--engine cpu|gpu] [--batch-size N]
     [--ring-capacity N] [--max-inflight N] [--quarantine-after N]
     [--chunk-size N] [--chunks N]
-    [--rx-ring-size N] [--tx-ring-size N] [--threads N] [--json] PCAP
+    [--rx-ring-size N] [--tx-ring-size N] [--threads N] [--json]
+    [--serve [HOST:]PORT [--serve-seconds N]] PCAP
 ```
 
 Defaults: `--engine cpu`, `--batch-size 256`, `--ring-capacity 1024`,
@@ -145,6 +146,10 @@ With `--json`, one document is printed with `engine`, `gpu`, `pcap`, `rules`,
 and `decisions` (the CPU and GPU engines share the same decision schema, with
 `generation` only on GPU decisions). With `--engine gpu`, a `GPU: <device>`
 line is printed and the JSON `engine` is `gpu-live`.
+
+The pipeline metric samples can also be served over HTTP with `--serve [HOST:]PORT`
+(and `--serve-seconds N`), using the same `/metrics`, `/`, and `/healthz` routes as
+`live-apply --serve`; see [telemetry.md](telemetry.md).
 
 Exit codes: `0` success, `1` file I/O error, `2` invalid rules, invalid pcap,
 invalid ring/chunk settings, a frame larger than the UMEM chunk, GPU
