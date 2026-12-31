@@ -107,7 +107,12 @@ setup (ordered setsockopt payloads, kernel-reported ring offsets,
 page-aligned ring mmap regions, bind sockaddr), and provides
 `XdpRingBuffer`, a byte-level view of a kernel-mapped ring at the offsets
 the kernel reports; see [docs/xdp-abi.md](docs/xdp-abi.md). Real
-AF_XDP/DPDK socket adapters and real eBPF/XDP program integration remain
+The Linux `bpf()` syscall ABI layer (`firebreak.bpfabi`, `firebreak bpf-plan`)
+encodes and decodes the `union bpf_attr` payloads for verdict map creation,
+map element access, XDP program load, and XDP link attach, and plans the
+ordered load syscalls with the verdict-map slot mask; see
+[docs/bpf-abi.md](docs/bpf-abi.md). Real AF_XDP/DPDK socket adapters and real
+eBPF/XDP program integration remain
 open. See [docs/live-path.md](docs/live-path.md),
 [docs/ingest.md](docs/ingest.md), [docs/xdp.md](docs/xdp.md),
 [docs/xdp-abi.md](docs/xdp-abi.md), [docs/dpdk.md](docs/dpdk.md), and
@@ -180,6 +185,7 @@ python -m firebreak xdp-replay --rules path\to\rules.yaml --chunk-size 2048 path
 python -m firebreak xdp-apply --rules path\to\rules.yaml path\to\trace.pcap
 python -m firebreak xdp-apply --engine gpu --rules path\to\rules.yaml --map-slots 256 path\to\trace.pcap
 python -m firebreak xdp-config --rx-ring-size 128 --tx-ring-size 32
+python -m firebreak bpf-plan --ifindex 2 --map-slots 256 --value-size 24
 python -m firebreak ingest --rules path\to\rules.yaml --serve 127.0.0.1:9105 --serve-seconds 5 path\to\trace.pcap
 python -m firebreak dpdk-replay --rules path\to\rules.yaml --mbuf-size 2048 path\to\trace.pcap
 python -m firebreak dpdk-replay --rules path\to\rules.yaml --mbuf-size 2048 --mbuf-segments 4 path\to\trace.pcap
@@ -234,6 +240,8 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
 - [AF_XDP ABI](docs/xdp-abi.md) — Phase 4 AF_XDP UAPI structure
   codecs, socket setup plan, kernel-layout ring buffer view, and
   `firebreak xdp-config`.
+- [BPF syscall ABI](docs/bpf-abi.md) - Phase 4 `bpf()` `union bpf_attr`
+  codecs, XDP verdict map and program load plan, and `firebreak bpf-plan`.
 - [DPDK model](docs/dpdk.md) — Phase 4 DPDK mbuf pool, RX/TX burst
   descriptor rings, partial bursts, fail-closed verdict sink, and
   `firebreak dpdk-replay`.

@@ -729,3 +729,25 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     `dpdk-mq-replay` add `--tx-free-thresh N` and a `, N tx headroom drains`
     text suffix when nonzero. Tested in `tests/test_dpdk_headroom.py`.
     See [dpdk.md](dpdk.md) and [dpdk-multiqueue.md](dpdk-multiqueue.md).
+
+37. **Phase 4 Linux `bpf()` syscall ABI layer and XDP load plan
+    (`firebreak.bpfabi`, `firebreak bpf-plan`).** Implements the
+    `include/uapi/linux/bpf.h` boundary the XDP verdict path needs without
+    making syscalls, so it is testable on the Windows RTX 3090 host.
+    Little-endian, byte-exact `union bpf_attr` codecs cover `BPF_MAP_CREATE`
+    (72 bytes through `map_extra`), the map element commands
+    (`BPF_MAP_LOOKUP_ELEM`/`BPF_MAP_UPDATE_ELEM`/`BPF_MAP_DELETE_ELEM`,
+    32 bytes), `BPF_PROG_LOAD` (72 bytes through `expected_attach_type`), and
+    `BPF_LINK_CREATE` (16-byte XDP link attr carrying the target ifindex);
+    decoders accept zero trailing bytes like `bpf_check_uarg_tail_zero`.
+    `BpfXdpLoadPlan` validates the power-of-two slot count and slot mask,
+    value size, map/program names (15 chars of `[A-Za-z0-9_.]`), license,
+    instruction count or raw program bytes (8 bytes per instruction), map and
+    program flags, addresses, and ifindex, and emits the ordered
+    `BPF_MAP_CREATE` -> `BPF_PROG_LOAD` -> `BPF_LINK_CREATE` plan with the
+    encoded payload for each call; `map_update_call`/`map_lookup_call`/
+    `map_delete_call` wrap the element syscalls. `firebreak bpf-plan` prints
+    the plan as text or `--json` (payload hex), exiting `2` with `error: ...`
+    for invalid configs and `1` for an unreadable `--program` file. Tested in
+    `tests/test_bpfabi.py` (51 tests); no GPU code changed, and the RTX 3090
+    smoke test was run separately. See [bpf-abi.md](bpf-abi.md).
