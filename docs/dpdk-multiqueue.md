@@ -86,11 +86,14 @@ DPDK-MQ: 5 received, 3 transmitted, 2 dropped, 0 tx-full drops, 0 of 8 x 256-byt
 per-queue counter lists), and the decisions. Decisions can be in RX poll order,
 so compare by `index` rather than position.
 
-The command also takes `--prometheus FILE`, `--dashboard FILE`, and
-`--otlp-file FILE` and writes the live-path, ingest, and `dpdk_queue_model_metrics`
+The command also takes `--prometheus FILE`, `--dashboard FILE`,
+`--otlp-file FILE`, and `--serve [HOST:]PORT [--serve-seconds N]` and writes
+or serves the live-path, ingest, and `dpdk_queue_model_metrics`
 (`firebreak_dpdk_mq_*`) samples labeled with the classifier engine in one
 export, like the other pipeline commands; see [telemetry.md](telemetry.md).
-It does not take `--serve`.
+With `--serve` the same combined samples are served over HTTP on `/metrics`,
+`/`, `/dashboard`, and `/healthz`, and the scrape URL is printed to stderr so
+`--json` stdout stays one JSON document.
 
 ## Tests and limits
 
@@ -100,12 +103,18 @@ It does not take `--serve`.
   TX-full drain/retry and fail-closed drops, unmatched decisions, shutdown
   ownership, and the CLI text/JSON/error paths on the CPU reference;
   `tests/test_telemetry_pipeline.py` covers `dpdk_queue_model_metrics`,
-  CLI Prometheus/dashboard/OTLP exports, and export error paths.
+  CLI Prometheus/dashboard/OTLP exports, and export error paths;
+  `tests/test_pipeline_serve.py` covers `dpdk-mq-replay --serve` (flag
+  validation, bind errors, combined `firebreak_dpdk_mq_*` scrape, clean
+  `--json` stdout, `--prometheus` parity, and ephemeral-port CLI).
 - `tests/test_gpu_dpdkqueue.py` runs the same stack and CLI on the RTX 3090
   with the GPU engine and checks decisions, queue counters, transmitted
   payloads, and mbuf ownership match the CPU reference (4 passed on 2026-12-30,
   GPU: NVIDIA GeForce RTX 3090), and `tests/test_gpu_pipeline_export.py`
-  checks GPU/CPU export parity for the `firebreak_dpdk_mq_*` family.
+  checks GPU/CPU export parity for the `firebreak_dpdk_mq_*` family, and
+  `tests/test_gpu_pipeline_serve.py` covers `dpdk-mq-replay --engine gpu
+  --serve` with the `gpu-live` label, `firebreak_live_gpu_info`, and clean
+  `--json` stdout.
 - Still open: a real DPDK/EAL adapter with real queues, multi-segment mbufs,
-  hardware offload/descriptor-status flags, `--serve` for `dpdk-mq-replay`, and
-  this model (`dpdk_model_metrics` does not yet include `dpdk_mq_*`).
+  hardware offload/descriptor-status flags, and this model
+  (`dpdk_model_metrics` does not yet include `dpdk_mq_*`).

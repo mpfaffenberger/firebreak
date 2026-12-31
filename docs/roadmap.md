@@ -77,16 +77,17 @@ policies take effect only at a batch boundary, every decision carries the
 generation that produced it, and policy generation/reload/rollback/staged
 metrics are exported; tested on the CPU reference and the RTX 3090.
 Ingestion pipeline metric families (`ingest_metrics`, `xdp_model_metrics`,
-`dpdk_model_metrics`) and `--prometheus`/`--dashboard`/`--otlp-file`
-exports on `ingest`, `xdp-replay`, and `dpdk-replay` expose the ring,
-threaded, AF_XDP, and DPDK counters through the same telemetry writers
-(see [telemetry.md](telemetry.md)). The kernel verdict-application boundary
+`dpdk_model_metrics`, `dpdk_queue_model_metrics`, `xdp_action_model_metrics`)
+and `--prometheus`/`--dashboard`/`--otlp-file` exports on `ingest`,
+`xdp-replay`, `xdp-apply`, `dpdk-replay`, and `dpdk-mq-replay` expose the
+ring, threaded, AF_XDP, DPDK, and XDP action counters through the same
+telemetry writers (see [telemetry.md](telemetry.md)). The kernel verdict-application boundary
 is modelled offline in `firebreak.xdpaction` / `firebreak xdp-apply` (a
 fixed XDP verdict map tagged with frame identity and policy generation plus
 a fail-closed action shim that applies `XDP_PASS`/`XDP_DROP`; see
 [xdp-actions.md](xdp-actions.md)), tested against the CPU reference and the
 RTX 3090 and opt-in wired into the AF_XDP/DPDK sinks as a kernel-shim path
-(`VerdictShimPath`, `xdp-replay`/`dpdk-replay --verdict-map-slots N`). `ingest`, `xdp-replay`, `xdp-apply`, and `dpdk-replay` also serve
+(`VerdictShimPath`, `xdp-replay`/`dpdk-replay --verdict-map-slots N`). `ingest`, `xdp-replay`, `xdp-apply`, `dpdk-replay`, and `dpdk-mq-replay` also serve
 their combined metric samples over HTTP with `--serve [HOST:]PORT` /
 `--serve-seconds N` (the same `/metrics`, `/`, and `/healthz` routes as
 `live-apply --serve`; see [telemetry.md](telemetry.md)). Attaching either

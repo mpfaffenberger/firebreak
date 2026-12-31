@@ -29,7 +29,7 @@ rules:
     dst_port: 80
 """
 
-COMMANDS = ("ingest", "xdp-replay", "xdp-apply", "dpdk-replay")
+COMMANDS = ("ingest", "xdp-replay", "xdp-apply", "dpdk-replay", "dpdk-mq-replay")
 
 PIPELINE_MARKERS = {
     "ingest": (
@@ -49,6 +49,11 @@ PIPELINE_MARKERS = {
         "firebreak_ingest_ring_capacity",
         "firebreak_dpdk_mbuf_size",
         "firebreak_dpdk_frames_received_total",
+    ),
+    "dpdk-mq-replay": (
+        "firebreak_ingest_ring_capacity",
+        "firebreak_dpdk_mq_mbuf_size",
+        "firebreak_dpdk_mq_frames_received_total",
     ),
 }
 
@@ -258,7 +263,35 @@ def test_ingest_serve_matches_prometheus_export(tmp_path, capsys):
     assert results == [0]
 
 
-@pytest.mark.parametrize("command", ["ingest", "dpdk-replay"])
+def test_dpdk_mq_serve_matches_prometheus_export(tmp_path, capsys):
+    rules, pcap = _write_fixtures(tmp_path)
+    prom = tmp_path / "metrics.prom"
+    port = _free_port()
+    argv = _argv(
+        "dpdk-mq-replay",
+        rules,
+        pcap,
+        [
+            "--prometheus",
+            str(prom),
+            "--serve",
+            f"127.0.0.1:{port}",
+            "--serve-seconds",
+            "1",
+        ],
+    )
+    thread, results = _serve_in_thread(argv)
+    status, _, body = _wait_for_http(port)
+    assert status == 200
+    assert body == prom.read_bytes()
+    assert b"firebreak_dpdk_mq_rss_fallbacks_total" in body
+    thread.join(timeout=15)
+    assert not thread.is_alive()
+    capsys.readouterr()
+    assert results == [0]
+
+
+@pytest.mark.parametrize("command", ["ingest", "dpdk-replay", "dpdk-mq-replay"])
 def test_pipeline_serve_ephemeral_port_cli(tmp_path, command):
     rules, pcap = _write_fixtures(tmp_path)
     argv = _argv(
