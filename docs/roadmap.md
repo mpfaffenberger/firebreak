@@ -103,7 +103,12 @@ their combined metric samples over HTTP with `--serve [HOST:]PORT` /
 `if_xdp.h` structure codecs, a validated plan of ordered setsockopt
 payloads, kernel-reported ring offsets, page-aligned ring mmap regions and
 the bind sockaddr, plus `XdpRingBuffer` for byte-level access to
-kernel-mapped rings. Attaching either model to real AF_XDP/DPDK sockets
+kernel-mapped rings. The Linux `bpf()` syscall ABI layer and XDP load planner
+are implemented in `firebreak.bpfabi` / `firebreak bpf-plan` (see
+[bpf-abi.md](bpf-abi.md)): `union bpf_attr` codecs for verdict map creation,
+map element access, XDP program load, and XDP link attach, plus a validated
+`BPF_MAP_CREATE` -> `BPF_PROG_LOAD` -> `BPF_LINK_CREATE` plan carrying the
+verdict-map slot mask. Attaching either model to real AF_XDP/DPDK sockets
 (the Linux syscall/mmap adapter) and real eBPF/XDP program integration are
 still open.
 

@@ -20,6 +20,11 @@ from .benchsuite import (
     load_suite_file,
     suite_result_to_dict,
 )
+from .bpfabi import (
+    BpfXdpLoadPlan,
+    parse_map_flags,
+    parse_prog_flags,
+)
 from .classifier import Classifier, Verdict
 from .dpdk import (
     DpdkPeer,
@@ -184,6 +189,20 @@ def _reload_spec(value: str) -> tuple[int, str]:
             f"expected a non-negative packet index, got {index_text!r}"
         )
     return index, path
+
+
+def _map_flags_arg(value: str) -> int:
+    try:
+        return parse_map_flags(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _prog_flags_arg(value: str) -> int:
+    try:
+        return parse_prog_flags(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 def _bind_flags_arg(value: str) -> int:
@@ -875,6 +894,113 @@ def build_parser() -> argparse.ArgumentParser:
         "--json",
         action="store_true",
         help="emit one JSON document with the socket setup plan",
+    )
+
+    bpf_plan_parser = subparsers.add_parser(
+        "bpf-plan",
+        help="plan the bpf() syscalls that load the XDP verdict map/program",
+    )
+    bpf_plan_parser.add_argument(
+        "--ifindex",
+        type=_positive_int,
+        default=1,
+        metavar="N",
+        help="network interface index for the XDP link (default: 1)",
+    )
+    bpf_plan_parser.add_argument(
+        "--map-slots",
+        type=_positive_int,
+        default=256,
+        metavar="N",
+        help="verdict map slots, a power of two (default: 256)",
+    )
+    bpf_plan_parser.add_argument(
+        "--value-size",
+        type=_positive_int,
+        default=16,
+        metavar="N",
+        help="verdict map value size in bytes (default: 16)",
+    )
+    bpf_plan_parser.add_argument(
+        "--map-flags",
+        type=_map_flags_arg,
+        default=None,
+        metavar="FLAGS",
+        help=(
+            "comma-separated map flags: no-prealloc, numa-node, rdonly, "
+            "wronly, mmapable (default: none)"
+        ),
+    )
+    bpf_plan_parser.add_argument(
+        "--map-name",
+        default="firebreak_vmap",
+        metavar="NAME",
+        help=(
+            "BPF map name, up to 15 ASCII characters "
+            "(default: firebreak_vmap)"
+        ),
+    )
+    bpf_plan_parser.add_argument(
+        "--program",
+        metavar="FILE",
+        help=(
+            "file with raw eBPF instruction bytes "
+            "(8 bytes per instruction)"
+        ),
+    )
+    bpf_plan_parser.add_argument(
+        "--insn-count",
+        type=_positive_int,
+        default=None,
+        metavar="N",
+        help=(
+            "program instruction count when --program is not given "
+            "(default: 1)"
+        ),
+    )
+    bpf_plan_parser.add_argument(
+        "--license",
+        default="GPL",
+        metavar="TEXT",
+        help="license string the kernel sees for the program (default: GPL)",
+    )
+    bpf_plan_parser.add_argument(
+        "--prog-name",
+        default="firebreak_xdp",
+        metavar="NAME",
+        help=(
+            "BPF program name, up to 15 ASCII characters "
+            "(default: firebreak_xdp)"
+        ),
+    )
+    bpf_plan_parser.add_argument(
+        "--prog-flags",
+        type=_prog_flags_arg,
+        default=None,
+        metavar="FLAGS",
+        help=(
+            "comma-separated program flags: strict-alignment, "
+            "any-alignment, test-state-freq, sleepable (default: none)"
+        ),
+    )
+    bpf_plan_parser.add_argument(
+        "--insns-addr",
+        type=_nonnegative_int,
+        default=0,
+        metavar="ADDR",
+        help="userspace address of the instruction buffer (default: 0)",
+    )
+    bpf_plan_parser.add_argument(
+        "--license-addr",
+        type=_nonnegative_int,
+        default=0,
+        metavar="ADDR",
+        help="userspace address of the license string (default: 0)",
+    )
+    bpf_plan_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="emit one JSON document with the load plan",
     )
 
     dpdk_parser = subparsers.add_parser(
@@ -1673,6 +1799,36 @@ def format_xdp_config_lines(document: dict[str, Any]) -> list[str]:
                 f"  {region['name']}: offset 0x{region['offset']:x} "
                 f"(pgoff 0x{region['pgoff']:x}), {region['length']} bytes"
             )
+    return lines
+
+
+def format_bpf_plan_lines(document: dict[str, Any]) -> list[str]:
+    map_info = document["map"]
+    map_names = ",".join(map_info["flag_names"]) or "none"
+    prog = document["program"]
+    prog_names = ",".join(prog["flag_names"]) or "none"
+    lines = [
+        f"BPF plan: ifindex {document['ifindex']}, map slots "
+        f"{map_info['slots']} (slot mask 0x{map_info['slot_mask']:x}), "
+        f"key size {map_info['key_size']}, value size "
+        f"{map_info['value_size']}",
+        f"Map: {map_info['name']}, type {map_info['type_name']} "
+        f"({map_info['type']}), max entries {map_info['max_entries']}, "
+        f"flags {map_names} (0x{map_info['flags']:x}), bpf_attr "
+        f"{map_info['attr_size']} bytes",
+        f"Program: {prog['name']}, type {prog['type_name']} "
+        f"({prog['type']}), {prog['insn_count']} instructions "
+        f"({prog['program_size']} bytes), attach type "
+        f"{prog['attach_type_name']} ({prog['expected_attach_type']}), "
+        f"license {prog['license']}, flags {prog_names} "
+        f"(0x{prog['flags']:x}), bpf_attr {prog['attr_size']} bytes",
+        "Syscalls:",
+    ]
+    for index, call in enumerate(document["syscalls"], start=1):
+        lines.append(
+            f"  {index}. {call['name']} ({call['command']}): "
+            f"{call['length']} bytes"
+        )
     return lines
 
 
@@ -3231,6 +3387,44 @@ def _run_xdp_config(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_bpf_plan(args: argparse.Namespace) -> int:
+    program = None
+    if args.program is not None:
+        try:
+            with open(args.program, "rb") as handle:
+                program = handle.read()
+        except OSError as exc:
+            print(f"error: cannot read program file: {exc}", file=sys.stderr)
+            return 1
+    try:
+        plan = BpfXdpLoadPlan(
+            map_slots=args.map_slots,
+            value_size=args.value_size,
+            map_flags=0 if args.map_flags is None else args.map_flags,
+            map_name=args.map_name,
+            program=program,
+            insn_count=args.insn_count,
+            license=args.license,
+            prog_name=args.prog_name,
+            prog_flags=0 if args.prog_flags is None else args.prog_flags,
+            insns_addr=args.insns_addr,
+            license_addr=args.license_addr,
+            ifindex=args.ifindex,
+        )
+        document = plan.to_dict()
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        json.dump(document, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+    else:
+        for line in format_bpf_plan_lines(document):
+            print(line)
+    sys.stdout.flush()
+    return 0
+
+
 def format_dpdk_mq_line(metrics: dict[str, Any]) -> str:
     line = (
         f"DPDK-MQ: {metrics['dpdk_mq_frames_received']} received, "
@@ -3910,6 +4104,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_xdp_replay(args)
     if args.command == "xdp-apply":
         return _run_xdp_apply(args)
+    if args.command == "bpf-plan":
+        return _run_bpf_plan(args)
     if args.command == "xdp-config":
         return _run_xdp_config(args)
     if args.command == "dpdk-replay":
