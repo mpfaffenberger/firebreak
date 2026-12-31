@@ -48,6 +48,19 @@ reports which one was decoded.
 `AF_XDP` (44).
 - `xdp_desc`: 16 bytes (`addr`, `len`, `options`), via `pack_xdp_desc` /
 `unpack_xdp_desc` and `firebreak.xdp.XdpDescriptor`.
+- `xdp_statistics`: six little-endian `u64` counters in order `rx_dropped`,
+`rx_invalid_descs`, `tx_invalid_descs`, `rx_ring_full`,
+`rx_fill_ring_empty_descs`, `tx_ring_empty_descs` (48 bytes).
+`XdpStatistics` validates each field as a `u64`, `pack_statistics` always
+encodes all six counters, and `unpack_statistics` accepts shorter payloads
+from older kernels (24..40 bytes): counters the kernel did not report
+decode as zero and bytes past the sixth counter are ignored; fewer than
+`XDP_STATISTICS_MIN_SIZE` (24) bytes is rejected.
+- `xdp_options`: a `u32` `flags` word (4 bytes) via `XdpOptions`,
+`pack_options`, and `unpack_options`. `XDP_OPTIONS_ZEROCOPY` is `1 << 0`;
+`XdpOptions.zerocopy` reports it, `flag_names` formats the known bits
+(`zerocopy`), and `unknown_flags` keeps bits from future kernels instead of
+rejecting the payload.
 
 ## Socket setup plan
 
@@ -156,6 +169,8 @@ implemented in [xdp-exec.md](xdp-exec.md) (`firebreak.xdpexec`,
 `firebreak xdp-exec`: socket, setsockopt calls, `XDP_MMAP_OFFSETS`, ring
 mmaps, bind, rollback/close). Still open: pump `XdpRingBuffer` +
 `XdpSource`/`XdpVerdictSink` on `poll()`/`sendto()`.
-- `XDP_STATISTICS`/`XDP_OPTIONS` decoders and multi-queue AF_XDP (one socket
-per queue id) once the single-socket adapter is live.
+- Multi-queue AF_XDP (one socket per queue id with `XDP_SHARED_UMEM`) once
+the single-socket adapter is live. The `XDP_STATISTICS`/`XDP_OPTIONS`
+decoders are implemented and queried through the session in
+[xdp-exec.md](xdp-exec.md).
 - Real DPDK EAL/port bring-up plan in the same style for the DPDK side.

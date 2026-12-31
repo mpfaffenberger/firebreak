@@ -816,3 +816,23 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     `--json`, exiting `2` with `error: ...` on invalid configs. Tested in
     `tests/test_dpdkinit.py` (29 tests); no GPU code changed, and the RTX
     3090 smoke test was run separately. See [dpdk-init.md](dpdk-init.md).
+
+40. **Phase 4 AF_XDP statistics/options queries (`firebreak.xdpabi`,
+    `firebreak.xdpexec`, `firebreak xdp-exec`).** Adds the
+    `XDP_STATISTICS`/`XDP_OPTIONS` UAPI codecs: `XdpStatistics` holds the six
+    little-endian `u64` counters (`rx_dropped`, `rx_invalid_descs`,
+    `tx_invalid_descs`, `rx_ring_full`, `rx_fill_ring_empty_descs`,
+    `tx_ring_empty_descs`) and `unpack_statistics` zero-fills counters from
+    shorter payloads sent by older kernels; `XdpOptions` carries the `u32`
+    flags with `XDP_OPTIONS_ZEROCOPY` (`zerocopy`) and preserves unknown
+    future bits (`unknown_flags`). `XdpSocketSession.statistics()` and
+    `options()` issue `getsockopt(SOL_XDP, XDP_STATISTICS/XDP_OPTIONS)`
+    through the injectable boundary, decode the result, append an
+    `XdpCallRecord`, cache it in `statistics_result`/`options_result`, and
+    render it in `to_dict()`; querying a closed session raises. `firebreak
+    xdp-exec --query-statistics --query-options` queries after bind on Linux
+    and previews the two getsockopt steps (`queries` + `sequence`) on
+    `--dry-run`. Tested in `tests/test_xdpabi.py` and
+    `tests/test_xdpexec.py` with the simulated kernel on the RTX 3090 host;
+    no GPU code changed. See [xdp-abi.md](xdp-abi.md) and
+    [xdp-exec.md](xdp-exec.md).

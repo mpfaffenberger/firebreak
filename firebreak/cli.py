@@ -1070,6 +1070,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="resolve the setup without syscalls (works on any host)",
     )
     xdp_exec_parser.add_argument(
+        "--query-statistics",
+        action="store_true",
+        help="query XDP_STATISTICS after bind and include the counters",
+    )
+    xdp_exec_parser.add_argument(
+        "--query-options",
+        action="store_true",
+        help="query XDP_OPTIONS after bind and include the socket flags",
+    )
+    xdp_exec_parser.add_argument(
         "--json",
         action="store_true",
         help="emit one JSON document with the socket setup plan",
@@ -2325,6 +2335,22 @@ def format_xdp_exec_session_lines(
         f"Ring mmaps (kernel offsets, v{version} layout): {ring_text}",
         f"Calls: {len(document['calls'])}; socket closed on exit",
     ]
+    if document.get("statistics") is not None:
+        stats = document["statistics"]
+        lines.append(
+            "Statistics: rx_dropped {rx_dropped}, rx_invalid_descs "
+            "{rx_invalid_descs}, tx_invalid_descs {tx_invalid_descs}, "
+            "rx_ring_full {rx_ring_full}, rx_fill_ring_empty_descs "
+            "{rx_fill_ring_empty_descs}, tx_ring_empty_descs "
+            "{tx_ring_empty_descs}".format(**stats)
+        )
+    if document.get("options") is not None:
+        options = document["options"]
+        option_names = ",".join(options["flag_names"]) or "none"
+        lines.append(
+            f"Options: flags 0x{options['flags']:x} ({option_names}), "
+            f"zerocopy {str(options['zerocopy']).lower()}"
+        )
     if document.get("closed"):
         unmapped = document.get("closed_mappings") or []
         lines.append(
@@ -4027,7 +4053,10 @@ def _run_xdp_exec(args: argparse.Namespace) -> int:
     if args.dry_run:
         try:
             document = describe_xdp_socket(
-                plan, umem_reg_version=args.umem_reg_version
+                plan,
+                umem_reg_version=args.umem_reg_version,
+                query_statistics=args.query_statistics,
+                query_options=args.query_options,
             )
         except ValueError as exc:
             print(f"error: {exc}", file=sys.stderr)
@@ -4047,6 +4076,18 @@ def _run_xdp_exec(args: argparse.Namespace) -> int:
     except (XdpExecError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    try:
+        if args.query_statistics:
+            session.statistics()
+        if args.query_options:
+            session.options()
+    except XdpExecError as exc:
+        try:
+            session.close()
+        except XdpExecError:
+            pass
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     try:
         session.close()
         document = session.to_dict()

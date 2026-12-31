@@ -121,7 +121,11 @@ slot-level verdict map updates on the open session; see
 a page-aligned UMEM buffer when none is supplied and patches its address into
 `xdp_umem_reg`, opens the `AF_XDP` socket, issues the ordered `setsockopt`
 calls, decodes the kernel's `XDP_MMAP_OFFSETS`, maps the four ring regions,
-and binds, rolling back on failure; see [docs/xdp-exec.md](docs/xdp-exec.md).
+and binds, rolling back on failure; the open session also queries
+`XDP_STATISTICS` counters and `XDP_OPTIONS` flags
+(`XdpSocketSession.statistics()`/`options()`,
+`xdp-exec --query-statistics --query-options`); see
+[docs/xdp-exec.md](docs/xdp-exec.md).
 The DPDK bring-up planner (`firebreak.dpdkinit`, `firebreak dpdk-plan`)
 validates EAL argv, mempool sizing, port offloads/RSS/queues, and renders the
 ordered ethdev bring-up steps; see [docs/dpdk-init.md](docs/dpdk-init.md).
@@ -203,6 +207,7 @@ python -m firebreak xdp-config --rx-ring-size 128 --tx-ring-size 32
 python -m firebreak bpf-plan --ifindex 2 --map-slots 256 --value-size 24
 python -m firebreak bpf-exec --program prog.bin --ifindex 2 --dry-run
 python -m firebreak xdp-exec --ifindex 2 --rx-ring-size 128 --tx-ring-size 32 --dry-run
+python -m firebreak xdp-exec --ifindex 2 --query-statistics --query-options --dry-run
 python -m firebreak ingest --rules path\to\rules.yaml --serve 127.0.0.1:9105 --serve-seconds 5 path\to\trace.pcap
 python -m firebreak dpdk-replay --rules path\to\rules.yaml --mbuf-size 2048 path\to\trace.pcap
 python -m firebreak dpdk-plan --rx-queues 2 --tx-queues 2 --rss --rx-offloads ipv4-csum,udp-csum,rss-hash --rss-hash tcp-ipv4,udp-ipv4 --json
@@ -266,7 +271,8 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
 - [AF_XDP socket executor](docs/xdp-exec.md) — Phase 4 Linux AF_XDP socket
   setup executor: page-aligned UMEM allocation patched into `xdp_umem_reg`,
   ordered setsockopt calls, `XDP_MMAP_OFFSETS` decode, ring mmaps, bind,
-  rollback and close, and `firebreak xdp-exec`.
+  rollback and close, `XDP_STATISTICS`/`XDP_OPTIONS` session queries, and
+  `firebreak xdp-exec`.
 - [DPDK model](docs/dpdk.md) — Phase 4 DPDK mbuf pool, RX/TX burst
   descriptor rings, partial bursts, fail-closed verdict sink, and
   `firebreak dpdk-replay`.
