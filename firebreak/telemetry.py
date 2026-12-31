@@ -1318,6 +1318,42 @@ DPDK_QUEUE_METRIC_SPECS: tuple[tuple[str, str, str, str], ...] = (
      "Enforced decisions with the log flag set."),
     ("dpdk_mq_marked", "firebreak_dpdk_mq_marked_total", COUNTER,
      "Enforced decisions with the mark flag set."),
+    ("dpdk_mq_verdict_shards", "firebreak_dpdk_mq_verdict_shards", GAUGE,
+     "RX-queue shards in the sharded verdict map (0 when disabled)."),
+    ("dpdk_mq_verdict_slots_per_shard",
+     "firebreak_dpdk_mq_verdict_slots_per_shard", GAUGE,
+     "Verdict map slots per RX-queue shard (0 when disabled)."),
+    ("dpdk_mq_verdict_map_slots",
+     "firebreak_dpdk_mq_verdict_map_slots", GAUGE,
+     "Total sharded verdict map slots across RX queues."),
+    ("dpdk_mq_verdict_published",
+     "firebreak_dpdk_mq_verdict_published_total", COUNTER,
+     "Decisions published into their RX queue's verdict map shard."),
+    ("dpdk_mq_verdict_map_overwrites",
+     "firebreak_dpdk_mq_verdict_map_overwrites_total", COUNTER,
+     "Shard verdict map writes that replaced an occupied slot."),
+    ("dpdk_mq_verdict_invalid_decisions",
+     "firebreak_dpdk_mq_verdict_invalid_decisions_total", COUNTER,
+     "Decisions mapped fail-closed by the sharded verdict publisher."),
+    ("dpdk_mq_verdict_fail_closed_drops",
+     "firebreak_dpdk_mq_verdict_fail_closed_drops_total", COUNTER,
+     "Frames the sharded verdict shim dropped fail-closed."),
+    ("dpdk_mq_verdict_missing_verdicts",
+     "firebreak_dpdk_mq_verdict_missing_verdicts_total", COUNTER,
+     "Fail-closed drops for frames with no entry in their shard."),
+    ("dpdk_mq_verdict_stale_verdicts",
+     "firebreak_dpdk_mq_verdict_stale_verdicts_total", COUNTER,
+     "Fail-closed drops for shard entries from another generation."),
+    ("dpdk_mq_verdict_mismatched_verdicts",
+     "firebreak_dpdk_mq_verdict_mismatched_verdicts_total", COUNTER,
+     "Fail-closed drops for shard entries made for another frame."),
+    ("dpdk_mq_verdict_invalid_actions",
+     "firebreak_dpdk_mq_verdict_invalid_actions_total", COUNTER,
+     "Fail-closed drops for shard entries whose action is not "
+     "XDP_PASS/XDP_DROP."),
+    ("dpdk_mq_verdict_missing_shards",
+     "firebreak_dpdk_mq_verdict_missing_shards_total", COUNTER,
+     "Fail-closed drops for an invalid or out-of-range RX queue shard."),
 )
 
 
@@ -1447,8 +1483,9 @@ def dpdk_queue_model_metrics(
     """Build exporter metrics from a ``dpdk_queue_metrics()`` mapping.
 
     Shared-pool/queue configuration gauges plus the RSS, source, simulated
-    multi-queue peer, and queue-affine fail-closed verdict sink counters all
-    carry an ``engine`` label. Pass ``include_build_info=False`` when
+    multi-queue peer, queue-affine fail-closed verdict sink, and sharded
+    verdict map/shim counters all carry an ``engine`` label. Pass
+    ``include_build_info=False`` when
     combining families into one scrape.
     """
     keys = tuple(spec[0] for spec in DPDK_QUEUE_METRIC_SPECS)

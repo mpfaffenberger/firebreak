@@ -90,7 +90,10 @@ mismatched, stale, or non-pass/drop entries; see
 [docs/xdp-actions.md](docs/xdp-actions.md). The verdict map and action
 shim can also be opt-in wired into the AF_XDP and DPDK sinks as a
 kernel-shim path (`VerdictShimPath`, `xdp-replay`/`dpdk-replay
---verdict-map-slots N`). `ingest`, `xdp-replay`,
+--verdict-map-slots N`). The DPDK multi-queue verdict sink can also
+shard its verdict map and action shim per RX queue
+(`ShardedVerdictMap`, `ShardedActionShim`,
+`dpdk-mq-replay --verdict-map-slots N`). `ingest`, `xdp-replay`,
 `xdp-apply`, `dpdk-replay`, and `dpdk-mq-replay` can serve their combined
 metric families over HTTP with `--serve [HOST:]PORT` /
 `--serve-seconds N` (the same `/metrics`, `/`, and `/healthz` routes as
@@ -172,6 +175,7 @@ python -m firebreak dpdk-replay --rules path\to\rules.yaml --mbuf-size 2048 path
 python -m firebreak dpdk-replay --rules path\to\rules.yaml --mbuf-size 2048 --mbuf-segments 4 path\to\trace.pcap
 python -m firebreak xdp-replay --rules path\to\rules.yaml --verdict-map-slots 64 path\to\trace.pcap
 python -m firebreak dpdk-replay --rules path\to\rules.yaml --verdict-map-slots 64 path\to\trace.pcap
+python -m firebreak dpdk-mq-replay --rules path\to\rules.yaml --verdict-map-slots 64 path\to\trace.pcap
 python -m firebreak dpdk-mq-replay --rules path\to\rules.yaml --serve 127.0.0.1:9105 --serve-seconds 5 path\to\trace.pcap
 python -m firebreak rulepack list --packs examples\rulepacks
 python -m firebreak rulepack show web-baseline --packs examples\rulepacks
@@ -222,8 +226,9 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
   `firebreak dpdk-replay`.
 - [XDP action shim](docs/xdp-actions.md) — Phase 4 XDP verdict map,
   kernel-side action shim with fail-closed lookup rules and log/mark flag
-  handling, `firebreak xdp-apply`, and the opt-in kernel-shim path in the
-  AF_XDP/DPDK sinks (`--verdict-map-slots`).
+  handling, `firebreak xdp-apply`, the opt-in kernel-shim path in the
+  AF_XDP/DPDK sinks, and per-RX-queue sharded verdict maps for the DPDK
+  multi-queue sink (`--verdict-map-slots`).
 - [Setup](docs/setup.md) — packaging, RTX 3090 host setup, editable
   installs, wheel builds, and `firebreak doctor`.
 - [GPU environment](docs/gpu-environment.md) — provisioned RTX 3090 test toolchain and smoke test.

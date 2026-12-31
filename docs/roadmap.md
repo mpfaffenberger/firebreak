@@ -89,7 +89,11 @@ fixed XDP verdict map tagged with frame identity and policy generation plus
 a fail-closed action shim that applies `XDP_PASS`/`XDP_DROP`; see
 [xdp-actions.md](xdp-actions.md)), tested against the CPU reference and the
 RTX 3090 and opt-in wired into the AF_XDP/DPDK sinks as a kernel-shim path
-(`VerdictShimPath`, `xdp-replay`/`dpdk-replay --verdict-map-slots N`). `ingest`, `xdp-replay`, `xdp-apply`, `dpdk-replay`, and `dpdk-mq-replay` also serve
+(`VerdictShimPath`, `xdp-replay`/`dpdk-replay --verdict-map-slots N`).
+Per-RX-queue sharded verdict maps for DPDK multi-queue ingestion are
+implemented in `ShardedVerdictMap`/`ShardedActionShim` and opt-in wired
+into `DpdkQueueVerdictSink` (`dpdk-mq-replay --verdict-map-slots N`),
+tested on the CPU reference and the RTX 3090. `ingest`, `xdp-replay`, `xdp-apply`, `dpdk-replay`, and `dpdk-mq-replay` also serve
 their combined metric samples over HTTP with `--serve [HOST:]PORT` /
 `--serve-seconds N` (the same `/metrics`, `/`, and `/healthz` routes as
 `live-apply --serve`; see [telemetry.md](telemetry.md)). Attaching either

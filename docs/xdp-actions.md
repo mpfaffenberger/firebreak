@@ -180,6 +180,74 @@ firebreak dpdk-replay --rules rules.yaml --verdict-map-slots 64 trace.pcap
 Verdict shim: 64 slots, 5 published, 0 overwrites, 0 invalid decisions, 0 fail-closed drops (0 missing, 0 stale, 0 mismatched, 0 invalid actions)
 ```
 
+## Sharded verdict maps for DPDK multi-queue ingestion
+
+DPDK multi-queue RSS steering sends the frames of a flow to a fixed RX
+queue, but an unsharded verdict map would still let a frame on RX queue 0
+overwrite the slot of a frame on RX queue 1. `ShardedVerdictMap(shards,
+slots=256)` keeps one independent `XdpVerdictMap` per shard (RX queue), so
+`put(queue, entry)` and `get(queue, frame_index)` only touch that queue's
+map and frames on different RX queues never share a slot namespace. Queues
+outside `0..shards - 1` (or non-integer queues) raise `IndexError` from
+`map_for`, `put`, and `get`. `stats()` returns the aggregate configuration
+and counters (`shards`, `slots_per_shard`, `map_slots`, `occupied`,
+`published`, `overwrites`) plus each shard's `XdpVerdictMap.stats()` under
+`per_shard`; `reset()` clears every shard.
+
+`ShardedActionShim(verdict_map)` keeps one `XdpActionShim` per shard and
+delegates `apply(queue, frame_index, generation)` and `apply_batch(queue,
+frame_indexes, generation)` to the shard for `queue`. An invalid or
+out-of-range queue fails closed to `XDP_DROP` with the log flag (never
+mark) and reason `missing-shard`, counted in `missing_shards`. All other
+lookup checks are the per-shard `XdpActionShim` rules: missing, mismatched,
+stale generation, invalid action, and `XDP_PASS`/`XDP_DROP` handling.
+`stats()` aggregates the per-shard counters plus `missing_shards`, and
+`metrics()` returns them as `xdp_action_*` keys (including
+`xdp_action_missing_shards`).
+
+`DpdkQueueVerdictSink(source, verdict_map=None, shim=None, *, generation=0)`
+accepts an optional `ShardedVerdictMap` with one shard per RX queue (a
+mismatched shard count, a shim without a map, or a negative/non-integer
+generation raises `ValueError`; a shim is created over the map when not
+given). With it enabled each matched decision is published into its RX
+queue's shard stamped with `generation` and immediately enforced through
+the shim; `pass` vs `drop` (and the log/mark flags) follow the shim result,
+so every shim fail-closed reason frees the mbuf chain with the log flag and
+never the mark flag. Enforcement actions other than `pass`/`drop` are
+counted in `invalid_decisions`; unmatched decisions are counted without
+being published. `sharded_verdict_metrics(prefix, verdict_map, shim,
+invalid_decisions=...)` prefixes the counters, or returns zeros when the
+map is disabled:
+
+| Counter (`dpdk_mq_*` via `DpdkQueueVerdictSink.metrics()`) | Meaning |
+| --- | --- |
+| `dpdk_mq_verdict_shards` | RX-queue shards (0 when disabled) |
+| `dpdk_mq_verdict_slots_per_shard` | Slots per shard (0 when disabled) |
+| `dpdk_mq_verdict_map_slots` | Total slots across shards (0 when disabled) |
+| `dpdk_mq_verdict_published` | Decisions published into their shard |
+| `dpdk_mq_verdict_map_overwrites` | Shard writes that replaced an occupied slot |
+| `dpdk_mq_verdict_invalid_decisions` | Matched decisions mapped fail-closed |
+| `dpdk_mq_verdict_fail_closed_drops` | Frames the sharded shim dropped fail-closed |
+| `dpdk_mq_verdict_missing_verdicts` | `missing-verdict` fail-closed drops |
+| `dpdk_mq_verdict_stale_verdicts` | `stale-verdict` fail-closed drops |
+| `dpdk_mq_verdict_mismatched_verdicts` | `mismatched-verdict` fail-closed drops |
+| `dpdk_mq_verdict_invalid_actions` | `invalid-action` fail-closed drops |
+| `dpdk_mq_verdict_missing_shards` | `missing-shard` fail-closed drops |
+
+`firebreak dpdk-mq-replay --verdict-map-slots N` enables the sharded map
+with N slots per RX-queue shard (default off, existing behavior and zeroed
+counters unchanged), prints a `Sharded verdict map:` summary line after the
+`DPDK-MQ:` line in text output, includes every `dpdk_mq_verdict_*` key in
+`--json`, and exports them as `firebreak_dpdk_mq_verdict_*` in the
+`dpdk_queue_model_metrics` family:
+
+```
+firebreak dpdk-mq-replay --rules rules.yaml --rx-queues 2 --verdict-map-slots 64 trace.pcap
+
+DPDK-MQ: 5 received, 3 transmitted, 2 dropped, 0 tx-full drops, 0 of 256 x 2048-byte mbufs in use, 2 RX / 2 TX queues, 1 RSS fallbacks
+Sharded verdict map: 2 shards x 64 slots, 5 published, 0 overwrites, 0 invalid decisions, 0 fail-closed drops (0 missing, 0 stale, 0 mismatched, 0 invalid actions, 0 missing shards)
+```
+
 ## CLI: `firebreak xdp-apply`
 
 ```
@@ -291,11 +359,19 @@ The kernel-shim path is covered by `tests/test_xdp.py`,
 sink, small-map overwrites, every shim fail-closed reason, invalid and
 unmatched decisions, generation validation, and CLI text/JSON/validation)
 plus RTX 3090 differential tests in `tests/test_gpu_xdp.py` and
-`tests/test_gpu_dpdk.py`; the full suite (765 tests) passes and flake8 is
-clean.
+`tests/test_gpu_dpdk.py`.
+
+Sharded per-RX-queue verdict maps are covered by `tests/test_xdpaction.py`
+(shard isolation, validation, missing-shard/stale/invalid-action
+fail-closed drops, small-slot overwrite drops, prefixed counters) and
+`tests/test_dpdkqueue.py` (parity with the unsharded sink, overwrite
+counting with one-slot shards, shim fail-closed enforcement through the
+sink, invalid/unmatched decisions, wiring validation, and CLI
+text/JSON/Prometheus/validation), with RTX 3090 differential tests in
+`tests/test_gpu_dpdkqueue.py` (8 passed on 2026-12-31, GPU: NVIDIA
+GeForce RTX 3090).
 
 ## Follow-ups
 
 - Real eBPF map loading and XDP program attachment (`libbpf`/`bcc` or an
   AF_XDP TX path) on a Linux host; this model stays syscall-free.
-- Per-RX-queue sharded verdict maps for DPDK multi-queue ingestion.

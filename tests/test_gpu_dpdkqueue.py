@@ -28,6 +28,10 @@ from firebreak.livepath import (  # noqa: E402
 )
 from firebreak.pcap import RawFrame  # noqa: E402
 from firebreak.rules import parse_rules_text  # noqa: E402
+from firebreak.xdpaction import (  # noqa: E402
+    ShardedActionShim,
+    ShardedVerdictMap,
+)
 from tests import pcapgen  # noqa: E402
 
 GPU_REASON = "CUDA GPU or Numba CUDA toolchain unavailable"
@@ -474,3 +478,208 @@ def test_gpu_dpdk_queue_cli_multi_segment_matches_cpu(tmp_path, capsys):
         if line.startswith("DPDK-MQ: ")
     )
     assert dpdk_line.endswith(", 2 segmented")
+
+
+def _run_dpdkqueue_sharded(
+    classifier, frames, *, slots, verdict_map=None, shim=None, generation=0
+):
+    port = DpdkQueuePort(
+        mbuf_size=256,
+        pool_size=8,
+        rx_queues=2,
+        rx_desc_size=4,
+        tx_queues=2,
+        tx_desc_size=4,
+    )
+    peer = DpdkQueuePeer(port, frames, capture_tx=True)
+    source = DpdkQueueSource(port, peer)
+    if verdict_map is None and shim is None:
+        verdict_map = ShardedVerdictMap(port.rx_queues, slots)
+    if verdict_map is not None and shim is None:
+        shim = ShardedActionShim(verdict_map)
+    sink = DpdkQueueVerdictSink(
+        source,
+        verdict_map=verdict_map,
+        shim=shim,
+        generation=generation,
+    )
+    path = LivePath(classifier, max_inflight_batches=2)
+    loop = IngestLoop(
+        source, path, ring_capacity=8, batch_size=3, sink=sink
+    )
+    decisions = pump_dpdk_queues(loop, source)
+    return (
+        decisions,
+        path,
+        sink,
+        dpdk_queue_metrics(port, peer, source, sink),
+        peer,
+        port,
+    )
+
+
+@requires_gpu
+def test_gpu_dpdk_queue_sharded_verdict_maps_match_cpu():
+    ruleset = parse_rules_text(RULES)
+    frames = _frames(count=2)
+    cpu = _run_dpdkqueue_sharded(
+        CpuBatchClassifier(ruleset), frames, slots=16
+    )
+    gpu = _run_dpdkqueue_sharded(
+        GpuBatchClassifier(ruleset), frames, slots=16
+    )
+    assert sorted(
+        _decisions_without_generation(gpu[0]),
+        key=lambda entry: entry["index"],
+    ) == sorted(
+        _decisions_without_generation(cpu[0]),
+        key=lambda entry: entry["index"],
+    )
+    assert sorted(gpu[4].captured_tx) == sorted(cpu[4].captured_tx)
+    for key in (
+        "dpdk_mq_frames_received",
+        "dpdk_mq_enforced_passed",
+        "dpdk_mq_enforced_dropped",
+        "dpdk_mq_tx_full_drops",
+        "dpdk_mq_unmatched_decisions",
+        "dpdk_mq_logged",
+        "dpdk_mq_marked",
+        "dpdk_mq_peer_tx_consumed",
+        "dpdk_mq_mbufs_in_use",
+        "dpdk_mq_mbufs_allocated",
+        "dpdk_mq_mbufs_freed",
+        "dpdk_mq_verdict_shards",
+        "dpdk_mq_verdict_slots_per_shard",
+        "dpdk_mq_verdict_map_slots",
+        "dpdk_mq_verdict_published",
+        "dpdk_mq_verdict_map_overwrites",
+        "dpdk_mq_verdict_invalid_decisions",
+        "dpdk_mq_verdict_fail_closed_drops",
+        "dpdk_mq_verdict_missing_verdicts",
+        "dpdk_mq_verdict_stale_verdicts",
+        "dpdk_mq_verdict_mismatched_verdicts",
+        "dpdk_mq_verdict_invalid_actions",
+        "dpdk_mq_verdict_missing_shards",
+    ):
+        assert gpu[3][key] == cpu[3][key], key
+    assert gpu[3]["dpdk_mq_verdict_published"] == 10
+    assert gpu[3]["dpdk_mq_verdict_map_overwrites"] == 0
+    assert gpu[3]["dpdk_mq_verdict_fail_closed_drops"] == 0
+    assert gpu[3]["dpdk_mq_enforced_passed"] == 6
+    assert gpu[3]["dpdk_mq_enforced_dropped"] == 4
+    assert gpu[5].pool.in_use == 0
+
+    cpu_missing = _run_dpdkqueue_sharded(
+        CpuBatchClassifier(ruleset),
+        frames,
+        slots=16,
+        verdict_map=ShardedVerdictMap(2, slots=16),
+        shim=ShardedActionShim(ShardedVerdictMap(2, slots=16)),
+    )
+    gpu_missing = _run_dpdkqueue_sharded(
+        GpuBatchClassifier(ruleset),
+        frames,
+        slots=16,
+        verdict_map=ShardedVerdictMap(2, slots=16),
+        shim=ShardedActionShim(ShardedVerdictMap(2, slots=16)),
+    )
+    for key in (
+        "dpdk_mq_enforced_passed",
+        "dpdk_mq_enforced_dropped",
+        "dpdk_mq_verdict_published",
+        "dpdk_mq_verdict_fail_closed_drops",
+        "dpdk_mq_verdict_missing_verdicts",
+        "dpdk_mq_logged",
+        "dpdk_mq_marked",
+    ):
+        assert gpu_missing[3][key] == cpu_missing[3][key], key
+    assert gpu_missing[3]["dpdk_mq_verdict_missing_verdicts"] == 10
+    assert gpu_missing[3]["dpdk_mq_verdict_fail_closed_drops"] == 10
+    assert gpu_missing[3]["dpdk_mq_enforced_dropped"] == 10
+    assert gpu_missing[4].captured_tx == []
+    assert gpu_missing[5].pool.in_use == 0
+
+
+@requires_gpu
+def test_gpu_dpdk_queue_cli_sharded_verdict_map(tmp_path, capsys):
+    rules_path, pcap_path = _write_fixtures(tmp_path)
+    common = [
+        "--rules",
+        str(rules_path),
+        "--batch-size",
+        "2",
+        "--ring-capacity",
+        "3",
+        "--mbuf-size",
+        "256",
+        "--pool-size",
+        "8",
+        "--rx-queues",
+        "2",
+        "--tx-queues",
+        "2",
+        "--rx-desc-size",
+        "4",
+        "--tx-desc-size",
+        "4",
+        "--verdict-map-slots",
+        "4",
+        "--json",
+        str(pcap_path),
+    ]
+    rc = main(["dpdk-mq-replay", *common])
+    cpu_doc = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    rc = main(["dpdk-mq-replay", "--engine", "gpu", *common])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.err == ""
+    gpu_doc = json.loads(captured.out)
+    assert gpu_doc["engine"] == "gpu-live"
+    assert gpu_doc["gpu"] and "RTX 3090" in gpu_doc["gpu"]
+    for doc in (cpu_doc, gpu_doc):
+        for decision in doc["decisions"]:
+            decision.pop("generation", None)
+    assert gpu_doc["decisions"] == cpu_doc["decisions"]
+    assert gpu_doc["queues"] == cpu_doc["queues"]
+    for key in (
+        "dpdk_mq_enforced_passed",
+        "dpdk_mq_enforced_dropped",
+        "dpdk_mq_tx_full_drops",
+        "dpdk_mq_unmatched_decisions",
+        "dpdk_mq_logged",
+        "dpdk_mq_marked",
+        "dpdk_mq_frames_received",
+        "dpdk_mq_verdict_shards",
+        "dpdk_mq_verdict_slots_per_shard",
+        "dpdk_mq_verdict_map_slots",
+        "dpdk_mq_verdict_published",
+        "dpdk_mq_verdict_map_overwrites",
+        "dpdk_mq_verdict_invalid_decisions",
+        "dpdk_mq_verdict_fail_closed_drops",
+        "dpdk_mq_verdict_missing_verdicts",
+        "dpdk_mq_verdict_stale_verdicts",
+        "dpdk_mq_verdict_mismatched_verdicts",
+        "dpdk_mq_verdict_invalid_actions",
+        "dpdk_mq_verdict_missing_shards",
+    ):
+        assert gpu_doc[key] == cpu_doc[key], key
+    assert gpu_doc["dpdk_mq_verdict_shards"] == 2
+    assert gpu_doc["dpdk_mq_verdict_slots_per_shard"] == 4
+    assert gpu_doc["dpdk_mq_verdict_map_slots"] == 8
+    assert gpu_doc["dpdk_mq_verdict_published"] == 5
+    assert gpu_doc["dpdk_mq_verdict_fail_closed_drops"] == 0
+
+    text_args = [arg for arg in common if arg != "--json"]
+    rc = main(["dpdk-mq-replay", "--engine", "gpu", *text_args])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.err == ""
+    lines = captured.out.splitlines()
+    assert any(
+        line.startswith(
+            "Sharded verdict map: 2 shards x 4 slots, 5 published, "
+        )
+        for line in lines
+    )
+    assert "RTX 3090" in captured.out

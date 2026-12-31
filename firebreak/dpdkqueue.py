@@ -25,6 +25,9 @@ This module models that multi-queue boundary in platform-independent Python:
 - ``DpdkQueueVerdictSink`` implements ``firebreak.ingest.VerdictSink`` with
   queue affinity: ``pass`` is transmitted on ``rx_queue % tx_queues`` (with
   one TX drain/retry, then fail-closed free), and ``drop`` frees the mbuf.
+  It can optionally publish each decision into its RX queue's shard of a
+  ``xdpaction.ShardedVerdictMap`` and enforce the shard's
+  ``ShardedActionShim`` result instead.
 - ``pump_dpdk_queues`` drives an ``IngestLoop`` until the source is exhausted
   and drains TX so every mbuf returns to the pool.
 
@@ -50,9 +53,15 @@ from .dpdk import (
     MbufPool,
 )
 from .ingest import IngestLoop
-from .livepath import LiveDecision
+from .livepath import DROP, PASS, LiveDecision
 from .packet import Packet
 from .pcap import RawFrame, parse_frame
+from .xdpaction import (
+    ShardedActionShim,
+    ShardedVerdictMap,
+    entry_from_decision,
+    sharded_verdict_metrics,
+)
 
 DEFAULT_RX_QUEUES = 2
 DEFAULT_TX_QUEUES = 2
@@ -660,10 +669,55 @@ class DpdkQueueVerdictSink:
     fail-closed and counted in ``tx_full_drops``. A ``drop`` decision frees
     the mbuf immediately. Decisions with no in-flight frame are counted in
     ``unmatched_decisions`` and closed.
+
+    With a sharded ``verdict_map`` (``xdpaction.ShardedVerdictMap`` with one
+    shard per RX queue) each matched decision is first published into its RX
+    queue's shard stamped with ``generation`` and then applied through the
+    ``shim`` (``xdpaction.ShardedActionShim``, created over the map when not
+    given). Enforcement follows the shim's ``XDP_PASS``/``XDP_DROP`` result
+    instead of the raw decision, so every shim fail-closed reason (missing,
+    mismatched, stale, invalid action, missing shard) frees the mbuf with the
+    log flag and never the mark flag. Matched decisions whose enforcement
+    action is neither ``pass`` nor ``drop`` are counted in
+    ``invalid_decisions``; unmatched decisions are counted without being
+    published. With the map disabled every ``dpdk_mq_verdict_*`` counter is
+    0 and behavior is unchanged.
     """
 
-    def __init__(self, source: DpdkQueueSource) -> None:
+    def __init__(
+        self,
+        source: DpdkQueueSource,
+        verdict_map: ShardedVerdictMap | None = None,
+        shim: ShardedActionShim | None = None,
+        *,
+        generation: int = 0,
+    ) -> None:
         self.source = source
+        if shim is not None and verdict_map is None:
+            raise ValueError(
+                "verdict_map is required when shim is provided"
+            )
+        if verdict_map is not None:
+            if verdict_map.shards != source.port.rx_queues:
+                raise ValueError(
+                    f"verdict map has {verdict_map.shards} shards but the "
+                    f"port has {source.port.rx_queues} RX queues"
+                )
+            if shim is None:
+                shim = ShardedActionShim(verdict_map)
+        if (
+            isinstance(generation, bool)
+            or not isinstance(generation, int)
+            or generation < 0
+        ):
+            raise ValueError(
+                "generation must be a non-negative integer, "
+                f"got {generation!r}"
+            )
+        self.verdict_map = verdict_map
+        self.shim = shim
+        self.generation = generation
+        self.invalid_decisions = 0
         self.transmitted = 0
         self.dropped_freed = 0
         self.tx_full_drops = 0
@@ -681,7 +735,23 @@ class DpdkQueueVerdictSink:
         rx_queue, mbuf, length = entry
         port = self.source.port
         tx_queue = port.tx_queue_for_rx(rx_queue)
-        if decision.passed:
+        passed = decision.passed
+        log = decision.log
+        mark = decision.mark
+        if self.verdict_map is not None:
+            if decision.action not in (PASS, DROP):
+                self.invalid_decisions += 1
+            verdict_entry = entry_from_decision(
+                decision, self.generation
+            )
+            self.verdict_map.put(rx_queue, verdict_entry)
+            result = self.shim.apply(
+                rx_queue, decision.index, self.generation
+            )
+            passed = result.passed
+            log = result.log
+            mark = result.mark
+        if passed:
             descriptor = DpdkDescriptor(mbuf, length)
             accepted = port.tx_burst(tx_queue, [descriptor])
             if accepted == 0:
@@ -697,13 +767,13 @@ class DpdkQueueVerdictSink:
             self.dropped_freed += 1
             self.dropped_by_rx_queue[rx_queue] += 1
             port.pool.free_chain(mbuf)
-        if decision.log:
+        if log:
             self.logged += 1
-        if decision.mark:
+        if mark:
             self.marked += 1
 
     def metrics(self) -> dict[str, int]:
-        return {
+        metrics = {
             "dpdk_mq_enforced_passed": self.transmitted,
             "dpdk_mq_enforced_dropped": self.dropped_freed,
             "dpdk_mq_tx_full_drops": self.tx_full_drops,
@@ -711,6 +781,15 @@ class DpdkQueueVerdictSink:
             "dpdk_mq_logged": self.logged,
             "dpdk_mq_marked": self.marked,
         }
+        metrics.update(
+            sharded_verdict_metrics(
+                "dpdk_mq",
+                self.verdict_map,
+                self.shim,
+                invalid_decisions=self.invalid_decisions,
+            )
+        )
+        return metrics
 
 
 def queue_metrics(
