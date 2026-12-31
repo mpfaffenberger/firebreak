@@ -269,8 +269,10 @@ reference and the RTX 3090.
   configure RX/TX queues, and drive `DpdkSource`/`DpdkVerdictSink` with
   `rte_eth_rx_burst`/`rte_eth_tx_burst` instead of `DpdkPeer`.
 - Multi-queue RSS ingress is modelled in `firebreak.dpdkqueue` /
-  `firebreak dpdk-mq-replay` (see [dpdk-multiqueue.md](dpdk-multiqueue.md));
-  offload flags and hardware RX/TX descriptor status remain open; kernel
+  `firebreak dpdk-mq-replay`, including multi-segment mbuf chains via
+  `DpdkQueuePort(max_segments=...)` and `dpdk-mq-replay --mbuf-segments N`
+  (see [dpdk-multiqueue.md](dpdk-multiqueue.md)); offload flags and hardware
+  RX/TX descriptor status remain open; kernel
   verdict application is modelled offline in
   `firebreak.xdpaction` / [xdp-actions.md](xdp-actions.md), and the
   single-queue sink can route decisions through it with

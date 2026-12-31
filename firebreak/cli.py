@@ -902,6 +902,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="DPDK mbuf payload size in bytes (default: 2048)",
     )
     dpdk_mq_parser.add_argument(
+        "--mbuf-segments",
+        type=_positive_int,
+        default=1,
+        metavar="N",
+        help=(
+            "maximum mbuf segments chained per frame for jumbo "
+            "frames (default: 1)"
+        ),
+    )
+    dpdk_mq_parser.add_argument(
         "--pool-size",
         type=_positive_int,
         default=256,
@@ -2934,7 +2944,7 @@ def _run_xdp_apply(args: argparse.Namespace) -> int:
 
 
 def format_dpdk_mq_line(metrics: dict[str, Any]) -> str:
-    return (
+    line = (
         f"DPDK-MQ: {metrics['dpdk_mq_frames_received']} received, "
         f"{metrics['dpdk_mq_enforced_passed']} transmitted, "
         f"{metrics['dpdk_mq_enforced_dropped']} dropped, "
@@ -2946,6 +2956,9 @@ def format_dpdk_mq_line(metrics: dict[str, Any]) -> str:
         f"{metrics['dpdk_mq_tx_queues']} TX queues, "
         f"{metrics['dpdk_mq_rss_fallbacks']} RSS fallbacks"
     )
+    if metrics.get("dpdk_mq_segmented_frames"):
+        line += f", {metrics['dpdk_mq_segmented_frames']} segmented"
+    return line
 
 
 def _run_dpdk_replay(args: argparse.Namespace) -> int:
@@ -3138,6 +3151,7 @@ def _run_dpdk_mq_replay(args: argparse.Namespace) -> int:
             rx_desc_size=args.rx_desc_size,
             tx_queues=args.tx_queues,
             tx_desc_size=args.tx_desc_size,
+            max_segments=args.mbuf_segments,
         )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)

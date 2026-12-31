@@ -726,3 +726,304 @@ def test_dpdk_mq_cli_errors(tmp_path, capsys):
                 str(pcap_path),
             ]
         )
+
+
+def _jumbo_frame(index: int, dst_port: int, payload: bytes) -> RawFrame:
+    data = pcapgen.ethernet(
+        pcapgen.ipv4(
+            "10.0.0.1",
+            "10.0.0.2",
+            6,
+            pcapgen.tcp(40000, dst_port, payload=payload),
+        )
+    )
+    return _raw_frame(data, index)
+
+
+def test_queue_port_multi_segment_validation_and_tx():
+    port = DpdkQueuePort(
+        mbuf_size=16,
+        pool_size=8,
+        rx_queues=1,
+        rx_desc_size=2,
+        tx_queues=1,
+        tx_desc_size=2,
+        max_segments=3,
+    )
+    assert port.max_segments == 3
+    assert port.max_frame_bytes == 48
+    with pytest.raises(ValueError):
+        DpdkQueuePort(max_segments=0)
+    from firebreak.dpdk import DpdkDescriptor
+
+    head = port.pool.alloc()
+    assert head is not None
+    extra = port.pool.alloc_chain(1)
+    assert extra is not None
+    port.pool.link(head, extra)
+    assert port.pool.write_chain(head, b"x" * 20) == 20
+    assert port.tx_burst(0, [DpdkDescriptor(head, 20)]) == 1
+    # Descriptor length must fit the whole chain, not just the head mbuf.
+    second = port.pool.alloc()
+    assert second is not None
+    two_seg = port.pool.alloc_chain(1)
+    assert two_seg is not None
+    port.pool.link(second, two_seg)
+    with pytest.raises(ValueError, match="mbuf chain capacity"):
+        port.tx_burst(0, [DpdkDescriptor(second, 33)])
+    # A chain longer than max_segments is rejected.
+    long_head = port.pool.alloc()
+    assert long_head is not None
+    long_chain = port.pool.alloc_chain(3)
+    assert long_chain is not None
+    port.pool.link(long_head, long_chain)
+    with pytest.raises(ValueError, match="max_segments"):
+        port.tx_burst(0, [DpdkDescriptor(long_head, 16)])
+    assert port.tx_ring(0).dequeue(1)[0].mbuf == head
+    assert port.pool.in_use == 8
+
+
+def test_peer_multi_segment_delivery_source_and_chain_tx():
+    port = DpdkQueuePort(
+        mbuf_size=16,
+        pool_size=16,
+        rx_queues=2,
+        rx_desc_size=4,
+        tx_queues=2,
+        tx_desc_size=4,
+        max_segments=3,
+    )
+    payloads = [b"A" * 40, b"B" * 16, b"C" * 17, b"D" * 48]
+    frames = [
+        _raw_frame(data, index) for index, data in enumerate(payloads)
+    ]
+    peer = DpdkQueuePeer(port, frames, capture_tx=True)
+    with pytest.raises(ValueError, match="mbuf capacity"):
+        peer.offer(_raw_frame(b"E" * 49, 9))
+    source = DpdkQueueSource(port, peer)
+    sink = DpdkQueueVerdictSink(source)
+    assert peer.deliver() == 4
+    assert peer.segmented_frames == 3
+    assert sum(peer.segmented_frames_by_queue) == 3
+    assert port.pool.in_use == 3 + 1 + 2 + 3
+    received = source.receive(10)
+    assert sorted(frame.data for frame in received) == sorted(payloads)
+    for frame in received:
+        sink.emit(_decision(frame.index, "pass"))
+    peer.poll_tx()
+    assert sorted(peer.captured_tx) == sorted(payloads)
+    assert port.pool.in_use == 0
+    assert port.pool.allocated == port.pool.freed
+    metrics = dpdk_queue_metrics(port, peer, source, sink)
+    assert metrics["dpdk_mq_mbuf_segments"] == 3
+    assert metrics["dpdk_mq_segmented_frames"] == 3
+    assert metrics["dpdk_mq_mbufs_in_use"] == 0
+    queue_doc = queue_metrics(port, peer, source)
+    assert sum(q["segmented"] for q in queue_doc["rx"]) == 3
+
+
+def test_peer_multi_segment_pool_exhaustion_mid_chain():
+    port = DpdkQueuePort(
+        mbuf_size=16,
+        pool_size=1,
+        rx_queues=1,
+        rx_desc_size=2,
+        tx_queues=1,
+        tx_desc_size=2,
+        max_segments=3,
+    )
+    frame = _raw_frame(b"J" * 32, 0)
+    peer = DpdkQueuePeer(port, [frame], rss=DpdkRss(1))
+    assert peer.deliver() == 0
+    assert peer.rx_nombuf == [1]
+    assert peer.frames_pending == 1
+    assert peer.segmented_frames == 0
+    assert port.pool.in_use == 1
+    assert port.pool.alloc_failures == 1
+
+
+def test_sink_frees_whole_chain_on_drop_and_tx_full(monkeypatch):
+    rss = DpdkRss(1, reta=[0])
+    port = DpdkQueuePort(
+        mbuf_size=16,
+        pool_size=8,
+        rx_queues=1,
+        rx_desc_size=4,
+        tx_queues=1,
+        tx_desc_size=1,
+        max_segments=3,
+    )
+    frames = [_raw_frame(b"P" * 40, 0), _raw_frame(b"Q" * 40, 1)]
+    peer = DpdkQueuePeer(port, frames, rss=rss, capture_tx=True)
+    source = DpdkQueueSource(port, peer)
+    sink = DpdkQueueVerdictSink(source)
+    got = source.receive(4)
+    assert len(got) == 2
+    assert port.pool.in_use == 6
+    stalled = [True]
+    original_poll_tx = peer.poll_tx
+
+    def maybe_poll(max_frames=None):
+        if stalled[0]:
+            return 0
+        return original_poll_tx(max_frames=max_frames)
+
+    monkeypatch.setattr(peer, "poll_tx", maybe_poll)
+    sink.emit(_decision(got[0].index, "pass"))
+    assert sink.transmitted == 1
+    sink.emit(_decision(got[1].index, "pass"))
+    assert sink.tx_full_drops == 1
+    assert port.pool.in_use == 3
+    assert source.in_flight == 0
+    stalled[0] = False
+    peer.poll_tx()
+    assert peer.captured_tx == [frames[0].data]
+    assert port.pool.in_use == 0
+    assert port.pool.allocated == port.pool.freed
+
+    drop_port = DpdkQueuePort(
+        mbuf_size=16,
+        pool_size=4,
+        rx_queues=1,
+        rx_desc_size=2,
+        tx_queues=1,
+        tx_desc_size=2,
+        max_segments=3,
+    )
+    drop_peer = DpdkQueuePeer(
+        drop_port, [_raw_frame(b"D" * 40, 0)], rss=DpdkRss(1)
+    )
+    drop_source = DpdkQueueSource(drop_port, drop_peer)
+    drop_sink = DpdkQueueVerdictSink(drop_source)
+    drop_got = drop_source.receive(1)
+    assert len(drop_got) == 1
+    assert drop_port.pool.in_use == 3
+    drop_sink.emit(_decision(drop_got[0].index, "drop"))
+    assert drop_sink.dropped_freed == 1
+    assert drop_port.pool.in_use == 0
+
+
+def test_pump_dpdk_queues_multi_segment_matches_live_reference():
+    ruleset = parse_rules_text(RULES)
+    ports = [80, 23, 53, 80]
+    payloads = [b"GET /" + b"A" * 96, b"B" * 120, b"C" * 40, b"D" * 60]
+    frames = [
+        _jumbo_frame(index, port, payload)
+        for index, (port, payload) in enumerate(zip(ports, payloads))
+    ]
+    reference = run_live(
+        LivePath(CpuBatchClassifier(ruleset)), frames, batch_size=2
+    )
+    port = DpdkQueuePort(
+        mbuf_size=64,
+        pool_size=24,
+        rx_queues=2,
+        rx_desc_size=4,
+        tx_queues=2,
+        tx_desc_size=4,
+        max_segments=3,
+    )
+    assert all(len(frame.data) <= port.max_frame_bytes for frame in frames)
+    assert sum(
+        (len(frame.data) + 63) // 64 for frame in frames
+    ) > len(frames)
+    peer = DpdkQueuePeer(port, frames, capture_tx=True)
+    source = DpdkQueueSource(port, peer)
+    sink = DpdkQueueVerdictSink(source)
+    path = LivePath(CpuBatchClassifier(ruleset))
+    loop = IngestLoop(
+        source, path, ring_capacity=8, batch_size=2, sink=sink
+    )
+    decisions = pump_dpdk_queues(loop, source)
+    assert len(decisions) == len(frames)
+    assert [
+        decision.to_dict()
+        for decision in sorted(decisions, key=lambda d: d.index)
+    ] == [decision.to_dict() for decision in reference]
+    passed = {d.index for d in decisions if d.passed}
+    assert sorted(peer.captured_tx) == sorted(
+        frame.data for frame in frames if frame.index in passed
+    )
+    metrics = dpdk_queue_metrics(port, peer, source, sink)
+    assert metrics["dpdk_mq_mbuf_segments"] == 3
+    assert metrics["dpdk_mq_segmented_frames"] == len(frames)
+    assert metrics["dpdk_mq_frames_received"] == len(frames)
+    assert metrics["dpdk_mq_frames_in_flight"] == 0
+    assert metrics["dpdk_mq_mbufs_in_use"] == 0
+    assert metrics["dpdk_mq_mbufs_allocated"] == metrics["dpdk_mq_mbufs_freed"]
+    assert peer.segmented_frames == len(frames)
+    assert source.exhausted
+
+
+def test_dpdk_mq_cli_mbuf_segments(tmp_path, capsys):
+    rules_path = tmp_path / "rules.yaml"
+    rules_path.write_text(RULES, encoding="utf-8")
+    frames = [
+        _jumbo_frame(0, 80, b"P" * 100),
+        _jumbo_frame(1, 23, b"D" * 100),
+    ]
+    pcap_path = tmp_path / "jumbo.pcap"
+    pcap_path.write_bytes(
+        pcapgen.pcap(
+            [(frame.ts_sec, frame.ts_frac, frame.data) for frame in frames]
+        )
+    )
+    json_args = [
+        "dpdk-mq-replay",
+        "--rules",
+        str(rules_path),
+        "--mbuf-size",
+        "64",
+        "--mbuf-segments",
+        "3",
+        "--pool-size",
+        "12",
+        "--batch-size",
+        "2",
+    ]
+    rc = main([*json_args, "--json", str(pcap_path)])
+    doc = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert doc["dpdk_mq_mbuf_size"] == 64
+    assert doc["dpdk_mq_mbuf_segments"] == 3
+    assert doc["dpdk_mq_segmented_frames"] == 2
+    assert doc["dpdk_mq_frames_received"] == 2
+    assert doc["dpdk_mq_enforced_passed"] == 1
+    assert doc["dpdk_mq_enforced_dropped"] == 1
+    assert doc["dpdk_mq_mbufs_in_use"] == 0
+    assert sum(q["segmented"] for q in doc["queues"]["rx"]) == 2
+
+    rc = main([*json_args, str(pcap_path)])
+    captured = capsys.readouterr()
+    assert rc == 0
+    dpdk_line = next(
+        line
+        for line in captured.out.splitlines()
+        if line.startswith("DPDK-MQ: ")
+    )
+    assert dpdk_line.endswith(", 2 segmented")
+
+    # Default single-segment mbufs reject jumbo frames with a clear error.
+    rc = main(
+        [
+            "dpdk-mq-replay",
+            "--rules",
+            str(rules_path),
+            "--mbuf-size",
+            "64",
+            str(pcap_path),
+        ]
+    )
+    assert rc == 2
+    assert "mbuf capacity" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        main(
+            [
+                "dpdk-mq-replay",
+                "--rules",
+                str(rules_path),
+                "--mbuf-segments",
+                "0",
+                str(pcap_path),
+            ]
+        )

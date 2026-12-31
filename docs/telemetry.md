@@ -357,7 +357,8 @@ include_build_info=True)` builds samples from a `dpdk_metrics()` mapping
 `dpdk_queue_model_metrics(summary, *, engine="cpu-live", version=None,
 include_build_info=True)` builds samples from a `dpdk_queue_metrics()`
 mapping (the multi-queue DPDK RSS port model: shared mbuf pool, RSS
-steering, queue-affine TX). Every sample carries the `engine` label; the
+steering, multi-segment mbuf chains for jumbo frames, queue-affine TX).
+Every sample carries the `engine` label; the
 command `firebreak dpdk-mq-replay` exports this family with the
 live-path and ingest families (`--prometheus`, `--dashboard`,
 `--otlp-file`, and `--serve`).
@@ -365,6 +366,7 @@ live-path and ingest families (`--prometheus`, `--dashboard`,
 | Summary key | Prometheus metric | Type |
 | --- | --- | --- |
 | `dpdk_mq_mbuf_size` | `firebreak_dpdk_mq_mbuf_size` | gauge |
+| `dpdk_mq_mbuf_segments` | `firebreak_dpdk_mq_mbuf_segments` | gauge |
 | `dpdk_mq_pool_size` | `firebreak_dpdk_mq_pool_size` | gauge |
 | `dpdk_mq_rx_queues` | `firebreak_dpdk_mq_rx_queues` | gauge |
 | `dpdk_mq_tx_queues` | `firebreak_dpdk_mq_tx_queues` | gauge |
@@ -379,6 +381,7 @@ live-path and ingest families (`--prometheus`, `--dashboard`,
 | `dpdk_mq_rss_fallbacks` | `firebreak_dpdk_mq_rss_fallbacks_total` | counter |
 | `dpdk_mq_peer_offered` | `firebreak_dpdk_mq_peer_offered_total` | counter |
 | `dpdk_mq_peer_delivered` | `firebreak_dpdk_mq_peer_delivered_total` | counter |
+| `dpdk_mq_segmented_frames` | `firebreak_dpdk_mq_segmented_frames_total` | counter |
 | `dpdk_mq_peer_tx_consumed` | `firebreak_dpdk_mq_peer_tx_consumed_total` | counter |
 | `dpdk_mq_peer_tx_bytes` | `firebreak_dpdk_mq_peer_tx_bytes_total` | counter |
 | `dpdk_mq_peer_rx_missed` | `firebreak_dpdk_mq_peer_rx_missed_total` | counter |

@@ -29,39 +29,56 @@ The matching CLI is `firebreak dpdk-mq-replay`.
 
 ## Port, peer, source, and sink
 
-- `DpdkQueuePort(mbuf_size, pool_size, rx_queues, rx_desc_size, tx_queues, tx_desc_size)`
+- `DpdkQueuePort(mbuf_size, pool_size, rx_queues, rx_desc_size, tx_queues, tx_desc_size, max_segments=1)`
   owns one shared `MbufPool` and per-queue `DpdkRxRing`/`DpdkTxRing` lists.
   `refill_rx(queue, count)` draws from the shared pool and records
   `refill_shortfalls[queue]`; `rx_burst(queue, max_packets)` consumes ready RX
-  descriptors; `tx_burst(queue, descriptors)` validates ownership and returns
-  how many descriptors fit. RX queue `q` maps to TX queue
-  `q % tx_queues` (`tx_queue_for_rx`).
+  descriptors; `tx_burst(queue, descriptors)` validates ownership, chain length
+  (`max_segments`), and length against the chain capacity, and returns how many
+  descriptors fit. RX queue `q` maps to TX queue `q % tx_queues`
+  (`tx_queue_for_rx`). `max_segments` (default 1) caps how many mbufs a frame
+  may chain, so `max_frame_bytes = mbuf_size * max_segments`.
 - `DpdkQueuePeer(port, frames, rss=..., capture_tx=...)` simulates the NIC/PMD.
-  Frames are hashed once when offered and queued for their RX queue. `deliver`
-  moves the head pending frame into its RX ring when a descriptor and an mbuf
-  are available; a full RX queue counts `rx_missed[queue]` and a dry pool counts
+  Frames are hashed once when offered and queued for their RX queue; a frame
+  larger than `max_frame_bytes` is rejected with `ValueError`. `deliver` moves
+  the head pending frame into its RX ring when a descriptor and an mbuf are
+  available; a full RX queue counts `rx_missed[queue]` and a dry pool counts
   `rx_nombuf[queue]`, leaving that frame pending (head-of-line blocking, like a
-  stopped queue). `poll_tx` drains TX queues round-robin, captures payloads when
-  requested, frees transmitted mbufs, and records per-queue TX traffic.
+  stopped queue). Frames spanning more than one mbuf allocate and link extra
+  tail segments from the shared pool, write the payload across the chain, and
+  increment `segmented_frames` and `segmented_frames_by_queue[queue]`; a chain
+  allocation shortfall counts `rx_nombuf[queue]` and leaves the frame pending.
+  `poll_tx` drains TX queues round-robin, captures payloads when requested,
+  reads and frees whole transmitted mbuf chains, and records per-queue TX
+  traffic.
 - `DpdkQueueSource` implements the ingest `FrameSource` contract. Each
   `receive(max_frames)` drains TX, delivers pending frames, then bursts ready
-  descriptors round-robin across RX queues. In-flight ownership is tracked as
-  `(rx_queue, mbuf, length)` per frame index. `exhausted` means no frame is
+  descriptors round-robin across RX queues; payloads are read across mbuf
+  chains. In-flight ownership is tracked as `(rx_queue, mbuf, length)` per frame
+  index (the head mbuf identifies the chain). `exhausted` means no frame is
   pending and every RX queue is empty. Frames received can arrive in RX poll
   order, which is not necessarily pcap order once more than one RX queue is in
   use.
 - `DpdkQueueVerdictSink` implements `VerdictSink` with queue affinity. A `pass`
   decision attempts a TX burst on the RX queue's mapped TX queue; if that TX
   ring is full it drains queued TX descriptors through the peer and retries
-  once, then frees the mbuf fail-closed and increments `tx_full_drops` if still
-  blocked. A `drop` decision frees the mbuf immediately. Decisions with no
-  in-flight frame are closed and counted as `unmatched_decisions`.
+  once, then frees the whole mbuf chain fail-closed and increments
+  `tx_full_drops` if still blocked. A `drop` decision frees the whole mbuf chain
+  immediately. Decisions with no in-flight frame are closed and counted as
+  `unmatched_decisions`.
 - `pump_dpdk_queues(loop, source)` runs `IngestLoop` until the source is
   exhausted and then drains every TX queue so all mbufs return to the pool.
 
 `dpdk_queue_metrics(port, peer, source, sink)` flattens configuration and
-counters as `dpdk_mq_*` keys; `queue_metrics(port, peer, source)` returns
-per-RX-queue and per-TX-queue dictionaries for reports and JSON output.
+counters as `dpdk_mq_*` keys, including `dpdk_mq_mbuf_segments` (the port's
+`max_segments`) and `dpdk_mq_segmented_frames`; `queue_metrics(port, peer,
+source)` returns per-RX-queue and per-TX-queue dictionaries for reports and
+JSON output, with a per-RX-queue `segmented` counter.
+
+Multi-segment chains let jumbo frames traverse the RSS multi-queue path
+without copying: each frame holds one mbuf per `mbuf_size` chunk from the
+shared pool, so pool and ring pressure scale with frame size. With the
+default `max_segments=1` the model's behavior is unchanged.
 
 ## CLI
 
@@ -69,16 +86,26 @@ per-RX-queue and per-TX-queue dictionaries for reports and JSON output.
 firebreak dpdk-mq-replay --rules rules.yaml \
   --rx-queues 4 --tx-queues 2 --rx-desc-size 64 --tx-desc-size 64 \
   --mbuf-size 2048 --pool-size 256 sample.pcap
+firebreak dpdk-mq-replay --rules rules.yaml \
+  --mbuf-size 512 --mbuf-segments 3 --pool-size 256 jumbo.pcap
 firebreak dpdk-mq-replay --rules rules.yaml --engine gpu --json sample.pcap
 ```
 
 The command shares `--batch-size`, `--ring-capacity`, `--max-inflight`,
 `--quarantine-after`, `--threads`, and `--engine cpu|gpu` with the other replay
-commands. Text output prints decisions, live-path metrics, the ingest ring line,
+commands, and `--mbuf-segments N` (default 1) sets the port's `max_segments`.
+Text output prints decisions, live-path metrics, the ingest ring line,
 and a `DPDK-MQ:` summary such as:
 
 ```
 DPDK-MQ: 5 received, 3 transmitted, 2 dropped, 0 tx-full drops, 0 of 8 x 256-byte mbufs in use, 2 RX / 2 TX queues, 1 RSS fallbacks
+```
+
+When any frame was delivered as a multi-segment chain, the line ends with
+`, N segmented`:
+
+```
+DPDK-MQ: 2 received, 1 transmitted, 1 dropped, 0 tx-full drops, 0 of 12 x 64-byte mbufs in use, 2 RX / 2 TX queues, 0 RSS fallbacks, 2 segmented
 ```
 
 `--json` emits one document with the engine/GPU name, replay settings, every
@@ -101,7 +128,11 @@ With `--serve` the same combined samples are served over HTTP on `/metrics`,
   RSS fallback steering, shared-pool refill shortfalls, per-queue RX stalls,
   dry-pool stalls, round-robin RX bursts, synthetic metadata, queue-affine TX,
   TX-full drain/retry and fail-closed drops, unmatched decisions, shutdown
-  ownership, and the CLI text/JSON/error paths on the CPU reference;
+  ownership, multi-segment chains (capacity validation, shared-pool chain
+  allocation, jumbo delivery/read/TX round-trip, pool exhaustion mid-chain,
+  chain freeing on drop and TX-full, jumbo pipeline parity with `run_live`,
+  and `--mbuf-segments` CLI text/JSON/error paths), and the CLI
+  text/JSON/error paths on the CPU reference;
   `tests/test_telemetry_pipeline.py` covers `dpdk_queue_model_metrics`,
   CLI Prometheus/dashboard/OTLP exports, and export error paths;
   `tests/test_pipeline_serve.py` covers `dpdk-mq-replay --serve` (flag
@@ -109,12 +140,14 @@ With `--serve` the same combined samples are served over HTTP on `/metrics`,
   `--json` stdout, `--prometheus` parity, and ephemeral-port CLI).
 - `tests/test_gpu_dpdkqueue.py` runs the same stack and CLI on the RTX 3090
   with the GPU engine and checks decisions, queue counters, transmitted
-  payloads, and mbuf ownership match the CPU reference (4 passed on 2026-12-30,
-  GPU: NVIDIA GeForce RTX 3090), and `tests/test_gpu_pipeline_export.py`
+  payloads, and mbuf ownership match the CPU reference, including
+  multi-segment jumbo frames and `--mbuf-segments` CLI parity (6 passed on
+  2026-12-31, GPU: NVIDIA GeForce RTX 3090), and
+  `tests/test_gpu_pipeline_export.py`
   checks GPU/CPU export parity for the `firebreak_dpdk_mq_*` family, and
   `tests/test_gpu_pipeline_serve.py` covers `dpdk-mq-replay --engine gpu
   --serve` with the `gpu-live` label, `firebreak_live_gpu_info`, and clean
   `--json` stdout.
-- Still open: a real DPDK/EAL adapter with real queues, multi-segment mbufs,
-  hardware offload/descriptor-status flags, and this model
+- Still open: a real DPDK/EAL adapter with real queues, hardware
+  offload/descriptor-status flags, and this model
   (`dpdk_model_metrics` does not yet include `dpdk_mq_*`).

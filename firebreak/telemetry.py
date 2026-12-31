@@ -1234,6 +1234,8 @@ DPDK_METRIC_SPECS: tuple[tuple[str, str, str, str], ...] = (
 DPDK_QUEUE_METRIC_SPECS: tuple[tuple[str, str, str, str], ...] = (
     ("dpdk_mq_mbuf_size", "firebreak_dpdk_mq_mbuf_size", GAUGE,
      "Mbuf data size in bytes."),
+    ("dpdk_mq_mbuf_segments", "firebreak_dpdk_mq_mbuf_segments", GAUGE,
+     "Maximum mbuf segments chained per frame."),
     ("dpdk_mq_pool_size", "firebreak_dpdk_mq_pool_size", GAUGE,
      "Shared mbuf pool size."),
     ("dpdk_mq_rx_queues", "firebreak_dpdk_mq_rx_queues", GAUGE,
@@ -1254,6 +1256,9 @@ DPDK_QUEUE_METRIC_SPECS: tuple[tuple[str, str, str, str], ...] = (
      "Frames offered to the simulated multi-queue peer."),
     ("dpdk_mq_peer_delivered", "firebreak_dpdk_mq_peer_delivered_total",
      COUNTER, "Frames delivered into per-queue RX rings."),
+    ("dpdk_mq_segmented_frames",
+     "firebreak_dpdk_mq_segmented_frames_total", COUNTER,
+     "Frames delivered as multi-segment mbuf chains."),
     ("dpdk_mq_peer_pending", "firebreak_dpdk_mq_peer_pending", GAUGE,
      "Frames the peer still holds."),
     ("dpdk_mq_peer_tx_consumed", "firebreak_dpdk_mq_peer_tx_consumed_total",

@@ -179,3 +179,14 @@ The multi-queue DPDK HTTP scrape endpoint (`firebreak dpdk-mq-replay
 and clean `--json` stdout for `dpdk-mq-replay`), `tests/test_pipeline_serve.py`
 25 passed on the CPU reference, `tests/test_gpu_dpdkqueue.py` 4 passed, the
 full suite 773 passed, and flake8 clean.
+
+
+The multi-segment mbuf chain support in the multi-queue DPDK model
+(`DpdkQueuePort(max_segments=3)` and `firebreak dpdk-mq-replay --mbuf-segments 3`)
+is verified on the RTX 3090 through `tests/test_gpu_dpdkqueue.py`: jumbo frames
+span multiple mbuf segments on the GPU engine and match the CPU reference for
+decisions, queue counters, and transmitted payloads, and the CLI JSON/text
+outputs match. Verified on 2026-12-31: `tests/test_gpu_dpdkqueue.py` 6 passed
+(GPU: NVIDIA GeForce RTX 3090), `tests/test_dpdkqueue.py` 17 passed,
+`tests/test_telemetry_pipeline.py` 17 passed, the full suite 807 passed, and
+flake8 clean.
