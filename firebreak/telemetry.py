@@ -1124,6 +1124,148 @@ XDP_ACTION_METRIC_SPECS: tuple[tuple[str, str, str, str], ...] = (
      "Drop verdicts whose mark flag was ignored."),
 )
 
+XDP_ADAPTER_METRIC_SPECS: tuple[tuple[str, str, str, str], ...] = (
+    ("pump.chunk_size", "firebreak_xdp_adapter_chunk_size", GAUGE,
+     "UMEM chunk size in bytes."),
+    ("pump.chunk_count", "firebreak_xdp_adapter_chunk_count", GAUGE,
+     "UMEM chunk count."),
+    ("pump.free_chunks", "firebreak_xdp_adapter_umem_free_chunks", GAUGE,
+     "UMEM chunks currently free."),
+    ("pump.owned_chunks", "firebreak_xdp_adapter_umem_owned_chunks", GAUGE,
+     "UMEM chunks currently owned by the pump."),
+    ("source.receives", "firebreak_xdp_adapter_source_receives_total",
+     COUNTER, "Adapter receives."),
+    ("source.frames_received",
+     "firebreak_xdp_adapter_frames_received_total", COUNTER,
+     "Frames received from the AF_XDP pump source."),
+    ("source.empty_receives",
+     "firebreak_xdp_adapter_source_empty_receives_total", COUNTER,
+     "Adapter receives that returned no frames."),
+    ("source.poll_ready", "firebreak_xdp_adapter_source_poll_ready_total",
+     COUNTER, "Source polls that found the RX ring ready."),
+    ("source.fill_posted",
+     "firebreak_xdp_adapter_source_fill_posted_total", COUNTER,
+     "FILL ring entries posted by the source."),
+    ("source.completions_recycled",
+     "firebreak_xdp_adapter_source_completions_recycled_total", COUNTER,
+     "Completion entries recycled by the source."),
+    ("source.in_flight", "firebreak_xdp_adapter_frames_in_flight", GAUGE,
+     "Frames received by the source but not yet consumed."),
+    ("source.exhausted", "firebreak_xdp_adapter_source_exhausted", GAUGE,
+     "Whether the source has exhausted its idle polls (0 or 1)."),
+    ("source.closed", "firebreak_xdp_adapter_source_closed", GAUGE,
+     "Whether the source's socket session is closed (0 or 1)."),
+    ("sink.adapter_transmitted",
+     "firebreak_xdp_adapter_transmitted_total", COUNTER,
+     "Frames transmitted through the AF_XDP pump sink."),
+    ("sink.adapter_dropped_freed",
+     "firebreak_xdp_adapter_dropped_freed_total", COUNTER,
+     "Frames dropped and freed by the pump sink."),
+    ("sink.adapter_tx_full_drops",
+     "firebreak_xdp_adapter_tx_full_drops_total", COUNTER,
+     "Frames dropped because the TX ring was full."),
+    ("sink.adapter_unmatched_decisions",
+     "firebreak_xdp_adapter_unmatched_decisions_total", COUNTER,
+     "Decisions that did not match a queued frame."),
+    ("sink.adapter_logged", "firebreak_xdp_adapter_logged_total", COUNTER,
+     "Frames transmitted with the log flag set."),
+    ("sink.adapter_marked", "firebreak_xdp_adapter_marked_total", COUNTER,
+     "Frames transmitted with the mark flag set."),
+    ("sink.adapter_verdict_map_slots",
+     "firebreak_xdp_adapter_verdict_map_slots", GAUGE,
+     "Adapter verdict map slots (0 when disabled)."),
+    ("sink.adapter_verdict_published",
+     "firebreak_xdp_adapter_verdict_published_total", COUNTER,
+     "Adapter decisions published into the verdict map."),
+    ("sink.adapter_verdict_map_overwrites",
+     "firebreak_xdp_adapter_verdict_map_overwrites_total", COUNTER,
+     "Adapter verdict map writes that replaced an occupied slot."),
+    ("sink.adapter_verdict_invalid_decisions",
+     "firebreak_xdp_adapter_verdict_invalid_decisions_total", COUNTER,
+     "Adapter decisions mapped fail-closed because of an unknown action."),
+    ("sink.adapter_verdict_fail_closed_drops",
+     "firebreak_xdp_adapter_verdict_fail_closed_drops_total", COUNTER,
+     "Adapter fail-closed drops from verdict checks."),
+    ("sink.adapter_verdict_missing_verdicts",
+     "firebreak_xdp_adapter_verdict_missing_verdicts_total", COUNTER,
+     "Adapter fail-closed drops for frames with no verdict map entry."),
+    ("sink.adapter_verdict_stale_verdicts",
+     "firebreak_xdp_adapter_verdict_stale_verdicts_total", COUNTER,
+     "Adapter fail-closed drops for entries from another generation."),
+    ("sink.adapter_verdict_mismatched_verdicts",
+     "firebreak_xdp_adapter_verdict_mismatched_verdicts_total", COUNTER,
+     "Adapter fail-closed drops for mismatched verdict map entries."),
+    ("sink.adapter_verdict_invalid_actions",
+     "firebreak_xdp_adapter_verdict_invalid_actions_total", COUNTER,
+     "Adapter fail-closed drops for invalid verdict map actions."),
+    ("pump.fill_posted",
+     "firebreak_xdp_adapter_pump_fill_posted_total", COUNTER,
+     "FILL ring entries posted by the pump."),
+    ("pump.rx_consumed",
+     "firebreak_xdp_adapter_pump_rx_consumed_total", COUNTER,
+     "RX ring descriptors consumed by the pump."),
+    ("pump.rx_bytes", "firebreak_xdp_adapter_pump_rx_bytes_total",
+     COUNTER, "Frame bytes consumed from the RX ring."),
+    ("pump.tx_submitted",
+     "firebreak_xdp_adapter_pump_tx_submitted_total", COUNTER,
+     "TX descriptors submitted by the pump."),
+    ("pump.tx_bytes", "firebreak_xdp_adapter_pump_tx_bytes_total",
+     COUNTER, "Frame bytes submitted to the TX ring."),
+    ("pump.completions_recycled",
+     "firebreak_xdp_adapter_pump_completions_recycled_total", COUNTER,
+     "Completion descriptors recycled by the pump."),
+    ("pump.chunks_freed",
+     "firebreak_xdp_adapter_pump_chunks_freed_total", COUNTER,
+     "UMEM chunks freed by the pump."),
+    ("pump.alloc_failures",
+     "firebreak_xdp_adapter_pump_alloc_failures_total", COUNTER,
+     "Frames dropped by the pump because no UMEM chunk was free."),
+    ("pump.kicks", "firebreak_xdp_adapter_pump_kicks_total", COUNTER,
+     "Socket kicks issued by the pump."),
+    ("pump.polls", "firebreak_xdp_adapter_pump_polls_total", COUNTER,
+     "Socket polls issued by the pump."),
+    ("pump.timed_out_polls",
+     "firebreak_xdp_adapter_pump_timed_out_polls_total", COUNTER,
+     "Pump polls that timed out."),
+    ("pump.poll_ready",
+     "firebreak_xdp_adapter_pump_poll_ready_total", COUNTER,
+     "Pump polls that found the RX ring ready."),
+    ("kernel.frames_queued",
+     "firebreak_xdp_adapter_kernel_frames_queued_total", COUNTER,
+     "Frames queued into the simulated kernel RX ring."),
+    ("kernel.frames_pending",
+     "firebreak_xdp_adapter_kernel_frames_pending", GAUGE,
+     "Frames still pending in the simulated kernel."),
+    ("kernel.delivered",
+     "firebreak_xdp_adapter_kernel_delivered_total", COUNTER,
+     "Frames delivered by the simulated kernel."),
+    ("kernel.tx_consumed",
+     "firebreak_xdp_adapter_kernel_tx_consumed_total", COUNTER,
+     "TX descriptors consumed by the simulated kernel."),
+    ("kernel.completions_posted",
+     "firebreak_xdp_adapter_kernel_completions_posted_total", COUNTER,
+     "Completion descriptors posted by the simulated kernel."),
+    ("kernel.captured_tx_frames",
+     "firebreak_xdp_adapter_kernel_captured_tx_frames", GAUGE,
+     "Frames captured from the TX ring by the simulated kernel."),
+    ("kernel.captured_tx_bytes",
+     "firebreak_xdp_adapter_kernel_captured_tx_bytes", GAUGE,
+     "Bytes captured from the TX ring by the simulated kernel."),
+    ("kernel.kicks", "firebreak_xdp_adapter_kernel_kicks_total", COUNTER,
+     "Socket kicks seen by the simulated kernel."),
+    ("kernel.polls", "firebreak_xdp_adapter_kernel_polls_total", COUNTER,
+     "Socket polls seen by the simulated kernel."),
+    ("kernel.poll_timeouts",
+     "firebreak_xdp_adapter_kernel_poll_timeouts_total", COUNTER,
+     "Poll timeouts recorded by the simulated kernel."),
+    ("kernel.closed", "firebreak_xdp_adapter_kernel_closed", GAUGE,
+     "Whether the simulated kernel socket is closed (0 or 1)."),
+)
+
+_XDP_ADAPTER_BOOL_KEYS = frozenset(
+    {"source.exhausted", "source.closed", "kernel.closed"}
+)
+
 DPDK_METRIC_SPECS: tuple[tuple[str, str, str, str], ...] = (
     ("dpdk_mbuf_size", "firebreak_dpdk_mbuf_size", GAUGE,
      "Mbuf data size in bytes."),
@@ -1452,6 +1594,66 @@ def xdp_action_model_metrics(
     samples = _summary_samples(
         summary, XDP_ACTION_METRIC_SPECS, labels, "XDP action shim"
     )
+    if include_build_info:
+        samples.append(_build_info_sample(version))
+    return samples
+
+
+def xdp_adapter_metrics(
+    source: Mapping[str, Any],
+    sink: Mapping[str, Any],
+    pump: Mapping[str, Any],
+    kernel: Mapping[str, Any],
+    *,
+    engine: str = DEFAULT_XDP_ENGINE,
+    version: str | None = None,
+    include_build_info: bool = True,
+) -> list[Metric]:
+    """Build exporter metrics from the AF_XDP pump adapter stats.
+
+    Takes the mappings from ``XdpPumpSource.stats()``, ``XdpPumpSink.metrics()``,
+    ``XdpRingPump.stats()``, and ``SimulatedXdpKernel.to_dict()``. Configuration
+    gauges plus source, sink, pump, verdict shim, and simulated-kernel counters
+    all carry an ``engine`` label. Boolean source/kernel flags are exported as
+    0/1 gauges. Pass ``include_build_info=False`` when combining families into
+    one scrape.
+    """
+    sections = {
+        "source": source,
+        "sink": sink,
+        "pump": pump,
+        "kernel": kernel,
+    }
+    for name, section in sections.items():
+        if not isinstance(section, Mapping):
+            raise ValueError(
+                f"xdp-adapter {name} metrics must be a mapping, "
+                f"got {type(section).__name__}"
+            )
+    keys = tuple(spec[0] for spec in XDP_ADAPTER_METRIC_SPECS)
+    _require_summary_keys("xdp-adapter", sections, keys)
+    labels = (("engine", engine),)
+    samples: list[Metric] = []
+    for key, name, kind, help_text in XDP_ADAPTER_METRIC_SPECS:
+        raw = _lookup_summary(sections, key)
+        if key in _XDP_ADAPTER_BOOL_KEYS:
+            if not isinstance(raw, bool):
+                raise ValueError(
+                    f"xdp-adapter metric {key!r} must be a boolean, "
+                    f"got {raw!r}"
+                )
+            value: int | float = 1 if raw else 0
+        else:
+            value = _check_number("xdp-adapter", key, raw)
+        samples.append(
+            Metric(
+                name=name,
+                value=value,
+                kind=kind,
+                help_text=help_text,
+                labels=labels,
+            )
+        )
     if include_build_info:
         samples.append(_build_info_sample(version))
     return samples

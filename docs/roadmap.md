@@ -154,7 +154,10 @@ on the RTX 3090; `XdpPumpSink` can also route decisions through the kernel
 verdict shim (`verdict_path=...`, generation-tagged entries,
 `adapter_verdict_*` counters). The adapter can also be replayed from the CLI over the reusable simulated
 kernel (`firebreak.xdpsim.SimulatedXdpKernel`, `firebreak xdp-adapter`)
-against the CPU reference and the RTX 3090.The eBPF instruction model for the verdict
+against the CPU reference and the RTX 3090, and exports live-path plus
+`xdp_adapter_metrics(source, sink, pump, kernel)` families with
+`--prometheus`/`--dashboard`/`--otlp-file` and serves them with `--serve`.
+The eBPF instruction model for the verdict
 program is implemented in `firebreak.xdpprogram` / `firebreak xdp-program`
 (see [xdp-program.md](xdp-program.md)): 8-byte rBPF/eBPF instruction codecs,
 a label-resolving assembler and disassembler, the 16-byte verdict map value,

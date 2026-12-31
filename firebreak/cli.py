@@ -130,6 +130,7 @@ from .telemetry import (
     stream_metrics,
     validate_otlp_endpoint,
     xdp_action_model_metrics,
+    xdp_adapter_metrics,
     xdp_model_metrics,
     write_dashboard,
     write_otlp,
@@ -1167,6 +1168,8 @@ def build_parser() -> argparse.ArgumentParser:
             "and simulated-kernel metrics"
         ),
     )
+    _add_stage_export_arguments(xdp_adapter_parser)
+    _add_serve_arguments(xdp_adapter_parser)
     xdp_adapter_parser.add_argument(
         "pcap", metavar="PCAP", help="classic pcap file to replay"
     )
@@ -4370,6 +4373,8 @@ def _run_xdp_replay(args: argparse.Namespace) -> int:
 
 
 def _run_xdp_adapter(args: argparse.Namespace) -> int:
+    if _serve_seconds_requires_serve(args):
+        return 2
     try:
         ruleset = load_rules_file(args.rules)
     except RuleError as exc:
@@ -4484,6 +4489,30 @@ def _run_xdp_adapter(args: argparse.Namespace) -> int:
     kernel_stats = kernel.to_dict()
     live_metrics = path.metrics()
 
+    samples: list[Any] = []
+    if (
+        args.prometheus
+        or args.dashboard
+        or args.otlp_file
+        or args.serve is not None
+    ):
+        samples = live_path_metrics(live_metrics, engine=engine, gpu=gpu_name)
+        samples.extend(
+            xdp_adapter_metrics(
+                source_stats,
+                sink_metrics,
+                pump_stats,
+                kernel_stats,
+                engine=engine,
+                include_build_info=False,
+            )
+        )
+        if not _write_stage_exports(samples, args):
+            return 1
+    server, serving = _start_metrics_server(args, samples)
+    if not serving:
+        return 1
+
     if args.json:
         document = {
             "engine": engine,
@@ -4536,6 +4565,7 @@ def _run_xdp_adapter(args: argparse.Namespace) -> int:
         if sink_metrics["adapter_verdict_map_slots"]:
             print(format_verdict_shim_line(sink_metrics, "adapter"))
     sys.stdout.flush()
+    _wait_on_metrics_server(server, args)
     return 0
 
 

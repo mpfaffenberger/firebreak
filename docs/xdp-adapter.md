@@ -107,7 +107,8 @@ firebreak xdp-adapter --rules FILE [--engine cpu|gpu] [--batch-size N]
   [--max-polls N] [--idle-polls N] [--max-inflight N]
   [--quarantine-after N] [--verdict-map-slots N] [--chunk-size N]
   [--chunks N] [--rx-ring-size N] [--tx-ring-size N] [--threads N]
-  [--json] PCAP
+  [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE]
+  [--serve [HOST:]PORT [--serve-seconds N]] PCAP
 ```
 
 The CLI loads the YAML rules and classic pcap, plans one AF_XDP socket
@@ -136,6 +137,19 @@ Text output prints one decision line per frame, the live-path metrics
 `2` with `error: ...` on stderr; a missing pcap or a runtime/teardown failure
 exits `1`.
 
+With `--prometheus FILE`, `--dashboard FILE`, `--otlp-file FILE`, or
+`--serve [HOST:]PORT` the CLI builds live-path samples
+(`live_path_metrics(live_metrics, engine=engine, gpu=gpu_name)`) plus the
+AF_XDP adapter family (`xdp_adapter_metrics(source_stats, sink_metrics,
+pump_stats, kernel_stats, engine=engine, include_build_info=False)`), with
+one `firebreak_build_info` in the combined export. Export files are written
+before stdout output; `--serve` serves the same final snapshot over HTTP on
+`/metrics`, `/`, `/dashboard`, and `/healthz` and prints the scrape URL to
+stderr so `--json` stdout stays one JSON document. `--serve-seconds` without
+`--serve` exits `2`; bind/write failures exit `1` with `error: ...` and no
+stdout output. The exported family is documented in
+[telemetry.md](telemetry.md).
+
 ## Testing on the RTX 3090 host
 
 The syscall boundary stays injectable, so the adapter runs offline on Windows
@@ -162,15 +176,23 @@ allocated `ctypes` buffers:
   service, close, `to_dict`, bad boundary calls) and the `firebreak
   xdp-adapter` CLI: text and JSON output, decision parity with `xdp-replay`,
   the verdict-shim flag, an empty pcap, and error exit codes.
+- `tests/test_telemetry_xdp_adapter.py` covers the adapter metric family
+  (spec names/kinds, value mapping, boolean gauges, validation, renderers)
+  and the `xdp-adapter` `--prometheus`/`--dashboard`/`--otlp-file` exports
+  and error paths; `tests/test_pipeline_serve.py` covers serving it and
+  `--prometheus`/`--serve` byte parity.
 - `tests/test_gpu_xdpadapter.py` classifies the adapter-received frames on the
   RTX 3090 with `GpuBatchClassifier` and asserts the same decisions, captured
   TX payloads, sink counters, chunk state, and live-path metrics as the CPU
   reference, both with and without the kernel verdict shim enabled, plus an
-  end-to-end `xdp-adapter --engine gpu` CLI run compared with the CPU CLI.
+  end-to-end `xdp-adapter --engine gpu` CLI run compared with the CPU CLI;
+  `tests/test_gpu_pipeline_export.py` and `tests/test_gpu_pipeline_serve.py`
+  add real RTX 3090 adapter export and scrape tests.
 
 ```
 python -m pytest tests/test_xdpsim.py tests/test_xdpadapter.py -q
-python -m pytest tests/test_gpu_xdpadapter.py -v
+python -m pytest tests/test_telemetry_xdp_adapter.py tests/test_pipeline_serve.py -q
+python -m pytest tests/test_gpu_xdpadapter.py tests/test_gpu_pipeline_export.py tests/test_gpu_pipeline_serve.py -v
 ```
 
 ## Out of scope

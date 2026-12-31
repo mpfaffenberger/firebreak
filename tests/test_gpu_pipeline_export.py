@@ -238,6 +238,69 @@ def test_gpu_dpdk_replay_exports(tmp_path, capsys):
 
 
 @requires_gpu
+def test_gpu_xdp_adapter_exports(tmp_path, capsys):
+    rules, pcap_path = _cli_fixtures(tmp_path)
+
+    def builder(engine, prom, dash, otlp):
+        argv = [
+            "xdp-adapter",
+            "--rules",
+            str(rules),
+            "--engine",
+            engine,
+            "--batch-size",
+            "2",
+            "--verdict-map-slots",
+            "16",
+            "--json",
+            "--prometheus",
+            str(prom),
+        ]
+        if dash:
+            argv += ["--dashboard", str(dash)]
+        if otlp:
+            argv += ["--otlp-file", str(otlp)]
+        return argv + [str(pcap_path)]
+
+    cpu_doc, gpu_doc, gpu_name, prom, dash, otlp = _run_pair(
+        builder, tmp_path, capsys
+    )
+    assert gpu_doc["source"]["frames_received"] == 5
+    assert (
+        gpu_doc["source"]["frames_received"]
+        == cpu_doc["source"]["frames_received"]
+    )
+    assert gpu_doc["sink"] == cpu_doc["sink"]
+    assert (
+        gpu_doc["kernel"]["captured_tx_bytes"]
+        == cpu_doc["kernel"]["captured_tx_bytes"]
+    )
+    text = prom.read_text(encoding="utf-8")
+    assert (
+        'firebreak_xdp_adapter_frames_received_total{engine="gpu-live"} 5'
+        in text
+    )
+    assert (
+        'firebreak_xdp_adapter_kernel_delivered_total{engine="gpu-live"} 5'
+        in text
+    )
+    assert (
+        'firebreak_xdp_adapter_verdict_published_total{engine="gpu-live"} 5'
+        in text
+    )
+    assert (
+        f'firebreak_live_gpu_info{{engine="gpu-live",gpu="{gpu_name}"}} 1'
+        in text
+    )
+    page = dash.read_text(encoding="utf-8")
+    assert "firebreak_xdp_adapter_chunk_size" in page
+    assert "firebreak_xdp_adapter_pump_rx_consumed_total" in page
+    names = _otlp_metric_names(otlp)
+    assert "firebreak_xdp_adapter_frames_received_total" in names
+    assert "firebreak_xdp_adapter_verdict_published_total" in names
+
+
+@requires_gpu
 def test_gpu_dpdk_mq_replay_exports(tmp_path, capsys):
     rules, pcap_path = _cli_fixtures(tmp_path)
 

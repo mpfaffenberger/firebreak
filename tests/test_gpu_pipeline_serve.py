@@ -38,12 +38,20 @@ rules:
     protocol: icmp
 """
 
-COMMANDS = ("ingest", "xdp-replay", "xdp-apply", "dpdk-replay", "dpdk-mq-replay")
+COMMANDS = (
+    "ingest",
+    "xdp-replay",
+    "xdp-apply",
+    "xdp-adapter",
+    "dpdk-replay",
+    "dpdk-mq-replay",
+)
 
 GPU_MARKERS = {
     "ingest": "firebreak_ingest_ring_capacity",
     "xdp-replay": "firebreak_xdp_chunk_size",
     "xdp-apply": "firebreak_xdp_action_map_slots",
+    "xdp-adapter": "firebreak_xdp_adapter_chunk_size",
     "dpdk-replay": "firebreak_dpdk_mbuf_size",
     "dpdk-mq-replay": "firebreak_dpdk_mq_mbuf_size",
 }

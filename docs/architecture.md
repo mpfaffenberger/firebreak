@@ -157,9 +157,9 @@ Firebreak is an experimental GPU-accelerated packet classifier and intrusion-det
   --prometheus/--dashboard/--otlp-file` treating the suite, check, and
   benchmark-engine labels as first-class exporter series (decision 27); see
   [telemetry.md](telemetry.md) and [bench-suite.md](bench-suite.md). The
-  pipeline commands `ingest`, `xdp-replay`, `xdp-apply`, `dpdk-replay`, and
-  `dpdk-mq-replay` serve their combined samples over HTTP with
-  `--serve [HOST:]PORT` / `--serve-seconds N` (decision 32), and the stage
+  pipeline commands `ingest`, `xdp-replay`, `xdp-apply`, `xdp-adapter`,
+  `dpdk-replay`, and `dpdk-mq-replay` serve their combined samples over HTTP
+  with `--serve [HOST:]PORT` / `--serve-seconds N` (decision 32), and the stage
   commands `flows`, `nat`, `scan`, and `stream-scan` serve their stage
   metric families the same way (decision 33).
 
@@ -1027,6 +1027,26 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     retry, fault, and backpressure paths) and `tests/test_gpu_xdpadapter.py`
     (RTX 3090 `GpuBatchClassifier` matching the CPU reference); full suite
     green. See [xdp-adapter.md](xdp-adapter.md).
+
+51. **Phase 4 AF_XDP pump adapter telemetry exports (`xdp_adapter_metrics`).**
+    Adds `XDP_ADAPTER_METRIC_SPECS` and `xdp_adapter_metrics(source, sink,
+    pump, kernel, *, engine="cpu-live", version=None, include_build_info=True)`
+    mapping the `XdpPumpSource.stats()`, `XdpPumpSink.metrics()`,
+    `XdpRingPump.stats()`, and `SimulatedXdpKernel.to_dict()` mappings to
+    `firebreak_xdp_adapter_*` source, sink, verdict shim, pump UMEM/ring, and
+    simulated-kernel samples with the classifier `engine` label; boolean
+    `exhausted`/`closed` flags become 0/1 gauges, missing or non-numeric
+    inputs raise `ValueError`, and `include_build_info=False` combines with
+    `live_path_metrics`. `firebreak xdp-adapter` gains the standard
+    `--prometheus`/`--dashboard`/`--otlp-file`/`--serve`/`--serve-seconds`
+    flags, writes files before stdout, serves one combined snapshot over
+    HTTP with clean `--json` stdout, and follows the shared exit codes
+    (`2` for flag mistakes, `1` for write/bind failures). Tested in
+    `tests/test_telemetry_xdp_adapter.py`, `tests/test_pipeline_serve.py`
+    (serving, `--prometheus`/`--serve` byte parity, ephemeral port), and
+    real RTX 3090 export/serve tests in `tests/test_gpu_pipeline_export.py`
+    and `tests/test_gpu_pipeline_serve.py`; full suite green. See
+    [telemetry.md](telemetry.md) and [xdp-adapter.md](xdp-adapter.md).
 
 48. **Phase 4 XDP verdict program loader (`firebreak.xdpload`).** Adds
     `build_program_load(ifindex, map_slots, generation, ...)` returning the
