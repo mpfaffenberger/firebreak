@@ -126,11 +126,16 @@ bring-up planner is
 implemented in `firebreak.dpdkinit` / `firebreak dpdk-plan` (see
 [dpdk-init.md](dpdk-init.md)): validated `rte_eal_init` argv, mempool sizing,
 port offload/RSS/queue configuration, and the ordered ethdev setup steps up to
-`rte_eth_dev_start`. The AF_XDP `poll()`/`sendto()` wakeup and readiness I/O
-layer is implemented in `firebreak.xdpio` (see [xdp-io.md](xdp-io.md)):
-`XdpSocketIo` wraps an open socket session with `kick()` (`sendto` wakeup),
-`poll()` readiness decoding, `ring(name)` views over the kernel-mapped ring
-memory, and `kick_if_needed()` for `XDP_RING_NEED_WAKEUP`. The bring-up executor is implemented in
+`rte_eth_dev_start`. The DPDK RSS redirection-table programming plan is
+implemented in `firebreak.dpdkreta` / `firebreak dpdk-reta` (see
+[dpdk-reta.md](dpdk-reta.md)): `rte_eth_rss_reta_entry64` codecs,
+round-robin and weighted RETA builders, optional per-group masks, and the
+`rte_eth_dev_rss_reta_update` step packed for a real adapter. The AF_XDP
+`poll()`/`sendto()` wakeup and readiness I/O layer is implemented in
+`firebreak.xdpio` (see [xdp-io.md](xdp-io.md)): `XdpSocketIo` wraps an open
+socket session with `kick()` (`sendto` wakeup), `poll()` readiness decoding,
+`ring(name)` views over the kernel-mapped ring memory, and
+`kick_if_needed()` for `XDP_RING_NEED_WAKEUP`. The bring-up executor is implemented in
 `firebreak.dpdkexec` (see [dpdk-exec.md](dpdk-exec.md)): it runs the plan
 steps over an injectable ethdev runtime boundary with a
 `SimulatedDpdkRuntime` reference model for tests, records completed calls,

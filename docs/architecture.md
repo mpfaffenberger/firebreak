@@ -859,6 +859,7 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     `tests/test_xdpio.py` (18 tests); no GPU code changed, and the RTX 3090
     smoke test was run separately. See [xdp-io.md](xdp-io.md).
 
+<<<<<<< HEAD
 42. **Phase 4 DPDK bring-up executor, rollback, and teardown session
     (`firebreak.dpdkexec`).** Executes `DpdkInitPlan.steps()` in order over
     an injectable `DpdkRuntime` boundary (`eal_init`,
@@ -885,3 +886,24 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     `tests/test_dpdkexec.py` (30 tests); no GPU code changed, and the full
     suite (including the RTX 3090 GPU tests) passes. See
     [dpdk-exec.md](dpdk-exec.md).
+=======
+42. **Phase 4 DPDK RSS RETA programming plan (`firebreak.dpdkreta`,
+    `firebreak dpdk-reta`).** Plans the `rte_eth_dev_rss_reta_update`
+    control-plane call without calling DPDK, bridging the bring-up plan
+    (`firebreak.dpdkinit`) and the modeled multi-queue steering
+    (`firebreak.dpdkqueue`). `RetaGroup`, `encode_reta_conf`, and
+    `decode_reta_conf` model the little-endian 136-byte
+    `rte_eth_rss_reta_entry64` groups (`u64 mask` plus 64 `u16` queue
+    indexes, 64 entries per group, up to 512 entries) for full, padded,
+    and partially masked tables. `default_reta` matches `DpdkRss`'s
+    round-robin table and `weighted_reta` spreads entries by weight with
+    deterministic smooth weighted round-robin. `DpdkRetaPlan` validates
+    the port id, RX queue count, power-of-two table size, entries or
+    weights, and optional per-group masks, renders the update step with
+    its packed payload and JSON document, and `build_rss` returns the
+    matching `DpdkRss` selector for steering cross-checks.
+    `firebreak dpdk-reta` prints text or `--json`, exiting `2` on invalid
+    tables or arguments. Tested in `tests/test_dpdkreta.py` (33 tests);
+    no GPU code changed, and the RTX 3090 GPU tests were run separately.
+    See [dpdk-reta.md](dpdk-reta.md).
+>>>>>>> origin/main
