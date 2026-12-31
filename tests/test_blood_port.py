@@ -89,6 +89,40 @@ def test_blood_cli_matches_python_reference(pcap_name, blood_exe):
     assert _normalize_newlines(result.stdout.decode("utf-8")) == _expected(pcap_name)
 
 
+def _run_python_reference_flows(pcap_name: str) -> str:
+    result = subprocess.run(
+        [sys.executable, "-m", "firebreak", "flows", str(FIXTURES / pcap_name)],
+        cwd=ROOT,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+    return _normalize_newlines(result.stdout.decode("utf-8"))
+
+
+def _expected_flows(pcap_name: str) -> str:
+    name = pcap_name.replace(".pcap", ".flows.expected.txt")
+    return _normalize_newlines((FIXTURES / name).read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("pcap_name", PCAPS)
+def test_flows_fixture_matches_python_reference(pcap_name):
+    assert _run_python_reference_flows(pcap_name) == _expected_flows(pcap_name)
+
+
+@pytest.mark.parametrize("pcap_name", PCAPS)
+def test_blood_cli_flows_matches_python_reference(pcap_name, blood_exe):
+    result = subprocess.run(
+        [str(blood_exe), "flows", str(FIXTURES / pcap_name)],
+        cwd=ROOT,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+    assert _normalize_newlines(result.stdout.decode("utf-8")) == _expected_flows(
+        pcap_name
+    )
+
+
 def test_blood_checks_clean(blood_bin):
     for args in (["check"], ["test"], ["lint"]):
         result = subprocess.run(

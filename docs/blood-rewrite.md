@@ -35,11 +35,23 @@ Known scope differences for this slice (all deliberate):
 - rule-validation error wording and `--help` text differ from Python's argparse/loader messages, while exit codes (1 for I/O, 2 for usage/format errors) match
 - YAML parsing uses Blood's YAML 1.2 package; PyYAML's YAML 1.1 booleans (`yes`/`no`/`on`/`off`) are not treated as booleans, so those quoted-as-bare strings are accepted where Python would reject them as non-strings
 
+## Phase 1 — flow hash, flow table and `flows` CLI (done)
+
+- `flow.blood` — 64-bit FNV-1a 5-tuple flow hash matching `firebreak.flow` (directional; absent ports hash as `0xFFFFFFFF`, absent addresses/protocols as 0)
+- `flowtable.blood` — bidirectional flow table and connection tracking matching `firebreak.flowtable` (with the core `pcap.Packet` adapter): canonical 5-tuple keys, forward/reverse packet and byte counters, initiator-side TCP state machine (SYN/SYN-ACK/ACK, FIN half-close, simultaneous and passive close, RST, TIME_WAIT), SYN reuse of closed 5-tuples, per-state idle timeouts and lazy expiration driven by packet timestamps
+- `main.blood` — `firebreak flows PCAPFILE` text output (update lines, counters, active states, flow list); `--json` is still rejected with the CLI's not-supported error
+- `flow_tests.blood`, `flowtable_tests.blood` — Blood tests mirroring `tests/test_flowtable.py` scenarios and Python-generated reference outputs (hash vectors, states, directions, counters, expiry order, summaries)
+
+Parity verification:
+
+- `fixtures/sample-us.pcap` and `fixtures/sample-ns-be.pcap` produce byte-identical `flows` text output from the Blood binary and `python -m firebreak flows` (`fixtures/*.flows.expected.txt`, checked by `tests/test_blood_port.py`)
+- `blood check`, `blood test` and `blood lint` pass cleanly, and `blood build firebreak.main` builds the CLI
+
 ## Next Blood slices
 
-1. `pcap --json` output and `--reload` reload/rollback semantics
+1. `pcap --json` and `flows --json` output, and `--reload` reload/rollback semantics
 2. Payload capture and signature scanner parity (`firebreak.signatures`, `firebreak.scanner`)
-3. Flow table / conntrack, TCP state machine and NAT
+3. NAT and stream helpers on top of the flow table
 4. Live-path/executor models and the GPU batch path (`gpu-parse`, `gpu-classify`, `bench`)
 
 Until parity is reached the Python tests and benchmarks remain the source of truth for the README.

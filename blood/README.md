@@ -2,7 +2,7 @@
 
 This directory is the Blood workspace for the Firebreak rewrite. The Python package at the repository root remains the **reference oracle** until the Blood port reaches parity; do not add new Python features here.
 
-## What is ported (Phase 0, slice 1)
+## What is ported (Phase 0 and Phase 1)
 
 | Python module | Blood file | Status |
 | --- | --- | --- |
@@ -10,8 +10,11 @@ This directory is the Blood workspace for the Firebreak rewrite. The Python pack
 | `firebreak.pcap` | `pcap.blood` | classic pcap reader (all four magics, little/big endian, us/ns timestamps) + Ethernet / stacked VLAN / IPv4 / TCP / UDP / ICMP frame parser |
 | `firebreak.classifier` | `classifier.blood` | CPU first-match classifier with per-rule and default counters |
 | `firebreak.cli` (`pcap` text mode) | `main.blood` | `pcap --rules RULES.yaml PCAPFILE` text output (verdict lines + counters) |
+| `firebreak.flow` | `flow.blood` | 64-bit FNV-1a 5-tuple flow hash |
+| `firebreak.flowtable` | `flowtable.blood` | bidirectional flow table, TCP state machine, idle-timeout expiry |
+| `firebreak.cli` (`flows` text mode) | `main.blood` | `flows PCAPFILE` text output (update lines, counters, active states, flows) |
 
-Not ported yet: `--json` output, `--reload`, payload bytes/signatures, flow/NAT/stream/live-path/GPU slices, `bench`, `doctor`, and the rest of the CLI. See [`docs/blood-rewrite.md`](../docs/blood-rewrite.md) for the phase plan and follow-ups.
+Not ported yet: `--json` output, `--reload`, NAT, payload bytes/signatures, stream/live-path/GPU slices, `bench`, `doctor`, and the rest of the CLI. See [`docs/blood-rewrite.md`](../docs/blood-rewrite.md) for the phase plan and follow-ups.
 
 ## Run it
 
@@ -28,6 +31,7 @@ blood test
 blood lint
 blood build firebreak.main -o firebreak.exe
 firebreak.exe pcap --rules fixtures/rules.yaml fixtures/sample-us.pcap
+firebreak.exe flows fixtures/sample-us.pcap
 ```
 
 The `yaml` dependency is pinned to Blood `v0.0.28` in `package.lock`. On non-Windows hosts install Blood from https://github.com/anomalyco/blood and the platform toolchain per its `docs/`.
@@ -40,6 +44,7 @@ The `yaml` dependency is pinned to Blood `v0.0.28` in `package.lock`. On non-Win
 - `fixtures/sample-us.pcap` — 18 packets: DNS, TCP SYN to :443, ACK+PSH, admin-range source, ICMP, RST, ARP, double VLAN, non-first fragment, IPv4 options, truncated TCP, other protocols, IPv6, tiny frame, first-match tie
 - `fixtures/sample-ns-be.pcap` — big-endian nanosecond-timestamp pcap
 - `fixtures/*.expected.txt` — exact Python `firebreak pcap` text output (LF-normalized)
+- `fixtures/*.flows.expected.txt` — exact Python `firebreak flows` text output (LF-normalized)
 
 With Blood installed, `python -m pytest tests/test_blood_port.py -q` runs `blood check`/`test`/`lint`, builds the binary, and compares its output against the Python oracle. Set `BLOOD_BIN` if `blood` is not on `PATH`.
 

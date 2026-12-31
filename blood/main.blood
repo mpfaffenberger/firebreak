@@ -78,14 +78,166 @@ pub fn run_text(move ruleset: RuleSet, move packets: Vec<Packet>) -> str {
 
 fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(
-        "usage: firebreak pcap --rules RULES.yaml PCAPFILE"
+        "usage: firebreak pcap --rules RULES.yaml PCAPFILE\n       firebreak flows PCAPFILE"
     )
+}
+
+/// One flow update line, matching `firebreak flows` text output.
+pub fn format_flow_update_text(update: FlowUpdate, packet: Packet) -> str {
+    let s = ""
+    s.push_u64(packet.index)
+    s.push(" ")
+    s.push(timestamp_text(packet))
+    s.push(" ")
+    s.push(protocol_name(packet.protocol))
+    s.push(" ")
+    s.push(endpoint_text(packet.src_ip, packet.src_port))
+    s.push(" -> ")
+    s.push(endpoint_text(packet.dst_ip, packet.dst_port))
+    s.push(" ")
+    s.push(update.direction.text())
+    s.push(" ")
+    s.push(update.state.text())
+    if update.tcp_state is .Some(ts) {
+        s.push(" tcp=")
+        s.push(ts.text())
+    }
+    s
+}
+
+/// One flow entry line, matching `firebreak flows` text output.
+pub fn format_flow_entry_text(entry: FlowEntry) -> str {
+    let s = ""
+    s.push(entry.key.text())
+    s.push(" state=")
+    s.push(entry.state.text())
+    if entry.tcp_state is .Some(ts) {
+        s.push(" tcp=")
+        s.push(ts.text())
+    }
+    s.push(" packets=")
+    s.push_u64(entry.packets)
+    s.push(" (")
+    s.push_u64(entry.forward_packets)
+    s.push("/")
+    s.push_u64(entry.reverse_packets)
+    s.push(") bytes=")
+    s.push_u64(entry.bytes)
+    s.push(" (")
+    s.push_u64(entry.forward_bytes)
+    s.push("/")
+    s.push_u64(entry.reverse_bytes)
+    s.push(") hash=0x")
+    std.text.push_hex_u64(mut s, entry.key.hash(), 16)
+    s
+}
+
+/// Full text report for a flow-table replay (update lines, summary, flows).
+pub fn run_flows_text(move packets: Vec<Packet>) -> str {
+    let table: FlowTable = FlowTable.with_default_timeouts()
+    let out = ""
+    let any_update = false
+    let count: u64 = packets.len()
+    for i in 0..count {
+        let packet: Packet = packets[i]
+        let maybe: Option<FlowUpdate> = table.process_packet(packet)
+        if maybe is .Some(update) {
+            out.push(format_flow_update_text(update, packets[i]))
+            out.push("\n")
+            any_update = true
+        }
+    }
+    if any_update {
+        out.push("\n")
+    }
+    let summary: FlowSummary = table.summary()
+    out.push("Packets: ")
+    out.push_u64(summary.packets)
+    out.push(" tracked, ")
+    out.push_u64(summary.unparsed)
+    out.push(" unparsed\n")
+    out.push("Flows: ")
+    out.push_u64(summary.flows_created)
+    out.push(" created, ")
+    out.push_u64(summary.flows_active)
+    out.push(" active, ")
+    out.push_u64(summary.flows_expired)
+    out.push(" expired, ")
+    out.push_u64(summary.flows_closed)
+    out.push(" closed\n")
+    out.push("Active states: new ")
+    out.push_u64(summary.active_new)
+    out.push(", established ")
+    out.push_u64(summary.active_established)
+    out.push(", closing ")
+    out.push_u64(summary.active_closing)
+    out.push(", closed ")
+    out.push_u64(summary.active_closed)
+    out.push("\n")
+    let flow_count: u64 = table.all_flows.len()
+    if flow_count > 0u64 {
+        out.push("\n")
+        out.push("Flows:\n")
+        for i in 0..flow_count {
+            let entry: FlowEntry = table.all_flows[i]
+            out.push(format_flow_entry_text(entry))
+            out.push("\n")
+        }
+    }
+    out
+}
+
+fn run_flows(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let pcap_path: Option<str> = .None
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--json" {
+            fail CliError {
+                msg: "--json is not supported by the Blood CLI yet",
+                code: 2u8,
+            }
+        } else if arg.len() > 1u64 && arg.byte(0) == '-' && arg.byte(1) == '-' {
+            usage()
+            return 2u8
+        } else if pcap_path is .None {
+            pcap_path = .Some(arg.clone())
+            i += 1u64
+        } else {
+            usage()
+            return 2u8
+        }
+    }
+    let .Some(pcap_file) = pcap_path else {
+        usage()
+        return 2u8
+    }
+    let data: Vec<u8> = std.sys.Fs.read(pcap_file) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "cannot read pcap file ${pcap_file}",
+            code: 1u8,
+        },
+    }
+    let packets: Vec<Packet> = parse_pcap_bytes(data) catch {
+        PcapError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    let text: str = run_flows_text(move packets)
+    std.sys.Stdio.write_out(text) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "cannot write output",
+            code: 1u8,
+        },
+    }
+    0u8
 }
 
 fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
     if args.len() < 1u64 {
         usage()
         return 2u8
+    }
+    if args[0] == "flows" {
+        return run_flows(args)?
     }
     if args[0] != "pcap" {
         usage()
