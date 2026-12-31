@@ -123,8 +123,15 @@ rings and closes the fd. The DPDK EAL/mempool/port bring-up planner is
 implemented in `firebreak.dpdkinit` / `firebreak dpdk-plan` (see
 [dpdk-init.md](dpdk-init.md)): validated `rte_eal_init` argv, mempool sizing,
 port offload/RSS/queue configuration, and the ordered ethdev setup steps up to
-`rte_eth_dev_start`. Pumping packets on `poll()`/`sendto()`, the real DPDK
-adapter loop, and the eBPF instruction model/interpreter (#80) remain open.
+`rte_eth_dev_start`. The bring-up executor is implemented in
+`firebreak.dpdkexec` (see [dpdk-exec.md](dpdk-exec.md)): it runs the plan
+steps over an injectable ethdev runtime boundary with a
+`SimulatedDpdkRuntime` reference model for tests, records completed calls,
+rolls back created ports and mempools in reverse order when a step fails, and
+returns a session whose idempotent `close()` stops started ports, closes
+configured ports, and frees mempools while attempting every cleanup. Pumping
+packets on `poll()`/`sendto()`, a Linux `libdpdk` runtime behind that
+executor, and the eBPF instruction model/interpreter (#80) remain open.
 
 ## Phase 5 — Ecosystem
 

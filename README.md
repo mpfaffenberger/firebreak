@@ -125,13 +125,20 @@ and binds, rolling back on failure; see [docs/xdp-exec.md](docs/xdp-exec.md).
 The DPDK bring-up planner (`firebreak.dpdkinit`, `firebreak dpdk-plan`)
 validates EAL argv, mempool sizing, port offloads/RSS/queues, and renders the
 ordered ethdev bring-up steps; see [docs/dpdk-init.md](docs/dpdk-init.md).
+The DPDK bring-up executor (`firebreak.dpdkexec`) runs that plan over an
+injectable ethdev runtime boundary: it creates pools, configures ports, sets
+MTUs, sets up queues, starts ports and enables promiscuous mode, records each
+completed call, rolls back created resources in reverse order on failure, and
+returns a session whose idempotent `close()` stops ports, closes them, and
+frees mempools; a `SimulatedDpdkRuntime` reference model exercises every path
+on any host; see [docs/dpdk-exec.md](docs/dpdk-exec.md).
 Real AF_XDP/DPDK packet pumping adapters (on `poll()`/`sendto()`) and real
 eBPF/XDP program integration remain
 open. See [docs/live-path.md](docs/live-path.md),
 [docs/ingest.md](docs/ingest.md), [docs/xdp.md](docs/xdp.md),
 [docs/xdp-abi.md](docs/xdp-abi.md), [docs/dpdk.md](docs/dpdk.md),
 [docs/xdp-actions.md](docs/xdp-actions.md), and
-[docs/bpf-exec.md](docs/bpf-exec.md), [docs/xdp-exec.md](docs/xdp-exec.md), and [docs/dpdk-init.md](docs/dpdk-init.md).
+[docs/bpf-exec.md](docs/bpf-exec.md), [docs/xdp-exec.md](docs/xdp-exec.md), [docs/dpdk-init.md](docs/dpdk-init.md), and [docs/dpdk-exec.md](docs/dpdk-exec.md).
 
 Phase 5 has started with rule packs (`firebreak.rulepacks`, `firebreak rulepack`):
 a `pack.yaml` manifest bundles a named rules file with an optional signature file,
@@ -273,6 +280,9 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
 - [DPDK bring-up plan](docs/dpdk-init.md) — Phase 4 DPDK EAL argv,
   mempool sizing, port offload/RSS/queue validation, and ordered ethdev
   bring-up steps with `firebreak dpdk-plan`.
+- [DPDK bring-up executor](docs/dpdk-exec.md) — Phase 4 DPDK bring-up
+  execution over an injectable ethdev runtime: ordered plan steps, rollback
+  on failure, and a teardown session with `firebreak.dpdkexec`.
 - [XDP action shim](docs/xdp-actions.md) — Phase 4 XDP verdict map,
   kernel-side action shim with fail-closed lookup rules and log/mark flag
   handling, `firebreak xdp-apply`, the opt-in kernel-shim path in the

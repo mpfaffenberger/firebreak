@@ -816,3 +816,30 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     `--json`, exiting `2` with `error: ...` on invalid configs. Tested in
     `tests/test_dpdkinit.py` (29 tests); no GPU code changed, and the RTX
     3090 smoke test was run separately. See [dpdk-init.md](dpdk-init.md).
+
+41. **Phase 4 DPDK bring-up executor, rollback, and teardown session
+    (`firebreak.dpdkexec`).** Executes `DpdkInitPlan.steps()` in order over
+    an injectable `DpdkRuntime` boundary (`eal_init`,
+    `eth_dev_count_avail`, `pktmbuf_pool_create`, `eth_dev_configure`,
+    `eth_dev_set_mtu`, `eth_rx_queue_setup`, `eth_tx_queue_setup`,
+    `eth_dev_start`, `eth_promiscuous_enable`, `eth_dev_stop`,
+    `eth_dev_close`, `mempool_free`). `DpdkRuntimeError` carries the DPDK
+    operation, negative errno code, and Linux errno name on any host;
+    `execute_dpdk_plan` records completed calls as `DpdkCallRecord`s,
+    checks `rte_eth_dev_count_avail` against the plan's expected ports, and
+    on failure rolls back created resources in reverse order (stop started
+    ports, close configured ports, free mempools), recording cleanup
+    failures in `session.rollback_errors` before re-raising with
+    `exc.session` attached. `DpdkInitSession` owns the plan, runtime, pool
+    names, configured/started ports, and per-port queue ids; `close()`
+    tears down in reverse order, attempts every cleanup even after a
+    failure, raises `DpdkExecError` listing failures, returns cleaned
+    labels, is idempotent, and works as a context manager; `to_dict()` adds
+    the `execution` document to the plan. `SimulatedDpdkRuntime` is an
+    in-process reference ethdev state machine (EAL/configure/queue/start
+    ordering, offload/RSS capability masks, descriptor and mempool checks,
+    per-port state, event log, per-function fault injection) so every path
+    is testable on any host, including the Windows RTX 3090 host. Tested in
+    `tests/test_dpdkexec.py` (30 tests); no GPU code changed, and the full
+    suite (including the RTX 3090 GPU tests) passes. See
+    [dpdk-exec.md](dpdk-exec.md).
