@@ -59,8 +59,14 @@ Threaded producer/consumer ingestion is implemented in `firebreak.threaded` /
 [threaded-ingest.md](threaded-ingest.md)). An opt-in consecutive-fault
 quarantine latch in `firebreak.livepath` (`max_consecutive_faults`,
 `live-apply --quarantine-after N`) halts repeated classifier faults and drops
-quarantined batches fail-closed until `reset()`. Attaching either model to
-real AF_XDP/DPDK sockets and kernel verdict application are still open.
+quarantined batches fail-closed until `reset()`. The live path also wires
+double-buffered rule reloads (`LivePath.stage`/`activate`/`rollback`,
+`run_live(..., reloads=...)`, `live-apply --reload INDEX=FILE`): staged
+policies take effect only at a batch boundary, every decision carries the
+generation that produced it, and policy generation/reload/rollback/staged
+metrics are exported; tested on the CPU reference and the RTX 3090.
+Attaching either model to real AF_XDP/DPDK sockets and kernel verdict
+application are still open.
 
 ## Phase 5 — Ecosystem
 

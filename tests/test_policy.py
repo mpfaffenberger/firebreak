@@ -179,6 +179,65 @@ def test_prepare_failure_leaves_active_and_pending_unchanged():
     assert policy.active_payload == "payload-1"
 
 
+def test_rollback_without_history_is_noop():
+    rules_a = parse_rules_text(RULES_A)
+    policy = DoubleBufferedPolicy(rules_a)
+    assert policy.rollback() is None
+    assert policy.generation == 1
+    assert policy.reload_count == 0
+    assert policy.reloads == ()
+
+
+def test_rollback_reactivates_previous_ruleset_as_new_generation():
+    rules_a = parse_rules_text(RULES_A)
+    rules_b = parse_rules_text(RULES_B)
+    policy = DoubleBufferedPolicy(rules_a, source="a.yaml")
+    policy.reload(rules_b, source="b.yaml", at=1)
+    assert policy.generation == 2
+
+    rolled = policy.rollback(at=4)
+    assert rolled is not None
+    assert rolled.generation == 3
+    assert rolled.ruleset is rules_a
+    assert rolled.source == "a.yaml"
+    assert rolled.default_action == "drop"
+    assert policy.active.ruleset is rules_a
+    assert policy.generation == 3
+    assert policy.reload_count == 2
+    assert [snap.generation for snap in policy.history] == [1, 2, 3]
+    event = policy.reloads[-1]
+    assert event.generation == 3
+    assert event.previous_generation == 2
+    assert event.source == "a.yaml"
+    assert event.activated_at == 4
+
+    again = policy.rollback()
+    assert again is not None
+    assert again.ruleset is rules_b
+    assert again.generation == 4
+
+
+def test_rollback_prepare_failure_leaves_active_and_pending_unchanged():
+    rules_a = parse_rules_text(RULES_A)
+    rules_b = parse_rules_text(RULES_B)
+    calls = []
+
+    def prepare(ruleset):
+        calls.append(ruleset)
+        if ruleset is rules_a and len(calls) > 1:
+            raise RuntimeError("boom")
+        return "payload"
+
+    policy = DoubleBufferedPolicy(rules_a, prepare=prepare)
+    policy.reload(rules_b)
+    pending = policy.stage(rules_b)
+    with pytest.raises(RuntimeError, match="boom"):
+        policy.rollback()
+    assert policy.generation == 2
+    assert policy.active.ruleset is rules_b
+    assert policy.staged == pending
+
+
 def test_reloadable_classifier_keeps_counters_per_generation():
     rules_a = parse_rules_text(RULES_A)
     rules_b = parse_rules_text(RULES_B)

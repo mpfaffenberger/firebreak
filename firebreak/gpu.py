@@ -21,7 +21,7 @@ from typing import Any, Sequence
 import numpy as np
 
 from .flow import ABSENT_PORT_WORD
-from .policy import DoubleBufferedPolicy
+from .policy import DoubleBufferedPolicy, PolicySlot
 from .rules import VALID_ACTIONS, RuleSet
 
 
@@ -721,7 +721,25 @@ class GpuRuleBuffers(DoubleBufferedPolicy):
             raise ValueError(
                 f"threads_per_block must be at least 1, got {threads_per_block}"
             )
-        slot = self.active_slot
+        return self.classify_frames_for_slot(
+            self.active_slot,
+            frames,
+            threads_per_block=threads_per_block,
+        )
+
+    def classify_frames_for_slot(
+        self,
+        slot: PolicySlot,
+        frames: Sequence[bytes],
+        *,
+        threads_per_block: int = 256,
+    ) -> VerdictBatch:
+        """Classify a batch against one policy slot's uploaded table.
+
+        Taking the slot once lets ``GpuBatchClassifier`` stamp every verdict
+        in a batch with the generation of the table that classified it, even
+        if a reload is activated concurrently.
+        """
         payload: GpuRulePayload = slot.payload
         return _classify_with_device_table(
             frames,
