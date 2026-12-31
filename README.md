@@ -144,7 +144,9 @@ MTUs, sets up queues, starts ports and enables promiscuous mode, records each
 completed call, rolls back created resources in reverse order on failure, and
 returns a session whose idempotent `close()` stops ports, closes them, and
 frees mempools; a `SimulatedDpdkRuntime` reference model exercises every path
-on any host; see [docs/dpdk-exec.md](docs/dpdk-exec.md).
+on any host. `firebreak dpdk-exec` runs the same plan and teardown from the
+CLI against that simulator (`--dry-run`, `--fault OP[:ERRNO]`,
+`--avail-ports N`, `--json`); see [docs/dpdk-exec.md](docs/dpdk-exec.md).
 The DPDK RSS redirection-table plan (`firebreak.dpdkreta`, `firebreak dpdk-reta`)
 builds, validates, and packs the `rte_eth_rss_reta_entry64` array for
 `rte_eth_dev_rss_reta_update` (round-robin or weighted tables, optional
@@ -234,6 +236,7 @@ python -m firebreak xdp-exec --ifindex 2 --query-statistics --query-options --dr
 python -m firebreak ingest --rules path\to\rules.yaml --serve 127.0.0.1:9105 --serve-seconds 5 path\to\trace.pcap
 python -m firebreak dpdk-replay --rules path\to\rules.yaml --mbuf-size 2048 path\to\trace.pcap
 python -m firebreak dpdk-plan --rx-queues 2 --tx-queues 2 --rss --rx-offloads ipv4-csum,udp-csum,rss-hash --rss-hash tcp-ipv4,udp-ipv4 --json
+python -m firebreak dpdk-exec --fault rte_eth_dev_start:ENODEV --json
 python -m firebreak dpdk-reta --port 0 --rx-queues 2 --reta-size 128 --weights 3,1 --json
 python -m firebreak dpdk-replay --rules path\to\rules.yaml --mbuf-size 2048 --mbuf-segments 4 path\to\trace.pcap
 python -m firebreak xdp-replay --rules path\to\rules.yaml --verdict-map-slots 64 path\to\trace.pcap
@@ -313,7 +316,8 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
   bring-up steps with `firebreak dpdk-plan`.
 - [DPDK bring-up executor](docs/dpdk-exec.md) — Phase 4 DPDK bring-up
   execution over an injectable ethdev runtime: ordered plan steps, rollback
-  on failure, and a teardown session with `firebreak.dpdkexec`.
+  on failure, a teardown session with `firebreak.dpdkexec`, and
+  `firebreak dpdk-exec`.
 - [DPDK RETA plan](docs/dpdk-reta.md) — Phase 4 DPDK RSS redirection
   table builders, `rte_eth_rss_reta_entry64` codec, the
   `rte_eth_dev_rss_reta_update` step, and `firebreak dpdk-reta`.
