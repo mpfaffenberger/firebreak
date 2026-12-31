@@ -63,6 +63,13 @@ Firebreak is an experimental GPU-accelerated packet classifier and intrusion-det
   `DpdkSource`/`DpdkVerdictSink` plug into the ingest contract with
   fail-closed TX handling; `firebreak dpdk-replay` replays a pcap through
   it; see [dpdk.md](dpdk.md).
+- **Phase 4 model:** `firebreak.xdpaction` models kernel verdict application:
+  userspace publishes verdict entries (XDP action code, frame index, policy
+  generation, log/mark flags) into a fixed-size verdict map via
+  `VerdictMapSink`, and `XdpActionShim` applies `XDP_PASS`/`XDP_DROP` with
+  fail-closed drops (log only) for missing, mismatched, stale, or
+  non-pass/drop entries; `run_xdp_actions`/`firebreak xdp-apply` replay a pcap
+  through it; see [xdp-actions.md](xdp-actions.md).
 
 ### Live verdict application
 
@@ -79,8 +86,15 @@ Firebreak is an experimental GPU-accelerated packet classifier and intrusion-det
   `live-apply --reload INDEX=FILE`), so a batch is classified against one
   generation and every decision records it; policy generation, reload,
   rollback, and staged-policy metrics are exported by telemetry.
-- Real AF_XDP/DPDK socket ingestion and kernel verdict application remain
-  open.
+- Phase 4 kernel verdict-application reference: `firebreak.xdpaction`
+  models a fixed XDP verdict map (entry = XDP action code, frame index,
+  policy generation, log/mark flags) with a userspace `VerdictMapSink` and a
+  kernel-side `XdpActionShim` that only returns `XDP_PASS`/`XDP_DROP` and
+  fails closed (log, never mark) on missing, mismatched, stale, or
+  non-pass/drop entries; `run_xdp_actions`/`firebreak xdp-apply` replay a
+  pcap through it; see [xdp-actions.md](xdp-actions.md).
+- Real AF_XDP/DPDK socket ingestion and real eBPF/XDP program integration
+  remain open.
 
 ### Telemetry
 
@@ -561,3 +575,25 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     (`--batch-size`, `--threads`) plugs into the existing text/JSON/alerts/
     telemetry outputs with `engine="gpu-signatures"`; regex signatures exit 2.
     Exact semantics are in [gpu-signatures.md](gpu-signatures.md).
+
+30. **Phase 4 kernel verdict application: XDP verdict map and action shim
+    (`firebreak.xdpaction`, `firebreak xdp-apply`).** `XdpAction` holds the
+    Linux UAPI XDP action codes; `XdpVerdictEntry` stores an action code as
+    an `int` (so corrupt values can be rejected), the frame index, the policy
+    generation, and `VERDICT_FLAG_LOG`/`VERDICT_FLAG_MARK` side flags.
+    `XdpVerdictMap(slots)` is a fixed array map keyed by
+    `frame_index % slots`; `VerdictMapSink` publishes each fail-closed
+    `LiveDecision` (unknown enforcement action -> `XDP_DROP` + log, never
+    mark) stamped with the active policy generation. `XdpActionShim.apply`
+    checks missing, mismatched-frame, stale-generation, and
+    invalid-action (anything other than `XDP_PASS`/`XDP_DROP`, including
+    `XDP_TX`/`XDP_REDIRECT`/`XDP_ABORTED`) entries and returns `XDP_DROP`
+    with the log flag and never the mark flag, counting each fail-closed
+    reason; mark on a drop entry is stripped and counted. `run_xdp_actions`
+    drives `LivePath.process_batch` in contiguous batches, publishes each
+    batch into the map, and applies that batch before the next batch reuses
+    slots. `xdp_action_metrics`/`xdp_action_model_metrics` export the map and
+    shim counters through `firebreak xdp-apply --prometheus/--dashboard/
+    --otlp-file`. Tested on the CPU reference and the RTX 3090
+    (`tests/test_xdpaction.py`, `tests/test_gpu_xdpaction.py`). Exact
+    semantics are in [xdp-actions.md](xdp-actions.md).

@@ -7,9 +7,12 @@ NIC (AF_XDP/DPDK or an XDP action shim). It freezes and tests the fail-closed
 semantics the live path must follow, so the ingestion adapter only has to be a
 thin transport layer.
 
-Real AF_XDP/DPDK ingestion and kernel verdict application are still open; see
-[Follow-ups](#follow-ups). `firebreak live-apply` replays a pcap through this
-stage for inspection and makes no changes to real traffic.
+Real AF_XDP/DPDK ingestion and real eBPF/XDP program integration are still
+open; the kernel verdict-application boundary is modelled offline in
+`firebreak.xdpaction` / `firebreak xdp-apply` (see
+[xdp-actions.md](xdp-actions.md)). See [Follow-ups](#follow-ups).
+`firebreak live-apply` replays a pcap through this stage for inspection and
+makes no changes to real traffic.
 
 ## Action mapping
 
@@ -241,7 +244,10 @@ stderr, prints nothing to stdout, and exits `1`.
 - AF_XDP or DPDK ingestion feeding `LivePath` batches. The bounded ring and
   source contract they plug into is in [ingest.md](ingest.md)
   (`firebreak.ingest`, `firebreak ingest`); real socket adapters remain open.
-- Kernel verdict application with these decisions (`pass`/`drop`/`mark`/`log`).
+- Kernel verdict application with these decisions (`pass`/`drop`/`mark`/`log`)
+  is modelled offline in `firebreak.xdpaction` / `firebreak xdp-apply`
+  ([xdp-actions.md](xdp-actions.md)); real eBPF/XDP program integration
+  remains open.
 - Threaded producer/consumer execution is in `firebreak.threaded` (see
   [threaded-ingest.md](threaded-ingest.md)).
 - HTTP `/metrics` scrape endpoint and OTLP shipping; the Prometheus text

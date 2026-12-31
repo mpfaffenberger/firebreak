@@ -929,6 +929,7 @@ def stream_metrics(
 
 DEFAULT_INGEST_ENGINE = "cpu-live"
 DEFAULT_XDP_ENGINE = "cpu-live"
+DEFAULT_XDP_ACTION_ENGINE = "cpu-live"
 DEFAULT_DPDK_ENGINE = "cpu-live"
 
 INGEST_METRIC_SPECS: tuple[tuple[str, str, str, str], ...] = (
@@ -1047,6 +1048,52 @@ XDP_METRIC_SPECS: tuple[tuple[str, str, str, str], ...] = (
      "Enforced decisions with the log flag set."),
     ("xdp_marked", "firebreak_xdp_marked_total", COUNTER,
      "Enforced decisions with the mark flag set."),
+)
+
+XDP_ACTION_METRIC_SPECS: tuple[tuple[str, str, str, str], ...] = (
+    ("xdp_action_map_slots", "firebreak_xdp_action_map_slots", GAUGE,
+     "XDP verdict map slots."),
+    ("xdp_action_map_occupied", "firebreak_xdp_action_map_occupied", GAUGE,
+     "XDP verdict map slots currently holding an entry."),
+    ("xdp_action_map_published", "firebreak_xdp_action_map_published_total",
+     COUNTER, "Live decisions published into the XDP verdict map."),
+    ("xdp_action_map_overwrites",
+     "firebreak_xdp_action_map_overwrites_total", COUNTER,
+     "XDP verdict map writes that replaced an occupied slot."),
+    ("xdp_action_invalid_decisions",
+     "firebreak_xdp_action_invalid_decisions_total", COUNTER,
+     "Decisions with an unknown enforcement action mapped fail-closed."),
+    ("xdp_action_applied", "firebreak_xdp_action_applied_total", COUNTER,
+     "Frame actions applied by the XDP action shim."),
+    ("xdp_action_passed", "firebreak_xdp_action_passed_total", COUNTER,
+     "Frames the XDP action shim returned XDP_PASS for."),
+    ("xdp_action_dropped", "firebreak_xdp_action_dropped_total", COUNTER,
+     "Frames the XDP action shim returned XDP_DROP for."),
+    ("xdp_action_verdict_drops",
+     "firebreak_xdp_action_verdict_drops_total", COUNTER,
+     "XDP_DROP results from explicit drop verdicts."),
+    ("xdp_action_fail_closed_drops",
+     "firebreak_xdp_action_fail_closed_drops_total", COUNTER,
+     "XDP_DROP results from fail-closed verdict checks."),
+    ("xdp_action_missing_verdicts",
+     "firebreak_xdp_action_missing_verdicts_total", COUNTER,
+     "Fail-closed drops for frames with no verdict map entry."),
+    ("xdp_action_stale_verdicts",
+     "firebreak_xdp_action_stale_verdicts_total", COUNTER,
+     "Fail-closed drops for entries from another policy generation."),
+    ("xdp_action_mismatched_verdicts",
+     "firebreak_xdp_action_mismatched_verdicts_total", COUNTER,
+     "Fail-closed drops for slots holding another frame's entry."),
+    ("xdp_action_invalid_actions",
+     "firebreak_xdp_action_invalid_actions_total", COUNTER,
+     "Fail-closed drops for entries whose action is not XDP_PASS/XDP_DROP."),
+    ("xdp_action_logged", "firebreak_xdp_action_logged_total", COUNTER,
+     "Applied actions with the log flag set."),
+    ("xdp_action_marked", "firebreak_xdp_action_marked_total", COUNTER,
+     "Applied actions with the mark flag set."),
+    ("xdp_action_mark_ignored",
+     "firebreak_xdp_action_mark_ignored_total", COUNTER,
+     "Drop verdicts whose mark flag was ignored."),
 )
 
 DPDK_METRIC_SPECS: tuple[tuple[str, str, str, str], ...] = (
@@ -1189,6 +1236,30 @@ def xdp_model_metrics(
     _require_summary_keys("AF_XDP", summary, keys)
     labels = (("engine", engine),)
     samples = _summary_samples(summary, XDP_METRIC_SPECS, labels, "AF_XDP")
+    if include_build_info:
+        samples.append(_build_info_sample(version))
+    return samples
+
+
+def xdp_action_model_metrics(
+    summary: Mapping[str, Any],
+    *,
+    engine: str = DEFAULT_XDP_ACTION_ENGINE,
+    version: str | None = None,
+    include_build_info: bool = True,
+) -> list[Metric]:
+    """Build exporter metrics from an ``xdp_action_metrics()`` mapping.
+
+    Verdict map configuration gauges plus the userspace publish and
+    kernel-side action shim counters all carry an ``engine`` label. Pass
+    ``include_build_info=False`` when combining families into one scrape.
+    """
+    keys = tuple(spec[0] for spec in XDP_ACTION_METRIC_SPECS)
+    _require_summary_keys("XDP action shim", summary, keys)
+    labels = (("engine", engine),)
+    samples = _summary_samples(
+        summary, XDP_ACTION_METRIC_SPECS, labels, "XDP action shim"
+    )
     if include_build_info:
         samples.append(_build_info_sample(version))
     return samples

@@ -74,9 +74,17 @@ classifies/enforces batches on a consumer thread with condition wakeups,
 matching the single-threaded pump's decision order and fail-closed behavior
 on both the CPU reference and the RTX 3090 GPU engine; see
 [docs/threaded-ingest.md](docs/threaded-ingest.md).
-Real AF_XDP/DPDK socket adapters and kernel enforcement remain open. See
-[docs/live-path.md](docs/live-path.md), [docs/ingest.md](docs/ingest.md),
-[docs/xdp.md](docs/xdp.md), and [docs/dpdk.md](docs/dpdk.md).
+The XDP verdict map and action shim reference model (`firebreak.xdpaction`,
+`firebreak xdp-apply`) models the kernel verdict-application boundary:
+userspace decisions are published into a fixed-size verdict map tagged with
+frame identity and policy generation, and the kernel-side shim applies
+`XDP_PASS`/`XDP_DROP` while failing closed (log, never mark) on missing,
+mismatched, stale, or non-pass/drop entries; see
+[docs/xdp-actions.md](docs/xdp-actions.md).
+Real AF_XDP/DPDK socket adapters and real eBPF/XDP program integration remain
+open. See [docs/live-path.md](docs/live-path.md),
+[docs/ingest.md](docs/ingest.md), [docs/xdp.md](docs/xdp.md),
+[docs/dpdk.md](docs/dpdk.md), and [docs/xdp-actions.md](docs/xdp-actions.md).
 
 Phase 5 has started with rule packs (`firebreak.rulepacks`, `firebreak rulepack`):
 a `pack.yaml` manifest bundles a named rules file with an optional signature file,
@@ -103,9 +111,10 @@ Benchmark-suite metric families (`bench_suite_metrics`, `firebreak bench-suite
 --prometheus/--dashboard/--otlp-file`) export the regression gate's pass/fail,
 counter-match, throughput/latency, and signed change-fraction gauges labeled
 with the suite, check, and benchmark engine. Pipeline metric families
-(`ingest_metrics`, `xdp_model_metrics`, `dpdk_model_metrics`) export the
-bounded ingress ring, threaded pipeline, AF_XDP, and DPDK counters through
-`firebreak ingest`, `firebreak xdp-replay`, and `firebreak dpdk-replay`
+(`ingest_metrics`, `xdp_model_metrics`, `xdp_action_model_metrics`,
+`dpdk_model_metrics`) export the bounded ingress ring, threaded pipeline,
+AF_XDP, DPDK, and XDP action shim counters through `firebreak ingest`,
+`firebreak xdp-replay`, `firebreak xdp-apply`, and `firebreak dpdk-replay`
 (`--prometheus`/`--dashboard`/`--otlp-file`), combining them with the
 live-path samples. Environment and packaging checks
 (`firebreak.setupcheck`, `firebreak doctor`) plus the RTX 3090 setup and
@@ -138,6 +147,8 @@ python -m firebreak live-apply --rules path\to\rules.yaml --serve 127.0.0.1:9105
 python -m firebreak ingest --rules path\to\rules.yaml --ring-capacity 1024 path\to\trace.pcap
 python -m firebreak ingest --rules path\to\rules.yaml --pipeline threaded path\to\trace.pcap
 python -m firebreak xdp-replay --rules path\to\rules.yaml --chunk-size 2048 path\to\trace.pcap
+python -m firebreak xdp-apply --rules path\to\rules.yaml path\to\trace.pcap
+python -m firebreak xdp-apply --engine gpu --rules path\to\rules.yaml --map-slots 256 path\to\trace.pcap
 python -m firebreak dpdk-replay --rules path\to\rules.yaml --mbuf-size 2048 path\to\trace.pcap
 python -m firebreak rulepack list --packs examples\rulepacks
 python -m firebreak rulepack show web-baseline --packs examples\rulepacks
@@ -186,6 +197,9 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
 - [DPDK model](docs/dpdk.md) — Phase 4 DPDK mbuf pool, RX/TX burst
   descriptor rings, partial bursts, fail-closed verdict sink, and
   `firebreak dpdk-replay`.
+- [XDP action shim](docs/xdp-actions.md) — Phase 4 XDP verdict map,
+  kernel-side action shim with fail-closed lookup rules and log/mark flag
+  handling, and `firebreak xdp-apply`.
 - [Setup](docs/setup.md) — packaging, RTX 3090 host setup, editable
   installs, wheel builds, and `firebreak doctor`.
 - [GPU environment](docs/gpu-environment.md) — provisioned RTX 3090 test toolchain and smoke test.

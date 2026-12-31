@@ -198,7 +198,8 @@ reference and the RTX 3090.
   configure RX/TX queues, and drive `DpdkSource`/`DpdkVerdictSink` with
   `rte_eth_rx_burst`/`rte_eth_tx_burst` instead of `DpdkPeer`.
 - Multi-queue and multi-segment mbufs, offload flags, and hardware RX/TX
-  descriptor status.
+  descriptor status; kernel verdict application is modelled offline in
+  `firebreak.xdpaction` / [xdp-actions.md](xdp-actions.md).
 - Threaded producer/consumer execution is in `firebreak.threaded` /
   `firebreak ingest --pipeline threaded` (see
   [threaded-ingest.md](threaded-ingest.md)); feeding `DpdkSource` from a

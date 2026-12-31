@@ -330,7 +330,32 @@ include_build_info=True)` builds samples from a `dpdk_metrics()` mapping
 | `dpdk_logged` | `firebreak_dpdk_logged_total` | counter |
 | `dpdk_marked` | `firebreak_dpdk_marked_total` | counter |
 
-All three builders validate their input (`ValueError` naming every missing
+`xdp_action_model_metrics(summary, *, engine="cpu-live", version=None,
+include_build_info=True)` builds samples from an `xdp_action_metrics()`
+mapping (XDP verdict map configuration, userspace publish counters, and
+kernel-side XDP action shim counters):
+
+| Summary key | Prometheus metric | Type |
+| --- | --- | --- |
+| `xdp_action_map_slots` | `firebreak_xdp_action_map_slots` | gauge |
+| `xdp_action_map_occupied` | `firebreak_xdp_action_map_occupied` | gauge |
+| `xdp_action_map_published` | `firebreak_xdp_action_map_published_total` | counter |
+| `xdp_action_map_overwrites` | `firebreak_xdp_action_map_overwrites_total` | counter |
+| `xdp_action_invalid_decisions` | `firebreak_xdp_action_invalid_decisions_total` | counter |
+| `xdp_action_applied` | `firebreak_xdp_action_applied_total` | counter |
+| `xdp_action_passed` | `firebreak_xdp_action_passed_total` | counter |
+| `xdp_action_dropped` | `firebreak_xdp_action_dropped_total` | counter |
+| `xdp_action_verdict_drops` | `firebreak_xdp_action_verdict_drops_total` | counter |
+| `xdp_action_fail_closed_drops` | `firebreak_xdp_action_fail_closed_drops_total` | counter |
+| `xdp_action_missing_verdicts` | `firebreak_xdp_action_missing_verdicts_total` | counter |
+| `xdp_action_stale_verdicts` | `firebreak_xdp_action_stale_verdicts_total` | counter |
+| `xdp_action_mismatched_verdicts` | `firebreak_xdp_action_mismatched_verdicts_total` | counter |
+| `xdp_action_invalid_actions` | `firebreak_xdp_action_invalid_actions_total` | counter |
+| `xdp_action_logged` | `firebreak_xdp_action_logged_total` | counter |
+| `xdp_action_marked` | `firebreak_xdp_action_marked_total` | counter |
+| `xdp_action_mark_ignored` | `firebreak_xdp_action_mark_ignored_total` | counter |
+
+All four builders validate their input (`ValueError` naming every missing
 key or non-numeric value; `stopped_early` must be a boolean), tag every
 sample with the `engine` label, and add `firebreak_build_info` unless
 `include_build_info=False`.
@@ -348,20 +373,21 @@ firebreak stream-scan --signatures FILE [--alerts FILE] [--json] [--prometheus F
 firebreak bench-suite --suite FILE [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE]
 ```
 
-`firebreak ingest`, `firebreak xdp-replay`, and `firebreak dpdk-replay`
-accept the same export flags:
+`firebreak ingest`, `firebreak xdp-replay`, `firebreak xdp-apply`, and
+`firebreak dpdk-replay` accept the same export flags:
 
 ```
 firebreak ingest --rules FILE [--pipeline serial|threaded] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAP
 firebreak xdp-replay --rules FILE [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAP
+firebreak xdp-apply --rules FILE [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAP
 firebreak dpdk-replay --rules FILE [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAP
 ```
 
 A pipeline export combines the live-path families (so
 `firebreak_live_gpu_info` and one `firebreak_build_info` are included when
-relevant) with the ingest families, plus the XDP or DPDK families for the
-two model commands, all labeled with the classifier `engine` (`cpu-live` or
-`gpu-live`).
+relevant) with the ingest families, plus the XDP, XDP action shim, or DPDK
+families for the model commands, all labeled with the classifier `engine`
+(`cpu-live` or `gpu-live`).
 
 `firebreak bench-suite` writes the `bench_suite_metrics` samples for the
 gate result with the same flags. A failed suite still writes its exports
@@ -625,4 +651,5 @@ server.stop()
 - StatsD shipping and multi-run time-series history.
 - Grafana dashboard JSON built on the metric names above.
 - A `/metrics` endpoint for the ingestion pipelines (the file exports on
-  `ingest`, `xdp-replay`, and `dpdk-replay` are already available).
+  `ingest`, `xdp-replay`, `xdp-apply`, and `dpdk-replay` are already
+  available).

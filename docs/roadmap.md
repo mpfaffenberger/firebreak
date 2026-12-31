@@ -75,8 +75,13 @@ Ingestion pipeline metric families (`ingest_metrics`, `xdp_model_metrics`,
 `dpdk_model_metrics`) and `--prometheus`/`--dashboard`/`--otlp-file`
 exports on `ingest`, `xdp-replay`, and `dpdk-replay` expose the ring,
 threaded, AF_XDP, and DPDK counters through the same telemetry writers
-(see [telemetry.md](telemetry.md)). Attaching either model to real AF_XDP/DPDK sockets and kernel verdict
-application are still open.
+(see [telemetry.md](telemetry.md)). The kernel verdict-application boundary
+is modelled offline in `firebreak.xdpaction` / `firebreak xdp-apply` (a
+fixed XDP verdict map tagged with frame identity and policy generation plus
+a fail-closed action shim that applies `XDP_PASS`/`XDP_DROP`; see
+[xdp-actions.md](xdp-actions.md)), tested against the CPU reference and the
+RTX 3090. Attaching either model to real AF_XDP/DPDK sockets and real
+eBPF/XDP program integration are still open.
 
 ## Phase 5 — Ecosystem
 
