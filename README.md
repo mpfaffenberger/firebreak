@@ -123,7 +123,13 @@ disassembles it, encodes the 16-byte verdict map value, emits the
 23-instruction XDP verdict program mirroring `XdpActionShim`, and runs it
 in an in-process interpreter differentially tested against the shim;
 `--output FILE` writes bytes that `bpf-plan`/`bpf-exec --program` accept;
-see [docs/xdp-program.md](docs/xdp-program.md). The Linux AF_XDP socket setup executor
+see [docs/xdp-program.md](docs/xdp-program.md). The end-to-end verdict
+program loader (`firebreak.xdpload`, `firebreak xdp-load`) builds the
+verdict program and its `bpf()` load plan, patches the real map fd from
+`BPF_MAP_CREATE` into the instruction buffer before `BPF_PROG_LOAD`, and
+returns a session that publishes/reads verdict entries and evaluates the
+loaded bytecode over the live map; see [docs/xdp-load.md](docs/xdp-load.md).
+The Linux AF_XDP socket setup executor
 (`firebreak.xdpexec`, `firebreak xdp-exec`) runs that socket plan: it allocates
 a page-aligned UMEM buffer when none is supplied and patches its address into
 `xdp_umem_reg`, opens the `AF_XDP` socket, issues the ordered `setsockopt`
@@ -168,7 +174,8 @@ per-group masks) and returns the matching `DpdkRss` selector for steering
 checks; see [docs/dpdk-reta.md](docs/dpdk-reta.md).
 A live Linux AF_XDP adapter loop wired to a real socket beyond the offline
 pump adapter, a real DPDK packet pump loop, and loading the emitted eBPF
-verdict program into a real kernel remain open. See
+verdict program into a real kernel from this host (beyond the injectable
+`firebreak.xdpload` boundary) remain open. See
 [docs/live-path.md](docs/live-path.md),
 [docs/ingest.md](docs/ingest.md), [docs/xdp.md](docs/xdp.md),
 [docs/xdp-abi.md](docs/xdp-abi.md), [docs/dpdk.md](docs/dpdk.md),
@@ -176,8 +183,9 @@ verdict program into a real kernel remain open. See
 [docs/bpf-exec.md](docs/bpf-exec.md), [docs/xdp-exec.md](docs/xdp-exec.md),
 [docs/xdp-io.md](docs/xdp-io.md), [docs/xdp-pump.md](docs/xdp-pump.md),
 [docs/dpdk-init.md](docs/dpdk-init.md), [docs/dpdk-exec.md](docs/dpdk-exec.md),
-[docs/xdp-adapter.md](docs/xdp-adapter.md), and
-[docs/xdp-program.md](docs/xdp-program.md).
+[docs/xdp-adapter.md](docs/xdp-adapter.md),
+[docs/xdp-program.md](docs/xdp-program.md), and
+[docs/xdp-load.md](docs/xdp-load.md).
 
 Phase 5 has started with rule packs (`firebreak.rulepacks`, `firebreak rulepack`):
 a `pack.yaml` manifest bundles a named rules file with an optional signature file,
@@ -248,6 +256,7 @@ python -m firebreak xdp-apply --engine gpu --rules path\to\rules.yaml --map-slot
 python -m firebreak xdp-config --rx-ring-size 128 --tx-ring-size 32
 python -m firebreak bpf-plan --ifindex 2 --map-slots 256 --value-size 24
 python -m firebreak bpf-exec --program prog.bin --ifindex 2 --dry-run
+python -m firebreak xdp-load --ifindex 2 --map-slots 64 --generation 1 --dry-run
 python -m firebreak xdp-exec --ifindex 2 --rx-ring-size 128 --tx-ring-size 32 --dry-run
 python -m firebreak xdp-exec --ifindex 2 --query-statistics --query-options --dry-run
 python -m firebreak ingest --rules path\to\rules.yaml --serve 127.0.0.1:9105 --serve-seconds 5 path\to\trace.pcap
@@ -316,6 +325,10 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
   instruction codecs, label-resolving assembler and disassembler, 16-byte
   verdict map value, emitted XDP verdict program matching `XdpActionShim`,
   in-process interpreter, and `firebreak xdp-program`.
+- [XDP verdict program loader](docs/xdp-load.md) — Phase 4 end-to-end
+  XDP verdict program load: real map-fd patching after `BPF_MAP_CREATE`,
+  verdict entry publish/lookup/clear, in-process evaluation of the loaded
+  bytecode, dry-run documents, and `firebreak xdp-load`.
 - [AF_XDP socket executor](docs/xdp-exec.md) — Phase 4 Linux AF_XDP socket
   setup executor: page-aligned UMEM allocation patched into `xdp_umem_reg`,
   ordered setsockopt calls, `XDP_MMAP_OFFSETS` decode, ring mmaps, bind,

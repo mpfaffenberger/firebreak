@@ -37,7 +37,13 @@ with execute_bpf_load(plan) as session:
 
 `execute_bpf_load` resolves the instruction bytes from `program`, falling
 back to the bytes the plan was built from (`BpfXdpLoadPlan.program`), and
-rejects a program that is not exactly `plan.program_size` bytes. It then:
+rejects a program that is not exactly `plan.program_size` bytes.
+`program_for_map_fd`, when supplied, is called with the `map_fd` returned
+by `BPF_MAP_CREATE` and must return replacement instruction bytes of the
+same length; they are copied into the live instruction buffer before
+`BPF_PROG_LOAD` and kept on the session, and a bad callback/result rolls
+back the map fd. That is how [xdp-load.md](xdp-load.md) patches the verdict
+program's `ld_map` map-fd immediate. It then:
 
 1. allocates the instruction buffer and the NUL-terminated license buffer
    and reads their addresses (`insns_addr`/`license_addr`);

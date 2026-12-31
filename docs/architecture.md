@@ -117,6 +117,13 @@ Firebreak is an experimental GPU-accelerated packet classifier and intrusion-det
   disassembler, the 16-byte verdict map value, the 23-instruction program
   mirroring `XdpActionShim`, and an in-process interpreter; see
   [xdp-program.md](xdp-program.md).
+- Phase 4 XDP verdict program loader: `firebreak.xdpload` (`firebreak
+  xdp-load`) builds the verdict program plus `BpfXdpLoadPlan`, patches the
+  real map fd from `BPF_MAP_CREATE` into the live instruction buffer through
+  `execute_bpf_load(program_for_map_fd=...)` before `BPF_PROG_LOAD`, and
+  returns `XdpProgramSession` for verdict publishing, lookup, fail-closed
+  clearing, in-process evaluation of the loaded bytecode, and dry-run
+  documents; see [xdp-load.md](xdp-load.md).
 - Phase 4 AF_XDP pump adapter: `firebreak.xdpadapter` wires the pump to
   the ingest contract with `XdpPumpSource` (`FrameSource`: completion
   recycling, FILL top-up, socket poll, RX consumption, per-frame chunk
@@ -125,8 +132,8 @@ Firebreak is an experimental GPU-accelerated packet classifier and intrusion-det
   counting), and `run_xdp_adapter` (drives `LivePath` with backpressure
   retry and per-batch drain); see [xdp-adapter.md](xdp-adapter.md).
 - A live Linux AF_XDP socket beyond that offline adapter, a real DPDK
-  runtime, and loading the emitted eBPF verdict program into a real kernel
-  remain open.
+  runtime, and running the verdict program loader against a real Linux
+  kernel remain open.
 
 ### Telemetry
 
@@ -1017,3 +1024,34 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     retry, fault, and backpressure paths) and `tests/test_gpu_xdpadapter.py`
     (RTX 3090 `GpuBatchClassifier` matching the CPU reference); full suite
     green. See [xdp-adapter.md](xdp-adapter.md).
+
+48. **Phase 4 XDP verdict program loader (`firebreak.xdpload`).** Adds
+    `build_program_load(ifindex, map_slots, generation, ...)` returning the
+    verdict program template (`map_fd=0`) plus its matching
+    `BpfXdpLoadPlan`, `program_with_map_fd(program, map_fd)` to re-emit the
+    program's `ld_map` immediate, and `load_xdp_program(...)` which runs the
+    load through the injectable `bpf()` boundary with
+    `execute_bpf_load(program_for_map_fd=...)`: the callback receives the
+    `map_fd` from `BPF_MAP_CREATE`, its bytes are length-checked and copied
+    into the live instruction buffer before `BPF_PROG_LOAD`, and a callback
+    error rolls back the map fd. `XdpProgramSession` publishes packed
+    16-byte `XdpVerdictEntry` values into the frame's masked slot
+    (`publish(frame, action, generation=..., flags=...)`), reads entries
+    (`lookup`, zero-filled/ENOENT/mismatched-frame slots read as `None`),
+    clears a slot fail-closed by writing zero bytes (`clear`, since array
+    maps cannot delete), and `evaluate(frame_index)` runs the loaded
+    instruction bytes through `BpfInterpreter` over the live map with the
+    helper's map fd checked against the loaded fd. `describe_xdp_program_load`
+    is the dry-run document (map-fd patch step in the fd flow, syscalls,
+    placeholder disassembly), and `firebreak xdp-load` exposes it with
+    `--ifindex`, `--map-slots`, `--generation`, `--map-flags`, `--map-name`,
+    `--license`, `--prog-name`, `--prog-flags`, `--dry-run`, and `--json`;
+    non-Linux hosts without `--dry-run` exit 2. Tested in
+    `tests/test_xdpload.py` (simulated `bpf()` kernel reading the patched
+    instruction buffer through the payload pointer, rollback, publish/
+    lookup/clear/evaluate, slot collisions, stale generations, close error
+    aggregation, dry-run, and CLI paths) and `tests/test_gpu_xdpload.py`
+    (3 real RTX 3090 tests feeding `GpuBatchClassifier` decisions into a
+    loaded session and matching the CPU reference, with stale-generation
+    and two-slot collision fail-closed cases); full suite green. See
+    [xdp-load.md](xdp-load.md).

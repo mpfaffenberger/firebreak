@@ -1,0 +1,479 @@
+"""End-to-end loader for the eBPF XDP verdict program (Phase 4).
+
+``firebreak.xdpprogram`` builds the verdict program but leaves its
+``BPF_PSEUDO_MAP_FD`` map reference as a placeholder, and
+``firebreak.bpfexec`` executes a ``BPF_MAP_CREATE`` -> ``BPF_PROG_LOAD`` ->
+``BPF_LINK_CREATE`` plan. This module connects them: after ``BPF_MAP_CREATE``
+returns the real map fd, the verdict program is re-emitted (and the live
+instruction buffer rewritten) with that fd before ``BPF_PROG_LOAD``, so the
+kernel verifier sees a program that references the verdict map it just
+created.
+
+- :func:`build_program_load` builds the verdict program and its matching
+  :class:`~firebreak.bpfabi.BpfXdpLoadPlan`.
+- :func:`program_with_map_fd` re-emits a verdict program with a real map fd.
+- :func:`load_xdp_program` runs the load through the injectable ``bpf()``
+  syscall boundary and returns an :class:`XdpProgramSession`.
+- :class:`XdpProgramSession` owns the open fds and publishes/reads 16-byte
+  verdict entries in the loaded map; :meth:`evaluate` runs the loaded
+  instruction bytes through the in-process interpreter over that live map.
+- :func:`describe_xdp_program_load` renders the load and map-fd patch step
+  without issuing syscalls, which is the ``firebreak xdp-load --dry-run``
+  path.
+
+The syscall boundary is injectable, so the loader is tested against a
+simulated kernel on any host, including the Windows RTX 3090 host, which has
+no Linux ``bpf()``. See docs/xdp-load.md.
+"""
+
+from __future__ import annotations
+
+import errno as errno_module
+from dataclasses import dataclass
+from typing import Any
+
+from .bpfabi import (
+    DEFAULT_XDP_MAP_SLOTS,
+    BpfSyscallCall,
+    BpfXdpLoadPlan,
+)
+from .bpfexec import (
+    BpfLoadSession,
+    BpfSyscallError,
+    CloseFn,
+    SyscallFn,
+    describe_bpf_load,
+    execute_bpf_load,
+)
+from .xdpprogram import (
+    MASK32,
+    VERDICT_VALUE_SIZE,
+    BpfHelperError,
+    BpfInterpreter,
+    BpfProgramError,
+    XdpMd,
+    XdpVerdictProgram,
+    build_verdict_program,
+    pack_verdict_value,
+    pack_xdp_md,
+    unpack_verdict_value,
+)
+from .xdpaction import XdpAction, XdpVerdictEntry
+
+
+def _check_uint32(name: str, value: int) -> None:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or value < 0
+        or value > MASK32
+    ):
+        raise ValueError(
+            f"{name} must be an unsigned 32-bit integer, got {value!r}"
+        )
+
+
+@dataclass(frozen=True)
+class XdpProgramLoad:
+    """The verdict program template and its matching ``bpf()`` load plan."""
+
+    program: XdpVerdictProgram
+    plan: BpfXdpLoadPlan
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.program, XdpVerdictProgram):
+            raise ValueError(
+                "program must be XdpVerdictProgram, got "
+                f"{type(self.program).__name__}"
+            )
+        if not isinstance(self.plan, BpfXdpLoadPlan):
+            raise ValueError(
+                "plan must be BpfXdpLoadPlan, got "
+                f"{type(self.plan).__name__}"
+            )
+        if self.plan.program != self.program.program:
+            raise ValueError(
+                "plan instruction bytes do not match the verdict program"
+            )
+        if self.plan.map_slots != self.program.map_slots:
+            raise ValueError(
+                f"plan has {self.plan.map_slots} slots, program was built "
+                f"for {self.program.map_slots}"
+            )
+        if self.plan.value_size != VERDICT_VALUE_SIZE:
+            raise ValueError(
+                f"plan value size is {self.plan.value_size}, the verdict "
+                f"program expects {VERDICT_VALUE_SIZE}"
+            )
+
+
+def build_program_load(
+    ifindex: int = 1,
+    *,
+    map_slots: int = DEFAULT_XDP_MAP_SLOTS,
+    generation: int = 0,
+    map_flags: int = 0,
+    map_name: str = "firebreak_vmap",
+    license: str = "GPL",
+    prog_name: str = "firebreak_xdp",
+    prog_flags: int = 0,
+) -> XdpProgramLoad:
+    """Build the verdict program template and its ``bpf()`` load plan.
+
+    The template program carries map fd ``0`` as a placeholder; the load
+    replaces it with the fd ``BPF_MAP_CREATE`` returns.
+    """
+    program = build_verdict_program(
+        map_fd=0, map_slots=map_slots, generation=generation
+    )
+    plan = BpfXdpLoadPlan(
+        map_slots=map_slots,
+        value_size=VERDICT_VALUE_SIZE,
+        map_flags=map_flags,
+        map_name=map_name,
+        program=program.program,
+        license=license,
+        prog_name=prog_name,
+        prog_flags=prog_flags,
+        ifindex=ifindex,
+    )
+    return XdpProgramLoad(program=program, plan=plan)
+
+
+def program_with_map_fd(
+    program: XdpVerdictProgram, map_fd: int
+) -> XdpVerdictProgram:
+    """Re-emit ``program`` with its ``ld_map`` reference set to ``map_fd``."""
+    if not isinstance(program, XdpVerdictProgram):
+        raise ValueError(
+            f"expected XdpVerdictProgram, got {type(program).__name__}"
+        )
+    if (
+        isinstance(map_fd, bool)
+        or not isinstance(map_fd, int)
+        or map_fd < 0
+    ):
+        raise ValueError(
+            f"map_fd must be a non-negative integer, got {map_fd!r}"
+        )
+    return build_verdict_program(
+        map_fd=map_fd,
+        map_slots=program.map_slots,
+        generation=program.generation,
+    )
+
+
+class XdpProgramSession:
+    """An open XDP verdict program load and its verdict map.
+
+    ``program`` is the loaded verdict program with the real map fd patched
+    into its ``ld_map`` instruction; ``load`` is the underlying
+    :class:`~firebreak.bpfexec.BpfLoadSession`. The session publishes
+    16-byte :class:`~firebreak.xdpaction.XdpVerdictEntry` values into the
+    frame's masked slot, so a published entry only ever applies to the frame
+    and policy generation it was made for. Every slot starts zero-filled,
+    which the program treats as fail-closed ``XDP_DROP``.
+    """
+
+    def __init__(
+        self, program: XdpVerdictProgram, load: BpfLoadSession
+    ) -> None:
+        if not isinstance(program, XdpVerdictProgram):
+            raise ValueError(
+                f"expected XdpVerdictProgram, got {type(program).__name__}"
+            )
+        if not isinstance(load, BpfLoadSession):
+            raise ValueError(
+                f"expected BpfLoadSession, got {type(load).__name__}"
+            )
+        if program.map_fd != load.map_fd:
+            raise ValueError(
+                f"program references map fd {program.map_fd}, loaded map is "
+                f"fd {load.map_fd}"
+            )
+        if program.map_slots != load.plan.map_slots:
+            raise ValueError(
+                f"program has {program.map_slots} slots, loaded map has "
+                f"{load.plan.map_slots}"
+            )
+        self.program = program
+        self.load = load
+
+    def __enter__(self) -> "XdpProgramSession":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        self.close()
+        return False
+
+    @property
+    def ifindex(self) -> int:
+        return self.load.plan.ifindex
+
+    @property
+    def map_fd(self) -> int:
+        return self.load.map_fd
+
+    @property
+    def prog_fd(self) -> int:
+        return self.load.prog_fd
+
+    @property
+    def link_fd(self) -> int:
+        return self.load.link_fd
+
+    @property
+    def fds(self) -> dict[str, int]:
+        return self.load.fds
+
+    @property
+    def closed(self) -> bool:
+        return self.load.closed
+
+    @property
+    def map_slots(self) -> int:
+        return self.load.plan.map_slots
+
+    @property
+    def slot_mask(self) -> int:
+        return self.load.plan.slot_mask
+
+    @property
+    def generation(self) -> int:
+        return self.program.generation
+
+    @property
+    def calls(self) -> list[BpfSyscallCall]:
+        return self.load.calls
+
+    def close(self) -> list[int]:
+        """Close the link, program, and map fds in reverse order."""
+        return self.load.close()
+
+    def slot_for(self, frame: int) -> int:
+        """Return the verdict-map slot for ``frame`` (``frame & slot_mask``)."""
+        _check_uint32("frame", frame)
+        return frame & self.slot_mask
+
+    def publish(
+        self,
+        frame: int,
+        action: int | XdpAction,
+        *,
+        generation: int | None = None,
+        flags: int = 0,
+    ) -> BpfSyscallCall:
+        """Write ``frame``'s verdict entry into its masked map slot.
+
+        ``action`` is an XDP action code (or :class:`XdpAction`); anything
+        other than ``XDP_PASS`` drops in the program. ``generation``
+        defaults to the program's compiled policy generation, and ``flags``
+        carries log/mark bits for consumers that inspect the map.
+        """
+        _check_uint32("frame", frame)
+        if isinstance(action, XdpAction):
+            action_code = int(action)
+        else:
+            action_code = action
+            if (
+                isinstance(action_code, bool)
+                or not isinstance(action_code, int)
+                or action_code < 0
+                or action_code > MASK32
+            ):
+                raise ValueError(
+                    "action must be an XDP action code, "
+                    f"got {action!r}"
+                )
+        entry_generation = self.generation if generation is None else generation
+        _check_uint32("generation", entry_generation)
+        _check_uint32("flags", flags)
+        entry = XdpVerdictEntry(
+            action=action_code,
+            frame=frame,
+            generation=entry_generation,
+            flags=flags,
+        )
+        slot = self.slot_for(frame)
+        return self.load.update_slot(slot, pack_verdict_value(entry))
+
+    def lookup(self, frame: int) -> XdpVerdictEntry | None:
+        """Read ``frame``'s verdict entry, or ``None`` if absent.
+
+        A zero-filled slot (never published, or :meth:`clear`ed) and a slot
+        currently holding a different frame's entry both read as ``None``.
+        """
+        slot = self.slot_for(frame)
+        try:
+            raw = self.load.lookup_slot(slot)
+        except BpfSyscallError as exc:
+            if exc.errno == errno_module.ENOENT:
+                return None
+            raise
+        if len(raw) != VERDICT_VALUE_SIZE:
+            raise BpfProgramError(
+                f"verdict map value is {len(raw)} bytes, expected "
+                f"{VERDICT_VALUE_SIZE}"
+            )
+        if raw == b"\x00" * VERDICT_VALUE_SIZE:
+            return None
+        entry = unpack_verdict_value(raw)
+        if entry.frame != frame:
+            return None
+        return entry
+
+    def clear(self, frame: int) -> BpfSyscallCall:
+        """Overwrite ``frame``'s slot with a zeroed fail-closed value.
+
+        Array maps cannot delete entries, so clearing writes sixteen zero
+        bytes; the program then drops the frame (action 0 is not
+        ``XDP_PASS``).
+        """
+        slot = self.slot_for(frame)
+        return self.load.update_slot(
+            slot, b"\x00" * VERDICT_VALUE_SIZE
+        )
+
+    def _map_lookup(self, map_fd: int, key: int) -> bytes | None:
+        if map_fd != self.program.map_fd:
+            raise BpfHelperError(
+                f"program referenced map fd {map_fd}, loaded map is"
+                f" fd {self.program.map_fd}"
+            )
+        if (
+            isinstance(key, bool)
+            or not isinstance(key, int)
+            or key < 0
+            or key >= self.map_slots
+        ):
+            return None
+        try:
+            return self.load.lookup_slot(key)
+        except BpfSyscallError as exc:
+            if exc.errno == errno_module.ENOENT:
+                return None
+            raise
+
+    def evaluate(self, frame_index: int) -> XdpAction:
+        """Run the loaded instruction bytes over the live map for a frame.
+
+        This is the in-process interpreter reading the same map entries
+        published through :meth:`publish`; it returns the action the loaded
+        program's bytecode produces (``XDP_PASS`` only for a matching pass
+        entry, otherwise ``XDP_DROP``).
+        """
+        _check_uint32("frame_index", frame_index)
+        ctx = pack_xdp_md(XdpMd(data_meta=frame_index))
+        code = BpfInterpreter(
+            self.program.instructions, map_lookup=self._map_lookup
+        ).run(ctx)
+        if code == int(XdpAction.PASS):
+            return XdpAction.PASS
+        if code == int(XdpAction.DROP):
+            return XdpAction.DROP
+        raise BpfProgramError(
+            f"verdict program returned unexpected XDP action {code}"
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Render the verdict program and its executed load as one document."""
+        return {
+            "ifindex": self.ifindex,
+            "generation": self.generation,
+            "map_fd": self.map_fd,
+            "prog_fd": self.prog_fd,
+            "link_fd": self.link_fd,
+            "closed": self.closed,
+            "program": self.program.to_dict(),
+            "load": self.load.to_dict(),
+        }
+
+
+def load_xdp_program(
+    ifindex: int = 1,
+    *,
+    map_slots: int = DEFAULT_XDP_MAP_SLOTS,
+    generation: int = 0,
+    map_flags: int = 0,
+    map_name: str = "firebreak_vmap",
+    license: str = "GPL",
+    prog_name: str = "firebreak_xdp",
+    prog_flags: int = 0,
+    syscall: SyscallFn | None = None,
+    close_fd: CloseFn | None = None,
+) -> XdpProgramSession:
+    """Load the XDP verdict program with the real verdict-map fd patched in.
+
+    Runs ``BPF_MAP_CREATE`` -> patched ``BPF_PROG_LOAD`` ->
+    ``BPF_LINK_CREATE`` through ``syscall`` (defaulting to the Linux
+    ``bpf()`` syscall), and returns an :class:`XdpProgramSession` over the
+    open fds. A patch or syscall failure rolls back every fd already opened.
+    """
+    load = build_program_load(
+        ifindex,
+        map_slots=map_slots,
+        generation=generation,
+        map_flags=map_flags,
+        map_name=map_name,
+        license=license,
+        prog_name=prog_name,
+        prog_flags=prog_flags,
+    )
+
+    def patch(map_fd: int) -> bytes:
+        return program_with_map_fd(load.program, map_fd).program
+
+    session = execute_bpf_load(
+        load.plan,
+        program=load.program.program,
+        program_for_map_fd=patch,
+        syscall=syscall,
+        close_fd=close_fd,
+    )
+    loaded_program = program_with_map_fd(load.program, session.map_fd)
+    try:
+        return XdpProgramSession(loaded_program, session)
+    except BaseException:
+        session.close()
+        raise
+
+
+def describe_xdp_program_load(
+    ifindex: int = 1,
+    *,
+    map_slots: int = DEFAULT_XDP_MAP_SLOTS,
+    generation: int = 0,
+    map_flags: int = 0,
+    map_name: str = "firebreak_vmap",
+    license: str = "GPL",
+    prog_name: str = "firebreak_xdp",
+    prog_flags: int = 0,
+) -> dict[str, Any]:
+    """Describe the verdict program load without issuing ``bpf()`` syscalls."""
+    load = build_program_load(
+        ifindex,
+        map_slots=map_slots,
+        generation=generation,
+        map_flags=map_flags,
+        map_name=map_name,
+        license=license,
+        prog_name=prog_name,
+        prog_flags=prog_flags,
+    )
+    document = describe_bpf_load(load.plan, program=load.program.program)
+    flow = list(document["fd_flow"])
+    document["fd_flow"] = [
+        flow[0],
+        "patch map_fd into BPF_PSEUDO_MAP_FD instruction(s)",
+        *flow[1:],
+    ]
+    document["generation"] = load.program.generation
+    document["program"]["map_fd_placeholder"] = load.program.map_fd
+    document["program"]["disassembly"] = load.program.disassembly
+    document["map_fd_patch"] = {
+        "mnemonic": "ld_map",
+        "encoding": "BPF_PSEUDO_MAP_FD ldimm64",
+        "placeholder": load.program.map_fd,
+        "source": "BPF_MAP_CREATE -> map_fd",
+    }
+    return document
