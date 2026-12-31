@@ -141,3 +141,5 @@ The eBPF instruction model, verdict program assembly, and in-process
 interpreter are in [xdp-program.md](xdp-program.md)
 (`firebreak xdp-program`; its `--output FILE` bytes are what
 `bpf-plan`/`bpf-exec --program` accept).
+Kernel object-info queries (`BPF_OBJ_GET_INFO_BY_FD`) and bpffs pinning
+(`BPF_OBJ_PIN`/`BPF_OBJ_GET`) are in [bpf-info.md](bpf-info.md).

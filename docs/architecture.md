@@ -1312,3 +1312,26 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     injection. Tested in `tests/test_dpdkburst.py` (9 tests) and on the RTX
     3090 in `tests/test_gpu_dpdkburst.py` (5 tests); full suite green. See
     [dpdk-burst.md](dpdk-burst.md).
+
+58. **Phase 4 BPF object info queries and bpffs pinning (`firebreak.bpfinfo`,
+    `firebreak bpf-info`).** Implements the `BPF_OBJ_GET_INFO_BY_FD`,
+    `BPF_OBJ_PIN`, and `BPF_OBJ_GET` side of the
+    `include/uapi/linux/bpf.h` boundary without making syscalls.
+    Little-endian, byte-exact codecs cover the 16-byte `union bpf_attr`
+    payloads (`BpfObjInfoAttr`, `BpfObjPinAttr`) and the 88-byte
+    `struct bpf_map_info` / 232-byte `struct bpf_prog_info` records
+    (`BpfMapInfo`, `BpfProgInfo`, `pack_*`/`unpack_*`, `to_dict()`).
+    `check_verdict_identity`/`require_verdict_identity` fail closed on any
+    map type/key size/value size/slot count/flags/name or program
+    type/name/xlated-size mismatch against `BpfXdpLoadPlan`.
+    `BpfObjectQuery` issues the calls over the injectable `bpf()` syscall
+    boundary (ctypes info buffers, NUL-terminated bpffs path buffers,
+    recorded `BpfSyscallCall`s, errno surfacing via `BpfSyscallError`),
+    keeping userspace buffers alive; `validate_bpf_pin_path` rejects
+    relative, NUL/control-character, over-long, root, and `.`/`..`
+    paths. `firebreak bpf-info` decodes hex map/program info, verifies
+    identity, and plans `--pin-map`/`--pin-prog`/`--get-path` calls,
+    exiting `2` on invalid input or an identity mismatch. Tested in
+    `tests/test_bpfinfo.py` (32 tests); full suite including
+    `tests/test_gpu_smoke.py` passed on the RTX 3090 host.
+    See [bpf-info.md](bpf-info.md).

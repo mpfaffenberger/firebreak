@@ -21,7 +21,8 @@ encode or run eBPF instructions and does not generate libbpf/SEC objects.
   `BPF_MAP_UPDATE_ELEM` (2), `BPF_MAP_DELETE_ELEM` (3),
   `BPF_MAP_GET_NEXT_KEY` (4), `BPF_PROG_LOAD` (5), `BPF_OBJ_PIN` (6),
   `BPF_OBJ_GET` (7), `BPF_PROG_ATTACH` (8), `BPF_PROG_DETACH` (9),
-  `BPF_PROG_TEST_RUN` (10), `BPF_LINK_CREATE` (28), `BPF_LINK_UPDATE` (29),
+  `BPF_PROG_TEST_RUN` (10), `BPF_OBJ_GET_INFO_BY_FD` (15),
+  `BPF_LINK_CREATE` (28), `BPF_LINK_UPDATE` (29),
   `BPF_LINK_DETACH` (34).
 - Map types: `BPF_MAP_TYPE_UNSPEC` (0), `BPF_MAP_TYPE_HASH` (1),
   `BPF_MAP_TYPE_ARRAY` (2), `BPF_MAP_TYPE_PROG_ARRAY` (3).
@@ -61,6 +62,10 @@ payload)` wraps an encoded payload as a `BpfSyscallCall` (`command`, `name`,
 `payload`, `length`, `to_dict()`), and `map_update_call`, `map_lookup_call`,
 and `map_delete_call` build planned element calls directly from
 `map_fd`, `key`, `value`, and `flags`.
+
+The `BPF_OBJ_GET_INFO_BY_FD`, `BPF_OBJ_PIN`, and `BPF_OBJ_GET` attr
+codecs and the `struct bpf_map_info`/`struct bpf_prog_info` records live
+in [`firebreak.bpfinfo`](bpf-info.md) (`firebreak bpf-info`).
 
 ## `BpfXdpLoadPlan`
 
@@ -113,5 +118,6 @@ Making `bpf()` syscalls, creating real maps, and generating libbpf object
 files (the eBPF instruction model/interpreter is in
 [xdp-program.md](xdp-program.md)). The Linux side that
 executes `BpfXdpLoadPlan` is in [bpf-exec.md](bpf-exec.md)
-(`firebreak.bpfexec`, `firebreak bpf-exec`); the AF_XDP/DPDK socket adapters
-remain open.
+(`firebreak.bpfexec`, `firebreak bpf-exec`); object-info queries and bpffs
+pinning are in [bpf-info.md](bpf-info.md) (`firebreak.bpfinfo`,
+`firebreak bpf-info`); the AF_XDP/DPDK socket adapters remain open.

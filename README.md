@@ -28,7 +28,7 @@ It starts with deterministic **pcap replay**, grows into **AF_XDP / DPDK / eBPF 
 
 - **GPU batch classifier** — 5-tuple hashing, CIDR/port/flag first-match rules, and CPU ↔ GPU differential tests on a real RTX 3090.
 - **Fail-closed by construction** — unknown actions, unparsed frames, missing verdicts, and classifier faults drop. Persistent faults latch into quarantine until reset.
-- **Real I/O models** — AF_XDP UMEM/rings, DPDK multi-queue RSS/mbufs, eBPF verdict program + verifier, syscall executors, and simulated kernels.
+- **Real I/O models** — AF_XDP UMEM/rings, DPDK multi-queue RSS/mbufs, eBPF verdict program + verifier, kernel object-info queries and bpffs pinning, syscall executors, and simulated kernels.
 - **Live rule reloads** — stage, activate, roll back, and tag every decision with its policy generation at batch boundaries.
 - **Telemetry that ships** — Prometheus, OTLP/HTTP JSON, HTTP `/metrics`, dashboards, and benchmark regression suites.
 - **Blood rewrite in progress** — porting the Python reference implementation to Blood, one verified slice at a time.
@@ -90,6 +90,7 @@ Firebreak is being rewritten from Python into [Blood](https://blood-lang.org) �
 - [Live path](docs/live-path.md) · [AF_XDP](docs/xdp.md) · [DPDK](docs/dpdk.md)
 - [Telemetry](docs/telemetry.md) · [Benchmark suite](docs/bench-suite.md) · [Setup](docs/setup.md)
 - [GPU environment](docs/gpu-environment.md) · [Rule packs](docs/rule-packs.md)
+- [BPF object info and pinning](docs/bpf-info.md) · [eBPF verdict program](docs/xdp-program.md)
 
 ## Design principles
 

@@ -120,7 +120,13 @@ verdict-map slot mask. The Linux `bpf()` syscall executor is implemented in
 [bpf-exec.md](bpf-exec.md)): it allocates the instruction and license
 buffers, patches their real addresses into the plan, chains the map,
 program, and link fds (rolling back opened fds on failure), and exposes
-slot-level verdict map updates on the open session. The Linux AF_XDP socket
+slot-level verdict map updates on the open session. The kernel-visible read side and bpffs persistence hook for the loaded
+XDP verdict objects is implemented in `firebreak.bpfinfo` /
+`firebreak bpf-info` (see [bpf-info.md](bpf-info.md)):
+`BPF_OBJ_GET_INFO_BY_FD` codecs for `bpf_map_info`/`bpf_prog_info`,
+fail-closed identity checks against `BpfXdpLoadPlan`, and
+`BPF_OBJ_PIN`/`BPF_OBJ_GET` calls to pin and reopen the verdict map
+and program. The Linux AF_XDP socket
 setup executor is implemented in `firebreak.xdpexec` / `firebreak xdp-exec`
 (see [xdp-exec.md](xdp-exec.md)): it allocates a page-aligned UMEM buffer when
 none is supplied and patches its address into `xdp_umem_reg`, issues the
