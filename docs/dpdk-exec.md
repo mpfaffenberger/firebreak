@@ -1,9 +1,10 @@
 # DPDK bring-up executor, rollback, and teardown session (`firebreak.dpdkexec`)
 
 `firebreak.dpdkinit` (CLI: `firebreak dpdk-plan`) validates the EAL, mempool,
-and ethdev bring-up plan; `firebreak.dpdkexec` runs that plan and owns the
-resources it creates. It is the DPDK counterpart to `firebreak.xdpexec` and
-`firebreak.bpfexec`: the same plan -> execute -> session -> close shape, with a
+and ethdev bring-up plan; `firebreak.dpdkexec` runs that plan (CLI:
+`firebreak dpdk-exec`) and owns the resources it creates. It is the DPDK
+counterpart to `firebreak.xdpexec` and `firebreak.bpfexec`: the same
+plan -> execute -> session -> close shape, with a
 runtime call boundary that is injectable for tests.
 
 ## Errors
@@ -124,9 +125,59 @@ manager.
 `promiscuous_ports`, `rss_ports`, `closed`, `stopped_ports`, `closed_ports`,
 `freed_pools`, `rollback_errors`).
 
+## CLI
+
+```
+python -m firebreak dpdk-exec
+python -m firebreak dpdk-exec --dry-run --json
+python -m firebreak dpdk-exec --rx-queues 2 --tx-queues 2 --rss \
+    --rx-offloads ipv4-csum,rss-hash --rss-hash tcp-ipv4 --promiscuous
+python -m firebreak dpdk-exec --fault rte_eth_dev_start:ENODEV --json
+python -m firebreak dpdk-exec --avail-ports 0
+```
+
+`firebreak dpdk-exec` accepts the same EAL/mempool/port options as
+`firebreak dpdk-plan` (`--lcores`, `--channels`, `--socket-mem`, `--prefix`,
+`--iova-mode`, `--hugepage-dir`, `--allow-device`, `--block-device`,
+`--vdev`, `--no-huge`, `--log-level`, `--mempool-name`, `--mbufs`,
+`--mbuf-cache`, `--data-room`, `--mbuf-priv`, `--mempool-socket`, `--port`,
+`--mtu`, `--promiscuous`, `--rx-queues`, `--tx-queues`, `--rx-desc`,
+`--tx-desc`, `--rx-offloads`, `--tx-offloads`, `--rss`, `--rss-hash`,
+`--rss-key`, `--port-socket`), plus execution controls:
+
+- `--dry-run` renders the bring-up plan without executing it (the same text
+  or `--json` document as `dpdk-plan`).
+- `--avail-ports N` sizes `SimulatedDpdkRuntime(nb_ports=N)` so the
+  `rte_eth_dev_count_avail` check can be exercised; the default is derived
+  from the plan (`max(port_id) + 1`).
+- `--fault OP[:ERRNO]` (repeatable) injects a simulated runtime failure for
+  one DPDK operation from `DPDK_OPERATIONS` (`rte_eal_init`,
+  `rte_eth_dev_count_avail`, `rte_pktmbuf_pool_create`,
+  `rte_eth_dev_configure`, `rte_eth_dev_set_mtu`,
+  `rte_eth_rx_queue_setup`, `rte_eth_tx_queue_setup`,
+  `rte_eth_dev_start`, `rte_eth_promiscuous_enable`, `rte_eth_dev_stop`,
+  `rte_eth_dev_close`, `rte_mempool_free`). `ERRNO` is a Linux errno name
+  from `DPDK_ERRNO_NAMES` (`EIO`, `EINVAL`, `ENODEV`, `EOPNOTSUPP`, ...)
+  or a nonzero integer up to 4095; it defaults to `EIO`.
+- `--json` emits the plan plus the `execution` document (calls, pools,
+  configured/started ports, queues, promiscuous/RSS ports, teardown lists,
+  `rollback_errors`, `closed`). On a successful run the session has already
+  been closed (teardown), so `closed` is `true`.
+
+The default run executes the plan against `SimulatedDpdkRuntime`, prints the
+completed calls and resulting resources, then calls `session.close()` and
+prints the teardown labels (`Teardown: ...`) and `Closed: yes`. A failed
+bring-up is rolled back by `execute_dpdk_plan` before the error is reported;
+a teardown failure is attempted for every resource and reported after all
+cleanups. Exit codes: `0` on success, `2` for an invalid plan or fault spec,
+and `1` for a bring-up failure (rolled back) or teardown failure. With
+`--json`, a bring-up or teardown failure still writes the session document
+to stdout so the partial calls, rollback errors, and cleanup state can be
+inspected.
+
 ## Tests
 
-`tests/test_dpdkexec.py` (30 tests) covers the error/errno mapping, the base
+`tests/test_dpdkexec.py` (51 tests) covers the error/errno mapping, the base
 runtime contract, every `SimulatedDpdkRuntime` call and its ordering/capability
 failures, fault injection, a default one-port one-mempool bring-up, a
 multi-mempool/two-port bring-up with two RX/TX queues, RSS key/hash flags,
@@ -135,15 +186,18 @@ rollback after configure/start/promiscuous failures, rollback cleanup
 failures recorded without stopping the remaining cleanup, close failure paths
 (stop failure blocks close with `EBUSY`, mempool free failure still records
 previous cleanups), OSError/unexpected exception wrapping, and an unsupported
-plan step. The runtime is in-process and no GPU code is involved, so the
-suite runs on any host, including the Windows RTX 3090 host.
+plan step. The `firebreak dpdk-exec` CLI is covered in the same file:
+default text bring-up and teardown, JSON with multi-queue/RSS/promiscuous,
+dry-run text and JSON, `--fault` forms and rollback, teardown failure,
+`--avail-ports` count check, duplicate and bad fault specs, and invalid
+plan options. The runtime is in-process and no GPU code is involved, so
+the suite runs on any host, including the Windows RTX 3090 host.
 
 ## Follow-ups
 
 - Linux `libdpdk` ctypes runtime implementing `DpdkRuntime`, wired to a real
 EAL/ethdev library (RSS key/hash flags applied via `rte_eth_dev_configure`).
-- CLI wiring (for example `firebreak dpdk-exec`), and the burst path
-(`rte_eth_rx_burst`/`rte_eth_tx_burst`) feeding `DpdkSource` /
-`DpdkVerdictSink` once a port is up.
+- The burst path (`rte_eth_rx_burst`/`rte_eth_tx_burst`) feeding
+`DpdkSource` / `DpdkVerdictSink` once a port is up.
 - `rte_eal_cleanup` and `rte_eth_dev_reset` in teardown, and per-port
 `rte_eth_dev_info` capability checks before configure.

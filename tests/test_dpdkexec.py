@@ -4,8 +4,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from firebreak.cli import main
 from firebreak import dpdkexec
 from firebreak.dpdkexec import (
+    DPDK_OPERATIONS,
     DpdkCallRecord,
     DpdkExecError,
     DpdkInitSession,
@@ -825,3 +827,252 @@ def test_session_type_is_dpdk_init_session():
     session = execute_dpdk_plan(DpdkInitPlan())
     assert isinstance(session, DpdkInitSession)
     assert isinstance(session.runtime, DpdkRuntime)
+
+
+def _run_cli(capsys, argv):
+    rc = main(argv)
+    captured = capsys.readouterr()
+    return rc, captured.out, captured.err
+
+
+def test_dpdk_operations_cover_plan_and_teardown():
+    assert len(DPDK_OPERATIONS) == len(set(DPDK_OPERATIONS))
+    assert set(DPDK_OPERATIONS) == {
+        "rte_eal_init",
+        "rte_eth_dev_count_avail",
+        "rte_pktmbuf_pool_create",
+        "rte_eth_dev_configure",
+        "rte_eth_dev_set_mtu",
+        "rte_eth_rx_queue_setup",
+        "rte_eth_tx_queue_setup",
+        "rte_eth_dev_start",
+        "rte_eth_promiscuous_enable",
+        "rte_eth_dev_stop",
+        "rte_eth_dev_close",
+        "rte_mempool_free",
+    }
+
+
+def test_cli_dpdk_exec_default_text(capsys):
+    rc, out, err = _run_cli(capsys, ["dpdk-exec"])
+    assert rc == 0
+    assert err == ""
+    lines = out.splitlines()
+    assert lines[0] == (
+        "DPDK bring-up executed: 8 calls, 1 mempool(s), "
+        "1 configured port(s), 1 started port(s)"
+    )
+    assert lines[1] == "Pools: firebreak_mbufs"
+    assert lines[2] == "Port 0: rx queues [0], tx queues [0]"
+    assert lines[3] == "Calls:"
+    assert lines[4].startswith("  1. rte_eal_init(argc=11, argv=")
+    assert lines[4].endswith(") -> eal_initialized")
+    assert lines[-3] == "  8. rte_eth_dev_start(port_id=0) -> ok"
+    assert lines[-2] == (
+        "Teardown: port 0 stop, port 0 close, mempool firebreak_mbufs free"
+    )
+    assert lines[-1] == "Closed: yes"
+
+
+def test_cli_dpdk_exec_json_full_bringup(capsys):
+    rc, out, err = _run_cli(
+        capsys,
+        [
+            "dpdk-exec",
+            "--json",
+            "--rx-queues",
+            "2",
+            "--tx-queues",
+            "2",
+            "--promiscuous",
+            "--rss",
+            "--rss-hash",
+            "tcp-ipv4",
+        ],
+    )
+    assert rc == 0
+    assert err == ""
+    document = json.loads(out)
+    assert document["summary"]["steps"] == 11
+    execution = document["execution"]
+    assert len(execution["calls"]) == 11
+    assert [c["call"] for c in execution["calls"]][0] == "rte_eal_init"
+    assert execution["calls"][-1]["call"] == "rte_eth_promiscuous_enable"
+    assert execution["pools"] == ["firebreak_mbufs"]
+    assert execution["configured_ports"] == [0]
+    assert execution["started_ports"] == [0]
+    assert execution["rx_queues"] == {"0": [0, 1]}
+    assert execution["tx_queues"] == {"0": [0, 1]}
+    assert execution["promiscuous_ports"] == [0]
+    assert execution["rss_ports"] == [0]
+    assert execution["closed"] is True
+    assert execution["stopped_ports"] == [0]
+    assert execution["closed_ports"] == [0]
+    assert execution["freed_pools"] == ["firebreak_mbufs"]
+    assert execution["rollback_errors"] == []
+
+
+def test_cli_dpdk_exec_text_port_annotations(capsys):
+    rc, out, err = _run_cli(
+        capsys,
+        ["dpdk-exec", "--rss", "--rss-hash", "tcp-ipv4", "--promiscuous"],
+    )
+    assert rc == 0
+    assert err == ""
+    assert "Port 0: rx queues [0], tx queues [0] (rss, promiscuous)" in out
+    assert "rte_eth_promiscuous_enable(port_id=0) -> ok" in out
+
+
+def test_cli_dpdk_exec_dry_run_text_and_json(capsys):
+    rc, out, err = _run_cli(capsys, ["dpdk-exec", "--dry-run"])
+    assert rc == 0
+    assert err == ""
+    assert out.splitlines()[0] == (
+        "DPDK bring-up plan: 1 mempool(s), 1 port(s), 8 steps"
+    )
+    assert "Calls:" not in out
+    assert "Teardown:" not in out
+    rc, out, err = _run_cli(capsys, ["dpdk-exec", "--dry-run", "--json"])
+    assert rc == 0
+    assert err == ""
+    document = json.loads(out)
+    assert "execution" not in document
+    assert document["summary"]["steps"] == 8
+    assert document["eal"]["iova_mode"] == "va"
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        "rte_eth_dev_start",
+        "rte_eth_dev_start:EIO",
+        "rte_eth_dev_start:eio",
+        "rte_eth_dev_start:-5",
+        "rte_eth_dev_start:5",
+    ],
+)
+def test_cli_dpdk_exec_fault_default_and_forms(capsys, spec):
+    rc, out, err = _run_cli(capsys, ["dpdk-exec", "--fault", spec])
+    assert rc == 1
+    assert out == ""
+    assert "rte_eth_dev_start failed: EIO (-5): injected failure" in err
+
+
+def test_cli_dpdk_exec_fault_rolls_back_text(capsys):
+    rc, out, err = _run_cli(
+        capsys, ["dpdk-exec", "--fault", "rte_eth_dev_start:ENODEV"]
+    )
+    assert rc == 1
+    assert out == ""
+    assert (
+        "error: rte_eth_dev_start failed: ENODEV (-19): injected failure"
+        in err
+    )
+
+
+def test_cli_dpdk_exec_fault_rolls_back_json(capsys):
+    rc, out, err = _run_cli(
+        capsys,
+        ["dpdk-exec", "--json", "--fault", "rte_eth_dev_start:ENODEV"],
+    )
+    assert rc == 1
+    assert "rte_eth_dev_start failed: ENODEV (-19)" in err
+    document = json.loads(out)
+    execution = document["execution"]
+    assert len(execution["calls"]) == 7
+    assert execution["calls"][-1]["call"] == "rte_eth_tx_queue_setup"
+    assert execution["configured_ports"] == [0]
+    assert execution["started_ports"] == []
+    assert execution["stopped_ports"] == []
+    assert execution["closed_ports"] == [0]
+    assert execution["freed_pools"] == ["firebreak_mbufs"]
+    assert execution["closed"] is True
+    assert execution["rollback_errors"] == []
+
+
+def test_cli_dpdk_exec_teardown_failure_json(capsys):
+    rc, out, err = _run_cli(
+        capsys,
+        ["dpdk-exec", "--json", "--fault", "rte_eth_dev_close:EIO"],
+    )
+    assert rc == 1
+    assert "failed to tear down DPDK session" in err
+    assert "port 0 close: rte_eth_dev_close failed: EIO (-5)" in err
+    document = json.loads(out)
+    execution = document["execution"]
+    assert execution["closed"] is True
+    assert execution["stopped_ports"] == [0]
+    assert execution["closed_ports"] == []
+    assert execution["freed_pools"] == ["firebreak_mbufs"]
+
+
+def test_cli_dpdk_exec_teardown_failure_text(capsys):
+    rc, out, err = _run_cli(
+        capsys, ["dpdk-exec", "--fault", "rte_mempool_free:ENOMEM"]
+    )
+    assert rc == 1
+    assert out == ""
+    assert "mempool firebreak_mbufs free: rte_mempool_free failed: ENOMEM" in (
+        err
+    )
+
+
+def test_cli_dpdk_exec_avail_ports_check(capsys):
+    rc, out, err = _run_cli(
+        capsys,
+        ["dpdk-exec", "--json", "--avail-ports", "0", "--port", "0"],
+    )
+    assert rc == 1
+    assert "rte_eth_dev_count_avail failed: ENODEV (-19)" in err
+    assert "reported 0 port(s), plan needs 1" in err
+    document = json.loads(out)
+    execution = document["execution"]
+    assert [call["call"] for call in execution["calls"]] == ["rte_eal_init"]
+    assert execution["pools"] == []
+    assert execution["closed"] is True
+    assert execution["rollback_errors"] == []
+
+    rc, out, err = _run_cli(
+        capsys, ["dpdk-exec", "--avail-ports", "3", "--port", "2"]
+    )
+    assert rc == 0
+    assert err == ""
+    assert "Port 2: rx queues [0], tx queues [0]" in out
+
+
+def test_cli_dpdk_exec_duplicate_fault_and_bad_plan(capsys):
+    rc, out, err = _run_cli(
+        capsys,
+        [
+            "dpdk-exec",
+            "--fault",
+            "rte_eth_dev_start:EIO",
+            "--fault",
+            "rte_eth_dev_start:ENODEV",
+        ],
+    )
+    assert rc == 2
+    assert out == ""
+    assert "duplicate fault for rte_eth_dev_start" in err
+
+    rc, out, err = _run_cli(capsys, ["dpdk-exec", "--rx-desc", "100"])
+    assert rc == 2
+    assert out == ""
+    assert "power of two" in err
+
+
+@pytest.mark.parametrize(
+    "spec, message",
+    [
+        ("rte_eth_dev_start:", "fault errno must be"),
+        ("rte_eth_dev_start:0", "nonzero"),
+        ("rte_eth_dev_start:5000", "at most 4095"),
+        ("rte_eth_dev_start:NOPE", "unknown Linux errno"),
+        ("rte_bogus:EIO", "unknown DPDK operation"),
+    ],
+)
+def test_cli_dpdk_exec_bad_fault_arg(capsys, spec, message):
+    with pytest.raises(SystemExit) as info:
+        main(["dpdk-exec", "--fault", spec])
+    assert info.value.code == 2
+    assert message in capsys.readouterr().err

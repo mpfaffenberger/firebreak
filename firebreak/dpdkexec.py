@@ -29,7 +29,9 @@ AF_XDP and eBPF executors (:mod:`firebreak.xdpexec`,
   per operation. A Linux ``libdpdk`` ctypes runtime implementing the same
   :class:`DpdkRuntime` method surface is the follow-up; the burst path
   (``rte_eth_rx_burst`` / ``rte_eth_tx_burst`` feeding ``DpdkSource`` /
-  ``DpdkVerdictSink``) comes after that. See docs/dpdk-exec.md.
+  ``DpdkVerdictSink``) comes after that. ``firebreak dpdk-exec`` runs the plan and its
+teardown from the command line against the simulated runtime. See
+docs/dpdk-exec.md.
 """
 
 from __future__ import annotations
@@ -76,6 +78,23 @@ DPDK_ERRNO_NAMES = {
     110: "ETIMEDOUT",
     111: "ECONNREFUSED",
 }
+
+# DPDK runtime operation names used by the executor and by the
+# ``firebreak dpdk-exec --fault`` simulated failure injection.
+DPDK_OPERATIONS = (
+    "rte_eal_init",
+    "rte_eth_dev_count_avail",
+    "rte_pktmbuf_pool_create",
+    "rte_eth_dev_configure",
+    "rte_eth_dev_set_mtu",
+    "rte_eth_rx_queue_setup",
+    "rte_eth_tx_queue_setup",
+    "rte_eth_dev_start",
+    "rte_eth_promiscuous_enable",
+    "rte_eth_dev_stop",
+    "rte_eth_dev_close",
+    "rte_mempool_free",
+)
 
 
 def _errno_name(value: int) -> str:

@@ -929,3 +929,20 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     classifier-fault run) and `tests/test_gpu_xdppump.py` (RTX 3090,
     `GpuBatchClassifier` matching the CPU reference); full suite green. See
     [xdp-pump.md](xdp-pump.md).
+
+45. **Phase 4 `firebreak dpdk-exec` CLI (`firebreak.cli`).** Wires the
+    DPDK bring-up executor to the command line, sharing the `dpdk-plan`
+    EAL/mempool/port options through a common parser helper
+    (`_add_dpdk_bringup_arguments`) and plan builder
+    (`_build_dpdk_init_plan`). `firebreak dpdk-exec` executes the plan
+    against `SimulatedDpdkRuntime` (or a runtime sized by `--avail-ports`
+    and faulted by `--fault OP[:ERRNO]` using the exported
+    `DPDK_OPERATIONS` and `DPDK_ERRNO_NAMES` tables), prints the completed
+    calls and resulting pools/ports/queues, closes the session to exercise
+    teardown, and reports the teardown labels. `--dry-run` previews the
+    plan; `--json` emits the plan + `execution` document, including on a
+    rolled-back bring-up or partial teardown; exit codes are `0` success,
+    `2` invalid config/fault spec, `1` bring-up or teardown failure. Tested
+    in `tests/test_dpdkexec.py` (51 tests); no GPU code changed, and the
+    full suite including the RTX 3090 GPU tests passes. See
+    [dpdk-exec.md](dpdk-exec.md).
