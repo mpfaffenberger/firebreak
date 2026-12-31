@@ -133,6 +133,11 @@ The AF_XDP `poll()`/`sendto()` wakeup and readiness I/O layer
 The DPDK bring-up planner (`firebreak.dpdkinit`, `firebreak dpdk-plan`)
 validates EAL argv, mempool sizing, port offloads/RSS/queues, and renders the
 ordered ethdev bring-up steps; see [docs/dpdk-init.md](docs/dpdk-init.md).
+The DPDK RSS redirection-table plan (`firebreak.dpdkreta`, `firebreak dpdk-reta`)
+builds, validates, and packs the `rte_eth_rss_reta_entry64` array for
+`rte_eth_dev_rss_reta_update` (round-robin or weighted tables, optional
+per-group masks) and returns the matching `DpdkRss` selector for steering
+checks; see [docs/dpdk-reta.md](docs/dpdk-reta.md).
 Real AF_XDP/DPDK packet pumping loops (building on the `firebreak.xdpio`
 `poll()`/`sendto()` I/O layer) and real eBPF/XDP program integration remain
 open. See [docs/live-path.md](docs/live-path.md),
@@ -216,6 +221,7 @@ python -m firebreak xdp-exec --ifindex 2 --query-statistics --query-options --dr
 python -m firebreak ingest --rules path\to\rules.yaml --serve 127.0.0.1:9105 --serve-seconds 5 path\to\trace.pcap
 python -m firebreak dpdk-replay --rules path\to\rules.yaml --mbuf-size 2048 path\to\trace.pcap
 python -m firebreak dpdk-plan --rx-queues 2 --tx-queues 2 --rss --rx-offloads ipv4-csum,udp-csum,rss-hash --rss-hash tcp-ipv4,udp-ipv4 --json
+python -m firebreak dpdk-reta --port 0 --rx-queues 2 --reta-size 128 --weights 3,1 --json
 python -m firebreak dpdk-replay --rules path\to\rules.yaml --mbuf-size 2048 --mbuf-segments 4 path\to\trace.pcap
 python -m firebreak xdp-replay --rules path\to\rules.yaml --verdict-map-slots 64 path\to\trace.pcap
 python -m firebreak dpdk-replay --rules path\to\rules.yaml --verdict-map-slots 64 path\to\trace.pcap
@@ -288,6 +294,9 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
 - [DPDK bring-up plan](docs/dpdk-init.md) — Phase 4 DPDK EAL argv,
   mempool sizing, port offload/RSS/queue validation, and ordered ethdev
   bring-up steps with `firebreak dpdk-plan`.
+- [DPDK RETA plan](docs/dpdk-reta.md) — Phase 4 DPDK RSS redirection
+  table builders, `rte_eth_rss_reta_entry64` codec, the
+  `rte_eth_dev_rss_reta_update` step, and `firebreak dpdk-reta`.
 - [XDP action shim](docs/xdp-actions.md) — Phase 4 XDP verdict map,
   kernel-side action shim with fail-closed lookup rules and log/mark flag
   handling, `firebreak xdp-apply`, the opt-in kernel-shim path in the
