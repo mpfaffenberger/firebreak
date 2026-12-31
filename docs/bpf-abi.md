@@ -11,8 +11,9 @@ tested on any host (including the Windows RTX 3090 host, which has no
 userspace pointers.
 
 The eBPF instruction model and in-process interpreter for the verdict program
-are a separate feature (issue #80); this module does not encode or run eBPF
-instructions and does not generate libbpf/SEC objects.
+are in [`firebreak.xdpprogram`](xdp-program.md) (`firebreak xdp-program`,
+whose `--output FILE` bytes this planner accepts); this module does not
+encode or run eBPF instructions and does not generate libbpf/SEC objects.
 
 ## UAPI constants
 
@@ -108,8 +109,9 @@ with `error: ...` on stderr; an unreadable `--program` file exits `1`.
 
 ## Out of scope
 
-Making `bpf()` syscalls, creating real maps, generating libbpf object files,
-and the eBPF instruction model/interpreter (issue #80). The Linux side that
+Making `bpf()` syscalls, creating real maps, and generating libbpf object
+files (the eBPF instruction model/interpreter is in
+[xdp-program.md](xdp-program.md)). The Linux side that
 executes `BpfXdpLoadPlan` is in [bpf-exec.md](bpf-exec.md)
 (`firebreak.bpfexec`, `firebreak bpf-exec`); the AF_XDP/DPDK socket adapters
 remain open.

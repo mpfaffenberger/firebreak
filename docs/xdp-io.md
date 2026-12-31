@@ -119,5 +119,5 @@ The AF_XDP ring packet pump loop lives in `firebreak.xdppump` (see
 [xdp-pump.md](xdp-pump.md)); wiring the session and pump to
 `XdpSource`/`XdpVerdictSink` in a live Linux adapter loop, multi-queue
 sockets, real AF_XDP syscalls against a live kernel from the Windows host
-(there is none), and the eBPF instruction model/interpreter (#80) remain
-out of scope.
+(there is none), and real kernel program loading remain out of scope; the
+eBPF instruction model/interpreter is in [xdp-program.md](xdp-program.md).

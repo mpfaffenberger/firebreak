@@ -127,4 +127,5 @@ on the RTX 3090 host.
 The DPDK bring-up executor/rollback session (#96), `rte_eth_rss_hash_update`
 key and hash flags (planned by `dpdk-init`), real libdpdk/ethdev calls,
 `rte_eth_rx_burst`/`rte_eth_tx_burst` pumping (`DpdkSource`/`DpdkVerdictSink`),
-and the eBPF program model/interpreter (#80).
+and real kernel loading; the eBPF program model/interpreter is in
+[xdp-program.md](xdp-program.md).

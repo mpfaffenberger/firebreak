@@ -166,6 +166,9 @@ from .xdpexec import (
     describe_xdp_socket,
     execute_xdp_socket,
 )
+from .xdpprogram import (
+    build_verdict_program,
+)
 
 
 def _positive_int(value: str) -> int:
@@ -1543,6 +1546,45 @@ def build_parser() -> argparse.ArgumentParser:
         "--json",
         action="store_true",
         help="emit one JSON document with the executed load",
+    )
+
+    xdp_program_parser = subparsers.add_parser(
+        "xdp-program",
+        help="assemble the eBPF XDP verdict program and print it",
+    )
+    xdp_program_parser.add_argument(
+        "--map-fd",
+        type=_nonnegative_int,
+        default=0,
+        metavar="FD",
+        help="verdict map file descriptor placeholder (default: 0)",
+    )
+    xdp_program_parser.add_argument(
+        "--map-slots",
+        type=_positive_int,
+        default=256,
+        metavar="N",
+        help="verdict map slots, a power of two (default: 256)",
+    )
+    xdp_program_parser.add_argument(
+        "--generation",
+        type=_nonnegative_int,
+        default=0,
+        metavar="N",
+        help="policy generation the program accepts (default: 0)",
+    )
+    xdp_program_parser.add_argument(
+        "--output",
+        metavar="FILE",
+        help=(
+            "write raw eBPF instruction bytes to FILE for "
+            "bpf-plan/bpf-exec"
+        ),
+    )
+    xdp_program_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="emit one JSON document with the verdict program",
     )
 
     dpdk_plan_parser = subparsers.add_parser(
@@ -4118,6 +4160,27 @@ def _run_xdp_replay(args: argparse.Namespace) -> int:
     return 0
 
 
+def format_xdp_program_lines(document: dict[str, Any]) -> list[str]:
+    lines = [
+        f"XDP verdict program: {document['insn_count']} instructions, "
+        f"{document['program_size']} bytes",
+        f"  map_fd: {document['map_fd']}",
+        f"  map_slots: {document['map_slots']} (slot mask "
+        f"0x{document['slot_mask']:x})",
+        f"  generation: {document['generation']}",
+        f"  value_size: {document['value_size']} bytes",
+        "Disassembly:",
+    ]
+    for line in document["disassembly"]:
+        lines.append(f"  {line}")
+    if "output" in document:
+        lines.append(
+            f"Program written to {document['output']} "
+            f"({document['program_size']} bytes)"
+        )
+    return lines
+
+
 def _run_xdp_apply(args: argparse.Namespace) -> int:
     if _serve_seconds_requires_serve(args):
         return 2
@@ -4387,6 +4450,38 @@ def _run_bpf_plan(args: argparse.Namespace) -> int:
         sys.stdout.write("\n")
     else:
         for line in format_bpf_plan_lines(document):
+            print(line)
+    sys.stdout.flush()
+    return 0
+
+
+def _run_xdp_program(args: argparse.Namespace) -> int:
+    try:
+        program = build_verdict_program(
+            map_fd=args.map_fd,
+            map_slots=args.map_slots,
+            generation=args.generation,
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    document = program.to_dict()
+    if args.output is not None:
+        try:
+            with open(args.output, "wb") as handle:
+                handle.write(program.program)
+        except OSError as exc:
+            print(
+                f"error: cannot write program file: {exc}",
+                file=sys.stderr,
+            )
+            return 1
+        document["output"] = args.output
+    if args.json:
+        json.dump(document, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+    else:
+        for line in format_xdp_program_lines(document):
             print(line)
     sys.stdout.flush()
     return 0
@@ -5285,6 +5380,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_bpf_plan(args)
     if args.command == "bpf-exec":
         return _run_bpf_exec(args)
+    if args.command == "xdp-program":
+        return _run_xdp_program(args)
     if args.command == "xdp-config":
         return _run_xdp_config(args)
     if args.command == "xdp-exec":

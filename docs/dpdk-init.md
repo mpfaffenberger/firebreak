@@ -160,4 +160,5 @@ Calling real DPDK/EAL libraries (none is installed on the Windows RTX 3090
 host), packet I/O bursts (`rte_eth_rx_burst`/`rte_eth_tx_burst` are driven by
 `DpdkSource`/`DpdkVerdictSink`), hardware link/descriptor status polling,
 RSS RETA redirection-table programming, the AF_XDP socket setup executor
-(#89), and the eBPF instruction model/interpreter (#80).
+(#89), real kernel loading, and libbpf object generation; the eBPF
+instruction model/interpreter is in [xdp-program.md](xdp-program.md).

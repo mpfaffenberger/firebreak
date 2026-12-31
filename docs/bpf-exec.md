@@ -124,6 +124,8 @@ text/JSON/error paths.
 ## Out of scope
 
 Real `bpf()` syscalls against a live kernel from the Windows host (there is
-none), the eBPF instruction model/interpreter and verdict program assembly
-(issue #80), libbpf/SEC object generation, and the AF_XDP/DPDK socket
-adapters.
+none), libbpf/SEC object generation, and the AF_XDP/DPDK socket adapters.
+The eBPF instruction model, verdict program assembly, and in-process
+interpreter are in [xdp-program.md](xdp-program.md)
+(`firebreak xdp-program`; its `--output FILE` bytes are what
+`bpf-plan`/`bpf-exec --program` accept).
