@@ -141,7 +141,7 @@ steps over an injectable ethdev runtime boundary with a
 `SimulatedDpdkRuntime` reference model for tests, records completed calls,
 rolls back created ports and mempools in reverse order when a step fails, and
 returns a session whose idempotent `close()` stops started ports, closes
-configured ports, and frees mempools while attempting every cleanup. The full AF_XDP packet pump loop, a Linux `libdpdk` runtime behind that executor, and the eBPF instruction model/interpreter (#80) remain open.
+configured ports, and frees mempools while attempting every cleanup. The AF_XDP ring packet pump loop is implemented in `firebreak.xdppump` (see [xdp-pump.md](xdp-pump.md)) over the `firebreak.xdpio` I/O layer; a live Linux adapter wiring it to `XdpSource`/`XdpVerdictSink`, a Linux `libdpdk` runtime behind that executor, and the eBPF instruction model/interpreter (#80) remain open.
 
 ## Phase 5 — Ecosystem
 

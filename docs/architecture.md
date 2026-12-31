@@ -108,8 +108,12 @@ Firebreak is an experimental GPU-accelerated packet classifier and intrusion-det
   `XdpSocketSession` (`XdpSocketIo`, `LinuxXdpIoSyscall`), attaches
   `XdpRingBuffer` views to the mapped rings, and decodes poll results with
   `XDP_RING_NEED_WAKEUP`-aware kicks; see [xdp-io.md](xdp-io.md).
-- Real AF_XDP/DPDK socket ingestion and real eBPF/XDP program integration
-  remain open.
+- Phase 4 AF_XDP ring packet pump: `firebreak.xdppump` (`XdpRingPump`)
+  pumps FILL/RX/TX/COMPLETION over the `firebreak.xdpio` rings with UMEM
+  chunk ownership, TX backpressure, fail-closed descriptor validation, and
+  differential CPU/RTX 3090 tests; see [xdp-pump.md](xdp-pump.md).
+- A live AF_XDP adapter loop over the ring pump, a real DPDK runtime, and
+  real eBPF/XDP program integration remain open.
 
 ### Telemetry
 
@@ -905,3 +909,23 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     `tests/test_dpdkexec.py` (30 tests); no GPU code changed, and the full
     suite (including the RTX 3090 GPU tests) passes. See
     [dpdk-exec.md](dpdk-exec.md).
+
+44. **Phase 4 AF_XDP ring packet pump (`firebreak.xdppump`).** Adds
+    `XdpRingPump(session, io=None)` over an open `XdpSocketSession` and its
+    `XdpSocketIo` ring views. `provide_fill` posts free UMEM chunks on the
+    FILL ring and kicks (`reason="fill"`); `consume_rx` validates, copies,
+    and releases RX descriptors as `XdpRxFrame`s; `alloc_chunk` /
+    `write_chunk` / `transmit` queue app- or RX-owned TX descriptors
+    (kicking with `reason="tx"`, returning `False` on a full TX ring);
+    `release_chunk` returns dropped chunks; `recycle_completions` frees
+    completed TX chunks; `poll` returns the decoded `XdpPollResult`. Chunk
+    ownership (free, `fill`, `rx`, `app`, `tx`) is validated before memory
+    is touched: a malformed RX/completion batch discards the peeked
+    descriptors, keeps its chunks out of the free pool, and raises
+    `ValueError`; closed sessions raise `XdpExecError`. Tested in
+    `tests/test_xdppump.py` (CPU, including a differential run against the
+    `firebreak.xdp` reference model with equal decisions, captured TX
+    payloads, chunk state, and counters, plus a fail-closed
+    classifier-fault run) and `tests/test_gpu_xdppump.py` (RTX 3090,
+    `GpuBatchClassifier` matching the CPU reference); full suite green. See
+    [xdp-pump.md](xdp-pump.md).
