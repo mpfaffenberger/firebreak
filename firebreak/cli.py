@@ -334,6 +334,26 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="emit one JSON document with matches, alerts and counters",
     )
+    scan_parser.add_argument(
+        "--engine",
+        choices=("cpu", "gpu"),
+        default="cpu",
+        help="signature scanning engine (default: cpu)",
+    )
+    scan_parser.add_argument(
+        "--batch-size",
+        type=_positive_int,
+        default=256,
+        metavar="N",
+        help="packets per GPU batch (default: 256)",
+    )
+    scan_parser.add_argument(
+        "--threads",
+        type=_positive_int,
+        default=256,
+        metavar="N",
+        help="CUDA threads per block for --engine gpu (default: 256)",
+    )
     _add_stage_export_arguments(scan_parser)
     scan_parser.add_argument(
         "pcap", metavar="PCAP", help="classic pcap file to scan"
@@ -1766,10 +1786,36 @@ def _run_scan(args: argparse.Namespace) -> int:
         print(f"error: cannot read pcap file {args.pcap}: {exc}", file=sys.stderr)
         return 1
 
-    scanner = SignatureScanner(signatures)
-    matches = [
-        match for packet in packets for match in scanner.scan_packet(packet)
-    ]
+    engine = "cpu-signatures"
+    if args.engine == "gpu":
+        try:
+            from .gpu import GpuUnavailableError
+            from .gpusignatures import GpuSignatureError, GpuSignatureScanner
+        except ImportError as exc:
+            print(
+                f"error: GPU dependencies are not installed: {exc}",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            scanner = GpuSignatureScanner(
+                signatures,
+                threads_per_block=args.threads,
+                batch_size=args.batch_size,
+            )
+            matches = list(scanner.scan(packets))
+        except GpuSignatureError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        except GpuUnavailableError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        engine = "gpu-signatures"
+    else:
+        scanner = SignatureScanner(signatures)
+        matches = [
+            match for packet in packets for match in scanner.scan_packet(packet)
+        ]
     summary = scanner.summary()
     alert_log = AlertLog(signatures)
     alerts = alert_log.record_all(matches)
@@ -1786,7 +1832,7 @@ def _run_scan(args: argparse.Namespace) -> int:
 
     if not _write_stage_exports(
         signature_metrics(
-            summary, alerts=alert_log.summary(), engine="cpu-signatures"
+            summary, alerts=alert_log.summary(), engine=engine
         ),
         args,
     ):
@@ -1794,7 +1840,7 @@ def _run_scan(args: argparse.Namespace) -> int:
 
     if args.json:
         document = {
-            "engine": "cpu-signatures",
+            "engine": engine,
             "pcap": args.pcap,
             "signature_file": args.signatures,
             "packets": summary["packets"],

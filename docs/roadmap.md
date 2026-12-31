@@ -33,6 +33,12 @@ Each phase should leave something runnable, testable, and benchmarked.
 - [x] Add alert output and per-signature counters.
 - [x] Add stream-level matching and reassembly only if needed.
 
+Phase 3 note: literal `content`/`hex` signatures also run on the GPU via
+`firebreak.gpusignatures` / `firebreak scan --engine gpu`, differentially
+tested against the CPU reference on the RTX 3090 (see
+[gpu-signatures.md](gpu-signatures.md)); regex signatures and stream-level
+matching remain CPU references.
+
 ## Phase 4 — Live packet path
 
 - [ ] Add AF_XDP or DPDK ingestion.

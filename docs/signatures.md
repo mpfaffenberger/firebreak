@@ -5,8 +5,8 @@ This document describes the Phase 3 CPU reference payload signature matcher
 format for literal, hex, and regex signatures over packet payloads, the exact
 payload extraction and matching semantics, signature severity metadata and
 alert records, and the CLI output. It is the golden implementation for
-Phase 3; stream reassembly is covered in [streams.md](streams.md) and a GPU
-literal-signature kernel remains a follow-up.
+Phase 3; stream reassembly is covered in [streams.md](streams.md) and the GPU
+literal-signature fast path is covered in [gpu-signatures.md](gpu-signatures.md).
 
 ## Example
 
@@ -191,6 +191,10 @@ summary = scanner.summary()
   signature's `severity` and `description`).
 - `SignatureMatch` carries `packet`, `signature` (name), `kind` (`content`,
   `hex`, or `regex`), `offset`, and `length`.
+- `GpuSignatureScanner(signatures)` in `firebreak.gpusignatures` mirrors
+  `SignatureScanner` for literal signatures on the GPU;
+  `compile_literal_signatures` builds the device table and
+  `GpuSignatureError` rejects regex signatures.
 - `signature_match_to_dict(match)` converts a match to the match JSON fields
   used by `firebreak scan --json`.
 - `AlertLog.record(match)` / `record_all(matches)` produce `Alert` records;
@@ -199,7 +203,7 @@ summary = scanner.summary()
 
 ## CLI output
 
-`firebreak scan --signatures SIGNATURES.yaml PCAP [--json] [--alerts FILE]`
+`firebreak scan --signatures SIGNATURES.yaml PCAP [--json] [--alerts FILE] [--engine cpu|gpu] [--batch-size N] [--threads N]`
 
 Text output prints one line per alert, then counters:
 
@@ -223,6 +227,12 @@ With `--alerts FILE`, the alerts are also written to `FILE` as JSON Lines in
 scan order (one compact alert record per line, using the schema above).
 `--alerts` works with both text and JSON stdout; a write failure prints an
 error to stderr and exits with code `1`.
+
+`--engine gpu` scans literal `content`/`hex` signatures on the GPU
+(`firebreak.gpusignatures`, engine label `gpu-signatures`, see
+[gpu-signatures.md](gpu-signatures.md)); regex signatures are rejected with
+exit code `2`. `--batch-size` (default 256) and `--threads` (default 256)
+control GPU batching and CUDA threads per block.
 
 With `--json`, a single JSON document is printed:
 
@@ -289,9 +299,10 @@ invalid signatures, invalid pcap, or usage error. Error messages go to stderr.
 
 ## Limits and follow-ups
 
-- CPU reference only; payload bytes are not yet parsed or uploaded by the GPU
-  path. A GPU literal-signature matching kernel checked against this reference
-  is the planned fast-path follow-up.
+- The CPU reference implements all signature kinds (including regex). Literal
+  `content`/`hex` signatures can also run on the GPU in
+  `firebreak.gpusignatures` / `firebreak scan --engine gpu` (see
+  [gpu-signatures.md](gpu-signatures.md)); regex stays CPU-only.
 - Alert records are local scan output (stdout or `--alerts` JSON Lines) with no
   alert transport/shipping or suppression/rate limiting yet.
 - Stream-level matching and TCP reassembly live in `firebreak.streams`
