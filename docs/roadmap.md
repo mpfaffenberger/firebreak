@@ -293,7 +293,10 @@ follow-ups.
 - [x] Phase 3 CPU TCP stream reassembly and stream-level signature matching
       (`blood/streams.blood`) with the `firebreak stream-scan` text CLI,
       Python-oracle parity fixtures and in-memory Blood tests.
-- [ ] `scan --engine gpu`, `stream-scan --json` / `--alerts` JSONL.
+- [x] `scan --prometheus FILE` metrics export (`blood/telemetry.blood`,
+      Python-oracle parity fixtures and in-memory Blood tests).
+- [ ] `scan --engine gpu`, `stream-scan --json` / `--alerts` JSONL,
+      `--dashboard` / `--otlp-file` / `--serve` exports.
 - [x] Phase 1: flow hash, flow table / TCP conntrack, idle-timeout expiry and
       `firebreak flows` text CLI in `blood/`.
 - [x] Phase 2: CPU reference NAT stage in `blood/nat.blood` (SNAT/DNAT

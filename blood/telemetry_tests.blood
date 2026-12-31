@@ -1,0 +1,159 @@
+namespace firebreak
+
+test "metric values format for prometheus text" {
+    assert format_metric_value(0u64) == "0"
+    assert format_metric_value(42u64) == "42"
+    assert format_metric_value(123456789u64) == "123456789"
+}
+
+test "metric label and help escaping matches python" {
+    assert escape_label_value("plain") == "plain"
+    assert escape_label_value("a\\b\nc\"d") == "a\\\\b\\nc\\\"d"
+    assert escape_help_text("a\\b\nc") == "a\\\\b\\nc"
+    assert escape_help_text("a \"quoted\" help") == "a \"quoted\" help"
+}
+
+test "render_prometheus groups families in first-seen order" {
+    let a1_labels: Vec<MetricLabel> = []
+    a1_labels.push(MetricLabel { key: "engine", value: "cpu" })
+    a1_labels.push(MetricLabel { key: "k", value: "v\"q" })
+    let empty_labels: Vec<MetricLabel> = []
+    let metrics: Vec<Metric> = []
+    metrics.push(Metric {
+        name: "family_a_total",
+        kind: .Counter,
+        help_text: "Family A.",
+        labels: a1_labels,
+        value: 3u64,
+    })
+    metrics.push(Metric {
+        name: "family_b",
+        kind: .Gauge,
+        help_text: "Family B.",
+        labels: empty_labels,
+        value: 7u64,
+    })
+    let a2_labels: Vec<MetricLabel> = []
+    a2_labels.push(MetricLabel { key: "engine", value: "cpu" })
+    a2_labels.push(MetricLabel { key: "k", value: "other" })
+    metrics.push(Metric {
+        name: "family_a_total",
+        kind: .Counter,
+        help_text: "Family A.",
+        labels: a2_labels,
+        value: 4u64,
+    })
+    let expected: str = r#"# HELP family_a_total Family A.
+# TYPE family_a_total counter
+family_a_total{engine="cpu",k="v\"q"} 3
+family_a_total{engine="cpu",k="other"} 4
+# HELP family_b Family B.
+# TYPE family_b gauge
+family_b 7
+"#
+    assert render_prometheus(metrics) == expected
+}
+
+fn test_scan_summary() -> ScannerSummary {
+    let stats: Vec<SignatureStat> = []
+    stats.push(SignatureStat {
+        name: "admin-uri",
+        kind: "content",
+        pattern: "/admin",
+        severity: "high",
+        description: "Admin URI",
+        matches: 1u64,
+    })
+    stats.push(SignatureStat {
+        name: "never",
+        kind: "content",
+        pattern: "zzz",
+        severity: "info",
+        description: "",
+        matches: 0u64,
+    })
+    ScannerSummary {
+        packets: 3u64,
+        unparsed: 1u64,
+        packets_with_matches: 2u64,
+        total_matches: 2u64,
+        signatures: stats,
+    }
+}
+
+test "signature_metrics sample order and prometheus render match python" {
+    let summary: ScannerSummary = test_scan_summary()
+    let severity_counts: Vec<u64> = [0u64, 1u64, 0u64, 1u64, 0u64]
+    let samples: Vec<Metric> = signature_metrics(summary, severity_counts, SIGNATURE_ENGINE)
+    assert samples.len() == 12u64
+    assert samples[0u64].name == "firebreak_ids_packets_total"
+    assert samples[0u64].value == 3u64
+    assert samples[1u64].name == "firebreak_ids_unparsed_total"
+    assert samples[2u64].value == 2u64
+    assert samples[3u64].name == "firebreak_ids_matches_total"
+    assert samples[4u64].name == SIGNATURE_MATCH_METRIC_NAME
+    assert samples[4u64].value == 1u64
+    assert samples[4u64].labels[1u64].key == "signature"
+    assert samples[4u64].labels[1u64].value == "admin-uri"
+    assert samples[5u64].labels[3u64].value == "info"
+    assert samples[6u64].name == SIGNATURE_ALERT_METRIC_NAME
+    assert samples[6u64].labels[1u64].value == "info"
+    assert samples[7u64].labels[1u64].value == "low"
+    assert samples[7u64].value == 1u64
+    assert samples[11u64].name == BUILD_INFO_NAME
+    assert samples[11u64].labels[0u64].value == "0.1.0"
+    let expected: str = r#"# HELP firebreak_ids_packets_total Packets scanned for payload signatures.
+# TYPE firebreak_ids_packets_total counter
+firebreak_ids_packets_total{engine="cpu-signatures"} 3
+# HELP firebreak_ids_unparsed_total Packets the signature scanner could not parse.
+# TYPE firebreak_ids_unparsed_total counter
+firebreak_ids_unparsed_total{engine="cpu-signatures"} 1
+# HELP firebreak_ids_packets_with_matches_total Packets with at least one signature match.
+# TYPE firebreak_ids_packets_with_matches_total counter
+firebreak_ids_packets_with_matches_total{engine="cpu-signatures"} 2
+# HELP firebreak_ids_matches_total Signature matches across all packets.
+# TYPE firebreak_ids_matches_total counter
+firebreak_ids_matches_total{engine="cpu-signatures"} 2
+# HELP firebreak_ids_signature_matches_total Matches reported for each signature.
+# TYPE firebreak_ids_signature_matches_total counter
+firebreak_ids_signature_matches_total{engine="cpu-signatures",signature="admin-uri",kind="content",severity="high"} 1
+firebreak_ids_signature_matches_total{engine="cpu-signatures",signature="never",kind="content",severity="info"} 0
+# HELP firebreak_ids_alerts_total Alert records emitted per severity.
+# TYPE firebreak_ids_alerts_total counter
+firebreak_ids_alerts_total{engine="cpu-signatures",severity="info"} 0
+firebreak_ids_alerts_total{engine="cpu-signatures",severity="low"} 1
+firebreak_ids_alerts_total{engine="cpu-signatures",severity="medium"} 0
+firebreak_ids_alerts_total{engine="cpu-signatures",severity="high"} 1
+firebreak_ids_alerts_total{engine="cpu-signatures",severity="critical"} 0
+# HELP firebreak_build_info Firebreak build information.
+# TYPE firebreak_build_info gauge
+firebreak_build_info{version="0.1.0"} 1
+"#
+    assert render_prometheus(samples) == expected
+}
+
+test "zero-match scan render keeps every signature and severity zero" {
+    let stats: Vec<SignatureStat> = []
+    stats.push(SignatureStat {
+        name: "never",
+        kind: "regex",
+        pattern: "nope",
+        severity: "low",
+        description: "",
+        matches: 0u64,
+    })
+    let summary: ScannerSummary = ScannerSummary {
+        packets: 1u64,
+        unparsed: 0u64,
+        packets_with_matches: 0u64,
+        total_matches: 0u64,
+        signatures: stats,
+    }
+    let severity_counts: Vec<u64> = [0u64, 0u64, 0u64, 0u64, 0u64]
+    let samples: Vec<Metric> = signature_metrics(summary, severity_counts, SIGNATURE_ENGINE)
+    assert samples.len() == 11u64
+    let text: str = render_prometheus(samples)
+    assert text.contains("firebreak_ids_signature_matches_total{engine=\"cpu-signatures\",signature=\"never\",kind=\"regex\",severity=\"low\"} 0\n")
+    assert text.contains("firebreak_ids_alerts_total{engine=\"cpu-signatures\",severity=\"critical\"} 0\n")
+    assert text.contains("firebreak_build_info{version=\"0.1.0\"} 1\n")
+}
