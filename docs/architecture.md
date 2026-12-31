@@ -794,3 +794,25 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     offsets on any host; text or `--json`. Tested in `tests/test_xdpexec.py`
     (33 tests); no GPU code changed, and the RTX 3090 GPU tests were run
     separately. See [xdp-exec.md](xdp-exec.md).
+
+40. **Phase 4 DPDK EAL/mempool/port bring-up plan (`firebreak.dpdkinit`,
+    `firebreak dpdk-plan`).** Models the configuration a real DPDK adapter
+    performs before `DpdkSource`/`DpdkVerdictSink` pump bursts, without
+    calling EAL or ethdev, so it is testable on the Windows RTX 3090 host.
+    `DpdkEalConfig` validates lcores, channels, socket memory, file prefix,
+    IOVA mode, hugepage dir, allow/block PCI BDFs, vdevs, `--no-huge`, and
+    log level and renders the `rte_eal_init` argv list. `DpdkMempoolConfig`
+    validates `rte_pktmbuf_pool_create` parameters (name, mbufs, cache,
+    data room, priv size, socket id) and estimates mbuf area bytes.
+    `DpdkPortConfig` validates port id, MTU, promiscuous mode, modelled
+    `rte_ethdev.h` RX/TX offload subsets, RSS key/hash flags, queue counts,
+    and power-of-two ring descriptor sizes. `DpdkInitPlan` cross-validates
+    unique mempools, unique ports, and port mempool references, and renders
+    the ordered steps (`rte_eal_init`, `rte_eth_dev_count_avail`,
+    `rte_pktmbuf_pool_create`, `rte_eth_dev_configure`, `rte_eth_dev_set_mtu`,
+    per-queue `rte_eth_rx_queue_setup`/`rte_eth_tx_queue_setup`,
+    `rte_eth_dev_start`, optional `rte_eth_promiscuous_enable`) as a
+    JSON-friendly document. `firebreak dpdk-plan` prints the plan as text or
+    `--json`, exiting `2` with `error: ...` on invalid configs. Tested in
+    `tests/test_dpdkinit.py` (29 tests); no GPU code changed, and the RTX
+    3090 smoke test was run separately. See [dpdk-init.md](dpdk-init.md).
