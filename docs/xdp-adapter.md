@@ -50,16 +50,20 @@ the same pump:
 - A decision whose frame index is not in flight is counted in
   `unmatched_decisions` and ignored, so a stray or duplicate decision never
   transmits or frees memory the pump does not own.
-- With an optional `verdict_path` (`xdpaction.VerdictShimPath`) each
-  matched decision is first published into the XDP verdict map and applied
-  through the kernel-side action shim, and enforcement follows the shim's
-  `XDP_PASS`/`XDP_DROP` result instead of the raw decision. Entries are
-  stamped with the policy generation that produced the decision
+- With an optional `verdict_path` (`xdpaction.VerdictShimPath` or
+  `xdpload.ProgramVerdictPath`) each matched decision is first published into
+  the XDP verdict map and applied through the kernel-side action shim or the
+  loaded eBPF verdict program's bytecode, and enforcement follows the
+  resulting `XDP_PASS`/`XDP_DROP` result instead of the raw decision. Entries
+  are stamped with the policy generation that produced the decision
   (`LiveDecision.generation`, falling back to the path's configured
-  generation), so entries stay consistent across live rule reloads. A shim
-  fail-closed result drops the frame, releases its UMEM chunk, and sets
-  the log flag (never mark); unmatched decisions are counted and never
-  published.
+  generation), so entries stay consistent across live rule reloads. A
+  fail-closed result drops the frame, releases its UMEM chunk, and sets the
+  log flag (never mark); unmatched decisions are counted and never
+  published. The program path (`ProgramVerdictPath`) publishes into the
+  loaded program's map, evaluates the loaded bytecode, and pins one compiled
+  generation, so decisions from a later generation fail closed as stale; see
+  [xdp-program-path.md](xdp-program-path.md).
 - `log`/`mark` side flags and transmitted/dropped/freed counts are exposed by
   `metrics()` as `adapter_*` counters, plus the `adapter_verdict_*`
   map/shim counters (`verdict_shim_metrics("adapter", ...)`), which are
@@ -118,6 +122,7 @@ The pump/adapter tests import this class as `FakeRingKernel`, and the
 firebreak xdp-adapter --rules FILE [--engine cpu|gpu] [--batch-size N]
   [--max-polls N] [--idle-polls N] [--max-inflight N]
   [--reload INDEX=FILE]... [--quarantine-after N] [--verdict-map-slots N]
+  [--verdict-program]
   [--chunk-size N] [--chunks N] [--rx-ring-size N] [--tx-ring-size N]
   [--threads N] [--json] [--prometheus FILE] [--dashboard FILE]
   [--otlp-file FILE] [--serve [HOST:]PORT [--serve-seconds N]] PCAP
@@ -130,6 +135,14 @@ The CLI loads the YAML rules and classic pcap, plans one AF_XDP socket
 `--verdict-map-slots` is set), and runs `run_xdp_adapter` through a `LivePath`
 using the CPU reference or `GpuBatchClassifier` (`--engine gpu`). It closes
 the session after the run to exercise teardown.
+
+With `--verdict-program`, the `LivePath` is built first and its initial
+`policy_generation` is loaded into a verdict program through
+`load_xdp_program(..., verify=True, syscall=SimulatedBpfKernel(...))` with
+`--verdict-map-slots` as the map size (default 256); sink decisions are routed
+through `ProgramVerdictPath` instead of `VerdictShimPath`, and the program
+session is closed with the AF_XDP session. `--verdict-program` cannot be
+combined with `--reload` (exit `2`).
 
 With `--reload INDEX=FILE` (repeatable), the reload rule files are loaded and
 validated up front and every index must refer to an existing pcap frame (an
@@ -147,14 +160,18 @@ suffix when `--reload` is set), the live-path metrics
   and free/owned chunks;
 - `Simulated kernel: ...` — delivered, TX consumed, completions posted, kicks,
   polls, and closed flag;
-- `Verdict shim: ...` when `--verdict-map-slots` is enabled.
+- `Verdict shim: ...` when `--verdict-map-slots` is enabled;
+- `Verdict program: ...` when `--verdict-program` is enabled (slots, slot
+  mask, generation, fds, published and fail-closed counts, closed flag).
 
 `--json` emits one document with `engine`, `gpu`, `pcap`, `rules`,
 `batch_size`, `max_polls`, `idle_polls`, `closed`, nested `source` /
 `sink` / `pump` / `kernel` counters, the flattened live-path metrics, and
 `decisions`. With `--reload`, the flattened live-path metrics include
 `policy_generation`, `policy_reloads`, and the `reloads` event list, and every
-decision carries its `generation`. Invalid rules, socket configuration, or oversized frames exit
+decision carries its `generation`. With `--verdict-program` the document also
+carries `verdict_program` (`XdpProgramSession.to_dict()` plus a `bpf_kernel`
+`SimulatedBpfKernel.to_dict()`). Invalid rules, socket configuration, or oversized frames exit
 `2` with `error: ...` on stderr; a missing pcap or a runtime/teardown failure
 exits `1`.
 
@@ -206,6 +223,9 @@ allocated `ctypes` buffers:
   and the `xdp-adapter` `--prometheus`/`--dashboard`/`--otlp-file` exports
   and error paths; `tests/test_pipeline_serve.py` covers serving it and
   `--prometheus`/`--serve` byte parity.
+- `tests/test_xdpverdictpath.py` and `tests/test_bpfsim.py` cover the
+  program-backed verdict path and the simulated `bpf()` kernel, including
+  adapter parity and the `xdp-adapter --verdict-program` CLI.
 - `tests/test_gpu_xdpadapter.py` classifies the adapter-received frames on the
   RTX 3090 with `GpuBatchClassifier` and asserts the same decisions, captured
   TX payloads, sink counters, chunk state, and live-path metrics as the CPU
@@ -218,6 +238,7 @@ allocated `ctypes` buffers:
 
 ```
 python -m pytest tests/test_xdpsim.py tests/test_xdpadapter.py -q
+python -m pytest tests/test_bpfsim.py tests/test_xdpverdictpath.py -q
 python -m pytest tests/test_telemetry_xdp_adapter.py tests/test_pipeline_serve.py -q
 python -m pytest tests/test_gpu_xdpadapter.py tests/test_gpu_pipeline_export.py tests/test_gpu_pipeline_serve.py -v
 ```
@@ -226,5 +247,6 @@ python -m pytest tests/test_gpu_xdpadapter.py tests/test_gpu_pipeline_export.py 
 
 Real Linux AF_XDP syscalls against a NIC, multi-queue socket groups with
 `XDP_SHARED_UMEM` (open issue #105), a live blocking adapter loop, the DPDK
-runtime behind `firebreak.dpdkexec`, and a real kernel program load for the
-emitted verdict program.
+runtime behind `firebreak.dpdkexec`, a real kernel program load for the
+emitted verdict program, and reloading/recompiling the loaded verdict program
+per policy generation.

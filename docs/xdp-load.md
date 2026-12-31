@@ -149,9 +149,15 @@ map elements through the real key/value buffers.
   evaluated to match the CPU reference, and a tampered exit action is
   rejected as `disallowed_return`.
 
+The offline program-backed adapter verdict path (`ProgramVerdictPath`,
+`firebreak xdp-adapter --verdict-program`) routes `LivePath` decisions through
+a loaded and verified session's map and bytecode; see
+[xdp-program-path.md](xdp-program-path.md).
+
 ## Out of scope
 
 Real Linux kernel `bpf()` verification/attach results (no Linux kernel on the
 Windows host), kernel verifier behavior beyond the modelled subset (the
 offline pre-load model is [firebreak.xdpverify](xdp-verify.md)), and a
-live AF_XDP packet loop wired to the loaded program.
+live AF_XDP packet loop wired to the loaded program (the offline
+program-backed adapter path is in [xdp-program-path.md](xdp-program-path.md)).

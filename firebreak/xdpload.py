@@ -38,6 +38,7 @@ from .bpfabi import (
     BpfXdpLoadPlan,
 )
 from .bpfexec import (
+    BpfExecError,
     BpfLoadSession,
     BpfSyscallError,
     CloseFn,
@@ -45,11 +46,13 @@ from .bpfexec import (
     describe_bpf_load,
     execute_bpf_load,
 )
+from .livepath import DROP, PASS, LiveDecision
 from .xdpprogram import (
     MASK32,
     VERDICT_VALUE_SIZE,
     BpfHelperError,
     BpfInterpreter,
+    BpfInterpreterError,
     BpfProgramError,
     XdpMd,
     XdpVerdictProgram,
@@ -58,7 +61,20 @@ from .xdpprogram import (
     pack_xdp_md,
     unpack_verdict_value,
 )
-from .xdpaction import XdpAction, XdpVerdictEntry
+from .xdpaction import (
+    REASON_DROP,
+    REASON_INVALID_ACTION,
+    REASON_MISMATCHED_VERDICT,
+    REASON_PASS,
+    REASON_STALE_VERDICT,
+    VERDICT_FLAG_LOG,
+    VERDICT_FLAG_MARK,
+    VERDICT_FLAGS,
+    XdpAction,
+    XdpActionResult,
+    XdpVerdictEntry,
+    entry_from_decision,
+)
 from .xdpverify import verify_verdict_program
 
 
@@ -387,6 +403,177 @@ class XdpProgramSession:
             "closed": self.closed,
             "program": self.program.to_dict(),
             "load": self.load.to_dict(),
+        }
+
+
+REASON_PROGRAM_ERROR = "program-error"
+
+
+class ProgramVerdictPath:
+    """Per-decision verdict-mapped publish plus loaded-program apply path.
+
+    The counterpart of :class:`firebreak.xdpaction.VerdictShimPath` for the
+    real emitted eBPF verdict program: each live decision is published into
+    the loaded program session's verdict map stamped with the decision's
+    policy generation and log/mark flags, then the loaded instruction bytes
+    are evaluated over that live map with
+    :meth:`XdpProgramSession.evaluate`. Enforcement follows the program's
+    ``XDP_PASS``/``XDP_DROP`` result instead of the raw decision.
+
+    Fail-closed behavior mirrors ``XdpActionShim``: decisions from another
+    policy generation (``stale_verdicts``), invalid decisions
+    (``invalid_decisions``, published fail-closed as drop+log), and a
+    closed/failed map or program (``fail_closed_drops``, reason
+    ``program-error``) drop the frame with the log flag and never the mark
+    flag. ``stats()`` exposes the same keys as ``VerdictShimPath.stats()`` so
+    ``verdict_shim_metrics`` and the adapter's existing ``adapter_verdict_*``
+    telemetry keep working unchanged.
+    """
+
+    def __init__(
+        self, session: XdpProgramSession, *, generation: int | None = None
+    ) -> None:
+        if not isinstance(session, XdpProgramSession):
+            raise ValueError(
+                "expected XdpProgramSession, got "
+                f"{type(session).__name__}"
+            )
+        active = session.generation if generation is None else generation
+        _check_uint32("generation", active)
+        self.session = session
+        self.generation = active
+        self.applied = 0
+        self.passed = 0
+        self.dropped = 0
+        self.verdict_drops = 0
+        self.fail_closed_drops = 0
+        self.missing_verdicts = 0
+        self.stale_verdicts = 0
+        self.mismatched_verdicts = 0
+        self.invalid_actions = 0
+        self.invalid_decisions = 0
+        self.logged = 0
+        self.marked = 0
+        self.mark_ignored = 0
+        self.published = 0
+        self.map_overwrites = 0
+        self._slot_occupied = [False] * session.map_slots
+
+    @property
+    def closed(self) -> bool:
+        return self.session.closed
+
+    def _fail_closed(
+        self,
+        frame_index: int,
+        reason: str,
+        *,
+        count_reason: str | None = None,
+    ) -> XdpActionResult:
+        if count_reason == "stale":
+            self.stale_verdicts += 1
+        elif count_reason == "mismatched":
+            self.mismatched_verdicts += 1
+        elif count_reason == "invalid":
+            self.invalid_actions += 1
+        self.fail_closed_drops += 1
+        self.dropped += 1
+        self.logged += 1
+        return XdpActionResult(
+            index=frame_index,
+            action=XdpAction.DROP,
+            flags=VERDICT_FLAG_LOG,
+            reason=reason,
+        )
+
+    def apply(
+        self, decision: LiveDecision, generation: int | None = None
+    ) -> XdpActionResult:
+        """Publish ``decision`` and evaluate the loaded program's verdict."""
+        if not isinstance(decision, LiveDecision):
+            raise ValueError(
+                f"expected LiveDecision, got {type(decision).__name__}"
+            )
+        active = self.generation if generation is None else generation
+        _check_uint32("generation", active)
+        entry = entry_from_decision(decision, active)
+        slot = self.session.slot_for(entry.frame)
+        self.applied += 1
+        if decision.action not in (PASS, DROP):
+            self.invalid_decisions += 1
+        try:
+            self.session.publish(
+                entry.frame,
+                entry.action,
+                generation=entry.generation,
+                flags=entry.flags,
+            )
+        except (BpfExecError, BpfInterpreterError):
+            return self._fail_closed(decision.index, REASON_PROGRAM_ERROR)
+        self.published += 1
+        if self._slot_occupied[slot]:
+            self.map_overwrites += 1
+        self._slot_occupied[slot] = True
+        try:
+            action = self.session.evaluate(entry.frame)
+        except (BpfExecError, BpfInterpreterError):
+            return self._fail_closed(decision.index, REASON_PROGRAM_ERROR)
+        if action is XdpAction.PASS:
+            self.passed += 1
+            result = XdpActionResult(
+                index=decision.index,
+                action=XdpAction.PASS,
+                flags=entry.flags & VERDICT_FLAGS,
+                reason=REASON_PASS,
+            )
+            if result.log:
+                self.logged += 1
+            if result.mark:
+                self.marked += 1
+            return result
+        if active != self.session.generation:
+            return self._fail_closed(
+                decision.index, REASON_STALE_VERDICT, count_reason="stale"
+            )
+        if entry.action not in (
+            int(XdpAction.PASS),
+            int(XdpAction.DROP),
+        ):
+            return self._fail_closed(
+                decision.index, REASON_INVALID_ACTION, count_reason="invalid"
+            )
+        if entry.action == int(XdpAction.DROP):
+            if entry.flags & VERDICT_FLAG_MARK:
+                self.mark_ignored += 1
+            result = XdpActionResult(
+                index=decision.index,
+                action=XdpAction.DROP,
+                flags=entry.flags & VERDICT_FLAG_LOG,
+                reason=REASON_DROP,
+            )
+            self.verdict_drops += 1
+            self.dropped += 1
+            if result.log:
+                self.logged += 1
+            return result
+        return self._fail_closed(
+            decision.index,
+            REASON_MISMATCHED_VERDICT,
+            count_reason="mismatched",
+        )
+
+    def stats(self) -> dict[str, int]:
+        """Flatten the program path counters (VerdictShimPath keys)."""
+        return {
+            "map_slots": self.session.map_slots,
+            "map_overwrites": self.map_overwrites,
+            "published": self.published,
+            "invalid_decisions": self.invalid_decisions,
+            "fail_closed_drops": self.fail_closed_drops,
+            "missing_verdicts": self.missing_verdicts,
+            "stale_verdicts": self.stale_verdicts,
+            "mismatched_verdicts": self.mismatched_verdicts,
+            "invalid_actions": self.invalid_actions,
         }
 
 

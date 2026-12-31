@@ -109,7 +109,10 @@ Each `classify_batch` takes the active snapshot once, so a batch is always
 classified against a single generation even if a reload is activated while
 it runs, and every verdict (and therefore every decision with a verdict)
 carries that generation. Fail-closed decisions without a verdict (`fault`,
-`quarantined`) have `generation: null`. Calling the reload methods on a
+`quarantined`) have `generation: null`. `LivePath.policy_generation` exposes
+the active generation for callers that load a fixed-generation artifact (such
+as the verdict program in [xdp-program-path.md](xdp-program-path.md)) against
+the path. Calling the reload methods on a
 classifier that does not support them raises `TypeError`. The GPU engine
 stages into the inactive device table, so the active table is untouched
 until activation.

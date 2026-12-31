@@ -446,7 +446,9 @@ adapter's `XdpPumpSource.stats()`, `XdpPumpSink.metrics()`,
 `XdpRingPump.stats()`, and `SimulatedXdpKernel.to_dict()` mappings (the
 dotted summary keys below map into those four argument mappings).
 Configuration and UMEM chunk gauges plus source, sink, verdict shim, pump,
-and simulated-kernel counters carry the classifier `engine` label; boolean
+and simulated-kernel counters carry the classifier `engine` label (the
+`sink.adapter_verdict_*` keys are populated the same way whether the adapter
+uses `VerdictShimPath` or the program-backed `ProgramVerdictPath`); boolean
 flags (`exhausted`, `closed`) are exported as 0/1 gauges and missing or
 non-numeric inputs raise `ValueError`. `firebreak xdp-adapter` exports this
 family with the live-path families (there is no ingest ring on this path)
@@ -527,7 +529,7 @@ dpdk-mq-replay` accept the same export flags:
 firebreak ingest --rules FILE [--pipeline serial|threaded] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT [--serve-seconds N]] PCAP
 firebreak xdp-replay --rules FILE [--verdict-map-slots N] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT [--serve-seconds N]] PCAP
 firebreak xdp-apply --rules FILE [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT [--serve-seconds N]] PCAP
-firebreak xdp-adapter --rules FILE [--verdict-map-slots N] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT [--serve-seconds N]] PCAP
+firebreak xdp-adapter --rules FILE [--verdict-map-slots N] [--verdict-program] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT [--serve-seconds N]] PCAP
 firebreak dpdk-replay --rules FILE [--verdict-map-slots N] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT [--serve-seconds N]] PCAP
 firebreak dpdk-mq-replay --rules FILE [--rx-queues N] [--tx-queues N] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT [--serve-seconds N]] PCAP
 ```

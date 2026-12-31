@@ -329,6 +329,11 @@ class LivePath:
     def consecutive_faults(self) -> int:
         return self._consecutive_faults
 
+    @property
+    def policy_generation(self) -> int:
+        """The policy generation stamped on this path's current verdicts."""
+        return self._policy_generation()
+
     def reset(self) -> bool:
         """Clear a latched quarantine (operator recovery).
 
