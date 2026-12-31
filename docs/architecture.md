@@ -117,8 +117,16 @@ Firebreak is an experimental GPU-accelerated packet classifier and intrusion-det
   disassembler, the 16-byte verdict map value, the 23-instruction program
   mirroring `XdpActionShim`, and an in-process interpreter; see
   [xdp-program.md](xdp-program.md).
-- A live AF_XDP adapter loop over the ring pump, a real DPDK runtime, and
-  loading the emitted eBPF verdict program into a real kernel remain open.
+- Phase 4 AF_XDP pump adapter: `firebreak.xdpadapter` wires the pump to
+  the ingest contract with `XdpPumpSource` (`FrameSource`: completion
+  recycling, FILL top-up, socket poll, RX consumption, per-frame chunk
+  tracking), `XdpPumpSink` (`VerdictSink`: TX with one completion-recycle
+  retry then fail-closed chunk release, drop release, unmatched-decision
+  counting), and `run_xdp_adapter` (drives `LivePath` with backpressure
+  retry and per-batch drain); see [xdp-adapter.md](xdp-adapter.md).
+- A live Linux AF_XDP socket beyond that offline adapter, a real DPDK
+  runtime, and loading the emitted eBPF verdict program into a real kernel
+  remain open.
 
 ### Telemetry
 
@@ -986,3 +994,26 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     `GpuBatchClassifier` decisions through the verdict map into the emitted
     program); no GPU kernel code changed, and the full suite including GPU
     tests passes. See [xdp-program.md](xdp-program.md).
+
+47. **Phase 4 AF_XDP pump adapter (`firebreak.xdpadapter`).** Adds
+    `XdpPumpSource(pump, poll_timeout_ms, poll_events, idle_polls, ts_sec,
+    ts_resolution)` implementing `FrameSource` over an `XdpRingPump`: each
+    `receive` recycles completions, tops up the FILL ring, polls the socket
+    (raising `XdpAdapterError` on `POLLERR`/`POLLHUP`/`POLLNVAL`), consumes
+    RX descriptors into sequentially indexed `RawFrame`s, and records each
+    frame's UMEM chunk `(addr, length)` in flight. A closed session reads as
+    exhausted; `idle_polls=N` exhausts after N consecutive empty receives
+    for finite simulated traces, while `idle_polls=None` keeps live-socket
+    semantics. `XdpPumpSink` implements `VerdictSink`: `pass` transmits the
+    chunk (one completion-recycle retry, then fail closed by releasing the
+    chunk and counting `tx_full_drops`), `drop` releases it, unmatched or
+    duplicate decision indexes are counted and ignored. `run_xdp_adapter`
+    drives `LivePath` with submit-backpressure retry and a drain after each
+    batch so in-flight chunks stay bounded by one batch. The syscall
+    boundary stays injectable, so it runs offline on the Windows host
+    against a simulated kernel with real ring/UMEM memory. Tested in
+    `tests/test_xdpadapter.py` (11 tests, including a differential run
+    against the `firebreak.xdp` reference model, TX-full fail-closed,
+    retry, fault, and backpressure paths) and `tests/test_gpu_xdpadapter.py`
+    (RTX 3090 `GpuBatchClassifier` matching the CPU reference); full suite
+    green. See [xdp-adapter.md](xdp-adapter.md).

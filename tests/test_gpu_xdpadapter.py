@@ -1,0 +1,102 @@
+"""Real RTX 3090 tests for the AF_XDP pump adapter with GPU classification.
+
+Drives the adapter loop over the simulated-kernel ring memory, classifies every
+RX frame on the RTX 3090 through ``GpuBatchClassifier`` / ``LivePath``, and
+compares decisions, captured TX payloads, sink counters, and chunk state with
+the CPU reference over the same ring memory:
+
+    python -m pytest tests/test_gpu_xdpadapter.py -v
+"""
+
+from __future__ import annotations
+
+import pytest
+
+np = pytest.importorskip("numpy")
+
+from firebreak.gpu import gpu_device_name  # noqa: E402
+from firebreak.livepath import (  # noqa: E402
+    CpuBatchClassifier,
+    GpuBatchClassifier,
+    LivePath,
+)
+from firebreak.rules import parse_rules_text  # noqa: E402
+from firebreak.xdpadapter import run_xdp_adapter  # noqa: E402
+from tests.test_xdpadapter import (  # noqa: E402
+    make_adapter,
+    sample_payloads,
+)
+from tests.test_xdppump import RULES  # noqa: E402
+
+GPU_REASON = "CUDA GPU or Numba CUDA toolchain unavailable"
+requires_gpu = pytest.mark.skipif(
+    gpu_device_name() is None, reason=GPU_REASON
+)
+
+
+def _run(classifier, payloads):
+    source, sink, pump, kernel, _session = make_adapter(
+        payloads, idle_polls=1
+    )
+    path = LivePath(classifier, max_inflight_batches=2)
+    decisions = run_xdp_adapter(
+        source, sink, path, batch_size=4, max_polls=50
+    )
+    return decisions, sink, pump, kernel, path, source
+
+
+@requires_gpu
+def test_gpu_pump_adapter_matches_cpu_reference():
+    device = gpu_device_name()
+    assert device
+    assert "RTX 3090" in device
+    payloads = sample_payloads()
+    cpu = _run(CpuBatchClassifier(parse_rules_text(RULES)), payloads)
+    gpu = _run(GpuBatchClassifier(parse_rules_text(RULES)), payloads)
+    cpu_decisions, cpu_sink, cpu_pump, cpu_kernel, cpu_path, _ = cpu
+    gpu_decisions, gpu_sink, gpu_pump, gpu_kernel, gpu_path, gpu_source = gpu
+    assert [d.to_dict() for d in gpu_decisions] == [
+        d.to_dict() for d in cpu_decisions
+    ]
+    assert [d.action for d in gpu_decisions] == [
+        "pass",
+        "drop",
+        "pass",
+        "pass",
+        "drop",
+    ]
+    assert gpu_kernel.captured_tx == cpu_kernel.captured_tx
+    assert gpu_kernel.captured_tx == [
+        payloads[0],
+        payloads[2],
+        payloads[3],
+    ]
+    assert gpu_sink.metrics() == cpu_sink.metrics()
+    assert gpu_sink.metrics() == {
+        "adapter_transmitted": 3,
+        "adapter_dropped_freed": 2,
+        "adapter_tx_full_drops": 0,
+        "adapter_unmatched_decisions": 0,
+        "adapter_logged": 2,
+        "adapter_marked": 1,
+    }
+    assert gpu_pump.rx_consumed == cpu_pump.rx_consumed == 5
+    assert gpu_pump.tx_submitted == cpu_pump.tx_submitted == 3
+    assert gpu_pump.completions_recycled == cpu_pump.completions_recycled == 3
+    assert gpu_pump.free_chunks == cpu_pump.free_chunks == 4
+    assert gpu_pump.owned_chunks == cpu_pump.owned_chunks == 4
+    assert gpu_pump.rx_bytes == cpu_pump.rx_bytes
+    assert gpu_source.exhausted is True
+    assert gpu_source.stats()["in_flight"] == 0
+    for key in (
+        "packets",
+        "passed",
+        "dropped",
+        "logged",
+        "marked",
+        "unparsed_frames",
+        "fault_batches",
+    ):
+        assert gpu_path.metrics()[key] == cpu_path.metrics()[key], key
+    assert gpu_path.metrics()["passed"] == 3
+    assert gpu_path.metrics()["dropped"] == 2

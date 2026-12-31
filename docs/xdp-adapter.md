@@ -1,0 +1,93 @@
+# AF_XDP pump adapter
+
+`firebreak.xdpadapter` wires the AF_XDP ring packet pump (`firebreak.xdppump`)
+into the ingestion contract (`firebreak.ingest`: `FrameSource` -> `IngestRing`
+-> `LivePath` -> `VerdictSink`). It is the glue between the kernel-mapped
+rings and the fail-closed live path, and the syscall-facing counterpart of
+the `firebreak.xdp` adapter pair (`XdpSource`/`XdpVerdictSink`).
+
+## `XdpPumpSource`
+
+`XdpPumpSource(pump, *, poll_timeout_ms=0, poll_events=POLLIN, idle_polls=None,
+ ts_sec=0, ts_resolution=1_000_000)` implements `FrameSource` over an
+`XdpRingPump`. Each `receive(max_frames)`:
+
+1. recycles TX completions from the COMPLETION ring,
+2. tops up the FILL ring with free UMEM chunks,
+3. polls the socket fd through `XdpRingPump.poll` for `poll_timeout_ms`,
+   raising `XdpAdapterError` if `poll()` reports `POLLERR`, `POLLHUP`, or
+   `POLLNVAL`,
+4. consumes up to `max_frames` RX descriptors and returns them as `RawFrame`
+   records with sequential indexes (AF_XDP descriptors carry no pcap
+   timestamp, so the fixed `ts_sec`/`ts_resolution` pair is used; `orig_len`
+   is the descriptor length),
+5. records each frame's UMEM chunk `(addr, length)` as in flight for the sink.
+
+A closed session reads as `exhausted` and `receive` returns `[]` without
+touching the socket. `idle_polls=N` marks the source exhausted after `N`
+consecutive receives that returned no frames, which gives a finite simulated
+kernel an end-of-stream condition; the default `idle_polls=None` keeps the
+live-socket behavior (only closing the session exhausts the source), so
+`max_polls` on the loop bounds a run. `take_in_flight(index)` removes one
+chunk entry and `stats()` reports receives, frames received, empty receives,
+idle streak, poll readiness, FILL posts, recycled completions, in-flight
+frames, and exhaustion/closed flags.
+
+## `XdpPumpSink`
+
+`XdpPumpSink(source)` implements `VerdictSink` over the same pump:
+
+- `pass` transmits the received chunk on the TX ring. When the ring is full
+the sink recycles completions and retries once; if it is still full the
+frame cannot be enforced, so the sink fails closed: the chunk is released
+and counted in `tx_full_drops`.
+- `drop` releases the chunk back to the free pool.
+- A decision whose frame index is not in flight is counted in
+  `unmatched_decisions` and ignored, so a stray or duplicate decision never
+  transmits or frees memory the pump does not own.
+- `log`/`mark` side flags and transmitted/dropped/freed counts are exposed by
+  `metrics()` as `adapter_*` counters.
+
+## `run_xdp_adapter`
+
+`run_xdp_adapter(source, sink, path, *, batch_size=256, max_polls=1000)` drives
+a `LivePath` from the adapter. Each round pulls up to `batch_size` frames with
+`source.receive`, submits them to the path (draining and retrying when
+`LivePath.submit` reports backpressure), and drains the path so decisions
+reach the sink immediately: pass/drop decisions transmit or release their
+UMEM chunks, keeping in-flight ownership bounded by one batch. The loop stops
+when the source is exhausted or `max_polls` receives have run (`None` means
+no bound); a final drain collects queued decisions, and every decision is
+returned in order. `sink` must wrap the same `source`.
+
+## Testing on the RTX 3090 host
+
+The syscall boundary stays injectable, so the adapter runs offline on Windows
+against a simulated kernel whose UMEM and four ring regions are real
+allocated `ctypes` buffers:
+
+- `tests/test_xdpadapter.py` runs the whole loop through `LivePath` with
+  `CpuBatchClassifier` and compares decisions, captured TX payloads, and
+  verdict flags with the `firebreak.xdp` reference model (`XdpSource` /
+  `XdpVerdictSink` / `pump_xdp`) on the same trace. It also covers idle-polls
+  exhaustion, the live (never-exhausted) source with a `max_polls` bound,
+  closed sessions, `POLLERR` raising `XdpAdapterError`, TX-ring-full
+  fail-closed release, completion recycling plus the single transmit retry,
+  unmatched/duplicate decisions, a classifier fault dropping every frame,
+  live-path backpressure retry, and argument validation.
+- `tests/test_gpu_xdpadapter.py` classifies the adapter-received frames on the
+  RTX 3090 with `GpuBatchClassifier` and asserts the same decisions, captured
+  TX payloads, sink counters, chunk state, and live-path metrics as the CPU
+  reference.
+
+```
+python -m pytest tests/test_xdpadapter.py -q
+python -m pytest tests/test_gpu_xdpadapter.py -v
+```
+
+## Out of scope
+
+Real Linux AF_XDP syscalls against a NIC, multi-queue socket groups with
+`XDP_SHARED_UMEM`, kernel verdict application on the adapter (the
+`VerdictShimPath` wiring), a CLI entry point, the DPDK runtime behind
+`firebreak.dpdkexec`, and the eBPF program model/interpreter (#80).

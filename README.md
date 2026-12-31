@@ -141,7 +141,14 @@ The AF_XDP ring packet pump (`firebreak.xdppump`) drives those rings: FILL
 posting and RX consumption with UMEM chunk copies, app-owned or forwarded TX
 frames with backpressure, completion recycling, fail-closed descriptor
 validation, and `kick()`/`poll()` through `XdpSocketIo`; see
-[docs/xdp-pump.md](docs/xdp-pump.md).
+[docs/xdp-pump.md](docs/xdp-pump.md). The AF_XDP pump adapter
+(`firebreak.xdpadapter`) wires that pump into the ingest contract:
+`XdpPumpSource` implements `FrameSource` (completion recycling, FILL
+top-up, socket poll with error flags, RX consumption and per-frame
+chunk tracking), `XdpPumpSink` implements `VerdictSink` (pass
+transmits with one completion-recycle retry then fails closed, drop
+releases the chunk), and `run_xdp_adapter` drives `LivePath` over
+them; see [docs/xdp-adapter.md](docs/xdp-adapter.md).
 The DPDK bring-up planner (`firebreak.dpdkinit`, `firebreak dpdk-plan`)
 validates EAL argv, mempool sizing, port offloads/RSS/queues, and renders the
 ordered ethdev bring-up steps; see [docs/dpdk-init.md](docs/dpdk-init.md).
@@ -159,16 +166,18 @@ builds, validates, and packs the `rte_eth_rss_reta_entry64` array for
 `rte_eth_dev_rss_reta_update` (round-robin or weighted tables, optional
 per-group masks) and returns the matching `DpdkRss` selector for steering
 checks; see [docs/dpdk-reta.md](docs/dpdk-reta.md).
-A live AF_XDP adapter loop over the ring pump (`firebreak.xdppump`), a real
-DPDK packet pump loop, and loading the emitted eBPF verdict program into a
-real kernel remain open. See [docs/live-path.md](docs/live-path.md),
+A live Linux AF_XDP adapter loop wired to a real socket beyond the offline
+pump adapter, a real DPDK packet pump loop, and loading the emitted eBPF
+verdict program into a real kernel remain open. See
+[docs/live-path.md](docs/live-path.md),
 [docs/ingest.md](docs/ingest.md), [docs/xdp.md](docs/xdp.md),
 [docs/xdp-abi.md](docs/xdp-abi.md), [docs/dpdk.md](docs/dpdk.md),
 [docs/xdp-actions.md](docs/xdp-actions.md),
 [docs/bpf-exec.md](docs/bpf-exec.md), [docs/xdp-exec.md](docs/xdp-exec.md),
 [docs/xdp-io.md](docs/xdp-io.md), [docs/xdp-pump.md](docs/xdp-pump.md),
 [docs/dpdk-init.md](docs/dpdk-init.md), [docs/dpdk-exec.md](docs/dpdk-exec.md),
-and [docs/xdp-program.md](docs/xdp-program.md).
+[docs/xdp-adapter.md](docs/xdp-adapter.md), and
+[docs/xdp-program.md](docs/xdp-program.md).
 
 Phase 5 has started with rule packs (`firebreak.rulepacks`, `firebreak rulepack`):
 a `pack.yaml` manifest bundles a named rules file with an optional signature file,
@@ -320,6 +329,10 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
   over the mapped FILL/RX/TX/COMPLETION rings: UMEM chunk ownership, TX
   backpressure, fail-closed descriptor validation, `kick()`/`poll()` via
   `firebreak.xdpio`, and CPU/RTX 3090 tests.
+- [AF_XDP pump adapter](docs/xdp-adapter.md) — Phase 4 `XdpPumpSource` /
+  `XdpPumpSink` / `run_xdp_adapter`: wiring the ring pump to the ingest
+  `FrameSource`/`VerdictSink` contract and `LivePath`, with TX fail-closed
+  handling and CPU/RTX 3090 tests.
 - [DPDK model](docs/dpdk.md) — Phase 4 DPDK mbuf pool, RX/TX burst
   descriptor rings, partial bursts, fail-closed verdict sink, and
   `firebreak dpdk-replay`.

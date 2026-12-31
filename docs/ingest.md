@@ -148,9 +148,11 @@ threaded`, the threaded producer/consumer counters); see
 ## Follow-ups
 
 - AF_XDP or DPDK socket adapters implementing `FrameSource` (the offline
-  AF_XDP model is in `firebreak.xdp` / [xdp.md](xdp.md) and the offline DPDK
-  model is in `firebreak.dpdk` / [dpdk.md](dpdk.md); real sockets, zero-copy
-  RX, and TX completion remain open).
+  AF_XDP model is in `firebreak.xdp` / [xdp.md](xdp.md), the offline DPDK
+  model is in `firebreak.dpdk` / [dpdk.md](dpdk.md), and the offline AF_XDP
+  pump adapter is in `firebreak.xdpadapter` /
+  [xdp-adapter.md](xdp-adapter.md); real sockets, zero-copy RX, and TX
+  completion remain open).
 - Kernel verdict application implementing `VerdictSink`: the offline XDP
   verdict map and action shim are in `firebreak.xdpaction` /
   `firebreak xdp-apply` ([xdp-actions.md](xdp-actions.md)); real eBPF/XDP
