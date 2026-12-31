@@ -52,6 +52,11 @@ def test_uapi_constants_and_struct_sizes():
     assert xdpabi.XDP_SOCKADDR_XDP_SIZE == 16
     assert xdpabi.XDP_DESC_SIZE == 16
     assert xdpabi.XDP_UMEM_DESC_SIZE == 8
+    assert xdpabi.XDP_STATISTICS_MIN_SIZE == 24
+    assert xdpabi.XDP_STATISTICS_SIZE == 48
+    assert xdpabi.XDP_OPTIONS_SIZE == 4
+    assert xdpabi.XDP_OPTIONS_ZEROCOPY == 1
+    assert xdpabi.OPTIONS_FLAG_NAMES == {"zerocopy": xdpabi.XDP_OPTIONS_ZEROCOPY}
     assert xdpabi.DEFAULT_PAGE_SIZE == 4096
 
 
@@ -955,3 +960,94 @@ def test_cli_xdp_config_shared_umem_json(capsys):
     assert doc["bind"]["bytes_hex"] == struct.pack(
         "<HHIII", 44, xdpabi.XDP_SHARED_UMEM | xdpabi.XDP_USE_SG, 1, 0, 7
     ).hex()
+
+
+def test_statistics_codec_round_trip_and_compat():
+    stats = xdpabi.XdpStatistics(
+        rx_dropped=1,
+        rx_invalid_descs=2,
+        tx_invalid_descs=3,
+        rx_ring_full=4,
+        rx_fill_ring_empty_descs=5,
+        tx_ring_empty_descs=6,
+    )
+    data = xdpabi.pack_statistics(stats)
+    assert len(data) == xdpabi.XDP_STATISTICS_SIZE == 48
+    assert data == struct.pack("<6Q", 1, 2, 3, 4, 5, 6)
+    assert xdpabi.unpack_statistics(data) == stats
+    assert xdpabi.unpack_statistics(data + b"\xff" * 4) == stats
+    assert stats.to_dict() == {
+        "rx_dropped": 1,
+        "rx_invalid_descs": 2,
+        "tx_invalid_descs": 3,
+        "rx_ring_full": 4,
+        "rx_fill_ring_empty_descs": 5,
+        "tx_ring_empty_descs": 6,
+    }
+    short = xdpabi.unpack_statistics(struct.pack("<3Q", 7, 8, 9))
+    assert short == xdpabi.XdpStatistics(
+        rx_dropped=7, rx_invalid_descs=8, tx_invalid_descs=9
+    )
+    assert short.rx_ring_full == 0
+    assert short.rx_fill_ring_empty_descs == 0
+    assert short.tx_ring_empty_descs == 0
+    four = xdpabi.unpack_statistics(struct.pack("<4Q", 1, 2, 3, 4))
+    assert four.rx_dropped == 1
+    assert four.rx_ring_full == 4
+    assert four.rx_fill_ring_empty_descs == 0
+    five = xdpabi.unpack_statistics(struct.pack("<5Q", 1, 2, 3, 4, 5))
+    assert five.rx_fill_ring_empty_descs == 5
+    assert five.tx_ring_empty_descs == 0
+    with pytest.raises(ValueError) as exc_info:
+        xdpabi.unpack_statistics(b"\x00" * 23)
+    assert "at least 24 bytes" in str(exc_info.value)
+    with pytest.raises(ValueError):
+        xdpabi.pack_statistics("nope")
+
+
+def test_statistics_rejects_out_of_range_fields():
+    with pytest.raises(ValueError):
+        xdpabi.XdpStatistics(rx_dropped=-1)
+    with pytest.raises(ValueError):
+        xdpabi.XdpStatistics(tx_ring_empty_descs=1 << 64)
+    with pytest.raises(ValueError):
+        xdpabi.XdpStatistics(rx_dropped=True)
+
+
+def test_options_codec_and_validation():
+    options = xdpabi.XdpOptions(flags=xdpabi.XDP_OPTIONS_ZEROCOPY)
+    data = xdpabi.pack_options(options)
+    assert len(data) == xdpabi.XDP_OPTIONS_SIZE == 4
+    assert data == struct.pack("<I", 1)
+    assert xdpabi.unpack_options(data) == options
+    assert xdpabi.unpack_options(data + b"\x00\x00") == options
+    assert options.zerocopy is True
+    assert options.flag_names == ["zerocopy"]
+    assert options.unknown_flags == 0
+    assert options.to_dict() == {
+        "flags": 1,
+        "flag_names": ["zerocopy"],
+        "zerocopy": True,
+        "unknown_flags": 0,
+    }
+    plain = xdpabi.unpack_options(struct.pack("<I", 0))
+    assert plain.zerocopy is False
+    assert plain.flag_names == []
+    assert plain.unknown_flags == 0
+    future = xdpabi.unpack_options(struct.pack("<I", 0x6))
+    assert future.zerocopy is False
+    assert future.flag_names == []
+    assert future.unknown_flags == 0x6
+    mixed = xdpabi.unpack_options(struct.pack("<I", 0x5))
+    assert mixed.zerocopy is True
+    assert mixed.flag_names == ["zerocopy"]
+    assert mixed.unknown_flags == 0x4
+    with pytest.raises(ValueError) as exc_info:
+        xdpabi.unpack_options(b"\x00" * 3)
+    assert "at least 4 bytes" in str(exc_info.value)
+    with pytest.raises(ValueError):
+        xdpabi.pack_options("nope")
+    with pytest.raises(ValueError):
+        xdpabi.XdpOptions(flags=-1)
+    with pytest.raises(ValueError):
+        xdpabi.XdpOptions(flags=1 << 32)

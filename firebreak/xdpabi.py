@@ -66,6 +66,8 @@ XDP_RING_NEED_WAKEUP = 1 << 0
 XDP_PKT_CONTD = 1 << 0
 XDP_TX_METADATA = 1 << 1
 
+XDP_OPTIONS_ZEROCOPY = 1 << 0
+
 XDP_PGOFF_RX_RING = 0
 XDP_PGOFF_TX_RING = 0x80000000
 XDP_UMEM_PGOFF_FILL_RING = 0x100000000
@@ -86,6 +88,9 @@ UMEM_FLAG_NAMES = {
     "tx-sw-csum": XDP_UMEM_TX_SW_CSUM,
     "tx-metadata": XDP_UMEM_TX_METADATA_LEN,
 }
+OPTIONS_FLAG_NAMES = {
+    "zerocopy": XDP_OPTIONS_ZEROCOPY,
+}
 
 _UMEM_REG_V1 = struct.Struct("<QQII")
 _UMEM_REG_V2 = struct.Struct("<QQIIII")
@@ -95,6 +100,8 @@ _SOCKADDR_XDP = struct.Struct("<HHIII")
 _XDP_DESC = struct.Struct("<QII")
 _U64 = struct.Struct("<Q")
 _U32 = struct.Struct("<I")
+_XDP_STATISTICS = struct.Struct("<6Q")
+_XDP_OPTIONS = struct.Struct("<I")
 
 XDP_UMEM_REG_V1_SIZE = _UMEM_REG_V1.size
 XDP_UMEM_REG_SIZE = _UMEM_REG_V2.size
@@ -105,6 +112,18 @@ XDP_MMAP_OFFSETS_SIZE = 4 * XDP_RING_OFFSET_SIZE
 XDP_SOCKADDR_XDP_SIZE = _SOCKADDR_XDP.size
 XDP_DESC_SIZE = _XDP_DESC.size
 XDP_UMEM_DESC_SIZE = _U64.size
+XDP_STATISTICS_MIN_SIZE = 3 * _U64.size
+XDP_STATISTICS_SIZE = _XDP_STATISTICS.size
+XDP_OPTIONS_SIZE = _XDP_OPTIONS.size
+
+_STATISTICS_FIELDS = (
+    "rx_dropped",
+    "rx_invalid_descs",
+    "tx_invalid_descs",
+    "rx_ring_full",
+    "rx_fill_ring_empty_descs",
+    "tx_ring_empty_descs",
+)
 
 _RING_ENTRY_SIZES = {"desc": XDP_DESC_SIZE, "addr": XDP_UMEM_DESC_SIZE}
 
@@ -242,6 +261,68 @@ class SockaddrXdp:
     queue_id: int = 0
     flags: int = 0
     shared_umem_fd: int = 0
+
+
+@dataclass(frozen=True)
+class XdpStatistics:
+    """One ``struct xdp_statistics``: AF_XDP kernel counters.
+
+    Current kernels report all six ``u64`` counters (48 bytes); older
+    kernels report a prefix of them, and :func:`unpack_statistics`
+    zero-fills the counters the kernel did not send.
+    """
+
+    rx_dropped: int = 0
+    rx_invalid_descs: int = 0
+    tx_invalid_descs: int = 0
+    rx_ring_full: int = 0
+    rx_fill_ring_empty_descs: int = 0
+    tx_ring_empty_descs: int = 0
+
+    def __post_init__(self) -> None:
+        for field_name in _STATISTICS_FIELDS:
+            _check_uint(
+                f"xdp_statistics.{field_name}",
+                getattr(self, field_name),
+                64,
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            field_name: getattr(self, field_name)
+            for field_name in _STATISTICS_FIELDS
+        }
+
+
+@dataclass(frozen=True)
+class XdpOptions:
+    """One ``struct xdp_options``: AF_XDP socket mode flags."""
+
+    flags: int = 0
+
+    def __post_init__(self) -> None:
+        _check_uint("xdp_options.flags", self.flags, 32)
+
+    @property
+    def zerocopy(self) -> bool:
+        return bool(self.flags & XDP_OPTIONS_ZEROCOPY)
+
+    @property
+    def flag_names(self) -> list[str]:
+        return format_flags(self.flags, OPTIONS_FLAG_NAMES)
+
+    @property
+    def unknown_flags(self) -> int:
+        known = sum(OPTIONS_FLAG_NAMES.values())
+        return self.flags & ~known
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "flags": self.flags,
+            "flag_names": self.flag_names,
+            "zerocopy": self.zerocopy,
+            "unknown_flags": self.unknown_flags,
+        }
 
 
 @dataclass(frozen=True)
@@ -466,6 +547,59 @@ def unpack_mmap_offsets(data: bytes) -> XdpMmapOffsets:
     return XdpMmapOffsets(
         rx=rings[0], tx=rings[1], fill=rings[2], completion=rings[3]
     )
+
+
+def pack_statistics(stats: XdpStatistics) -> bytes:
+    """Encode ``struct xdp_statistics`` (48 bytes, six ``u64`` counters)."""
+    if not isinstance(stats, XdpStatistics):
+        raise ValueError(
+            f"expected XdpStatistics, got {type(stats).__name__}"
+        )
+    return _XDP_STATISTICS.pack(
+        *(getattr(stats, field_name) for field_name in _STATISTICS_FIELDS)
+    )
+
+
+def unpack_statistics(data: bytes) -> XdpStatistics:
+    """Decode ``struct xdp_statistics`` from a kernel getsockopt payload.
+
+    The six counters are ``u64`` little-endian values. Kernels that predate
+    the later counters report a shorter struct (24..40 bytes); missing
+    counters decode as zero and bytes past the sixth counter are ignored.
+    Fewer than three counters (24 bytes) is rejected.
+    """
+    if len(data) < XDP_STATISTICS_MIN_SIZE:
+        raise ValueError(
+            f"xdp_statistics needs at least {XDP_STATISTICS_MIN_SIZE} "
+            f"bytes, got {len(data)}"
+        )
+    padded = bytes(data[:XDP_STATISTICS_SIZE]).ljust(
+        XDP_STATISTICS_SIZE, b"\0"
+    )
+    values = _XDP_STATISTICS.unpack(padded)
+    return XdpStatistics(
+        **dict(zip(_STATISTICS_FIELDS, values))
+    )
+
+
+def pack_options(options: XdpOptions) -> bytes:
+    """Encode ``struct xdp_options`` (4 bytes, ``u32`` flags)."""
+    if not isinstance(options, XdpOptions):
+        raise ValueError(
+            f"expected XdpOptions, got {type(options).__name__}"
+        )
+    return _XDP_OPTIONS.pack(options.flags)
+
+
+def unpack_options(data: bytes) -> XdpOptions:
+    """Decode ``struct xdp_options`` (``u32`` flags); trailing bytes ignored."""
+    if len(data) < XDP_OPTIONS_SIZE:
+        raise ValueError(
+            f"xdp_options needs at least {XDP_OPTIONS_SIZE} bytes, "
+            f"got {len(data)}"
+        )
+    (flags,) = _XDP_OPTIONS.unpack_from(data, 0)
+    return XdpOptions(flags=flags)
 
 
 # Reference L1-cacheline-padded ring layout (64-byte cache lines) for the

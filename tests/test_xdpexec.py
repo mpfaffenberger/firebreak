@@ -6,17 +6,26 @@ import sys
 import pytest
 
 import firebreak.xdpabi as xdpabi
-from firebreak.cli import main
+from firebreak.cli import format_xdp_exec_session_lines, main
 from firebreak.xdpabi import (
     AF_XDP,
     SOL_XDP,
     XDP_COPY,
     XDP_MMAP_OFFSETS,
     XDP_OPTION_NAMES,
+    XDP_OPTIONS,
+    XDP_OPTIONS_SIZE,
+    XDP_OPTIONS_ZEROCOPY,
+    XDP_STATISTICS,
+    XDP_STATISTICS_SIZE,
     XdpMmapOffsets,
+    XdpOptions,
     XdpRingOffset,
     XdpSocketPlan,
+    XdpStatistics,
     pack_mmap_offsets,
+    pack_options,
+    pack_statistics,
     reference_mmap_offsets,
     unpack_umem_reg,
 )
@@ -26,6 +35,7 @@ from firebreak.xdpexec import (
     PROT_WRITE,
     SOCK_RAW,
     LinuxXdpSocketSyscall,
+    XdpCallRecord,
     XdpExecError,
     XdpPlatformError,
     XdpSyscallError,
@@ -76,8 +86,10 @@ class FakeSocketKernel:
         next_fd=11,
         mmap_base=0x70000000,
         mmap_step=0x10000,
+        extra_payloads=None,
     ):
         self.fail_on = dict(fail_on or {})
+        self.extra_payloads = dict(extra_payloads or {})
         self.offsets = (
             offsets if offsets is not None else reference_mmap_offsets(2)
         )
@@ -88,6 +100,7 @@ class FakeSocketKernel:
         self.events = []
         self.setsockopts = []
         self.getsockopt_requests = []
+        self.queries = []
         self.mmaps = []
         self.munmaps = []
         self.binds = []
@@ -115,13 +128,21 @@ class FakeSocketKernel:
         self.events.append((f"setsockopt({name})", len(data)))
 
     def getsockopt(self, fd, level, option, length):
-        self._check("getsockopt(XDP_MMAP_OFFSETS)")
+        name = XDP_OPTION_NAMES[option]
+        self._check(f"getsockopt({name})")
         assert fd == self.fd
         assert level == SOL_XDP
-        assert option == XDP_MMAP_OFFSETS
-        self.getsockopt_requests.append(length)
-        self.events.append(("getsockopt(XDP_MMAP_OFFSETS)", length))
-        return self.payload
+        if option == XDP_MMAP_OFFSETS:
+            self.getsockopt_requests.append(length)
+            self.events.append(("getsockopt(XDP_MMAP_OFFSETS)", length))
+            return self.payload
+        if option not in self.extra_payloads:
+            raise XdpSyscallError(
+                f"getsockopt({name})", errno.ENOPROTOOPT
+            )
+        self.queries.append((option, length))
+        self.events.append((f"getsockopt({name})", length))
+        return self.extra_payloads[option]
 
     def mmap(self, addr, length, prot, flags, fd, offset):
         name = _OFFSET_NAMES.get(offset, f"offset 0x{offset:x}")
@@ -1100,3 +1121,255 @@ def test_cli_xdp_exec_without_dry_run_requires_linux(capsys):
     assert out == ""
     assert "require Linux" in err
     assert err.startswith("error:")
+
+
+def _stats():
+    return XdpStatistics(
+        rx_dropped=10,
+        rx_invalid_descs=2,
+        tx_invalid_descs=3,
+        rx_ring_full=4,
+        rx_fill_ring_empty_descs=5,
+        tx_ring_empty_descs=6,
+    )
+
+
+def test_session_queries_statistics_and_options():
+    kernel = FakeSocketKernel(
+        extra_payloads={
+            XDP_STATISTICS: pack_statistics(_stats()),
+            XDP_OPTIONS: pack_options(
+                XdpOptions(flags=XDP_OPTIONS_ZEROCOPY)
+            ),
+        }
+    )
+    session = execute_xdp_socket(make_plan(), syscall=kernel)
+    assert session.statistics_result is None
+    assert session.options_result is None
+    assert session.statistics() == _stats()
+    assert session.statistics_result == _stats()
+    options = session.options()
+    assert options.flags == XDP_OPTIONS_ZEROCOPY
+    assert options.zerocopy is True
+    assert options.flag_names == ["zerocopy"]
+    assert session.options_result == options
+    assert kernel.queries == [
+        (XDP_STATISTICS, XDP_STATISTICS_SIZE),
+        (XDP_OPTIONS, XDP_OPTIONS_SIZE),
+    ]
+    records = session.calls[-2:]
+    assert records[0] == XdpCallRecord(
+        "getsockopt", "XDP_STATISTICS", 48, "48 bytes"
+    )
+    assert records[1] == XdpCallRecord(
+        "getsockopt", "XDP_OPTIONS", 4, "flags=0x1"
+    )
+    document = session.to_dict()
+    assert document["statistics"] == _stats().to_dict()
+    assert document["statistics"]["rx_dropped"] == 10
+    assert document["statistics"]["tx_ring_empty_descs"] == 6
+    assert document["options"] == {
+        "flags": 1,
+        "flag_names": ["zerocopy"],
+        "zerocopy": True,
+        "unknown_flags": 0,
+    }
+    session.close()
+    assert kernel.closed == [11]
+    assert len(kernel.munmaps) == 4
+
+
+def test_session_default_document_has_null_queries():
+    kernel = FakeSocketKernel()
+    session = execute_xdp_socket(make_plan(), syscall=kernel)
+    document = session.to_dict()
+    assert document["statistics"] is None
+    assert document["options"] is None
+    session.close()
+
+
+def test_session_short_statistics_payload_zero_fills():
+    kernel = FakeSocketKernel(
+        extra_payloads={
+            XDP_STATISTICS: b"\x01\x00\x00\x00\x00\x00\x00\x00" * 3
+        }
+    )
+    session = execute_xdp_socket(make_plan(), syscall=kernel)
+    stats = session.statistics()
+    assert stats.rx_dropped == 1
+    assert stats.rx_invalid_descs == 1
+    assert stats.tx_invalid_descs == 1
+    assert stats.rx_ring_full == 0
+    assert stats.rx_fill_ring_empty_descs == 0
+    assert stats.tx_ring_empty_descs == 0
+    session.close()
+
+
+def test_session_query_on_closed_session_raises():
+    kernel = FakeSocketKernel(
+        extra_payloads={
+            XDP_STATISTICS: pack_statistics(_stats()),
+            XDP_OPTIONS: pack_options(XdpOptions()),
+        }
+    )
+    session = execute_xdp_socket(make_plan(), syscall=kernel)
+    session.close()
+    with pytest.raises(XdpExecError) as exc_info:
+        session.statistics()
+    assert "getsockopt(XDP_STATISTICS) on a closed" in str(exc_info.value)
+    with pytest.raises(XdpExecError) as exc_info:
+        session.options()
+    assert "getsockopt(XDP_OPTIONS) on a closed" in str(exc_info.value)
+    assert kernel.queries == []
+
+
+def test_session_query_syscall_and_payload_errors():
+    kernel = FakeSocketKernel()
+    session = execute_xdp_socket(make_plan(), syscall=kernel)
+    with pytest.raises(XdpSyscallError) as exc_info:
+        session.statistics()
+    assert exc_info.value.operation == "getsockopt(XDP_STATISTICS)"
+    assert exc_info.value.errno_name == "ENOPROTOOPT"
+    with pytest.raises(XdpSyscallError) as exc_info:
+        session.options()
+    assert exc_info.value.operation == "getsockopt(XDP_OPTIONS)"
+    session.close()
+
+    kernel = FakeSocketKernel(
+        extra_payloads={
+            XDP_STATISTICS: b"\x00" * 10,
+            XDP_OPTIONS: b"\x00" * 3,
+        }
+    )
+    session = execute_xdp_socket(make_plan(), syscall=kernel)
+    with pytest.raises(XdpExecError) as exc_info:
+        session.statistics()
+    assert "invalid XDP_STATISTICS payload" in str(exc_info.value)
+    with pytest.raises(XdpExecError) as exc_info:
+        session.options()
+    assert "invalid XDP_OPTIONS payload" in str(exc_info.value)
+    session.close()
+
+    kernel = FakeSocketKernel(
+        extra_payloads={
+            XDP_STATISTICS: b"\x00" * 49,
+            XDP_OPTIONS: "nope",
+        }
+    )
+    session = execute_xdp_socket(make_plan(), syscall=kernel)
+    with pytest.raises(XdpExecError) as exc_info:
+        session.statistics()
+    assert "returned 49 bytes for a 48-byte request" in str(exc_info.value)
+    with pytest.raises(XdpExecError) as exc_info:
+        session.options()
+    assert "expected bytes" in str(exc_info.value)
+    session.close()
+
+
+def test_describe_with_queries():
+    document = describe_xdp_socket(
+        make_plan(), query_statistics=True, query_options=True
+    )
+    assert document["queries"] == [
+        {
+            "option": XDP_STATISTICS,
+            "name": "XDP_STATISTICS",
+            "length": XDP_STATISTICS_SIZE,
+        },
+        {
+            "option": XDP_OPTIONS,
+            "name": "XDP_OPTIONS",
+            "length": XDP_OPTIONS_SIZE,
+        },
+    ]
+    assert len(document["sequence"]) == 14
+    assert document["sequence"][-1] == (
+        "getsockopt(XDP_OPTIONS, 4 bytes) -> xdp_options flags"
+    )
+    assert document["sequence"][-2] == (
+        "getsockopt(XDP_STATISTICS, 48 bytes) -> xdp_statistics counters"
+    )
+    only_stats = describe_xdp_socket(make_plan(), query_statistics=True)
+    assert len(only_stats["sequence"]) == 13
+    assert [q["name"] for q in only_stats["queries"]] == ["XDP_STATISTICS"]
+    default = describe_xdp_socket(make_plan())
+    assert default["queries"] == []
+    assert len(default["sequence"]) == 12
+
+
+def test_session_query_lines_formatting():
+    kernel = FakeSocketKernel(
+        extra_payloads={
+            XDP_STATISTICS: pack_statistics(_stats()),
+            XDP_OPTIONS: pack_options(
+                XdpOptions(flags=XDP_OPTIONS_ZEROCOPY)
+            ),
+        }
+    )
+    session = execute_xdp_socket(make_plan(), syscall=kernel)
+    session.statistics()
+    session.options()
+    session.close()
+    lines = format_xdp_exec_session_lines(session.to_dict())
+    assert lines[-3] == (
+        "Statistics: rx_dropped 10, rx_invalid_descs 2, "
+        "tx_invalid_descs 3, rx_ring_full 4, rx_fill_ring_empty_descs 5, "
+        "tx_ring_empty_descs 6"
+    )
+    assert lines[-2] == "Options: flags 0x1 (zerocopy), zerocopy true"
+    assert lines[-1] == (
+        "Closed: unmapped 4 regions and closed fd 11"
+    )
+
+
+def test_cli_xdp_exec_dry_run_with_queries(capsys):
+    rc, out, err = _run_cli(
+        capsys,
+        [
+            "xdp-exec",
+            "--dry-run",
+            "--query-statistics",
+            "--query-options",
+            "--ifindex",
+            "2",
+        ],
+    )
+    assert rc == 0
+    assert err == ""
+    assert (
+        "getsockopt(XDP_STATISTICS, 48 bytes) -> xdp_statistics counters"
+        in out
+    )
+    assert (
+        "getsockopt(XDP_OPTIONS, 4 bytes) -> xdp_options flags" in out
+    )
+
+    rc, out, err = _run_cli(
+        capsys,
+        [
+            "xdp-exec",
+            "--dry-run",
+            "--json",
+            "--query-statistics",
+            "--query-options",
+        ],
+    )
+    assert rc == 0, err
+    document = json.loads(out)
+    assert document["queries"] == [
+        {
+            "option": XDP_STATISTICS,
+            "name": "XDP_STATISTICS",
+            "length": XDP_STATISTICS_SIZE,
+        },
+        {
+            "option": XDP_OPTIONS,
+            "name": "XDP_OPTIONS",
+            "length": XDP_OPTIONS_SIZE,
+        },
+    ]
+    assert len(document["sequence"]) == 14
+
+    rc, out, err = _run_cli(capsys, ["xdp-exec", "--dry-run", "--json"])
+    assert rc == 0
+    assert json.loads(out)["queries"] == []
