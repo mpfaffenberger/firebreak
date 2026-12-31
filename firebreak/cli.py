@@ -31,6 +31,11 @@ from .bpfexec import (
     describe_bpf_load,
     execute_bpf_load,
 )
+from .bpfinfo import (
+    describe_bpf_info,
+    parse_map_info_hex,
+    parse_prog_info_hex,
+)
 from .bpfsim import SimulatedBpfKernel
 from .classifier import Classifier, Verdict
 from .dpdk import (
@@ -1741,6 +1746,96 @@ def build_parser() -> argparse.ArgumentParser:
         help="emit one JSON document with the executed load",
     )
 
+    bpf_info_parser = subparsers.add_parser(
+        "bpf-info",
+        help=(
+            "decode bpf_map_info/bpf_prog_info, check verdict identity, "
+            "and plan bpf() pinning"
+        ),
+    )
+    bpf_info_parser.add_argument(
+        "--map-info-hex",
+        metavar="HEX",
+        help=(
+            "hex-encoded 88-byte struct bpf_map_info returned by "
+            "BPF_OBJ_GET_INFO_BY_FD"
+        ),
+    )
+    bpf_info_parser.add_argument(
+        "--prog-info-hex",
+        metavar="HEX",
+        help=(
+            "hex-encoded 232-byte struct bpf_prog_info returned by "
+            "BPF_OBJ_GET_INFO_BY_FD"
+        ),
+    )
+    bpf_info_parser.add_argument(
+        "--pin-map",
+        metavar="PATH",
+        help="bpffs path to plan BPF_OBJ_PIN for the loaded verdict map",
+    )
+    bpf_info_parser.add_argument(
+        "--pin-prog",
+        metavar="PATH",
+        help="bpffs path to plan BPF_OBJ_PIN for the verdict program",
+    )
+    bpf_info_parser.add_argument(
+        "--get-path",
+        metavar="PATH",
+        help="bpffs path to plan BPF_OBJ_GET for a pinned object",
+    )
+    bpf_info_parser.add_argument(
+        "--ifindex",
+        type=_positive_int,
+        default=1,
+        metavar="N",
+        help="network interface index in the verdict plan (default: 1)",
+    )
+    bpf_info_parser.add_argument(
+        "--map-slots",
+        type=_positive_int,
+        default=DEFAULT_XDP_MAP_SLOTS,
+        metavar="N",
+        help="expected verdict map slots, a power of two (default: 256)",
+    )
+    bpf_info_parser.add_argument(
+        "--value-size",
+        type=_positive_int,
+        default=16,
+        metavar="N",
+        help="expected verdict map value size in bytes (default: 16)",
+    )
+    bpf_info_parser.add_argument(
+        "--map-name",
+        default="firebreak_vmap",
+        metavar="NAME",
+        help=(
+            "expected verdict map name, up to 15 ASCII characters "
+            "(default: firebreak_vmap)"
+        ),
+    )
+    bpf_info_parser.add_argument(
+        "--prog-name",
+        default="firebreak_xdp",
+        metavar="NAME",
+        help=(
+            "expected verdict program name, up to 15 ASCII characters "
+            "(default: firebreak_xdp)"
+        ),
+    )
+    bpf_info_parser.add_argument(
+        "--insn-count",
+        type=_positive_int,
+        default=None,
+        metavar="N",
+        help="expected verdict program instruction count (default: 1)",
+    )
+    bpf_info_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="emit one JSON document with the decoded object info",
+    )
+
     xdp_program_parser = subparsers.add_parser(
         "xdp-program",
         help="assemble the eBPF XDP verdict program and print it",
@@ -3329,6 +3424,69 @@ def format_bpf_exec_lines(document: dict[str, Any]) -> list[str]:
             f"  {index}. {call['name']} ({call['command']}): "
             f"{call['length']} bytes -> {call['result']}"
         )
+    return lines
+
+
+def format_bpf_info_lines(document: dict[str, Any]) -> list[str]:
+    plan = document["plan"]
+    map_plan = plan["map"]
+    prog_plan = plan["program"]
+    lines = [
+        f"BPF info plan: map {map_plan['name']} (slots "
+        f"{map_plan['slots']}, slot mask 0x{map_plan['slot_mask']:x}, "
+        f"key size {map_plan['key_size']}, value size "
+        f"{map_plan['value_size']}), program {prog_plan['name']} "
+        f"({prog_plan['insn_count']} instructions, "
+        f"{prog_plan['program_size']} bytes)",
+    ]
+    map_info = document["map_info"]
+    if map_info is not None:
+        flags = ", ".join(map_info["flag_names"]) or "none"
+        if map_info["unknown_flags"]:
+            flags += f" + unknown 0x{map_info['unknown_flags']:x}"
+        lines.append(
+            f"Map info ({map_info['size']} bytes): id {map_info['id']}, "
+            f"name {map_info['name'] or '-'}, type {map_info['type_name']} "
+            f"({map_info['type']}), key size {map_info['key_size']}, "
+            f"value size {map_info['value_size']}, max entries "
+            f"{map_info['max_entries']}, flags {flags}, ifindex "
+            f"{map_info['ifindex']}"
+        )
+    prog_info = document["program_info"]
+    if prog_info is not None:
+        lines.append(
+            f"Program info ({prog_info['size']} bytes): id "
+            f"{prog_info['id']}, name {prog_info['name'] or '-'}, type "
+            f"{prog_info['type_name']} ({prog_info['type']}), tag "
+            f"{prog_info['tag']}, xlated {prog_info['xlated_prog_len']} "
+            f"bytes, jited {prog_info['jited_prog_len']} bytes, verified "
+            f"insns {prog_info['verified_insns']}, gpl compatible "
+            f"{'yes' if prog_info['gpl_compatible'] else 'no'}, ifindex "
+            f"{prog_info['ifindex']}"
+        )
+    identity = document["identity"]
+    if identity is not None:
+        if identity["ok"]:
+            lines.append(
+                "Identity: matches the verdict plan "
+                f"({len(identity['checks'])} checks)"
+            )
+        else:
+            lines.append("Identity: MISMATCH")
+            for mismatch in identity["mismatches"]:
+                lines.append(f"  - {mismatch}")
+    calls = document["calls"]
+    if calls:
+        lines.append("Planned calls:")
+    for index, call in enumerate(calls, start=1):
+        detail = (
+            f"{call['name']} ({call['command']}): {call['length']} bytes, "
+            f"path {call['path']} ({call['path_len']} bytes "
+            "NUL-terminated)"
+        )
+        if call["fd_source"] is not None:
+            detail += f", fd from {call['fd_source']}"
+        lines.append(f"  {index}. {detail} -> {call['result']}")
     return lines
 
 
@@ -5812,6 +5970,55 @@ def _run_bpf_exec(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_bpf_info(args: argparse.Namespace) -> int:
+    try:
+        plan = BpfXdpLoadPlan(
+            map_slots=args.map_slots,
+            value_size=args.value_size,
+            map_name=args.map_name,
+            prog_name=args.prog_name,
+            insn_count=args.insn_count,
+            ifindex=args.ifindex,
+        )
+        map_info = (
+            parse_map_info_hex(args.map_info_hex)
+            if args.map_info_hex is not None
+            else None
+        )
+        prog_info = (
+            parse_prog_info_hex(args.prog_info_hex)
+            if args.prog_info_hex is not None
+            else None
+        )
+        document = describe_bpf_info(
+            plan,
+            map_info=map_info,
+            prog_info=prog_info,
+            pin_map=args.pin_map,
+            pin_prog=args.pin_prog,
+            get_path=args.get_path,
+        )
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    identity = document["identity"]
+    if identity is not None and not identity["ok"]:
+        print(
+            "error: kernel BPF object identity does not match the verdict "
+            "plan: " + "; ".join(identity["mismatches"]),
+            file=sys.stderr,
+        )
+        return 2
+    if args.json:
+        json.dump(document, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+    else:
+        for line in format_bpf_info_lines(document):
+            print(line)
+    sys.stdout.flush()
+    return 0
+
+
 def _run_dpdk_reta(args: argparse.Namespace) -> int:
     try:
         plan = DpdkRetaPlan(
@@ -7150,6 +7357,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_bpf_plan(args)
     if args.command == "bpf-exec":
         return _run_bpf_exec(args)
+    if args.command == "bpf-info":
+        return _run_bpf_info(args)
     if args.command == "xdp-program":
         return _run_xdp_program(args)
     if args.command == "xdp-load":
