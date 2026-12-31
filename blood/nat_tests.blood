@@ -101,6 +101,7 @@ fn nat_packet_at(
         dst_port: dport,
         tcp_flags: tcp_flags,
         tcp_seq: .None,
+        payload: [],
     }
 }
 
@@ -148,6 +149,7 @@ fn nat_arp_p() -> Packet {
         dst_port: .None,
         tcp_flags: .None,
         tcp_seq: .None,
+        payload: [],
     }
 }
 

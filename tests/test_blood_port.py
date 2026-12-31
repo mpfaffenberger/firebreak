@@ -448,3 +448,96 @@ def test_blood_nat_cli_errors_match_python_reference(tmp_path, blood_exe):
             args,
             reference.stderr,
         )
+
+SCAN_PCAPS = ["scan-sample.pcap", "sample-us.pcap", "sample-ns-be.pcap"]
+
+
+def _expected_scan(pcap_name: str) -> str:
+    name = pcap_name.replace(".pcap", ".scan.expected.txt")
+    return _normalize_newlines((FIXTURES / name).read_text(encoding="utf-8"))
+
+
+def _run_python_reference_scan(pcap_name: str) -> str:
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "firebreak",
+            "scan",
+            "--signatures",
+            str(FIXTURES / "signatures.yaml"),
+            str(FIXTURES / pcap_name),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+    return _normalize_newlines(result.stdout.decode("utf-8"))
+
+
+@pytest.mark.parametrize("pcap_name", SCAN_PCAPS)
+def test_scan_fixture_matches_python_reference(pcap_name):
+    assert _run_python_reference_scan(pcap_name) == _expected_scan(pcap_name)
+
+
+@pytest.mark.parametrize("pcap_name", SCAN_PCAPS)
+def test_blood_cli_scan_matches_python_reference(pcap_name, blood_exe):
+    result = subprocess.run(
+        [
+            str(blood_exe),
+            "scan",
+            "--signatures",
+            str(FIXTURES / "signatures.yaml"),
+            str(FIXTURES / pcap_name),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+    assert _normalize_newlines(result.stdout.decode("utf-8")) == _expected_scan(
+        pcap_name
+    )
+
+
+@pytest.mark.parametrize(
+    "scan_args,expected_code",
+    [
+        (
+            ["--signatures", "blood/fixtures/missing.yaml", "blood/fixtures/sample-us.pcap"],
+            1,
+        ),
+        (
+            ["--signatures", "blood/fixtures/rules.yaml", "blood/fixtures/sample-us.pcap"],
+            2,
+        ),
+        (
+            [
+                "--signatures",
+                "blood/fixtures/signatures.yaml",
+                "blood/fixtures/signatures.yaml",
+            ],
+            2,
+        ),
+        (
+            [
+                "--signatures",
+                "blood/fixtures/signatures.yaml",
+                "blood/fixtures/missing.pcap",
+            ],
+            1,
+        ),
+        (["blood/fixtures/sample-us.pcap"], 2),
+    ],
+)
+def test_blood_cli_scan_errors_match_python_exit_code(
+    scan_args, expected_code, blood_exe
+):
+    for cmd in (
+        [sys.executable, "-m", "firebreak", "scan"] + scan_args,
+        [str(blood_exe), "scan"] + scan_args,
+    ):
+        result = subprocess.run(cmd, cwd=ROOT, capture_output=True)
+        assert result.returncode == expected_code
+        assert result.stdout == b""
+        assert result.stderr.strip() != b""

@@ -1,0 +1,45 @@
+version: 1
+signatures:
+  - name: web-admin-uri
+    content: "/admin"
+    severity: high
+    description: "Admin URI in a web request"
+  - name: login-password-nocase
+    content: "password"
+    nocase: true
+    severity: medium
+    description: "Password value in cleartext"
+  - name: dns-admin-label
+    hex: "61 64 6d 69 6e"
+    severity: low
+    description: "Hex-encoded admin label"
+  - name: icmp-ping-payload
+    content: "ping-"
+    protocol: icmp
+    severity: info
+    description: "ICMP echo payload"
+  - name: tcp-to-https-secret
+    content: "secret"
+    protocol: tcp
+    dst_port: 443
+    tcp_flags: [psh, ack]
+    severity: critical
+    description: "Secret sent over HTTPS"
+  - name: pe-marker
+    hex: "4d5a9000"
+    severity: high
+    description: "MZ header marker"
+  - name: auth-basic-regex
+    regex: "Authorization: Basic [a-z]+"
+    severity: low
+    description: "Basic auth header"
+  - name: admin-area
+    content: "ADMINAREA"
+    nocase: true
+    src: 10.0.0.0/8
+    severity: medium
+    description: "AdminArea token from internal hosts"
+  - name: never-matches
+    content: "nonexistent-needle"
+    severity: info
+    description: "Unused signature for zero-count rows"
