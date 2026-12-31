@@ -2,6 +2,21 @@
 
 Each phase should leave something runnable, testable, and benchmarked.
 
+## Blood rewrite
+
+The rewrite target is [Blood](https://blood-lang.org) (`anomalyco/blood`). The Python
+implementation remains the differential reference until parity is reached. The
+Blood package lives in `blood/`; see [blood-port.md](blood-port.md) for the
+package layout, toolchain and known gaps.
+
+- [x] Core offline replay slice: YAML rule model/parser/validator, Ethernet/VLAN/IPv4/TCP/UDP header parser, classic pcap reader, first-match CPU classifier, and `pcap --rules/-r FILE [--json] PCAP` CLI; differentially checked against `python -m firebreak pcap`.
+- [ ] Payload signatures and stream reassembly in Blood.
+- [ ] Flow table, conntrack, NAT and rule reload (`pcap --reload`) in Blood.
+- [ ] Live-path models (ingest ring, AF_XDP, DPDK) and fail-closed `LivePath` in Blood.
+- [ ] GPU classifier and signature paths in Blood.
+- [ ] Remaining CLI commands (`gpu-*`, `flows`, `nat`, `scan`, `live-apply`, ...) in Blood.
+- [ ] Wire the Blood/Python differential parity harness into CI.
+
 ## Phase 0 — Foundations
 
 - [x] Pick and document the initial rule format and exact matching semantics.

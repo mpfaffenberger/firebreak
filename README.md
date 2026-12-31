@@ -89,7 +89,7 @@ Firebreak is being rewritten from Python into [Blood](https://blood-lang.org) �
 - [Architecture](docs/architecture.md) · [Roadmap](docs/roadmap.md) · [Rule format](docs/rule-format.md)
 - [Live path](docs/live-path.md) · [AF_XDP](docs/xdp.md) · [DPDK](docs/dpdk.md)
 - [Telemetry](docs/telemetry.md) · [Benchmark suite](docs/bench-suite.md) · [Setup](docs/setup.md)
-- [GPU environment](docs/gpu-environment.md) · [Rule packs](docs/rule-packs.md)
+- [GPU environment](docs/gpu-environment.md) · [Rule packs](docs/rule-packs.md) · [Blood rewrite](docs/blood-port.md)
 - [BPF object info and pinning](docs/bpf-info.md) · [eBPF verdict program](docs/xdp-program.md)
 
 ## Design principles

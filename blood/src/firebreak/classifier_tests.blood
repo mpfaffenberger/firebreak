@@ -1,0 +1,167 @@
+namespace firebreak.tests
+
+fn pkt(frame: Vec<u8>, idx: u64) -> firebreak.packet.Packet {
+    firebreak.packet.parse_frame(std.Vec.view_of(frame), idx, 0u32, 0u32, 1_000_000u64, .None)
+}
+
+test "first match wins and default counters" {
+    let ruleset = firebreak.rules.parse_rules_text(
+        r#"
+default_action: drop
+rules:
+  - name: accept-web
+    action: accept
+    protocol: tcp
+    dst_port: 80
+  - name: log-web
+    action: log
+    dst_port: 80
+"#,
+        "<test>",
+    )?
+    let c = firebreak.classifier.new_classifier(move ruleset)
+    let v0 = c.classify_packet(pkt(tcp_frame("10.0.0.1", "10.0.0.2", 1234u16, 80u16, TCP_SYN), 0u64))
+    assert v0.index == 0u64
+    assert v0.action == "accept"
+    assert v0.rule == "accept-web"
+    let v1 = c.classify_packet(pkt(tcp_frame("10.0.0.1", "10.0.0.2", 1234u16, 443u16, TCP_SYN), 1u64))
+    assert v1.index == 1u64
+    assert v1.action == "drop"
+    assert v1.rule == ""
+    let summary = c.summary()
+    assert summary.packets == 2u64
+    assert summary.default_action == "drop"
+    assert summary.default_hits == 1u64
+    assert summary.rules.len() == 2u64
+    assert summary.rules[0].name == "accept-web"
+    assert summary.rules[0].action == "accept"
+    assert summary.rules[0].hits == 1u64
+    assert summary.rules[1].name == "log-web"
+    assert summary.rules[1].hits == 0u64
+}
+
+test "cidr matching respects boundaries" {
+    let ruleset = firebreak.rules.parse_rules_text(
+        r#"
+default_action: drop
+rules:
+  - name: private-src
+    action: accept
+    src: 10.0.0.0/8
+  - name: lan-dst
+    action: accept
+    dst: 192.168.1.0/24
+      
+"#,
+        "<test>",
+    )?
+    let c = firebreak.classifier.new_classifier(move ruleset)
+    let v0 = c.classify_packet(pkt(tcp_frame("10.255.255.255", "8.8.8.8", 1u16, 2u16, 0u8), 0u64))
+    assert v0.rule == "private-src"
+    let v1 = c.classify_packet(pkt(tcp_frame("11.0.0.1", "192.168.1.255", 1u16, 2u16, 0u8), 1u64))
+    assert v1.rule == "lan-dst"
+    let v2 = c.classify_packet(pkt(tcp_frame("11.0.0.1", "192.168.2.0", 1u16, 2u16, 0u8), 2u64))
+    assert v2.rule == ""
+    assert v2.action == "drop"
+}
+
+test "port ranges and missing ports" {
+    let ruleset = firebreak.rules.parse_rules_text(
+        r#"
+default_action: drop
+rules:
+  - name: ephemeral-src
+    action: accept
+    protocol: tcp
+    src_port: 1000-2000
+"#,
+        "<test>",
+    )?
+    let c = firebreak.classifier.new_classifier(move ruleset)
+    let low = c.classify_packet(pkt(tcp_frame("10.0.0.1", "10.0.0.2", 1000u16, 80u16, 0u8), 0u64))
+    assert low.rule == "ephemeral-src"
+    let high = c.classify_packet(pkt(tcp_frame("10.0.0.1", "10.0.0.2", 2000u16, 80u16, 0u8), 1u64))
+    assert high.rule == "ephemeral-src"
+    let below = c.classify_packet(pkt(tcp_frame("10.0.0.1", "10.0.0.2", 999u16, 80u16, 0u8), 2u64))
+    assert below.rule == ""
+    let above = c.classify_packet(pkt(tcp_frame("10.0.0.1", "10.0.0.2", 2001u16, 80u16, 0u8), 3u64))
+    assert above.rule == ""
+    // UDP is protocol-filtered out, and ICMP has no ports at all.
+    let udp = c.classify_packet(pkt(udp_frame("10.0.0.1", "10.0.0.2", 1500u16, 53u16), 4u64))
+    assert udp.rule == ""
+    let icmp = c.classify_packet(pkt(icmp_frame("10.0.0.1", "192.168.1.1"), 5u64))
+    assert icmp.rule == ""
+}
+
+test "protocol and tcp flag matching" {
+    let ruleset = firebreak.rules.parse_rules_text(
+        r#"
+default_action: drop
+rules:
+  - name: handshake
+    action: accept
+    protocol: tcp
+    tcp_flags: syn+ack
+  - name: ping
+    action: log
+    protocol: icmp
+"#,
+        "<test>",
+    )?
+    let c = firebreak.classifier.new_classifier(move ruleset)
+    let synack = c.classify_packet(pkt(tcp_frame("10.0.0.1", "10.0.0.2", 1u16, 2u16, TCP_SYN | TCP_ACK), 0u64))
+    assert synack.rule == "handshake"
+    let synack_psh = c.classify_packet(pkt(tcp_frame("10.0.0.1", "10.0.0.2", 1u16, 2u16, TCP_SYN | TCP_ACK | TCP_PSH), 1u64))
+    assert synack_psh.rule == "handshake"
+    let syn_only = c.classify_packet(pkt(tcp_frame("10.0.0.1", "10.0.0.2", 1u16, 2u16, TCP_SYN), 2u64))
+    assert syn_only.rule == ""
+    let icmp = c.classify_packet(pkt(icmp_frame("10.0.0.1", "10.0.0.2"), 3u64))
+    assert icmp.rule == "ping"
+    assert icmp.action == "log"
+}
+
+test "unparsed packets always take default" {
+    let ruleset = firebreak.rules.parse_rules_text(
+        r#"
+default_action: mark
+rules:
+  - name: catch-all
+    action: accept
+"#,
+        "<test>",
+    )?
+    let c = firebreak.classifier.new_classifier(move ruleset)
+    let unparsed = c.classify_packet(pkt([1u8, 2, 3, 4, 5, 6], 0u64))
+    assert unparsed.action == "mark"
+    assert unparsed.rule == ""
+    let parsed = c.classify_packet(pkt(tcp_frame("10.0.0.1", "10.0.0.2", 1u16, 2u16, 0u8), 1u64))
+    assert parsed.action == "accept"
+    assert parsed.rule == "catch-all"
+    let summary = c.summary()
+    assert summary.packets == 2u64
+    assert summary.default_hits == 1u64
+    assert summary.rules[0].hits == 1u64
+}
+
+test "rule matches direct packet fields" {
+    let ruleset = firebreak.rules.parse_rules_text(
+        r#"
+default_action: drop
+rules:
+  - name: src-port-53-udp
+    action: accept
+    protocol: udp
+    src_port: 53
+    dst_port: 1024-65535
+    src: 8.8.8.8/32
+"#,
+        "<test>",
+    )?
+    let c = firebreak.classifier.new_classifier(move ruleset)
+    let p = pkt(udp_frame("8.8.8.8", "10.0.0.5", 53u16, 53000u16), 0u64)
+    let v = c.classify_packet(p)
+    assert v.rule == "src-port-53-udp"
+    let q = pkt(udp_frame("8.8.4.4", "10.0.0.5", 53u16, 53000u16), 1u64)
+    let w = c.classify_packet(q)
+    assert w.rule == ""
+}

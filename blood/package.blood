@@ -1,0 +1,6 @@
+Package {
+    name: "firebreak_blood"
+    version: "0.1.0"
+    entry: "firebreak.cli.main"
+    deps: [Dep { name: "yaml", source: .Blood }]
+}

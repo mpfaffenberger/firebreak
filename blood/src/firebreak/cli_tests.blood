@@ -1,0 +1,256 @@
+namespace firebreak.tests
+
+fn rules_yaml() -> str {
+    r#"
+default_action: drop
+rules:
+  - name: allow-web
+    action: accept
+    protocol: tcp
+    dst_port: 80
+  - name: log-web
+    action: log
+    dst_port: 80
+"#
+}
+
+fn sample_pcap() -> Vec<u8> {
+    let f0 = tcp_frame("10.0.0.1", "10.0.0.2", 1234u16, 80u16, TCP_SYN | TCP_ACK)
+    let f1 = udp_frame("10.0.0.1", "8.8.8.8", 5353u16, 53u16)
+    let f2 = icmp_frame("10.0.0.3", "10.0.0.4")
+    simple_pcap([
+        Frame { ts_sec: 1700000000u32, ts_frac: 123456u32, data: f0 },
+        Frame { ts_sec: 1700000001u32, ts_frac: 1u32, data: f1 },
+        Frame { ts_sec: 1700000002u32, ts_frac: 2u32, data: f2 },
+        Frame { ts_sec: 1700000003u32, ts_frac: 3u32, data: [1u8, 2, 3, 4, 5, 6] },
+    ])
+}
+
+fn write_fixtures() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("rules.yaml", rules_yaml())?
+    let pcap = sample_pcap()
+    std.sys.Fs.write_atomic("sample.pcap", std.Vec.view_of(pcap))?
+}
+
+fn expected_text() -> str {
+    "0 1700000000.123456 tcp 10.0.0.1:1234 -> 10.0.0.2:80 accept allow-web\n1 1700000001.000001 udp 10.0.0.1:5353 -> 8.8.8.8:53 drop default\n2 1700000002.000002 icmp 10.0.0.3 -> 10.0.0.4 drop default\n3 1700000003.000003 unparsed - -> - drop default\n\nPackets: 4\nDefault (drop): 3\nRule allow-web (accept): 1\nRule log-web (log): 0\n"
+}
+
+fn expected_json() -> str {
+    r#"{
+  "packets": 4,
+  "default_action": "drop",
+  "default_hits": 3,
+  "rules": [
+    {
+      "name": "allow-web",
+      "action": "accept",
+      "hits": 1
+    },
+    {
+      "name": "log-web",
+      "action": "log",
+      "hits": 0
+    }
+  ],
+  "verdicts": [
+    {
+      "index": 0,
+      "timestamp": "1700000000.123456",
+      "parsed": true,
+      "protocol": "tcp",
+      "src": "10.0.0.1",
+      "src_port": 1234,
+      "dst": "10.0.0.2",
+      "dst_port": 80,
+      "tcp_flags": 18,
+      "action": "accept",
+      "rule": "allow-web"
+    },
+    {
+      "index": 1,
+      "timestamp": "1700000001.000001",
+      "parsed": true,
+      "protocol": "udp",
+      "src": "10.0.0.1",
+      "src_port": 5353,
+      "dst": "8.8.8.8",
+      "dst_port": 53,
+      "tcp_flags": null,
+      "action": "drop",
+      "rule": null
+    },
+    {
+      "index": 2,
+      "timestamp": "1700000002.000002",
+      "parsed": true,
+      "protocol": "icmp",
+      "src": "10.0.0.3",
+      "src_port": null,
+      "dst": "10.0.0.4",
+      "dst_port": null,
+      "tcp_flags": null,
+      "action": "drop",
+      "rule": null
+    },
+    {
+      "index": 3,
+      "timestamp": "1700000003.000003",
+      "parsed": false,
+      "protocol": "unparsed",
+      "src": null,
+      "src_port": null,
+      "dst": null,
+      "dst_port": null,
+      "tcp_flags": null,
+      "action": "drop",
+      "rule": null
+    }
+  ]
+}
+"#
+}
+
+test "pcap text output" {
+    provide { std.sys.MemFs } {
+        write_fixtures()?
+        let args: Vec<str> = ["pcap", "--rules", "rules.yaml", "sample.pcap"]
+        let r = firebreak.cli.run(args)
+        assert r.code == 0u8
+        assert r.err == ""
+        assert r.out == expected_text()
+    }
+}
+
+test "pcap json output" {
+    provide { std.sys.MemFs } {
+        write_fixtures()?
+        let args: Vec<str> = ["pcap", "--json", "--rules", "rules.yaml", "sample.pcap"]
+        let r = firebreak.cli.run(args)
+        assert r.code == 0u8
+        assert r.err == ""
+        assert r.out == expected_json()
+    }
+}
+
+test "argument variants" {
+    provide { std.sys.MemFs } {
+        write_fixtures()?
+        let a1: Vec<str> = ["pcap", "sample.pcap", "-r", "rules.yaml"]
+        let r1 = firebreak.cli.run(a1)
+        assert r1.code == 0u8
+        assert r1.out == expected_text()
+        let a2: Vec<str> = ["pcap", "--rules=rules.yaml", "--json", "sample.pcap"]
+        let r2 = firebreak.cli.run(a2)
+        assert r2.code == 0u8
+        assert r2.out == expected_json()
+    }
+}
+
+test "cli validation errors" {
+    provide { std.sys.MemFs } {
+        write_fixtures()?
+        let no_args: Vec<str> = []
+        let r0 = firebreak.cli.run(no_args)
+        assert r0.code == 2u8
+        assert r0.err.contains("required: command")
+
+        let bad_cmd: Vec<str> = ["bench"]
+        let r1 = firebreak.cli.run(bad_cmd)
+        assert r1.code == 2u8
+        assert r1.err.contains("unknown command 'bench'")
+
+        let no_rules_flag: Vec<str> = ["pcap", "sample.pcap"]
+        let r2 = firebreak.cli.run(no_rules_flag)
+        assert r2.code == 2u8
+        assert r2.err.contains("required: --rules/-r")
+
+        let no_pcap: Vec<str> = ["pcap", "--rules", "rules.yaml"]
+        let r3 = firebreak.cli.run(no_pcap)
+        assert r3.code == 2u8
+        assert r3.err.contains("required: PCAP")
+
+        let missing_value: Vec<str> = ["pcap", "--rules"]
+        let r4 = firebreak.cli.run(missing_value)
+        assert r4.code == 2u8
+        assert r4.err.contains("expected one argument")
+
+        let unknown_opt: Vec<str> = ["pcap", "--rules", "rules.yaml", "--nope", "sample.pcap"]
+        let r5 = firebreak.cli.run(unknown_opt)
+        assert r5.code == 2u8
+        assert r5.err.contains("unrecognized arguments: --nope")
+
+        let reload: Vec<str> = ["pcap", "--rules", "rules.yaml", "--reload", "sample.pcap"]
+        let r6 = firebreak.cli.run(reload)
+        assert r6.code == 2u8
+        assert r6.err.contains("--reload is not supported")
+
+        let too_many: Vec<str> = ["pcap", "--rules", "rules.yaml", "a.pcap", "b.pcap"]
+        let r7 = firebreak.cli.run(too_many)
+        assert r7.code == 2u8
+        assert r7.err.contains("unrecognized arguments: b.pcap")
+    }
+}
+
+test "cli io and parse errors" {
+    provide { std.sys.MemFs } {
+        write_fixtures()?
+        let missing_rules: Vec<str> = ["pcap", "--rules", "nope.yaml", "sample.pcap"]
+        let r0 = firebreak.cli.run(missing_rules)
+        assert r0.code == 1u8
+        assert r0.err.contains("error: cannot read rules file nope.yaml")
+
+        std.sys.write_text("bad.yaml", "rules: []\n")?
+        let bad_rules: Vec<str> = ["pcap", "--rules", "bad.yaml", "sample.pcap"]
+        let r1 = firebreak.cli.run(bad_rules)
+        assert r1.code == 2u8
+        assert r1.err.starts_with("error: bad.yaml: missing required")
+
+        let missing_pcap: Vec<str> = ["pcap", "--rules", "rules.yaml", "nope.pcap"]
+        let r2 = firebreak.cli.run(missing_pcap)
+        assert r2.code == 1u8
+        assert r2.err.contains("error: cannot read pcap file nope.pcap")
+
+        let junk: Vec<u8> = [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+        std.sys.Fs.write_atomic("junk.pcap", std.Vec.view_of(junk))?
+        let bad_pcap: Vec<str> = ["pcap", "--rules", "rules.yaml", "junk.pcap"]
+        let r3 = firebreak.cli.run(bad_pcap)
+        assert r3.code == 2u8
+        assert r3.err.contains("error: truncated pcap global header")
+    }
+}
+
+test "version flag" {
+    provide { std.sys.MemFs } {
+        let args: Vec<str> = ["--version"]
+        let r = firebreak.cli.run(args)
+        assert r.code == 0u8
+        assert r.out == "firebreak 0.1.0\n"
+    }
+}
+
+test "main entrypoint writes stdout and stderr" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        write_fixtures()?
+        std.sys.Env.Test.clear_args()
+        std.sys.Env.Test.push_arg("pcap")
+        std.sys.Env.Test.push_arg("--rules")
+        std.sys.Env.Test.push_arg("rules.yaml")
+        std.sys.Env.Test.push_arg("sample.pcap")
+        let rc = firebreak.cli.main()
+        assert rc == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == expected_text()
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "main entrypoint reports errors on stderr" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Env.Test.clear_args()
+        std.sys.Env.Test.push_arg("pcap")
+        let rc = firebreak.cli.main()
+        assert rc == 2u8
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "error: the following arguments are required: --rules/-r\n"
+    }
+}

@@ -1,0 +1,325 @@
+namespace firebreak.cli
+
+pub struct RunOut {
+    pub code: u8,
+    pub out: str,
+    pub err: str,
+}
+
+fn err_out(code: u8, message: str) -> RunOut {
+    RunOut { code: code, out: "", err: message.clone() }
+}
+
+fn json_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_byte(34u8)
+    for i in 0..s.len() {
+        let c = std.text.byte(s, i)
+        if c == 34u8 {
+            b.push_byte(92u8)
+            b.push_byte(34u8)
+        } else if c == 92u8 {
+            b.push_byte(92u8)
+            b.push_byte(92u8)
+        } else if c == 10u8 {
+            b.push_byte(92u8)
+            b.push_byte(110u8)
+        } else if c == 13u8 {
+            b.push_byte(92u8)
+            b.push_byte(114u8)
+        } else if c == 9u8 {
+            b.push_byte(92u8)
+            b.push_byte(116u8)
+        } else if c == 8u8 {
+            b.push_byte(92u8)
+            b.push_byte(98u8)
+        } else if c == 12u8 {
+            b.push_byte(92u8)
+            b.push_byte(102u8)
+        } else if c < 32u8 {
+            b.push_byte(92u8)
+            b.push_byte(117u8)
+            b.push_byte(48u8)
+            b.push_byte(48u8)
+            let digits = "0123456789abcdef"
+            let hi = (c >> 4u8).to_u64()
+            let lo = (c & 15u8).to_u64()
+            b.push_byte(std.text.byte(digits, hi))
+            b.push_byte(std.text.byte(digits, lo))
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.push_byte(34u8)
+}
+
+fn push_bool(mut b: std.bytes.Bytes, x: bool) {
+    if x {
+        b.push_str("true")
+    } else {
+        b.push_str("false")
+    }
+}
+
+fn push_verdict_json(mut b: std.bytes.Bytes, v: firebreak.classifier.Verdict) {
+    let p = v.packet
+    b.push_str("    {\n")
+    b.push_str("      \"index\": ")
+    b.push_u64(p.index)
+    b.push_str(",\n      \"timestamp\": ")
+    let ts = firebreak.packet.timestamp_text(p)
+    json_str(mut b, ts)
+    b.push_str(",\n      \"parsed\": ")
+    push_bool(mut b, p.parsed)
+    b.push_str(",\n      \"protocol\": ")
+    let proto = if p.parsed {
+        firebreak.packet.protocol_name(p.protocol)
+    } else {
+        "unparsed"
+    }
+    json_str(mut b, proto)
+    b.push_str(",\n      \"src\": ")
+    if p.parsed {
+        let ip = firebreak.packet.ipv4_text(p.src_ip)
+        json_str(mut b, ip)
+    } else {
+        b.push_str("null")
+    }
+    b.push_str(",\n      \"src_port\": ")
+    match p.src_port {
+        .Some(port) => b.push_u64(port.to_u64()),
+        .None => b.push_str("null"),
+    }
+    b.push_str(",\n      \"dst\": ")
+    if p.parsed {
+        let ip = firebreak.packet.ipv4_text(p.dst_ip)
+        json_str(mut b, ip)
+    } else {
+        b.push_str("null")
+    }
+    b.push_str(",\n      \"dst_port\": ")
+    match p.dst_port {
+        .Some(port) => b.push_u64(port.to_u64()),
+        .None => b.push_str("null"),
+    }
+    b.push_str(",\n      \"tcp_flags\": ")
+    match p.tcp_flags {
+        .Some(flags) => b.push_u64(flags.to_u64()),
+        .None => b.push_str("null"),
+    }
+    b.push_str(",\n      \"action\": ")
+    json_str(mut b, v.action)
+    b.push_str(",\n      \"rule\": ")
+    if v.rule.is_empty() {
+        b.push_str("null")
+    } else {
+        json_str(mut b, v.rule)
+    }
+    b.push_str("\n    }")
+}
+
+pub fn format_json(summary: firebreak.classifier.Summary, verdicts: Vec<firebreak.classifier.Verdict>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\n")
+    b.push_str("  \"packets\": ")
+    b.push_u64(summary.packets)
+    b.push_str(",\n  \"default_action\": ")
+    json_str(mut b, summary.default_action)
+    b.push_str(",\n  \"default_hits\": ")
+    b.push_u64(summary.default_hits)
+    b.push_str(",\n  \"rules\": ")
+    if summary.rules.len() == 0u64 {
+        b.push_str("[]")
+    } else {
+        b.push_str("[\n")
+        for i in 0..summary.rules.len() {
+            let r = summary.rules[i]
+            b.push_str("    {\n      \"name\": ")
+            json_str(mut b, r.name)
+            b.push_str(",\n      \"action\": ")
+            json_str(mut b, r.action)
+            b.push_str(",\n      \"hits\": ")
+            b.push_u64(r.hits)
+            b.push_str("\n    }")
+            if i + 1u64 < summary.rules.len() {
+                b.push_str(",")
+            }
+            b.push_str("\n")
+        }
+        b.push_str("  ]")
+    }
+    b.push_str(",\n  \"verdicts\": ")
+    if verdicts.len() == 0u64 {
+        b.push_str("[]")
+    } else {
+        b.push_str("[\n")
+        for i in 0..verdicts.len() {
+            push_verdict_json(mut b, verdicts[i])
+            if i + 1u64 < verdicts.len() {
+                b.push_str(",")
+            }
+            b.push_str("\n")
+        }
+        b.push_str("  ]")
+    }
+    b.push_str("\n}\n")
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(b))
+}
+
+fn endpoint(parsed: bool, addr: u32, port: Option<u16>) -> str {
+    if !parsed {
+        return "-"
+    }
+    let ip = firebreak.packet.ipv4_text(addr)
+    if port is .Some(p) {
+        let ps = "$p"
+        return "$ip:$ps"
+    }
+    ip
+}
+
+pub fn format_verdict_text(v: firebreak.classifier.Verdict) -> str {
+    let p = v.packet
+    let proto = if p.parsed {
+        firebreak.packet.protocol_name(p.protocol)
+    } else {
+        "unparsed"
+    }
+    let src = endpoint(p.parsed, p.src_ip, p.src_port)
+    let dst = endpoint(p.parsed, p.dst_ip, p.dst_port)
+    let label = if v.rule.is_empty() { "default" } else { v.rule }
+    let idx = p.index
+    let ts = firebreak.packet.timestamp_text(p)
+    let action = v.action
+    "$idx $ts $proto $src -> $dst $action $label"
+}
+
+/// Parse CLI arguments and run the offline replay, returning output buffers.
+pub fn run(args: Vec<str>) -> RunOut needs { std.sys.Fs } {
+    if args.len() == 0u64 {
+        return err_out(2u8, "error: the following arguments are required: command")
+    }
+    let cmd = args[0]
+    if cmd == "--version" {
+        return RunOut { code: 0u8, out: "firebreak 0.1.0\n", err: "" }
+    }
+    if cmd == "-h" || cmd == "--help" {
+        return RunOut { code: 0u8, out: "usage: firebreak pcap --rules FILE [--json] PCAP\n", err: "" }
+    }
+    if cmd != "pcap" {
+        return err_out(2u8, "error: unknown command '$cmd'")
+    }
+    let n = args.len()
+    let (rules_path, have_rules, want_json, pcap_path, have_pcap) = loop (
+        i: u64 = 1u64,
+        rp: str = "",
+        hr: bool = false,
+        wj: bool = false,
+        pp: str = "",
+        hp: bool = false,
+    ) {
+        if i >= n {
+            break (rp, hr, wj, pp, hp)
+        }
+        let a = args[i]
+        if a == "--rules" || a == "-r" {
+            if i + 1u64 >= n {
+                return err_out(2u8, "error: argument --rules/-r: expected one argument")
+            }
+            continue(i + 2u64, args[i + 1u64].clone(), true, wj, pp, hp)
+        }
+        if a.starts_with("--rules=") {
+            let v = a[8..].clone()
+            continue(i + 1u64, v, true, wj, pp, hp)
+        }
+        if a == "--json" {
+            continue(i + 1u64, rp, hr, true, pp, hp)
+        }
+        if a == "--reload" || a.starts_with("--reload=") {
+            return err_out(2u8, "error: --reload is not supported by the Blood port yet")
+        }
+        if a.len() > 0u64 && std.text.byte(a, 0u64) == 45u8 && a != "-" {
+            return err_out(2u8, "error: unrecognized arguments: $a")
+        }
+        if hp {
+            return err_out(2u8, "error: unrecognized arguments: $a")
+        }
+        continue(i + 1u64, rp, hr, wj, a.clone(), true)
+    }
+    if !have_rules {
+        return err_out(2u8, "error: the following arguments are required: --rules/-r")
+    }
+    if !have_pcap {
+        return err_out(2u8, "error: the following arguments are required: PCAP")
+    }
+
+    let rules_text = try {
+        std.sys.Fs.read_text(rules_path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return err_out(1u8, "error: cannot read rules file $rules_path"),
+    }
+    let ruleset = try {
+        firebreak.rules.parse_rules_text(rules_text, rules_path)?
+    } catch {
+        firebreak.rules.RuleError { message } => return err_out(2u8, "error: $message"),
+    }
+    let data = try {
+        std.sys.Fs.read(pcap_path)?
+    } catch {
+        std.sys.IoError { .. } => return err_out(1u8, "error: cannot read pcap file $pcap_path"),
+    }
+    let packets = try {
+        firebreak.pcap.parse_pcap_bytes(data)?
+    } catch {
+        firebreak.pcap.PcapError { message } => return err_out(2u8, "error: $message"),
+    }
+
+    let classifier = firebreak.classifier.new_classifier(move ruleset)
+    let verdicts: Vec<firebreak.classifier.Verdict> = []
+    for p in packets {
+        verdicts.push(classifier.classify_packet(p))
+    }
+    let summary = classifier.summary()
+
+    if want_json {
+        let js = format_json(summary, verdicts)
+        return RunOut { code: 0u8, out: js, err: "" }
+    }
+    let out = ""
+    for i in 0..verdicts.len() {
+        let line = format_verdict_text(verdicts[i])
+        out.push(line)
+        out.push("\n")
+    }
+    if verdicts.len() > 0u64 {
+        out.push("\n")
+    }
+    let np = summary.packets
+    out.push("Packets: $np\n")
+    let da = summary.default_action
+    let dh = summary.default_hits
+    out.push("Default ($da): $dh\n")
+    for i in 0..summary.rules.len() {
+        let r = summary.rules[i]
+        let rn = r.name
+        let ra = r.action
+        let rh = r.hits
+        out.push("Rule $rn ($ra): $rh\n")
+    }
+    RunOut { code: 0u8, out: out, err: "" }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let args = std.os.args()
+    let r = run(args)
+    try {
+        if r.out.len() > 0u64 {
+            std.sys.Stdio.write_out(r.out)?
+        }
+        if r.err.len() > 0u64 {
+            std.sys.Stdio.eprintln(r.err)
+        }
+    } catch {
+        std.sys.IoError { .. } => return 1u8,
+    }
+    r.code
+}

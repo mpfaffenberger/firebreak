@@ -1,0 +1,317 @@
+namespace firebreak.tests
+
+fn expect_pcap_err(data: Vec<u8>, needle: str) {
+    let msg = try {
+        let _packets = firebreak.pcap.parse_pcap_bytes(data)?
+        "<no error>"
+    } catch {
+        firebreak.pcap.PcapError { message } => message.clone(),
+    }
+    assert msg.contains(needle)
+}
+
+test "parse tcp packet roundtrip" {
+    let frame = tcp_frame("10.0.0.1", "10.0.0.2", 1234u16, 80u16, TCP_SYN | TCP_ACK)
+    let data = simple_pcap([Frame { ts_sec: 1700000000u32, ts_frac: 123456u32, data: frame }])
+    let packets = firebreak.pcap.parse_pcap_bytes(data)?
+    assert packets.len() == 1u64
+    let p = packets[0]
+    assert p.index == 0u64
+    assert p.ts_sec == 1700000000u32
+    assert p.ts_frac == 123456u32
+    assert p.ts_resolution == 1_000_000u64
+    assert firebreak.packet.timestamp_text(p) == "1700000000.123456"
+    assert p.parsed
+    assert p.orig_len.to_u64() == tcp_frame("10.0.0.1", "10.0.0.2", 1234u16, 80u16, TCP_SYN | TCP_ACK).len()
+    assert firebreak.packet.ipv4_text(p.src_ip) == "10.0.0.1"
+    assert firebreak.packet.ipv4_text(p.dst_ip) == "10.0.0.2"
+    assert p.protocol == .Some(6u8)
+    assert p.src_port == .Some(1234u16)
+    assert p.dst_port == .Some(80u16)
+    assert p.tcp_flags == .Some(0x12u8)
+}
+
+test "parse udp and icmp" {
+    let udp = udp_frame("192.168.1.5", "8.8.8.8", 5353u16, 53u16)
+    let icmp = icmp_frame("192.168.1.5", "8.8.8.8")
+    let data = simple_pcap([
+        Frame { ts_sec: 10u32, ts_frac: 1u32, data: udp },
+        Frame { ts_sec: 10u32, ts_frac: 2u32, data: icmp },
+    ])
+    let packets = firebreak.pcap.parse_pcap_bytes(data)?
+    assert packets.len() == 2u64
+    assert packets[0].index == 0u64
+    assert packets[1].index == 1u64
+    let u = packets[0]
+    assert u.protocol == .Some(17u8)
+    assert u.src_port == .Some(5353u16)
+    assert u.dst_port == .Some(53u16)
+    assert u.tcp_flags is .None
+    let i = packets[1]
+    assert i.parsed
+    assert i.protocol == .Some(1u8)
+    assert i.src_port is .None
+    assert i.dst_port is .None
+    assert i.tcp_flags is .None
+}
+
+test "pcap endianness and timestamp resolution" {
+    for big in [false, true] {
+        for nano in [false, true] {
+            let frame = tcp_frame("10.0.0.1", "10.0.0.2", 1u16, 2u16, 0u8)
+            let frac: u32 = if nano { 123456789u32 } else { 654321u32 }
+            let data = build_pcap(
+                [Frame { ts_sec: 1700000000u32, ts_frac: frac, data: frame }],
+                PcapFormat { big: big, nanosecond: nano, linktype: 1u32 },
+            )
+            let packets = firebreak.pcap.parse_pcap_bytes(data)?
+            let p = packets[0]
+            assert p.ts_frac == frac
+            if nano {
+                assert p.ts_resolution == 1_000_000_000u64
+                assert firebreak.packet.timestamp_text(p) == "1700000000.123456789"
+            } else {
+                assert p.ts_resolution == 1_000_000u64
+                assert firebreak.packet.timestamp_text(p) == "1700000000.654321"
+            }
+            assert p.src_port == .Some(1u16)
+            assert p.dst_port == .Some(2u16)
+        }
+    }
+}
+
+test "vlan and qinq tags are skipped" {
+    let l4 = std.bytes.Bytes.new()
+    push_tcp(mut l4, 1111u16, 2222u16, 0u8, 0u32, 5u8, [])
+    let ip = std.bytes.Bytes.new()
+    push_ipv4(mut ip, ipv4_bytes("10.0.0.1"), ipv4_bytes("10.0.0.2"), 6u8, l4.into_vec(), 5u8, 0u16, .None)
+    let ipv = ip.into_vec()
+    let single = std.bytes.Bytes.new()
+    push_ethernet(mut single, 0x0800u16, [100u16], clone_bytes(ipv))
+    let double = std.bytes.Bytes.new()
+    push_ethernet(mut double, 0x0800u16, [100u16, 200u16], ipv)
+    let data = simple_pcap([
+        Frame { ts_sec: 1u32, ts_frac: 0u32, data: single.into_vec() },
+        Frame { ts_sec: 1u32, ts_frac: 0u32, data: double.into_vec() },
+    ])
+    let packets = firebreak.pcap.parse_pcap_bytes(data)?
+    for p in packets {
+        assert p.parsed
+        assert p.protocol == .Some(6u8)
+        assert p.src_port == .Some(1111u16)
+        assert p.dst_port == .Some(2222u16)
+    }
+}
+
+test "ipv4 options are skipped" {
+    let l4 = std.bytes.Bytes.new()
+    push_tcp(mut l4, 4444u16, 443u16, 0u8, 0u32, 5u8, [])
+    let ip = std.bytes.Bytes.new()
+    push_ipv4(mut ip, ipv4_bytes("10.0.0.1"), ipv4_bytes("10.0.0.2"), 6u8, l4.into_vec(), 6u8, 0u16, .None)
+    let eth = std.bytes.Bytes.new()
+    push_ethernet(mut eth, 0x0800u16, [], ip.into_vec())
+    let data = simple_pcap([Frame { ts_sec: 0u32, ts_frac: 0u32, data: eth.into_vec() }])
+    let packets = firebreak.pcap.parse_pcap_bytes(data)?
+    let p = packets[0]
+    assert p.parsed
+    assert p.src_port == .Some(4444u16)
+    assert p.dst_port == .Some(443u16)
+}
+
+test "ipv4 fragments" {
+    let l4 = std.bytes.Bytes.new()
+    push_tcp(mut l4, 80u16, 12345u16, TCP_ACK, 0u32, 5u8, [])
+    let l4v = l4.into_vec()
+    let first_ip = std.bytes.Bytes.new()
+    push_ipv4(mut first_ip, ipv4_bytes("10.0.0.1"), ipv4_bytes("10.0.0.2"), 6u8, clone_bytes(l4v), 5u8, 0x2000u16, .None)
+    let first_eth = std.bytes.Bytes.new()
+    push_ethernet(mut first_eth, 0x0800u16, [], first_ip.into_vec())
+    let later_ip = std.bytes.Bytes.new()
+    push_ipv4(mut later_ip, ipv4_bytes("10.0.0.1"), ipv4_bytes("10.0.0.2"), 6u8, l4v, 5u8, 0x0001u16, .None)
+    let later_eth = std.bytes.Bytes.new()
+    push_ethernet(mut later_eth, 0x0800u16, [], later_ip.into_vec())
+    let data = simple_pcap([
+        Frame { ts_sec: 0u32, ts_frac: 0u32, data: first_eth.into_vec() },
+        Frame { ts_sec: 0u32, ts_frac: 1u32, data: later_eth.into_vec() },
+    ])
+    let packets = firebreak.pcap.parse_pcap_bytes(data)?
+    let first = packets[0]
+    assert first.parsed
+    assert first.protocol == .Some(6u8)
+    assert first.src_port == .Some(80u16)
+    assert first.dst_port == .Some(12345u16)
+    assert first.tcp_flags == .Some(TCP_ACK)
+    let later = packets[1]
+    assert later.parsed
+    assert later.protocol == .Some(6u8)
+    assert later.src_port is .None
+    assert later.dst_port is .None
+    assert later.tcp_flags is .None
+}
+
+test "non-ipv4 frames are unparsed" {
+    let arp = std.bytes.Bytes.new()
+    push_ethernet(mut arp, 0x0806u16, [], [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    let ipv6 = std.bytes.Bytes.new()
+    let payload6 = std.bytes.Bytes.new()
+    payload6.push_byte(0x60u8)
+    for _ in 0..39u64 {
+        payload6.push_byte(0u8)
+    }
+    push_ethernet(mut ipv6, 0x86DDu16, [], payload6.into_vec())
+    let data = simple_pcap([
+        Frame { ts_sec: 0u32, ts_frac: 0u32, data: arp.into_vec() },
+        Frame { ts_sec: 0u32, ts_frac: 1u32, data: ipv6.into_vec() },
+    ])
+    let packets = firebreak.pcap.parse_pcap_bytes(data)?
+    for p in packets {
+        assert !p.parsed
+        assert p.protocol is .None
+        assert p.src_port is .None
+        assert p.dst_port is .None
+        assert p.orig_len > 0u32
+    }
+}
+
+fn check_unparsed(frame: Vec<u8>) {
+    let p = firebreak.packet.parse_frame(std.Vec.view_of(frame), 0u64, 0u32, 0u32, 1_000_000u64, .None)
+    assert !p.parsed
+    assert p.orig_len.to_u64() == frame.len()
+}
+
+test "malformed and truncated frames are unparsed" {
+    check_unparsed([])
+    check_unparsed([0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+
+    let eth19 = std.bytes.Bytes.new()
+    push_ethernet(mut eth19, 0x0800u16, [], zeros(19u64))
+    check_unparsed(eth19.into_vec())
+
+    let short_ip = std.bytes.Bytes.new()
+    push_ethernet(mut short_ip, 0x0800u16, [], short_ipv4(0x45u8, 10u64))
+    check_unparsed(short_ip.into_vec())
+
+    let bad_version = std.bytes.Bytes.new()
+    push_ethernet(mut bad_version, 0x0800u16, [], short_ipv4(0x55u8, 19u64))
+    check_unparsed(bad_version.into_vec())
+
+    let bad_ihl = std.bytes.Bytes.new()
+    push_ethernet(mut bad_ihl, 0x0800u16, [], short_ipv4(0x44u8, 19u64))
+    check_unparsed(bad_ihl.into_vec())
+
+    let total_lt_ihl = std.bytes.Bytes.new()
+    push_ethernet(mut total_lt_ihl, 0x0800u16, [], ipv4_total_16())
+    check_unparsed(total_lt_ihl.into_vec())
+
+    let short_tcp = std.bytes.Bytes.new()
+    push_ipv4(mut short_tcp, ipv4_bytes("10.0.0.1"), ipv4_bytes("10.0.0.2"), 6u8, zeros(10u64), 5u8, 0u16, .None)
+    let short_tcp_eth = std.bytes.Bytes.new()
+    push_ethernet(mut short_tcp_eth, 0x0800u16, [], short_tcp.into_vec())
+    check_unparsed(short_tcp_eth.into_vec())
+
+    let short_udp = std.bytes.Bytes.new()
+    push_ipv4(mut short_udp, ipv4_bytes("10.0.0.1"), ipv4_bytes("10.0.0.2"), 17u8, zeros(4u64), 5u8, 0u16, .None)
+    let short_udp_eth = std.bytes.Bytes.new()
+    push_ethernet(mut short_udp_eth, 0x0800u16, [], short_udp.into_vec())
+    check_unparsed(short_udp_eth.into_vec())
+
+    // TCP data offset 4 (< 20 bytes) is malformed.
+    let bad_tcp = std.bytes.Bytes.new()
+    bad_tcp.push_u16_be(1u16)
+    bad_tcp.push_u16_be(2u16)
+    bad_tcp.push_u32_be(0u32)
+    bad_tcp.push_u32_be(0u32)
+    bad_tcp.push_u16_be(0x4002u16)
+    bad_tcp.push_u16_be(0u16)
+    bad_tcp.push_u16_be(0u16)
+    bad_tcp.push_u16_be(0u16)
+    let bad_tcp_ip = std.bytes.Bytes.new()
+    push_ipv4(mut bad_tcp_ip, ipv4_bytes("10.0.0.1"), ipv4_bytes("10.0.0.2"), 6u8, bad_tcp.into_vec(), 5u8, 0u16, .None)
+    let bad_tcp_eth = std.bytes.Bytes.new()
+    push_ethernet(mut bad_tcp_eth, 0x0800u16, [], bad_tcp_ip.into_vec())
+    check_unparsed(bad_tcp_eth.into_vec())
+}
+
+fn zeros(n: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for _ in 0..n {
+        b.push_byte(0u8)
+    }
+    b.into_vec()
+}
+
+fn short_ipv4(first: u8, rest: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(first)
+    for _ in 0..rest {
+        b.push_byte(0u8)
+    }
+    b.into_vec()
+}
+
+fn ipv4_total_16() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0x45u8)
+    b.push_byte(0u8)
+    b.push_u16_be(0x0010u16)
+    for _ in 0..16u64 {
+        b.push_byte(0u8)
+    }
+    b.into_vec()
+}
+
+test "parse frame defaults and index" {
+    let p = firebreak.packet.parse_frame([0u8, 0, 0, 0, 0, 0, 0, 0], 7u64, 5u32, 6u32, 1_000_000u64, .None)
+    assert p.index == 7u64
+    assert p.ts_sec == 5u32
+    assert p.ts_frac == 6u32
+    assert !p.parsed
+}
+
+test "timestamp padding" {
+    let p = firebreak.packet.parse_frame([], 0u64, 1700000000u32, 1u32, 1_000_000u64, .None)
+    assert firebreak.packet.timestamp_text(p) == "1700000000.000001"
+    let nano = firebreak.packet.parse_frame([], 0u64, 1700000000u32, 7u32, 1_000_000_000u64, .None)
+    assert firebreak.packet.timestamp_text(nano) == "1700000000.000000007"
+}
+
+test "empty pcap has no packets" {
+    let packets = firebreak.pcap.parse_pcap_bytes(simple_pcap([]))?
+    assert packets.len() == 0u64
+}
+
+test "pcap header errors" {
+    expect_pcap_err([0xd4u8, 0xc3, 0xb2, 0xa1, 0, 0, 0, 0, 0], "truncated pcap global header")
+    expect_pcap_err([0x0au8, 0x0d, 0x0d, 0x0a, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "not a classic pcap file")
+    let v3 = std.bytes.Bytes.new()
+    v3.push_u32_le(0xA1B2C3D4u32)
+    v3.push_u16_le(3u16)
+    v3.push_u16_le(0u16)
+    v3.push_u32_le(0u32)
+    v3.push_u32_le(0u32)
+    v3.push_u32_le(65535u32)
+    v3.push_u32_le(1u32)
+    expect_pcap_err(v3.into_vec(), "unsupported pcap version 3")
+    expect_pcap_err(build_pcap([], PcapFormat { big: false, nanosecond: false, linktype: 101u32 }), "unsupported pcap linktype 101")
+}
+
+test "pcap record errors" {
+    let header = simple_pcap([])
+    let hb = std.bytes.Bytes.new()
+    hb.push_bytes(std.Vec.view_of(header))
+    for _ in 0..8u64 {
+        hb.push_byte(0u8)
+    }
+    expect_pcap_err(hb.into_vec(), "truncated pcap record header at packet 0")
+
+    let bad = std.bytes.Bytes.new()
+    bad.push_bytes(std.Vec.view_of(header))
+    bad.push_u32_le(0u32)
+    bad.push_u32_le(0u32)
+    bad.push_u32_le(60u32)
+    bad.push_u32_le(60u32)
+    for _ in 0..10u64 {
+        bad.push_byte(0u8)
+    }
+    expect_pcap_err(bad.into_vec(), "truncated pcap packet data at packet 0")
+}

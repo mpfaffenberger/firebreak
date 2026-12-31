@@ -1,0 +1,88 @@
+namespace firebreak.classifier
+
+/// One classification result for a packet.
+pub struct Verdict {
+    pub index: u64,
+    pub action: str,
+    /// Matched rule name, or "" when the default action applied.
+    pub rule: str,
+    pub packet: firebreak.packet.Packet,
+}
+
+pub struct RuleSummary {
+    pub name: str,
+    pub action: str,
+    pub hits: u64,
+}
+
+pub struct Summary {
+    pub packets: u64,
+    pub default_action: str,
+    pub default_hits: u64,
+    pub rules: Vec<RuleSummary>,
+}
+
+/// First-match scalar CPU classifier with per-rule and default counters.
+pub struct Classifier {
+    pub ruleset: firebreak.rules.RuleSet,
+    pub total: u64,
+    pub default_hits: u64,
+    pub rule_hits: Vec<u64>,
+}
+
+pub fn new_classifier(move ruleset: firebreak.rules.RuleSet) -> Classifier {
+    let hits: Vec<u64> = []
+    for _ in ruleset.rules {
+        hits.push(0u64)
+    }
+    Classifier {
+        ruleset: ruleset,
+        total: 0u64,
+        default_hits: 0u64,
+        rule_hits: hits,
+    }
+}
+
+pub fn Classifier.classify_packet(mut c: Classifier, packet: firebreak.packet.Packet) -> Verdict {
+    c.total = c.total + 1u64
+    if packet.parsed {
+        for i in 0..c.ruleset.rules.len() {
+            if c.ruleset.rules[i].matches(packet) {
+                let rule = c.ruleset.rules[i]
+                let hits = c.rule_hits[i]
+                c.rule_hits[i] = hits + 1u64
+                return Verdict {
+                    index: packet.index,
+                    action: rule.action.clone(),
+                    rule: rule.name.clone(),
+                    packet: packet,
+                }
+            }
+        }
+    }
+    c.default_hits = c.default_hits + 1u64
+    Verdict {
+        index: packet.index,
+        action: c.ruleset.default_action.clone(),
+        rule: "",
+        packet: packet,
+    }
+}
+
+pub fn Classifier.summary(c: Classifier) -> Summary {
+    let rules: Vec<RuleSummary> = []
+    for i in 0..c.ruleset.rules.len() {
+        let rule = c.ruleset.rules[i]
+        rules.push(RuleSummary {
+            name: rule.name.clone(),
+            action: rule.action.clone(),
+            hits: c.rule_hits[i],
+        })
+    }
+    Summary {
+        packets: c.total,
+        default_action: c.ruleset.default_action.clone(),
+        default_hits: c.default_hits,
+        rules: rules,
+    }
+}

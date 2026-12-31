@@ -1,0 +1,197 @@
+namespace firebreak.tests
+
+// Deterministic Ethernet/IPv4 frame and classic pcap builders mirroring
+// tests/pcapgen.py in the Python reference.
+
+pub const TCP_FIN: u8 = 0x01
+pub const TCP_SYN: u8 = 0x02
+pub const TCP_RST: u8 = 0x04
+pub const TCP_PSH: u8 = 0x08
+pub const TCP_ACK: u8 = 0x10
+pub const TCP_URG: u8 = 0x20
+pub const TCP_ECE: u8 = 0x40
+pub const TCP_CWR: u8 = 0x80
+
+pub struct Frame {
+    pub ts_sec: u32,
+    pub ts_frac: u32,
+    pub data: Vec<u8>,
+}
+
+priv fn ipv4_bytes(text: str) -> Vec<u8> {
+    let parts = text.split(".")
+    let b = std.bytes.Bytes.new()
+    for p in parts {
+        let v = std.num.parse_u64(p) ?? 0u64
+        b.push_byte(v.to_u8())
+    }
+    b.into_vec()
+}
+
+priv fn push_tcp(mut b: std.bytes.Bytes, sport: u16, dport: u16, flags: u8, seq: u32, data_offset: u8, payload: Vec<u8>) {
+    b.push_u16_be(sport)
+    b.push_u16_be(dport)
+    b.push_u32_be(seq)
+    b.push_u32_be(0u32)
+    let off_flags: u16 = (data_offset.to_u16() << 12u16) | (flags.to_u16() & 0xFFu16)
+    b.push_u16_be(off_flags)
+    b.push_u16_be(0u16)
+    b.push_u16_be(0u16)
+    b.push_u16_be(0u16)
+    let hdr_len: u64 = data_offset.to_u64() * 4u64
+    if hdr_len > 20u64 {
+        for _ in 0..(hdr_len - 20u64) {
+            b.push_byte(0u8)
+        }
+    }
+    b.push_bytes(std.Vec.view_of(payload))
+}
+
+priv fn push_udp(mut b: std.bytes.Bytes, sport: u16, dport: u16, payload: Vec<u8>) {
+    b.push_u16_be(sport)
+    b.push_u16_be(dport)
+    let len: u16 = 8u16 + payload.len().to_u16()
+    b.push_u16_be(len)
+    b.push_u16_be(0u16)
+    b.push_bytes(std.Vec.view_of(payload))
+}
+
+priv fn push_icmp(mut b: std.bytes.Bytes, payload: Vec<u8>) {
+    b.push_byte(8u8)
+    b.push_byte(0u8)
+    b.push_u16_be(0u16)
+    b.push_u32_be(0u32)
+    b.push_bytes(std.Vec.view_of(payload))
+}
+
+priv fn push_ipv4(
+    mut b: std.bytes.Bytes,
+    src: Vec<u8>,
+    dst: Vec<u8>,
+    protocol: u8,
+    payload: Vec<u8>,
+    ihl: u8,
+    flags_fragment: u16,
+    total_length: Option<u16>,
+) {
+    let total: u16 = match total_length {
+        .Some(t) => t,
+        .None => ihl.to_u16() * 4u16 + payload.len().to_u16(),
+    }
+    b.push_byte(0x40u8 | ihl)
+    b.push_byte(0u8)
+    b.push_u16_be(total)
+    b.push_u16_be(1u16)
+    b.push_u16_be(flags_fragment)
+    b.push_byte(64u8)
+    b.push_byte(protocol)
+    b.push_u16_be(0u16)
+    b.push_bytes(std.Vec.view_of(src))
+    b.push_bytes(std.Vec.view_of(dst))
+    if ihl > 5u8 {
+        for _ in 0..((ihl - 5u8).to_u64() * 4u64) {
+            b.push_byte(0u8)
+        }
+    }
+    b.push_bytes(std.Vec.view_of(payload))
+}
+
+priv fn push_ethernet(mut b: std.bytes.Bytes, ethertype: u16, vlans: Vec<u16>, payload: Vec<u8>) {
+    b.push_bytes([
+        0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x02u8,
+        0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8,
+    ])
+    for tag in vlans {
+        b.push_u16_be(0x8100u16)
+        b.push_u16_be(tag)
+    }
+    b.push_u16_be(ethertype)
+    b.push_bytes(std.Vec.view_of(payload))
+}
+
+/// Ethernet/IPv4/TCP frame helper.
+priv fn tcp_frame(src: str, dst: str, sport: u16, dport: u16, flags: u8) -> Vec<u8> {
+    let l4 = std.bytes.Bytes.new()
+    push_tcp(mut l4, sport, dport, flags, 0u32, 5u8, [])
+    let ip = std.bytes.Bytes.new()
+    push_ipv4(mut ip, ipv4_bytes(src), ipv4_bytes(dst), 6u8, l4.into_vec(), 5u8, 0u16, .None)
+    let eth = std.bytes.Bytes.new()
+    push_ethernet(mut eth, 0x0800u16, [], ip.into_vec())
+    eth.into_vec()
+}
+
+priv fn udp_frame(src: str, dst: str, sport: u16, dport: u16) -> Vec<u8> {
+    let l4 = std.bytes.Bytes.new()
+    push_udp(mut l4, sport, dport, [])
+    let ip = std.bytes.Bytes.new()
+    push_ipv4(mut ip, ipv4_bytes(src), ipv4_bytes(dst), 17u8, l4.into_vec(), 5u8, 0u16, .None)
+    let eth = std.bytes.Bytes.new()
+    push_ethernet(mut eth, 0x0800u16, [], ip.into_vec())
+    eth.into_vec()
+}
+
+priv fn icmp_frame(src: str, dst: str) -> Vec<u8> {
+    let l4 = std.bytes.Bytes.new()
+    push_icmp(mut l4, [])
+    let ip = std.bytes.Bytes.new()
+    push_ipv4(mut ip, ipv4_bytes(src), ipv4_bytes(dst), 1u8, l4.into_vec(), 5u8, 0u16, .None)
+    let eth = std.bytes.Bytes.new()
+    push_ethernet(mut eth, 0x0800u16, [], ip.into_vec())
+    eth.into_vec()
+}
+
+@derive(Copy)
+pub struct PcapFormat {
+    pub big: bool,
+    pub nanosecond: bool,
+    pub linktype: u32,
+}
+
+priv fn build_pcap(frames: Vec<Frame>, fmt: PcapFormat) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let magic: u32 = if fmt.nanosecond { 0xA1B23C4Du32 } else { 0xA1B2C3D4u32 }
+    let big = fmt.big
+    if big {
+        b.push_u32_be(magic)
+        b.push_u16_be(2u16)
+        b.push_u16_be(4u16)
+        b.push_u32_be(0u32)
+        b.push_u32_be(0u32)
+        b.push_u32_be(65535u32)
+        b.push_u32_be(fmt.linktype)
+    } else {
+        b.push_u32_le(magic)
+        b.push_u16_le(2u16)
+        b.push_u16_le(4u16)
+        b.push_u32_le(0u32)
+        b.push_u32_le(0u32)
+        b.push_u32_le(65535u32)
+        b.push_u32_le(fmt.linktype)
+    }
+    for f in frames {
+        let n = f.data.len().to_u32()
+        if big {
+            b.push_u32_be(f.ts_sec)
+            b.push_u32_be(f.ts_frac)
+            b.push_u32_be(n)
+            b.push_u32_be(n)
+        } else {
+            b.push_u32_le(f.ts_sec)
+            b.push_u32_le(f.ts_frac)
+            b.push_u32_le(n)
+            b.push_u32_le(n)
+        }
+        b.push_bytes(std.Vec.view_of(f.data))
+    }
+    b.into_vec()
+}
+
+priv fn simple_pcap(frames: Vec<Frame>) -> Vec<u8> {
+    build_pcap(frames, PcapFormat { big: false, nanosecond: false, linktype: 1u32 })
+}
+
+priv fn clone_bytes(v: Vec<u8>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(std.Vec.view_of(v))
+    b.into_vec()
+}

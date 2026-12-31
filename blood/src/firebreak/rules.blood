@@ -1,0 +1,598 @@
+namespace firebreak.rules
+
+/// IPv4 CIDR predicate in the same compact representation as Python's Cidr.
+@derive(Copy, Eq)
+pub struct Cidr {
+    pub network: u32,
+    pub mask: u32,
+    pub prefixlen: u8,
+}
+
+/// Inclusive TCP/UDP port range.
+@derive(Copy, Eq)
+pub struct PortRange {
+    pub start: u16,
+    pub end: u16,
+}
+
+pub struct Rule {
+    pub name: str,
+    pub action: str,
+    pub src: Option<Cidr>,
+    pub dst: Option<Cidr>,
+    pub protocol: Option<u8>,
+    pub src_port: Option<PortRange>,
+    pub dst_port: Option<PortRange>,
+    pub tcp_flags: Option<u8>,
+}
+
+pub struct RuleSet {
+    pub version: u64,
+    pub default_action: str,
+    pub rules: Vec<Rule>,
+}
+
+/// Raised when a rules file cannot be parsed or fails validation.
+pub struct RuleError {
+    pub message: str,
+}
+
+pub fn is_valid_action(action: str) -> bool {
+    action == "accept" || action == "drop" || action == "mark" || action == "log"
+}
+
+pub fn Cidr.matches(c: Cidr, addr: u32) -> bool {
+    (addr & c.mask) == c.network
+}
+
+pub fn PortRange.matches(r: PortRange, port: Option<u16>) -> bool {
+    if port is .Some(p) {
+        return r.start <= p && p <= r.end
+    }
+    false
+}
+
+/// Return true when every predicate on this rule matches the packet.
+pub fn Rule.matches(rule: Rule, packet: firebreak.packet.Packet) -> bool {
+    if !packet.parsed {
+        return false
+    }
+    if rule.src is .Some(c) {
+        if !c.matches(packet.src_ip) {
+            return false
+        }
+    }
+    if rule.dst is .Some(c) {
+        if !c.matches(packet.dst_ip) {
+            return false
+        }
+    }
+    if rule.protocol is .Some(p) {
+        if packet.protocol is .Some(pp) {
+            if pp != p {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    if rule.src_port is .Some(r) {
+        if !r.matches(packet.src_port) {
+            return false
+        }
+    }
+    if rule.dst_port is .Some(r) {
+        if !r.matches(packet.dst_port) {
+            return false
+        }
+    }
+    if rule.tcp_flags is .Some(mask) {
+        if packet.protocol is .Some(p) {
+            if p != 6u8 {
+                return false
+            }
+        } else {
+            return false
+        }
+        if packet.tcp_flags is .Some(flags) {
+            if (flags & mask) != mask {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+fn deref(doc: yaml.Doc, id: yaml.NodeId) -> yaml.NodeId {
+    doc.resolve(id) ?? id
+}
+
+/// Return the scalar text only when the YAML node is a string, mirroring
+/// PyYAML's typing: plain null/bool/int/float scalars are not strings, while
+/// quoted scalars always are.
+fn yaml_str(doc: yaml.Doc, id: yaml.NodeId) -> Option<str> {
+    let nid = deref(doc, id)
+    if doc.kind(nid) != .Scalar {
+        return .None
+    }
+    if doc.scalar_style(nid) == .Plain {
+        if doc.is_null(nid) {
+            return .None
+        }
+        if doc.as_bool(nid) is .Some(_) {
+            return .None
+        }
+        if doc.as_i64(nid) is .Some(_) {
+            return .None
+        }
+        if doc.as_f64(nid) is .Some(_) {
+            return .None
+        }
+    }
+    doc.as_str(nid)
+}
+
+fn map_str(doc: yaml.Doc, map_id: yaml.NodeId, key: str) -> Option<str> {
+    match doc.get(map_id, key) {
+        .Some(id) => yaml_str(doc, id),
+        .None => .None,
+    }
+}
+
+fn value_repr(doc: yaml.Doc, id: yaml.NodeId) -> str {
+    let nid = deref(doc, id)
+    let kind = doc.kind(nid)
+    if kind == .Scalar {
+        if doc.scalar_style(nid) == .Plain && doc.is_null(nid) {
+            return "None"
+        }
+        let s = doc.as_str(nid) ?? ""
+        return "'$s'"
+    }
+    if kind == .Seq {
+        return "[...]"
+    }
+    "{...}"
+}
+
+fn digits_only(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(std.text.byte(s, i)) {
+            return false
+        }
+    }
+    true
+}
+
+fn parse_u64_opt(s: str) -> Option<u64> {
+    if !digits_only(s) {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+fn parse_ipv4(text: str) -> Option<u32> {
+    let parts = text.split(".")
+    if parts.len() != 4u64 {
+        return .None
+    }
+    let value: u64 = 0
+    for part in parts {
+        if part.is_empty() || part.len() > 3u64 {
+            return .None
+        }
+        if part.len() > 1u64 && std.text.byte(part, 0u64) == 48u8 {
+            return .None
+        }
+        let n = match parse_u64_opt(part) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        if n > 255u64 {
+            return .None
+        }
+        value = (value << 8) | n
+    }
+    .Some(value.to_u32())
+}
+
+fn parse_cidr(doc: yaml.Doc, id: yaml.NodeId, field: str, where: str) -> Cidr fails { RuleError } {
+    let value = match yaml_str(doc, id) {
+        .Some(s) => s,
+        .None => {
+            let shown = value_repr(doc, id)
+            fail RuleError { message: "$where: $field must be an IPv4 address or CIDR string, got $shown" }
+        }
+    }
+    let text = value.trim().clone()
+    if text.contains(":") {
+        fail RuleError { message: "$where: $field must be IPv4, got '$value'" }
+    }
+    let parts = text.split("/")
+    if parts.len() > 2u64 {
+        fail RuleError { message: "$where: invalid $field CIDR '$value'" }
+    }
+    let prefix: u64 = 32u64
+    if parts.len() == 2u64 {
+        if !digits_only(parts[1]) {
+            fail RuleError { message: "$where: invalid $field CIDR '$value': bad prefix length" }
+        }
+        let p = parse_u64_opt(parts[1]) ?? 33u64
+        if p > 32u64 {
+            fail RuleError { message: "$where: invalid $field CIDR '$value': prefix length out of range" }
+        }
+        prefix = p
+    }
+    let addr = match parse_ipv4(parts[0]) {
+        .Some(a) => a,
+        .None => fail RuleError { message: "$where: invalid $field CIDR '$value': not an IPv4 address" },
+    }
+    let mask64: u64 = if prefix == 0u64 {
+        0u64
+    } else {
+        ((1u64 << prefix) - 1u64) << (32u64 - prefix)
+    }
+    let mask = mask64.to_u32()
+    Cidr { network: addr & mask, mask: mask, prefixlen: prefix.to_u8() }
+}
+
+fn find_dash(text: str) -> Option<u64> {
+    for i in 0..text.len() {
+        if std.text.byte(text, i) == 45u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn port_from_digits(text: str, field: str, where: str) -> u16 fails { RuleError } {
+    match parse_u64_opt(text) {
+        .Some(n) => {
+            if n > 65535u64 {
+                fail RuleError { message: "$where: $field port $n is out of range 0-65535" }
+            }
+            n.to_u16()
+        }
+        .None => fail RuleError { message: "$where: $field port $text is out of range 0-65535" },
+    }
+}
+
+fn parse_port_range(doc: yaml.Doc, id: yaml.NodeId, field: str, where: str) -> PortRange fails { RuleError } {
+    let nid = deref(doc, id)
+    if doc.as_i64(nid) is .Some(n) {
+        if n < 0i64 || n > 65535i64 {
+            fail RuleError { message: "$where: $field port $n is out of range 0-65535" }
+        }
+        let p = n.to_u16()
+        return PortRange { start: p, end: p }
+    }
+    if yaml_str(doc, nid) is .Some(s) {
+        let text = s.trim().clone()
+        if digits_only(text) {
+            let p = port_from_digits(text, field, where)?
+            return PortRange { start: p, end: p }
+        }
+        let dash = find_dash(text)
+        if dash is .Some(idx) {
+            let left = text[0..idx].trim().clone()
+            let right = text[(idx + 1u64)..].trim().clone()
+            if digits_only(left) && digits_only(right) {
+                let low = port_from_digits(left, field, where)?
+                let high = port_from_digits(right, field, where)?
+                if low > high {
+                    fail RuleError { message: "$where: $field range '$s' has low port greater than high port" }
+                }
+                return PortRange { start: low, end: high }
+            }
+        }
+    }
+    let shown = value_repr(doc, nid)
+    fail RuleError { message: "$where: $field must be an integer port or 'LOW-HIGH' range, got $shown" }
+}
+
+fn parse_protocol(doc: yaml.Doc, id: yaml.NodeId, where: str) -> Option<u8> fails { RuleError } {
+    let nid = deref(doc, id)
+    if doc.as_i64(nid) is .Some(n) {
+        if n < 0i64 || n > 255i64 {
+            fail RuleError { message: "$where: protocol number $n is out of range 0-255" }
+        }
+        return .Some(n.to_u8())
+    }
+    if yaml_str(doc, nid) is .Some(s) {
+        let key = s.trim().lower().clone()
+        if key == "any" {
+            return .None
+        }
+        if key == "icmp" {
+            return .Some(1u8)
+        }
+        if key == "tcp" {
+            return .Some(6u8)
+        }
+        if key == "udp" {
+            return .Some(17u8)
+        }
+        if digits_only(key) {
+            let number = parse_u64_opt(key) ?? 999u64
+            if number <= 255u64 {
+                return .Some(number.to_u8())
+            }
+        }
+    }
+    let shown = value_repr(doc, nid)
+    fail RuleError { message: "$where: protocol must be a name (tcp, udp, icmp, any) or number 0-255, got $shown" }
+}
+
+fn flag_bit(token: str) -> Option<u64> {
+    if token == "fin" || token == "f" {
+        return .Some(0x01u64)
+    }
+    if token == "syn" || token == "s" {
+        return .Some(0x02u64)
+    }
+    if token == "rst" || token == "r" {
+        return .Some(0x04u64)
+    }
+    if token == "psh" || token == "p" {
+        return .Some(0x08u64)
+    }
+    if token == "ack" || token == "a" {
+        return .Some(0x10u64)
+    }
+    if token == "urg" || token == "u" {
+        return .Some(0x20u64)
+    }
+    if token == "ece" || token == "e" {
+        return .Some(0x40u64)
+    }
+    if token == "cwr" || token == "c" {
+        return .Some(0x80u64)
+    }
+    .None
+}
+
+fn is_flag_sep(b: u8) -> bool {
+    b == 43u8 || b == 44u8 || b == 124u8 || b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+fn parse_tcp_flags(doc: yaml.Doc, id: yaml.NodeId, where: str) -> u8 fails { RuleError } {
+    let tid = deref(doc, id)
+    let tokens: Vec<str> = []
+    let kind = doc.kind(tid)
+    if kind == .Seq {
+        let count = doc.child_count(tid)
+        for i in 0..count {
+            if doc.at(tid, i) is .Some(item) {
+                match yaml_str(doc, item) {
+                    .Some(s) => {
+                        let tok = s.trim().lower().clone()
+                        if !tok.is_empty() {
+                            tokens.push(tok)
+                        }
+                    }
+                    .None => fail RuleError { message: "$where: tcp_flags list entries must be strings" },
+                }
+            }
+        }
+    } else if yaml_str(doc, tid) is .Some(s) {
+        let text = s.clone()
+        let n = text.len()
+        let start: u64 = 0u64
+        for i in 0..(n + 1u64) {
+            let at_end = i == n
+            let sep = if at_end { true } else { is_flag_sep(std.text.byte(text, i)) }
+            if sep {
+                if i > start {
+                    let tok = text[start..i].trim().lower().clone()
+                    if !tok.is_empty() {
+                        tokens.push(tok)
+                    }
+                }
+                start = i + 1u64
+            }
+        }
+    } else {
+        let shown = value_repr(doc, tid)
+        fail RuleError { message: "$where: tcp_flags must be a string or list of TCP flag names, got $shown" }
+    }
+    if tokens.is_empty() {
+        fail RuleError { message: "$where: tcp_flags must name at least one TCP flag" }
+    }
+    let mask: u64 = 0u64
+    for tok in tokens {
+        match flag_bit(tok) {
+            .Some(bit) => mask = mask | bit,
+            .None => fail RuleError { message: "$where: unknown TCP flag '$tok' (valid flags: a, ack, c, cwr, e, ece, f, fin, p, psh, r, rst, s, syn, u, urg)" },
+        }
+    }
+    mask.to_u8()
+}
+
+fn is_rule_key(key: str) -> bool {
+    key == "name" || key == "action" || key == "src" || key == "dst" || key == "protocol" || key == "src_port" || key == "dst_port" || key == "tcp_flags"
+}
+
+fn is_top_key(key: str) -> bool {
+    key == "version" || key == "default_action" || key == "rules"
+}
+
+fn vec_has_str(xs: Vec<str>, s: str) -> bool {
+    for x in xs {
+        if x == s {
+            return true
+        }
+    }
+    false
+}
+
+fn join_str(parts: Vec<str>, sep: str) -> str {
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0u64 {
+            out.push(sep)
+        }
+        out.push(parts[i])
+    }
+    out
+}
+
+fn parse_rule(doc: yaml.Doc, id: yaml.NodeId, index: u64, source: str) -> Rule fails { RuleError } {
+    let rid = deref(doc, id)
+    if doc.kind(rid) != .Map {
+        fail RuleError { message: "$source: rules[$index] must be a mapping" }
+    }
+    let unknown: Vec<str> = []
+    let pairs = doc.pair_count(rid)
+    for i in 0..pairs {
+        if doc.at(rid, i * 2u64) is .Some(kid) {
+            let key = doc.as_str(deref(doc, kid)) ?? ""
+            if !is_rule_key(key) {
+                unknown.push(key.clone())
+            }
+        }
+    }
+    if !unknown.is_empty() {
+        unknown.sort()
+        let joined = join_str(unknown, ", ")
+        fail RuleError { message: "$source: rules[$index] has unknown key(s): $joined" }
+    }
+    let name = match map_str(doc, rid, "name") {
+        .Some(s) => s.trim().clone(),
+        .None => fail RuleError { message: "$source: rules[$index] must have a non-empty string 'name'" },
+    }
+    if name.is_empty() {
+        fail RuleError { message: "$source: rules[$index] must have a non-empty string 'name'" }
+    }
+    let where = "$source: rule '$name'"
+    let action = match map_str(doc, rid, "action") {
+        .Some(s) => s,
+        .None => "",
+    }
+    if !is_valid_action(action) {
+        let shown = match doc.get(rid, "action") {
+            .Some(aid) => value_repr(doc, aid),
+            .None => "None",
+        }
+        fail RuleError { message: "$where: 'action' must be one of accept, drop, mark, log, got $shown" }
+    }
+    let src: Option<Cidr> = match doc.get(rid, "src") {
+        .Some(sid) => .Some(parse_cidr(doc, sid, "src", where)?),
+        .None => .None,
+    }
+    let dst: Option<Cidr> = match doc.get(rid, "dst") {
+        .Some(sid) => .Some(parse_cidr(doc, sid, "dst", where)?),
+        .None => .None,
+    }
+    let protocol: Option<u8> = match doc.get(rid, "protocol") {
+        .Some(pid) => parse_protocol(doc, pid, where)?,
+        .None => .None,
+    }
+    let src_port: Option<PortRange> = match doc.get(rid, "src_port") {
+        .Some(pid) => .Some(parse_port_range(doc, pid, "src_port", where)?),
+        .None => .None,
+    }
+    let dst_port: Option<PortRange> = match doc.get(rid, "dst_port") {
+        .Some(pid) => .Some(parse_port_range(doc, pid, "dst_port", where)?),
+        .None => .None,
+    }
+    let tcp_flags: Option<u8> = match doc.get(rid, "tcp_flags") {
+        .Some(pid) => .Some(parse_tcp_flags(doc, pid, where)?),
+        .None => .None,
+    }
+    Rule {
+        name: name,
+        action: action,
+        src: src,
+        dst: dst,
+        protocol: protocol,
+        src_port: src_port,
+        dst_port: dst_port,
+        tcp_flags: tcp_flags,
+    }
+}
+
+/// Parse and validate a YAML rules document.
+pub fn parse_rules_text(text: str, source: str) -> RuleSet fails { RuleError } {
+    let doc = try {
+        yaml.parse(text)?
+    } catch {
+        yaml.Error { msg, .. } => fail RuleError { message: "$source: invalid YAML: $msg" },
+    }
+    let root = match doc.root_id() {
+        .Some(id) => deref(doc, id),
+        .None => fail RuleError { message: "$source: top level must be a mapping" },
+    }
+    if doc.kind(root) != .Map {
+        fail RuleError { message: "$source: top level must be a mapping" }
+    }
+    let unknown: Vec<str> = []
+    let pairs = doc.pair_count(root)
+    for i in 0..pairs {
+        if doc.at(root, i * 2u64) is .Some(kid) {
+            let key = doc.as_str(deref(doc, kid)) ?? ""
+            if !is_top_key(key) {
+                unknown.push(key.clone())
+            }
+        }
+    }
+    if !unknown.is_empty() {
+        unknown.sort()
+        let joined = join_str(unknown, ", ")
+        fail RuleError { message: "$source: unknown top-level key(s): $joined" }
+    }
+    if doc.get(root, "version") is .Some(vid) {
+        let v: i64 = doc.as_i64(deref(doc, vid)) ?? 0i64
+        if v != 1i64 {
+            let shown = value_repr(doc, vid)
+            fail RuleError { message: "$source: unsupported rule format version $shown (expected 1)" }
+        }
+    }
+    let da_id = match doc.get(root, "default_action") {
+        .Some(v) => v,
+        .None => fail RuleError { message: "$source: missing required top-level key 'default_action'" },
+    }
+    let default_action = yaml_str(doc, da_id) ?? ""
+    if !is_valid_action(default_action) {
+        let shown = value_repr(doc, da_id)
+        fail RuleError { message: "$source: default_action must be one of accept, drop, mark, log, got $shown" }
+    }
+    let rules: Vec<Rule> = []
+    let seen: Vec<str> = []
+    match doc.get(root, "rules") {
+        .Some(rid0) => {
+            let rid1 = deref(doc, rid0)
+            if !doc.is_null(rid1) {
+                if doc.kind(rid1) != .Seq {
+                    fail RuleError { message: "$source: 'rules' must be a list" }
+                }
+                let count = doc.child_count(rid1)
+                for index in 0..count {
+                    if doc.at(rid1, index) is .Some(item) {
+                        let rule = parse_rule(doc, item, index, source)?
+                        if vec_has_str(seen, rule.name) {
+                            let dup = rule.name.clone()
+                            fail RuleError { message: "$source: duplicate rule name '$dup'" }
+                        }
+                        seen.push(rule.name.clone())
+                        rules.push(rule)
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    RuleSet { version: 1u64, default_action: default_action, rules: rules }
+}
+
+pub fn parse_rules(text: str) -> RuleSet fails { RuleError } {
+    parse_rules_text(text, "<string>")?
+}

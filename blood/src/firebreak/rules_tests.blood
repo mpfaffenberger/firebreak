@@ -1,0 +1,278 @@
+namespace firebreak.tests
+
+fn valid_rules() -> str {
+    r#"
+version: 1
+default_action: drop
+rules:
+  - name: allow-web
+    action: accept
+    src: 10.0.0.0/8
+    dst: 192.168.1.10/32
+    protocol: tcp
+    src_port: 1024-65535
+    dst_port: 443
+    tcp_flags: syn+ack
+  - name: catch-all-log
+    action: log
+"#
+}
+
+fn expect_err(text: str, needle: str) {
+    let msg = try {
+        let _r = firebreak.rules.parse_rules_text(text, "<test>")?
+        "<no error>"
+    } catch {
+        firebreak.rules.RuleError { message } => message.clone(),
+    }
+    assert msg.contains(needle)
+}
+
+test "parse valid rules" {
+    let ruleset = firebreak.rules.parse_rules_text(valid_rules(), "<test>")?
+    assert ruleset.version == 1u64
+    assert ruleset.default_action == "drop"
+    assert ruleset.rules.len() == 2u64
+    let rule = ruleset.rules[0]
+    assert rule.name == "allow-web"
+    assert rule.action == "accept"
+    if rule.src is .Some(c) {
+        assert c.prefixlen == 8u8
+        assert c.network == 0x0A000000u32
+        assert c.mask == 0xFF000000u32
+    } else {
+        assert false
+    }
+    if rule.dst is .Some(dst) {
+        assert dst.prefixlen == 32u8
+    } else {
+        assert false
+    }
+    assert rule.protocol == .Some(6u8)
+    assert rule.src_port == .Some(firebreak.rules.PortRange { start: 1024u16, end: 65535u16 })
+    assert rule.dst_port == .Some(firebreak.rules.PortRange { start: 443u16, end: 443u16 })
+    assert rule.tcp_flags == .Some(0x12u8)
+
+    let wildcard = ruleset.rules[1]
+    assert wildcard.action == "log"
+    assert wildcard.src is .None
+    assert wildcard.dst is .None
+    assert wildcard.protocol is .None
+    assert wildcard.src_port is .None
+    assert wildcard.dst_port is .None
+    assert wildcard.tcp_flags is .None
+}
+
+test "minimal and empty rules" {
+    let ruleset = firebreak.rules.parse_rules_text("default_action: accept\nrules: []\n", "<test>")?
+    assert ruleset.default_action == "accept"
+    assert ruleset.rules.len() == 0u64
+
+    let no_rules = firebreak.rules.parse_rules_text("default_action: drop\n", "<test>")?
+    assert no_rules.rules.len() == 0u64
+
+    let null_rules = firebreak.rules.parse_rules_text("default_action: drop\nrules:\n", "<test>")?
+    assert null_rules.rules.len() == 0u64
+}
+
+test "bare ip and host bits are normalized" {
+    let ruleset = firebreak.rules.parse_rules_text(
+        r#"
+default_action: drop
+rules:
+  - name: bare
+    action: accept
+    src: 192.168.1.7
+  - name: host-bits
+    action: accept
+    dst: 10.1.2.3/24
+"#,
+        "<test>",
+    )?
+    let bare = ruleset.rules[0]
+    if bare.src is .Some(c1) {
+        assert c1.prefixlen == 32u8
+        assert c1.network == 0xC0A80107u32
+        assert c1.mask == 0xFFFFFFFFu32
+    } else {
+        assert false
+    }
+    let host_bits = ruleset.rules[1]
+    if host_bits.dst is .Some(c2) {
+        assert c2.prefixlen == 24u8
+        assert c2.network == 0x0A010200u32
+        assert c2.mask == 0xFFFFFF00u32
+    } else {
+        assert false
+    }
+}
+
+test "protocol port and flag syntax variants" {
+    let ruleset = firebreak.rules.parse_rules_text(
+        r#"
+default_action: drop
+rules:
+  - name: any-proto
+    action: accept
+    protocol: any
+  - name: numeric-proto
+    action: accept
+    protocol: 17
+  - name: string-proto
+    action: accept
+    protocol: "6"
+  - name: list-flags
+    action: accept
+    tcp_flags: [SYN, ack]
+  - name: separated-flags
+    action: accept
+    tcp_flags: "s|a"
+  - name: string-port
+    action: accept
+    dst_port: "8080"
+  - name: named-proto
+    action: accept
+    protocol: TCP
+    src_port: 100 - 200
+"#,
+        "<test>",
+    )?
+    assert ruleset.rules.len() == 7u64
+    let r0 = ruleset.rules[0]
+    assert r0.protocol is .None
+    let r1 = ruleset.rules[1]
+    assert r1.protocol == .Some(17u8)
+    let r2 = ruleset.rules[2]
+    assert r2.protocol == .Some(6u8)
+    let r3 = ruleset.rules[3]
+    assert r3.tcp_flags == .Some(0x12u8)
+    let r4 = ruleset.rules[4]
+    assert r4.tcp_flags == .Some(0x12u8)
+    let r5 = ruleset.rules[5]
+    assert r5.dst_port == .Some(firebreak.rules.PortRange { start: 8080u16, end: 8080u16 })
+    let r6 = ruleset.rules[6]
+    assert r6.protocol == .Some(6u8)
+    assert r6.src_port == .Some(firebreak.rules.PortRange { start: 100u16, end: 200u16 })
+}
+
+test "all tcp flag spellings map to bits" {
+    let ruleset = firebreak.rules.parse_rules_text(
+        r#"
+default_action: drop
+rules:
+  - name: long
+    action: accept
+    tcp_flags: fin + syn + rst + psh + ack + urg + ece + cwr
+  - name: short
+    action: accept
+    tcp_flags: f,s,r,p,a,u,e,c
+"#,
+        "<test>",
+    )?
+    assert ruleset.rules[0].tcp_flags == .Some(0xFFu8)
+    assert ruleset.rules[1].tcp_flags == .Some(0xFFu8)
+}
+
+test "invalid rules are rejected" {
+    expect_err("", "top level must be a mapping")
+    expect_err("- a\n- b\n", "top level must be a mapping")
+    expect_err("default_action: drop\nfoo: 1\n", "unknown top-level key(s): foo")
+    expect_err("default_action: drop\nfoo: 1\nbar: 2\n", "unknown top-level key(s): bar, foo")
+    expect_err("rules: []\n", "missing required top-level key 'default_action'")
+    expect_err("default_action: ACCEPT\n", "default_action must be one of")
+    expect_err("version: 2\ndefault_action: drop\n", "unsupported rule format version")
+    expect_err("version: '1'\ndefault_action: drop\n", "unsupported rule format version")
+    expect_err("default_action: drop\nrules: not-a-list\n", "'rules' must be a list")
+    expect_err("default_action: drop\nrules: [1]\n", "rules[0] must be a mapping")
+    expect_err(
+        "default_action: drop\nrules:\n  - {name: a, action: accept, priority: 1}\n",
+        "unknown key(s): priority",
+    )
+    expect_err("default_action: drop\nrules:\n  - {action: accept}\n", "non-empty string 'name'")
+    expect_err("default_action: drop\nrules:\n  - {name: '  ', action: accept}\n", "non-empty string 'name'")
+    expect_err("default_action: drop\nrules:\n  - {name: a}\n", "'action' must be one of")
+    expect_err("default_action: drop\nrules:\n  - {name: a, action: reject}\n", "'action' must be one of")
+    expect_err(
+        "default_action: drop\nrules:\n  - {name: a, action: accept}\n  - {name: a, action: drop}\n",
+        "duplicate rule name 'a'",
+    )
+    expect_err(
+        "default_action: drop\nrules:\n  - {name: a, action: accept, src: 10.0.0.0/33}\n",
+        "invalid src CIDR",
+    )
+    expect_err(
+        "default_action: drop\nrules:\n  - {name: a, action: accept, src: nope}\n",
+        "invalid src CIDR",
+    )
+    expect_err(
+        "default_action: drop\nrules:\n  - {name: a, action: accept, dst: '::/0'}\n",
+        "dst must be IPv4",
+    )
+    expect_err(
+        "default_action: drop\nrules:\n  - {name: a, action: accept, src: 123}\n",
+        "src must be an IPv4 address or CIDR string",
+    )
+    expect_err(
+        "default_action: drop\nrules:\n  - {name: a, action: accept, dst_port: 65536}\n",
+        "out of range 0-65535",
+    )
+    expect_err(
+        "default_action: drop\nrules:\n  - {name: a, action: accept, src_port: -1}\n",
+        "out of range 0-65535",
+    )
+    expect_err(
+        "default_action: drop\nrules:\n  - {name: a, action: accept, src_port: true}\n",
+        "must be an integer port or 'LOW-HIGH' range",
+    )
+    expect_err(
+        "default_action: drop\nrules:\n  - {name: a, action: accept, dst_port: 80-70}\n",
+        "low port greater than high port",
+    )
+    expect_err(
+        "default_action: drop\nrules:\n  - {name: a, action: accept, dst_port: abc}\n",
+        "must be an integer port or 'LOW-HIGH' range",
+    )
+    expect_err(
+        "default_action: drop\nrules:\n  - {name: a, action: accept, dst_port: 1-2-3}\n",
+        "must be an integer port or 'LOW-HIGH' range",
+    )
+    expect_err(
+        "default_action: drop\nrules:\n  - {name: a, action: accept, protocol: sctp}\n",
+        "protocol must be a name",
+    )
+    expect_err(
+        "default_action: drop\nrules:\n  - {name: a, action: accept, protocol: 256}\n",
+        "out of range 0-255",
+    )
+    expect_err(
+        "default_action: drop\nrules:\n  - {name: a, action: accept, protocol: true}\n",
+        "protocol must be a name",
+    )
+    expect_err(
+        "default_action: drop\nrules:\n  - {name: a, action: accept, tcp_flags: syn+bogus}\n",
+        "unknown TCP flag 'bogus'",
+    )
+    expect_err(
+        "default_action: drop\nrules:\n  - {name: a, action: accept, tcp_flags: ''}\n",
+        "must name at least one TCP flag",
+    )
+    expect_err(
+        "default_action: drop\nrules:\n  - {name: a, action: accept, tcp_flags: 3}\n",
+        "tcp_flags must be a string or list",
+    )
+    expect_err(
+        "default_action: drop\nrules:\n  - {name: a, action: accept, tcp_flags: [1]}\n",
+        "tcp_flags list entries must be strings",
+    )
+    expect_err("default_action: [unclosed\n", "invalid YAML")
+}
+
+test "error message includes source" {
+    let msg = try {
+        let _r = firebreak.rules.parse_rules_text("rules: []\n", "my-rules.yaml")?
+        "<no error>"
+    } catch {
+        firebreak.rules.RuleError { message } => message.clone(),
+    }
+    assert msg.starts_with("my-rules.yaml: missing required")
+}

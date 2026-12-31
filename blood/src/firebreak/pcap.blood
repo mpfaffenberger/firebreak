@@ -1,0 +1,108 @@
+namespace firebreak.pcap
+
+/// Raised when a pcap buffer is malformed or uses an unsupported format.
+pub struct PcapError {
+    pub message: str,
+}
+
+const DLT_EN10MB: u32 = 1
+
+fn magic_hex(d: [u8]) -> str {
+    let out = ""
+    let digits = "0123456789abcdef"
+    for n in 0..4u64 {
+        let b = d[n]
+        let hi = (b >> 4u8).to_u64()
+        let lo = (b & 0x0Fu8).to_u64()
+        out.push(digits[hi..(hi + 1u64)])
+        out.push(digits[lo..(lo + 1u64)])
+    }
+    out
+}
+
+fn read_u16(d: [u8], off: u64, big: bool) -> u16 {
+    if big {
+        (d[off].to_u16() << 8) | d[off + 1].to_u16()
+    } else {
+        (d[off + 1].to_u16() << 8) | d[off].to_u16()
+    }
+}
+
+fn read_u32(d: [u8], off: u64, big: bool) -> u32 {
+    if big {
+        (d[off].to_u32() << 24) | (d[off + 1].to_u32() << 16) | (d[off + 2].to_u32() << 8) | d[off + 3].to_u32()
+    } else {
+        (d[off + 3].to_u32() << 24) | (d[off + 2].to_u32() << 16) | (d[off + 1].to_u32() << 8) | d[off].to_u32()
+    }
+}
+
+/// Parse an in-memory classic pcap file into parsed packets.
+pub fn parse_pcap_bytes(data: [u8]) -> Vec<firebreak.packet.Packet> fails { PcapError } {
+    let total = data.len()
+    if total < 24u64 {
+        fail PcapError { message: "truncated pcap global header" }
+    }
+    let m0 = data[0]
+    let m1 = data[1]
+    let m2 = data[2]
+    let m3 = data[3]
+    let big = false
+    let resolution: u64 = 1_000_000
+    if m0 == 0xd4u8 && m1 == 0xc3u8 && m2 == 0xb2u8 && m3 == 0xa1u8 {
+        big = false
+        resolution = 1_000_000
+    } else if m0 == 0xa1u8 && m1 == 0xb2u8 && m2 == 0xc3u8 && m3 == 0xd4u8 {
+        big = true
+        resolution = 1_000_000
+    } else if m0 == 0x4du8 && m1 == 0x3cu8 && m2 == 0xb2u8 && m3 == 0xa1u8 {
+        big = false
+        resolution = 1_000_000_000
+    } else if m0 == 0xa1u8 && m1 == 0xb2u8 && m2 == 0x3cu8 && m3 == 0x4du8 {
+        big = true
+        resolution = 1_000_000_000
+    } else {
+        let hex = magic_hex(data[0..4])
+        fail PcapError { message: "not a classic pcap file (magic $hex); pcapng is not supported" }
+    }
+
+    let version_major = read_u16(data, 4u64, big)
+    let version_minor = read_u16(data, 6u64, big)
+    if version_major != 2u16 {
+        fail PcapError { message: "unsupported pcap version $version_major.$version_minor (expected 2.x)" }
+    }
+    let linktype = read_u32(data, 20u64, big)
+    if linktype != DLT_EN10MB {
+        fail PcapError { message: "unsupported pcap linktype $linktype; only Ethernet (DLT_EN10MB=1) is supported" }
+    }
+
+    let packets: Vec<firebreak.packet.Packet> = []
+    loop (pos: u64 = 24u64, index: u64 = 0u64) {
+        if pos >= total {
+            break
+        }
+        if total - pos < 16u64 {
+            fail PcapError { message: "truncated pcap record header at packet $index" }
+        }
+        let ts_sec = read_u32(data, pos, big)
+        let ts_frac = read_u32(data, pos + 4u64, big)
+        let incl_len = read_u32(data, pos + 8u64, big)
+        let orig_len = read_u32(data, pos + 12u64, big)
+        let next = pos + 16u64
+        let incl = incl_len.to_u64()
+        if total - next < incl {
+            let got = total - next
+            fail PcapError { message: "truncated pcap packet data at packet $index: expected $incl_len bytes, got $got" }
+        }
+        let pkt = firebreak.packet.parse_frame(
+            data[next..(next + incl)],
+            index,
+            ts_sec,
+            ts_frac,
+            resolution,
+            .Some(orig_len),
+        )
+        packets.push(pkt)
+        continue(next + incl, index + 1u64)
+    }
+    packets
+}
