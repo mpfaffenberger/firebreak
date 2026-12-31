@@ -31,6 +31,13 @@ from firebreak.livepath import (
 )
 from firebreak.pcap import RawFrame, parse_frame
 from firebreak.rules import parse_rules_text
+from firebreak.xdpaction import (
+    VERDICT_FLAG_LOG,
+    ShardedActionShim,
+    ShardedVerdictMap,
+    XdpAction,
+    XdpVerdictEntry,
+)
 from tests import pcapgen
 
 RULES = """
@@ -1023,6 +1030,412 @@ def test_dpdk_mq_cli_mbuf_segments(tmp_path, capsys):
                 "--rules",
                 str(rules_path),
                 "--mbuf-segments",
+                "0",
+                str(pcap_path),
+            ]
+        )
+
+
+def _run_dpdkqueue_plain(classifier, frames):
+    port = DpdkQueuePort(
+        mbuf_size=256,
+        pool_size=8,
+        rx_queues=2,
+        rx_desc_size=4,
+        tx_queues=2,
+        tx_desc_size=4,
+    )
+    peer = DpdkQueuePeer(port, frames, capture_tx=True)
+    source = DpdkQueueSource(port, peer)
+    sink = DpdkQueueVerdictSink(source)
+    path = LivePath(classifier, max_inflight_batches=2)
+    loop = IngestLoop(
+        source, path, ring_capacity=8, batch_size=3, sink=sink
+    )
+    decisions = pump_dpdk_queues(loop, source)
+    return (
+        decisions,
+        path,
+        sink,
+        dpdk_queue_metrics(port, peer, source, sink),
+        peer,
+        port,
+    )
+
+
+def _run_dpdkqueue_sharded(
+    classifier,
+    frames,
+    *,
+    slots=8,
+    verdict_map=None,
+    shim=None,
+    generation=0,
+):
+    port = DpdkQueuePort(
+        mbuf_size=256,
+        pool_size=8,
+        rx_queues=2,
+        rx_desc_size=4,
+        tx_queues=2,
+        tx_desc_size=4,
+    )
+    peer = DpdkQueuePeer(port, frames, capture_tx=True)
+    source = DpdkQueueSource(port, peer)
+    if verdict_map is None and shim is None:
+        verdict_map = ShardedVerdictMap(port.rx_queues, slots)
+    if verdict_map is not None and shim is None:
+        shim = ShardedActionShim(verdict_map)
+    sink = DpdkQueueVerdictSink(
+        source,
+        verdict_map=verdict_map,
+        shim=shim,
+        generation=generation,
+    )
+    path = LivePath(classifier, max_inflight_batches=2)
+    loop = IngestLoop(
+        source, path, ring_capacity=8, batch_size=3, sink=sink
+    )
+    decisions = pump_dpdk_queues(loop, source)
+    return (
+        decisions,
+        path,
+        sink,
+        dpdk_queue_metrics(port, peer, source, sink),
+        peer,
+        port,
+    )
+
+
+def _prepopulate_shards(rss, frames, sharded_map, *, action, generation):
+    for frame in frames:
+        queue = rss.queue_for_frame(frame)
+        sharded_map.put(
+            queue,
+            XdpVerdictEntry(
+                action=int(action),
+                frame=frame.index,
+                generation=generation,
+            ),
+        )
+
+
+def test_sharded_sink_matches_plain_sink_reference():
+    ruleset = parse_rules_text(RULES)
+    frames = _frames(count=2)
+    plain = _run_dpdkqueue_plain(CpuBatchClassifier(ruleset), frames)
+    sharded = _run_dpdkqueue_sharded(
+        CpuBatchClassifier(ruleset), frames, slots=16
+    )
+    assert sorted(
+        (decision.to_dict() for decision in sharded[0]),
+        key=lambda entry: entry["index"],
+    ) == sorted(
+        (decision.to_dict() for decision in plain[0]),
+        key=lambda entry: entry["index"],
+    )
+    assert sorted(sharded[4].captured_tx) == sorted(plain[4].captured_tx)
+    for key in (
+        "dpdk_mq_frames_received",
+        "dpdk_mq_enforced_passed",
+        "dpdk_mq_enforced_dropped",
+        "dpdk_mq_tx_full_drops",
+        "dpdk_mq_unmatched_decisions",
+        "dpdk_mq_logged",
+        "dpdk_mq_marked",
+        "dpdk_mq_peer_tx_consumed",
+        "dpdk_mq_mbufs_in_use",
+        "dpdk_mq_mbufs_allocated",
+        "dpdk_mq_mbufs_freed",
+    ):
+        assert sharded[3][key] == plain[3][key], key
+    metrics = sharded[3]
+    assert metrics["dpdk_mq_verdict_shards"] == 2
+    assert metrics["dpdk_mq_verdict_slots_per_shard"] == 16
+    assert metrics["dpdk_mq_verdict_map_slots"] == 32
+    assert metrics["dpdk_mq_verdict_published"] == 10
+    assert metrics["dpdk_mq_verdict_map_overwrites"] == 0
+    assert metrics["dpdk_mq_verdict_invalid_decisions"] == 0
+    assert metrics["dpdk_mq_verdict_fail_closed_drops"] == 0
+    assert metrics["dpdk_mq_verdict_missing_verdicts"] == 0
+    assert metrics["dpdk_mq_verdict_stale_verdicts"] == 0
+    assert metrics["dpdk_mq_verdict_mismatched_verdicts"] == 0
+    assert metrics["dpdk_mq_verdict_invalid_actions"] == 0
+    assert metrics["dpdk_mq_verdict_missing_shards"] == 0
+    assert sharded[5].pool.in_use == 0
+    for key, value in plain[3].items():
+        if key.startswith("dpdk_mq_verdict_"):
+            assert value == 0, key
+
+
+def test_sharded_sink_small_slots_count_overwrites_without_drops():
+    ruleset = parse_rules_text(RULES)
+    frames = _frames()
+    sharded = _run_dpdkqueue_sharded(
+        CpuBatchClassifier(ruleset), frames, slots=1
+    )
+    metrics = sharded[3]
+    assert metrics["dpdk_mq_verdict_slots_per_shard"] == 1
+    assert metrics["dpdk_mq_verdict_published"] == 5
+    assert metrics["dpdk_mq_verdict_map_overwrites"] >= 3
+    assert metrics["dpdk_mq_verdict_fail_closed_drops"] == 0
+    assert metrics["dpdk_mq_verdict_mismatched_verdicts"] == 0
+    assert metrics["dpdk_mq_enforced_passed"] == 3
+    assert metrics["dpdk_mq_enforced_dropped"] == 2
+    assert sharded[5].pool.in_use == 0
+
+
+def test_sharded_sink_enforces_shim_fail_closed_results():
+    ruleset = parse_rules_text(RULES)
+    frames = _frames()
+    rss = DpdkRss(2)
+
+    # Shim over an unrelated map: every lookup is missing -> fail closed.
+    publish_map = ShardedVerdictMap(2, slots=16)
+    shim_map = ShardedVerdictMap(2, slots=16)
+    run = _run_dpdkqueue_sharded(
+        CpuBatchClassifier(ruleset),
+        frames,
+        verdict_map=publish_map,
+        shim=ShardedActionShim(shim_map),
+    )
+    metrics = run[3]
+    assert metrics["dpdk_mq_enforced_passed"] == 0
+    assert metrics["dpdk_mq_enforced_dropped"] == 5
+    assert metrics["dpdk_mq_verdict_published"] == 5
+    assert metrics["dpdk_mq_verdict_fail_closed_drops"] == 5
+    assert metrics["dpdk_mq_verdict_missing_verdicts"] == 5
+    assert metrics["dpdk_mq_logged"] == 5
+    assert metrics["dpdk_mq_marked"] == 0
+    assert run[4].captured_tx == []
+    assert run[5].pool.in_use == 0
+
+    # Entries from an older generation are stale under the sink's generation.
+    stale_map = ShardedVerdictMap(2, slots=16)
+    _prepopulate_shards(
+        rss, frames, stale_map, action=XdpAction.PASS, generation=0
+    )
+    stale = _run_dpdkqueue_sharded(
+        CpuBatchClassifier(ruleset),
+        frames,
+        verdict_map=ShardedVerdictMap(2, slots=16),
+        shim=ShardedActionShim(stale_map),
+        generation=1,
+    )
+    assert stale[3]["dpdk_mq_enforced_passed"] == 0
+    assert stale[3]["dpdk_mq_enforced_dropped"] == 5
+    assert stale[3]["dpdk_mq_verdict_stale_verdicts"] == 5
+    assert stale[3]["dpdk_mq_verdict_fail_closed_drops"] == 5
+    assert stale[3]["dpdk_mq_logged"] == 5
+
+    # Unsupported action codes fail closed instead of being enforced.
+    invalid_map = ShardedVerdictMap(2, slots=16)
+    _prepopulate_shards(
+        rss, frames, invalid_map, action=XdpAction.TX, generation=1
+    )
+    invalid = _run_dpdkqueue_sharded(
+        CpuBatchClassifier(ruleset),
+        frames,
+        verdict_map=ShardedVerdictMap(2, slots=16),
+        shim=ShardedActionShim(invalid_map),
+        generation=1,
+    )
+    assert invalid[3]["dpdk_mq_enforced_passed"] == 0
+    assert invalid[3]["dpdk_mq_enforced_dropped"] == 5
+    assert invalid[3]["dpdk_mq_verdict_invalid_actions"] == 5
+    assert invalid[3]["dpdk_mq_verdict_fail_closed_drops"] == 5
+    assert invalid[4].captured_tx == []
+    assert invalid[5].pool.in_use == 0
+
+
+def test_sharded_sink_invalid_decisions_and_unmatched():
+    rss = DpdkRss(2, reta=[0, 1])
+    port = DpdkQueuePort(
+        mbuf_size=64,
+        pool_size=8,
+        rx_queues=2,
+        rx_desc_size=4,
+        tx_queues=2,
+        tx_desc_size=4,
+    )
+    frames = [
+        _frame_for_queue(rss, 0, 0),
+        _frame_for_queue(rss, 1, 1),
+    ]
+    peer = DpdkQueuePeer(port, frames, rss=rss, capture_tx=True)
+    source = DpdkQueueSource(port, peer)
+    sharded_map = ShardedVerdictMap(2, slots=4)
+    sink = DpdkQueueVerdictSink(source, verdict_map=sharded_map)
+    got = source.receive(4)
+    assert len(got) == 2
+    sink.emit(
+        LiveDecision(
+            index=got[0].index,
+            action="allow",
+            log=False,
+            mark=True,
+            reason="rule",
+        )
+    )
+    sink.emit(_decision(got[1].index, "pass"))
+    sink.emit(_decision(999, "pass"))
+    assert sink.invalid_decisions == 1
+    assert sink.unmatched_decisions == 1
+    assert sink.transmitted == 1
+    assert sink.dropped_freed == 1
+    assert sink.logged == 1
+    assert sink.marked == 0
+    metrics = sink.metrics()
+    assert metrics["dpdk_mq_verdict_published"] == 2
+    assert metrics["dpdk_mq_verdict_invalid_decisions"] == 1
+    assert metrics["dpdk_mq_verdict_fail_closed_drops"] == 0
+    entry = sharded_map.get(0, got[0].index)
+    assert entry.action == int(XdpAction.DROP)
+    assert entry.flags == VERDICT_FLAG_LOG
+    while peer.poll_tx():
+        pass
+    assert port.pool.in_use == 0
+
+
+def test_sharded_sink_validation():
+    port = DpdkQueuePort(
+        mbuf_size=64,
+        pool_size=4,
+        rx_queues=2,
+        rx_desc_size=2,
+        tx_queues=2,
+        tx_desc_size=2,
+    )
+    peer = DpdkQueuePeer(port, [])
+    source = DpdkQueueSource(port, peer)
+    with pytest.raises(ValueError):
+        DpdkQueueVerdictSink(source, generation=-1)
+    with pytest.raises(ValueError):
+        DpdkQueueVerdictSink(source, generation=True)
+    with pytest.raises(ValueError):
+        DpdkQueueVerdictSink(
+            source, verdict_map=ShardedVerdictMap(3, slots=4)
+        )
+    good = ShardedVerdictMap(2, slots=4)
+    with pytest.raises(ValueError):
+        DpdkQueueVerdictSink(source, shim=ShardedActionShim(good))
+    sink = DpdkQueueVerdictSink(source, verdict_map=good)
+    assert sink.shim is not None
+    assert sink.shim.verdict_map is good
+    assert sink.generation == 0
+
+
+def test_dpdk_mq_cli_sharded_verdict_map(tmp_path, capsys):
+    rules_path, pcap_path = _write_cli_fixtures(tmp_path)
+    common = [
+        "--rules",
+        str(rules_path),
+        "--batch-size",
+        "2",
+        "--ring-capacity",
+        "4",
+        "--mbuf-size",
+        "256",
+        "--pool-size",
+        "8",
+        "--rx-queues",
+        "2",
+        "--tx-queues",
+        "2",
+        "--rx-desc-size",
+        "4",
+        "--tx-desc-size",
+        "4",
+        "--verdict-map-slots",
+        "8",
+    ]
+    rc = main(["dpdk-mq-replay", *common, "--json", str(pcap_path)])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.err == ""
+    doc = json.loads(captured.out)
+    assert doc["dpdk_mq_verdict_shards"] == 2
+    assert doc["dpdk_mq_verdict_slots_per_shard"] == 8
+    assert doc["dpdk_mq_verdict_map_slots"] == 16
+    assert doc["dpdk_mq_verdict_published"] == 5
+    assert doc["dpdk_mq_verdict_map_overwrites"] == 0
+    assert doc["dpdk_mq_verdict_invalid_decisions"] == 0
+    assert doc["dpdk_mq_verdict_fail_closed_drops"] == 0
+    assert doc["dpdk_mq_verdict_missing_verdicts"] == 0
+    assert doc["dpdk_mq_verdict_stale_verdicts"] == 0
+    assert doc["dpdk_mq_verdict_mismatched_verdicts"] == 0
+    assert doc["dpdk_mq_verdict_invalid_actions"] == 0
+    assert doc["dpdk_mq_verdict_missing_shards"] == 0
+    assert doc["dpdk_mq_enforced_passed"] == 3
+    assert doc["dpdk_mq_enforced_dropped"] == 2
+
+    rc = main(
+        [
+            "dpdk-mq-replay",
+            "--rules",
+            str(rules_path),
+            "--json",
+            str(pcap_path),
+        ]
+    )
+    off = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert off["dpdk_mq_enforced_passed"] == 3
+    assert off["dpdk_mq_enforced_dropped"] == 2
+    for key, value in off.items():
+        if key.startswith("dpdk_mq_verdict_"):
+            assert value == 0, key
+
+    rc = main(["dpdk-mq-replay", *common, str(pcap_path)])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.err == ""
+    lines = captured.out.splitlines()
+    mq_index = next(
+        index
+        for index, line in enumerate(lines)
+        if line.startswith("DPDK-MQ: ")
+    )
+    assert lines[mq_index + 1] == (
+        "Sharded verdict map: 2 shards x 8 slots, 5 published, "
+        "0 overwrites, 0 invalid decisions, 0 fail-closed drops "
+        "(0 missing, 0 stale, 0 mismatched, 0 invalid actions, "
+        "0 missing shards)"
+    )
+
+    prometheus = tmp_path / "sharded.prom"
+    rc = main(
+        [
+            "dpdk-mq-replay",
+            *common,
+            "--prometheus",
+            str(prometheus),
+            str(pcap_path),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    prom_text = prometheus.read_text(encoding="utf-8")
+    assert (
+        'firebreak_dpdk_mq_verdict_shards{engine="cpu-live"} 2'
+        in prom_text
+    )
+    assert (
+        'firebreak_dpdk_mq_verdict_published_total{engine="cpu-live"} 5'
+        in prom_text
+    )
+    assert (
+        'firebreak_dpdk_mq_verdict_missing_shards_total'
+        '{engine="cpu-live"} 0' in prom_text
+    )
+
+    with pytest.raises(SystemExit):
+        main(
+            [
+                "dpdk-mq-replay",
+                "--rules",
+                str(rules_path),
+                "--verdict-map-slots",
                 "0",
                 str(pcap_path),
             ]

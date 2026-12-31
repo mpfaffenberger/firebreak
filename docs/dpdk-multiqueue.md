@@ -65,7 +65,14 @@ The matching CLI is `firebreak dpdk-mq-replay`.
   once, then frees the whole mbuf chain fail-closed and increments
   `tx_full_drops` if still blocked. A `drop` decision frees the whole mbuf chain
   immediately. Decisions with no in-flight frame are closed and counted as
-  `unmatched_decisions`.
+  `unmatched_decisions`. An optional sharded `verdict_map`
+  (`xdpaction.ShardedVerdictMap`, one shard per RX queue) with an
+  optional `shim` (`xdpaction.ShardedActionShim`) and `generation`
+  publishes each matched decision into its RX queue's shard and
+  enforces the sharded shim result instead; every shim fail-closed
+  reason frees the mbuf chain with the log flag and never the mark
+  flag, exposed as `dpdk_mq_verdict_*` counters (zeros when disabled).
+  See [xdp-actions.md](xdp-actions.md).
 - `pump_dpdk_queues(loop, source)` runs `IngestLoop` until the source is
   exhausted and then drains every TX queue so all mbufs return to the pool.
 
@@ -89,6 +96,7 @@ firebreak dpdk-mq-replay --rules rules.yaml \
 firebreak dpdk-mq-replay --rules rules.yaml \
   --mbuf-size 512 --mbuf-segments 3 --pool-size 256 jumbo.pcap
 firebreak dpdk-mq-replay --rules rules.yaml --engine gpu --json sample.pcap
+firebreak dpdk-mq-replay --rules rules.yaml --verdict-map-slots 64 sample.pcap
 ```
 
 The command shares `--batch-size`, `--ring-capacity`, `--max-inflight`,
@@ -113,6 +121,22 @@ DPDK-MQ: 2 received, 1 transmitted, 1 dropped, 0 tx-full drops, 0 of 12 x 64-byt
 per-queue counter lists), and the decisions. Decisions can be in RX poll order,
 so compare by `index` rather than position.
 
+`--verdict-map-slots N` enables per-RX-queue sharded verdict maps with N
+slots per shard (`ShardedVerdictMap`, `ShardedActionShim`); by default the
+path is disabled and every `dpdk_mq_verdict_*` counter is 0. Text output
+then prints a `Sharded verdict map:` line after the `DPDK-MQ:` line:
+
+```
+Sharded verdict map: 2 shards x 64 slots, 5 published, 0 overwrites, 0 invalid decisions, 0 fail-closed drops (0 missing, 0 stale, 0 mismatched, 0 invalid actions, 0 missing shards)
+```
+
+The `dpdk_mq_verdict_*` counters (`shards`, `slots_per_shard`,
+`map_slots`, `published`, `map_overwrites`, `invalid_decisions`,
+`fail_closed_drops`, `missing_verdicts`, `stale_verdicts`,
+`mismatched_verdicts`, `invalid_actions`, `missing_shards`) are included in
+`--json` and exported as `firebreak_dpdk_mq_verdict_*` through
+`dpdk_queue_model_metrics` and `--prometheus`/`--dashboard`/`--otlp-file`.
+
 The command also takes `--prometheus FILE`, `--dashboard FILE`,
 `--otlp-file FILE`, and `--serve [HOST:]PORT [--serve-seconds N]` and writes
 or serves the live-path, ingest, and `dpdk_queue_model_metrics`
@@ -131,8 +155,11 @@ With `--serve` the same combined samples are served over HTTP on `/metrics`,
   ownership, multi-segment chains (capacity validation, shared-pool chain
   allocation, jumbo delivery/read/TX round-trip, pool exhaustion mid-chain,
   chain freeing on drop and TX-full, jumbo pipeline parity with `run_live`,
-  and `--mbuf-segments` CLI text/JSON/error paths), and the CLI
-  text/JSON/error paths on the CPU reference;
+  and `--mbuf-segments` CLI text/JSON/error paths), sharded per-RX-queue
+  verdict maps (parity with the plain sink, one-slot overwrite counting,
+  shim fail-closed enforcement, invalid/unmatched decisions, wiring
+  validation, and `--verdict-map-slots` CLI text/JSON/Prometheus/error
+  paths), and the CLI text/JSON/error paths on the CPU reference;
   `tests/test_telemetry_pipeline.py` covers `dpdk_queue_model_metrics`,
   CLI Prometheus/dashboard/OTLP exports, and export error paths;
   `tests/test_pipeline_serve.py` covers `dpdk-mq-replay --serve` (flag
@@ -141,8 +168,9 @@ With `--serve` the same combined samples are served over HTTP on `/metrics`,
 - `tests/test_gpu_dpdkqueue.py` runs the same stack and CLI on the RTX 3090
   with the GPU engine and checks decisions, queue counters, transmitted
   payloads, and mbuf ownership match the CPU reference, including
-  multi-segment jumbo frames and `--mbuf-segments` CLI parity (6 passed on
-  2026-12-31, GPU: NVIDIA GeForce RTX 3090), and
+  multi-segment jumbo frames, `--mbuf-segments` CLI parity, and sharded
+  verdict-map enforcement (8 passed on 2026-12-31, GPU: NVIDIA GeForce
+  RTX 3090), and
   `tests/test_gpu_pipeline_export.py`
   checks GPU/CPU export parity for the `firebreak_dpdk_mq_*` family, and
   `tests/test_gpu_pipeline_serve.py` covers `dpdk-mq-replay --engine gpu

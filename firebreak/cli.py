@@ -113,6 +113,8 @@ from .xdp import (
     xdp_metrics,
 )
 from .xdpaction import (
+    ShardedActionShim,
+    ShardedVerdictMap,
     VerdictMapSink,
     VerdictShimPath,
     XdpActionShim,
@@ -895,6 +897,16 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     dpdk_mq_parser.add_argument(
+        "--verdict-map-slots",
+        type=_positive_int,
+        default=None,
+        metavar="N",
+        help=(
+            "route decisions through per-RX-queue sharded verdict maps "
+            "and action shims with N slots per shard (default: disabled)"
+        ),
+    )
+    dpdk_mq_parser.add_argument(
         "--mbuf-size",
         type=_positive_int,
         default=2048,
@@ -1504,6 +1516,25 @@ def format_verdict_shim_line(metrics: dict[str, Any], prefix: str) -> str:
         f"{metrics[prefix + '_verdict_stale_verdicts']} stale, "
         f"{metrics[prefix + '_verdict_mismatched_verdicts']} mismatched, "
         f"{metrics[prefix + '_verdict_invalid_actions']} invalid actions)"
+    )
+
+
+def format_sharded_verdict_line(
+    metrics: dict[str, Any], prefix: str
+) -> str:
+    return (
+        f"Sharded verdict map: "
+        f"{metrics[prefix + '_verdict_shards']} shards x "
+        f"{metrics[prefix + '_verdict_slots_per_shard']} slots, "
+        f"{metrics[prefix + '_verdict_published']} published, "
+        f"{metrics[prefix + '_verdict_map_overwrites']} overwrites, "
+        f"{metrics[prefix + '_verdict_invalid_decisions']} invalid decisions, "
+        f"{metrics[prefix + '_verdict_fail_closed_drops']} fail-closed drops "
+        f"({metrics[prefix + '_verdict_missing_verdicts']} missing, "
+        f"{metrics[prefix + '_verdict_stale_verdicts']} stale, "
+        f"{metrics[prefix + '_verdict_mismatched_verdicts']} mismatched, "
+        f"{metrics[prefix + '_verdict_invalid_actions']} invalid actions, "
+        f"{metrics[prefix + '_verdict_missing_shards']} missing shards)"
     )
 
 
@@ -3176,7 +3207,17 @@ def _run_dpdk_mq_replay(args: argparse.Namespace) -> int:
         return 2
 
     source = DpdkQueueSource(port, peer)
-    sink = DpdkQueueVerdictSink(source)
+    if args.verdict_map_slots is not None:
+        sharded_map = ShardedVerdictMap(
+            port.rx_queues, args.verdict_map_slots
+        )
+        sink = DpdkQueueVerdictSink(
+            source,
+            verdict_map=sharded_map,
+            shim=ShardedActionShim(sharded_map),
+        )
+    else:
+        sink = DpdkQueueVerdictSink(source)
     path = LivePath(
         classifier,
         max_inflight_batches=args.max_inflight,
@@ -3244,6 +3285,8 @@ def _run_dpdk_mq_replay(args: argparse.Namespace) -> int:
             print(line)
         print(format_ingest_ring_line(ingest_metrics))
         print(format_dpdk_mq_line(mq_doc))
+        if args.verdict_map_slots is not None:
+            print(format_sharded_verdict_line(mq_doc, "dpdk_mq"))
     sys.stdout.flush()
     _wait_on_metrics_server(server, args)
     return 0

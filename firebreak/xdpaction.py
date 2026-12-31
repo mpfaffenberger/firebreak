@@ -34,6 +34,10 @@ rules can be tested offline on the CPU reference and the RTX 3090:
   and apply one decision at a time, and ``verdict_shim_metrics`` names its
   counters; the AF_XDP and DPDK verdict sinks accept a ``VerdictShimPath``
   as an optional kernel-shim path.
+- ``ShardedVerdictMap`` and ``ShardedActionShim`` shard the verdict map per
+  RX queue for DPDK multi-queue ingestion so frames on different RX
+  queues never share a slot namespace; an invalid or out-of-range queue
+  fails closed with reason ``missing-shard``.
 
 ``firebreak xdp-apply`` replays a pcap through this stack (CPU or GPU engine).
 This is a reference model: it makes no BPF syscalls and loads no XDP program;
@@ -63,6 +67,7 @@ REASON_MISSING_VERDICT = "missing-verdict"
 REASON_STALE_VERDICT = "stale-verdict"
 REASON_MISMATCHED_VERDICT = "mismatched-verdict"
 REASON_INVALID_ACTION = "invalid-action"
+REASON_MISSING_SHARD = "missing-shard"
 
 
 class XdpAction(IntEnum):
@@ -88,6 +93,19 @@ def _check_positive(name: str, value: int) -> None:
 def _check_nonnegative(name: str, value: int) -> None:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ValueError(f"{name} must be a non-negative integer, got {value!r}")
+
+
+def _shard_in_range(queue: int, shards: int) -> bool:
+    return (
+        not isinstance(queue, bool)
+        and isinstance(queue, int)
+        and 0 <= queue < shards
+    )
+
+
+def _check_shard(queue: int, shards: int) -> None:
+    if not _shard_in_range(queue, shards):
+        raise IndexError(f"shard queue {queue!r} out of range 0..{shards - 1}")
 
 
 @dataclass(frozen=True)
@@ -209,6 +227,72 @@ class XdpVerdictMap:
             "occupied": self._occupied,
             "published": self.published,
             "overwrites": self.overwrites,
+        }
+
+
+class ShardedVerdictMap:
+    """Per-RX-queue sharded verdict maps for DPDK multi-queue ingestion.
+
+    Holds one independent ``XdpVerdictMap`` per shard (RX queue) so frames
+    arriving on different RX queues never share a slot namespace:
+    ``put(queue, entry)`` and ``get(queue, frame_index)`` only touch the
+    shard for ``queue``. Out-of-range or non-integer queues raise
+    ``IndexError``. ``stats()`` returns the aggregate shard configuration and
+    counters plus each shard's own ``XdpVerdictMap.stats()`` under
+    ``per_shard``.
+    """
+
+    def __init__(
+        self, shards: int, slots: int = DEFAULT_MAP_SLOTS
+    ) -> None:
+        _check_positive("shards", shards)
+        _check_positive("slots", slots)
+        self.shards = shards
+        self.slots = slots
+        self.maps = [XdpVerdictMap(slots) for _ in range(shards)]
+
+    def map_for(self, queue: int) -> XdpVerdictMap:
+        """Return the verdict map shard for RX queue ``queue``."""
+        _check_shard(queue, self.shards)
+        return self.maps[queue]
+
+    def put(self, queue: int, entry: XdpVerdictEntry) -> int:
+        """Publish ``entry`` into ``queue``'s shard and return its slot."""
+        return self.map_for(queue).put(entry)
+
+    def get(self, queue: int, frame_index: int) -> XdpVerdictEntry | None:
+        """Return the entry in ``queue``'s shard for ``frame_index``."""
+        return self.map_for(queue).get(frame_index)
+
+    def reset(self) -> None:
+        """Clear every shard; published/overwrite counters are kept."""
+        for verdict_map in self.maps:
+            verdict_map.reset()
+
+    @property
+    def occupied(self) -> int:
+        return sum(verdict_map.occupied for verdict_map in self.maps)
+
+    @property
+    def published(self) -> int:
+        return sum(verdict_map.published for verdict_map in self.maps)
+
+    @property
+    def overwrites(self) -> int:
+        return sum(verdict_map.overwrites for verdict_map in self.maps)
+
+    def stats(self) -> dict[str, Any]:
+        return {
+            "shards": self.shards,
+            "slots_per_shard": self.slots,
+            "map_slots": self.shards * self.slots,
+            "occupied": self.occupied,
+            "published": self.published,
+            "overwrites": self.overwrites,
+            "per_shard": [
+                {"shard": queue, **verdict_map.stats()}
+                for queue, verdict_map in enumerate(self.maps)
+            ],
         }
 
 
@@ -388,6 +472,85 @@ class XdpActionShim:
         }
 
 
+_SHIM_STAT_ATTRS = (
+    "applied",
+    "passed",
+    "dropped",
+    "verdict_drops",
+    "fail_closed_drops",
+    "missing_verdicts",
+    "stale_verdicts",
+    "mismatched_verdicts",
+    "invalid_actions",
+    "logged",
+    "marked",
+    "mark_ignored",
+)
+
+
+class ShardedActionShim:
+    """Kernel-side action shim applying ``XdpActionShim`` per RX queue.
+
+    One ``XdpActionShim`` is kept per shard of a ``ShardedVerdictMap`` so
+    each RX queue enforces only the verdicts published into its own shard.
+    ``apply(queue, frame_index, generation)`` fails closed (``XDP_DROP`` with
+    the log flag and never the mark flag) with reason ``missing-shard`` and
+    counts ``missing_shards`` when ``queue`` is not a valid shard index;
+    otherwise it delegates to that shard's ``XdpActionShim``.
+    """
+
+    def __init__(self, verdict_map: ShardedVerdictMap) -> None:
+        self.verdict_map = verdict_map
+        self.shims = [
+            XdpActionShim(shard_map) for shard_map in verdict_map.maps
+        ]
+        self.missing_shards = 0
+
+    def apply(
+        self, queue: int, frame_index: int, generation: int
+    ) -> XdpActionResult:
+        """Apply the verdict map shard for RX queue ``queue`` to one frame."""
+        _check_nonnegative("frame index", frame_index)
+        _check_nonnegative("generation", generation)
+        if not _shard_in_range(queue, self.verdict_map.shards):
+            self.missing_shards += 1
+            return XdpActionResult(
+                index=frame_index,
+                action=XdpAction.DROP,
+                flags=VERDICT_FLAG_LOG,
+                reason=REASON_MISSING_SHARD,
+            )
+        return self.shims[queue].apply(frame_index, generation)
+
+    def apply_batch(
+        self, queue: int, frame_indexes: Sequence[int], generation: int
+    ) -> list[XdpActionResult]:
+        """Apply ``queue``'s shard for every frame index in order."""
+        return [
+            self.apply(queue, index, generation) for index in frame_indexes
+        ]
+
+    def stats(self) -> dict[str, int]:
+        """Aggregate per-shard shim counters plus ``missing_shards``."""
+        stats = {
+            attr: sum(getattr(shim, attr) for shim in self.shims)
+            for attr in _SHIM_STAT_ATTRS
+        }
+        missing = self.missing_shards
+        stats["applied"] += missing
+        stats["dropped"] += missing
+        stats["fail_closed_drops"] += missing
+        stats["logged"] += missing
+        stats["missing_shards"] = missing
+        return stats
+
+    def metrics(self) -> dict[str, int]:
+        return {
+            f"xdp_action_{key}": value
+            for key, value in self.stats().items()
+        }
+
+
 def xdp_action_metrics(
     verdict_map: XdpVerdictMap,
     sink: VerdictMapSink,
@@ -488,6 +651,57 @@ def verdict_shim_metrics(
     return {
         f"{prefix}_verdict_{key}": stats[key]
         for key in _VERDICT_SHIM_STAT_KEYS
+    }
+
+
+_SHARDED_VERDICT_STAT_KEYS = (
+    "shards",
+    "slots_per_shard",
+    "map_slots",
+    "published",
+    "map_overwrites",
+    "invalid_decisions",
+    "fail_closed_drops",
+    "missing_verdicts",
+    "stale_verdicts",
+    "mismatched_verdicts",
+    "invalid_actions",
+    "missing_shards",
+)
+
+
+def sharded_verdict_metrics(
+    prefix: str,
+    verdict_map: ShardedVerdictMap | None,
+    shim: ShardedActionShim | None,
+    *,
+    invalid_decisions: int = 0,
+) -> dict[str, int]:
+    """Prefix sharded verdict-map and shim counters, or zeros when disabled."""
+    if verdict_map is None or shim is None:
+        return {
+            f"{prefix}_verdict_{key}": 0
+            for key in _SHARDED_VERDICT_STAT_KEYS
+        }
+    map_stats = verdict_map.stats()
+    shim_stats = shim.stats()
+    stats = {
+        "shards": map_stats["shards"],
+        "slots_per_shard": map_stats["slots_per_shard"],
+        "map_slots": map_stats["map_slots"],
+        "published": map_stats["published"],
+        "map_overwrites": map_stats["overwrites"],
+        "invalid_decisions": invalid_decisions,
+        "fail_closed_drops": shim_stats["fail_closed_drops"],
+        "missing_verdicts": shim_stats["missing_verdicts"],
+        "stale_verdicts": shim_stats["stale_verdicts"],
+        "mismatched_verdicts": shim_stats["mismatched_verdicts"],
+        "invalid_actions": shim_stats["invalid_actions"],
+        "missing_shards": shim_stats["missing_shards"],
+    }
+    return {
+        f"{prefix}_verdict_{key}": stats[key]
+        for key in _SHARDED_VERDICT_STAT_KEYS
     }
 
 

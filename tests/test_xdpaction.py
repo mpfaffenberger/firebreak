@@ -21,11 +21,14 @@ from firebreak.xdpaction import (
     REASON_DROP,
     REASON_INVALID_ACTION,
     REASON_MISMATCHED_VERDICT,
+    REASON_MISSING_SHARD,
     REASON_MISSING_VERDICT,
     REASON_PASS,
     REASON_STALE_VERDICT,
     VERDICT_FLAG_LOG,
     VERDICT_FLAG_MARK,
+    ShardedActionShim,
+    ShardedVerdictMap,
     VerdictMapSink,
     VerdictShimPath,
     XdpAction,
@@ -35,6 +38,7 @@ from firebreak.xdpaction import (
     XdpVerdictMap,
     entry_from_decision,
     run_xdp_actions,
+    sharded_verdict_metrics,
     verdict_shim_metrics,
     xdp_action_metrics,
 )
@@ -888,3 +892,175 @@ def test_verdict_shim_path_fail_closed_reasons_and_validation():
         VerdictShimPath(generation=-1)
     with pytest.raises(ValueError):
         VerdictShimPath(verdict_map=shim_map, slots=4)
+
+
+def test_sharded_verdict_map_isolates_queues_and_aggregates_stats():
+    sharded = ShardedVerdictMap(2, slots=4)
+    assert sharded.shards == 2
+    assert sharded.slots == 4
+    first = XdpVerdictEntry(int(XdpAction.PASS), 0, 0, 0)
+    second = XdpVerdictEntry(int(XdpAction.DROP), 0, 0, VERDICT_FLAG_LOG)
+    assert sharded.put(0, first) == 0
+    assert sharded.put(1, second) == 0
+    assert sharded.get(0, 0) == first
+    assert sharded.get(1, 0) == second
+    # Frame 4 shares slot 0 in queue 0's shard without touching queue 1.
+    sharded.put(0, XdpVerdictEntry(int(XdpAction.PASS), 4, 1, 0))
+    assert sharded.get(1, 0) == second
+    assert sharded.get(0, 4) == XdpVerdictEntry(
+        int(XdpAction.PASS), 4, 1, 0
+    )
+    stats = sharded.stats()
+    assert stats["shards"] == 2
+    assert stats["slots_per_shard"] == 4
+    assert stats["map_slots"] == 8
+    assert stats["occupied"] == 2
+    assert stats["published"] == 3
+    assert stats["overwrites"] == 1
+    assert len(stats["per_shard"]) == 2
+    assert stats["per_shard"][0]["shard"] == 0
+    assert stats["per_shard"][0]["slots"] == 4
+    assert stats["per_shard"][0]["published"] == 2
+    assert stats["per_shard"][0]["overwrites"] == 1
+    assert stats["per_shard"][1]["shard"] == 1
+    assert stats["per_shard"][1]["published"] == 1
+    assert stats["per_shard"][1]["overwrites"] == 0
+    sharded.reset()
+    assert sharded.occupied == 0
+    assert sharded.get(0, 0) is None
+    assert sharded.get(1, 0) is None
+    assert sharded.published == 3
+    assert sharded.overwrites == 1
+    assert sharded.maps[0].slots == 4
+
+
+def test_sharded_verdict_map_validation():
+    with pytest.raises(ValueError):
+        ShardedVerdictMap(0, slots=4)
+    with pytest.raises(ValueError):
+        ShardedVerdictMap(2, slots=0)
+    sharded = ShardedVerdictMap(2, slots=4)
+    entry = XdpVerdictEntry(int(XdpAction.PASS), 0)
+    for bad in (-1, 2, True, "0", 1.0):
+        with pytest.raises(IndexError):
+            sharded.put(bad, entry)
+        with pytest.raises(IndexError):
+            sharded.get(bad, 0)
+        with pytest.raises(IndexError):
+            sharded.map_for(bad)
+    with pytest.raises(ValueError):
+        sharded.put(0, XdpVerdictEntry(int(XdpAction.PASS), -1))
+
+
+def test_sharded_action_shim_enforces_per_queue_and_missing_shard():
+    sharded = ShardedVerdictMap(2, slots=4)
+    shim = ShardedActionShim(sharded)
+    sharded.put(0, XdpVerdictEntry(int(XdpAction.PASS), 0, 1, 0))
+    sharded.put(
+        1, XdpVerdictEntry(int(XdpAction.DROP), 0, 1, VERDICT_FLAG_LOG)
+    )
+    passed = shim.apply(0, 0, 1)
+    assert passed.passed
+    assert passed.reason == REASON_PASS
+    dropped = shim.apply(1, 0, 1)
+    assert dropped.dropped
+    assert dropped.reason == REASON_DROP
+    assert dropped.log
+    assert not dropped.mark
+    missing = shim.apply(0, 1, 1)
+    assert missing.dropped
+    assert missing.reason == REASON_MISSING_VERDICT
+    assert missing.log and not missing.mark
+    for bad_queue in (-1, 2, True, "0"):
+        result = shim.apply(bad_queue, 0, 1)
+        assert result.dropped
+        assert result.reason == REASON_MISSING_SHARD
+        assert result.action is XdpAction.DROP
+        assert result.log and not result.mark
+    batch = shim.apply_batch(0, [0, 2], 1)
+    assert [result.action for result in batch] == [
+        XdpAction.PASS,
+        XdpAction.DROP,
+    ]
+    assert batch[1].reason == REASON_MISSING_VERDICT
+    stats = shim.stats()
+    assert stats["missing_shards"] == 4
+    assert stats["missing_verdicts"] == 2
+    assert stats["fail_closed_drops"] == 6
+    assert stats["verdict_drops"] == 1
+    assert stats["passed"] == 2
+    assert stats["dropped"] == 7
+    assert stats["applied"] == 9
+    assert stats["logged"] == 7
+    assert stats["marked"] == 0
+    metrics = shim.metrics()
+    assert metrics["xdp_action_missing_shards"] == 4
+    assert metrics["xdp_action_fail_closed_drops"] == 6
+    assert metrics["xdp_action_passed"] == 2
+    with pytest.raises(ValueError):
+        shim.apply(0, -1, 0)
+    with pytest.raises(ValueError):
+        shim.apply(0, 0, -1)
+
+
+def test_sharded_action_shim_stale_invalid_and_small_slot_drops():
+    sharded = ShardedVerdictMap(2, slots=1)
+    shim = ShardedActionShim(sharded)
+    sharded.put(0, XdpVerdictEntry(int(XdpAction.PASS), 0, 5, 0))
+    sharded.put(0, XdpVerdictEntry(int(XdpAction.DROP), 1, 5, 0))
+    mismatched = shim.apply(0, 0, 5)
+    assert mismatched.dropped
+    assert mismatched.reason == REASON_MISMATCHED_VERDICT
+    assert mismatched.log and not mismatched.mark
+    dropped = shim.apply(0, 1, 5)
+    assert dropped.dropped
+    assert dropped.reason == REASON_DROP
+    stale = shim.apply(0, 1, 6)
+    assert stale.dropped
+    assert stale.reason == REASON_STALE_VERDICT
+    assert stale.log and not stale.mark
+    for action in (XdpAction.TX, XdpAction.REDIRECT, XdpAction.ABORTED, 99):
+        sharded.put(1, XdpVerdictEntry(int(action), 3, 5, 0))
+        result = shim.apply(1, 3, 5)
+        assert result.dropped
+        assert result.reason == REASON_INVALID_ACTION
+        assert result.log and not result.mark
+    # Shard 1 slot reuse never clobbers shard 0's entry for frame 1.
+    assert sharded.get(0, 1).action == int(XdpAction.DROP)
+    stats = shim.stats()
+    assert stats["mismatched_verdicts"] == 1
+    assert stats["stale_verdicts"] == 1
+    assert stats["invalid_actions"] == 4
+    assert stats["missing_shards"] == 0
+    assert stats["fail_closed_drops"] == 6
+    assert stats["verdict_drops"] == 1
+    assert stats["logged"] == 6
+    metrics = shim.metrics()
+    assert metrics["xdp_action_fail_closed_drops"] == 6
+    assert metrics["xdp_action_missing_shards"] == 0
+    assert sharded.stats()["published"] == 6
+    assert sharded.stats()["overwrites"] == 4
+
+
+def test_sharded_verdict_metrics_prefix_and_disabled():
+    sharded = ShardedVerdictMap(2, slots=8)
+    shim = ShardedActionShim(sharded)
+    sharded.put(0, XdpVerdictEntry(int(XdpAction.PASS), 0, 0, 0))
+    assert shim.apply(0, 0, 0).passed
+    assert shim.apply(5, 0, 0).reason == REASON_MISSING_SHARD
+    metrics = sharded_verdict_metrics(
+        "dpdk_mq", sharded, shim, invalid_decisions=2
+    )
+    assert metrics["dpdk_mq_verdict_shards"] == 2
+    assert metrics["dpdk_mq_verdict_slots_per_shard"] == 8
+    assert metrics["dpdk_mq_verdict_map_slots"] == 16
+    assert metrics["dpdk_mq_verdict_published"] == 1
+    assert metrics["dpdk_mq_verdict_map_overwrites"] == 0
+    assert metrics["dpdk_mq_verdict_invalid_decisions"] == 2
+    assert metrics["dpdk_mq_verdict_fail_closed_drops"] == 1
+    assert metrics["dpdk_mq_verdict_missing_shards"] == 1
+    disabled = sharded_verdict_metrics("dpdk_mq", None, None)
+    assert set(disabled.values()) == {0}
+    assert set(disabled) == set(metrics)
+    assert disabled["dpdk_mq_verdict_shards"] == 0
+    assert disabled["dpdk_mq_verdict_missing_shards"] == 0
