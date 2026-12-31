@@ -197,8 +197,10 @@ reference and the RTX 3090.
 - A real DPDK/EAL adapter on a Linux host: create the mbuf pool and port,
   configure RX/TX queues, and drive `DpdkSource`/`DpdkVerdictSink` with
   `rte_eth_rx_burst`/`rte_eth_tx_burst` instead of `DpdkPeer`.
-- Multi-queue and multi-segment mbufs, offload flags, and hardware RX/TX
-  descriptor status; kernel verdict application is modelled offline in
+- Multi-queue RSS ingress is modelled in `firebreak.dpdkqueue` /
+  `firebreak dpdk-mq-replay` (see [dpdk-multiqueue.md](dpdk-multiqueue.md));
+  multi-segment mbufs, offload flags, and hardware RX/TX descriptor status
+  remain open; kernel verdict application is modelled offline in
   `firebreak.xdpaction` / [xdp-actions.md](xdp-actions.md).
 - Threaded producer/consumer execution is in `firebreak.threaded` /
   `firebreak ingest --pipeline threaded` (see

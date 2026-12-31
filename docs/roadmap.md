@@ -60,6 +60,10 @@ The DPDK mbuf pool and RX/TX burst-port reference model (descriptor refill,
 partial TX bursts, mbuf ownership, fail-closed verdict sink) is implemented
 and tested offline in `firebreak.dpdk` / `firebreak dpdk-replay` against the
 CPU reference and the RTX 3090 GPU engine (see [dpdk.md](dpdk.md)).
+Multi-queue RSS ingress with a shared mbuf pool, per-queue RX/TX rings,
+and queue-affine fail-closed TX is implemented and tested in
+`firebreak.dpdkqueue` / `firebreak dpdk-mq-replay` (see
+[dpdk-multiqueue.md](dpdk-multiqueue.md)).
 Threaded producer/consumer ingestion is implemented in `firebreak.threaded` /
 `firebreak ingest --pipeline threaded` (see
 [threaded-ingest.md](threaded-ingest.md)). An opt-in consecutive-fault

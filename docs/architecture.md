@@ -70,6 +70,11 @@ Firebreak is an experimental GPU-accelerated packet classifier and intrusion-det
   fail-closed drops (log only) for missing, mismatched, stale, or
   non-pass/drop entries; `run_xdp_actions`/`firebreak xdp-apply` replay a pcap
   through it; see [xdp-actions.md](xdp-actions.md).
+- **Phase 4 multi-queue model:** `firebreak.dpdkqueue` extends that model
+  to multiple RX/TX queues sharing one pool, Toeplitz RSS/RETA steering,
+  per-queue stalls, queue-affine fail-closed TX, and
+  `firebreak dpdk-mq-replay`; see
+  [dpdk-multiqueue.md](dpdk-multiqueue.md).
 
 ### Live verdict application
 
@@ -452,9 +457,9 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     exhausted and drains TX so the pool returns to all-free.
     `firebreak dpdk-replay` replays a pcap with the CPU or GPU engine and
     emits decisions, live/ingest/DPDK metrics; `--json` adds every `dpdk_*`
-    counter. Exact semantics are in [dpdk.md](dpdk.md); real DPDK/EAL
-    adapters, multi-queue/multi-segment mbufs, and kernel verdict application
-    remain open; threaded execution is in `firebreak.threaded` (see
+    counter. Exact semantics are in [dpdk.md](dpdk.md); multi-queue RSS
+    ingress is covered by decision 31, while real DPDK/EAL adapters,
+    multi-segment mbufs, and kernel verdict application remain open; threaded execution is in `firebreak.threaded` (see
     [threaded-ingest.md](threaded-ingest.md)).
 
 23. **Phase 4 threaded ingestion: producer/consumer pipeline (`firebreak.threaded`,
@@ -597,3 +602,23 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     --otlp-file`. Tested on the CPU reference and the RTX 3090
     (`tests/test_xdpaction.py`, `tests/test_gpu_xdpaction.py`). Exact
     semantics are in [xdp-actions.md](xdp-actions.md).
+31. **Phase 4 DPDK multi-queue RSS port model (`firebreak.dpdkqueue`,
+    `firebreak dpdk-mq-replay`).** `toeplitz_hash` hashes the 13-byte IPv4
+    5-tuple under a 40-byte key, and `DpdkRss` maps the low RETA bits to an RX
+    queue (default 128-entry round-robin RETA; unparsed/non-IPv4 traffic falls
+    back to queue 0 and is counted). `DpdkQueuePort` shares one `MbufPool`
+    across `rx_queues` RX rings and `tx_queues` TX rings with per-queue
+    refill/burst accounting and `tx_queue_for_rx = rx % tx_queues` affinity.
+    `DpdkQueuePeer` hashes each offered frame once, delivers head-of-line into
+    its RX ring with per-queue `rx_missed`/`rx_nombuf` stalls, and drains TX
+    round-robin while freeing mbufs. `DpdkQueueSource` bursts RX queues
+    round-robin and tracks `(rx_queue, mbuf, length)` ownership;
+    `DpdkQueueVerdictSink` transmits passes on the queue-affine TX ring with one
+    drain/retry then fail-closed free, frees drops, and closes unmatched
+    decisions. `pump_dpdk_queues` drains the live path until exhausted and
+    drains TX so the pool returns all-free. `firebreak dpdk-mq-replay` exposes
+    `--rx-queues`, `--tx-queues`, `--rx-desc-size`, `--tx-desc-size` and
+    text/JSON output with `dpdk_mq_*` metrics and per-queue stats, tested on
+    the CPU reference and differentially on the RTX 3090
+    (`tests/test_dpdkqueue.py`, `tests/test_gpu_dpdkqueue.py`). Exact semantics
+    are in [dpdk-multiqueue.md](dpdk-multiqueue.md).

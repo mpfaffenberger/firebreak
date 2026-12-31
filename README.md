@@ -68,6 +68,11 @@ engine. The DPDK mbuf-pool and RX/TX burst-port reference model
 (`firebreak.dpdk`, `firebreak dpdk-replay`) models DPDK descriptor rings,
 mbuf ownership, partial TX bursts, and a fail-closed verdict sink, also
 differentially tested with the CPU reference and the RTX 3090 GPU engine.
+The DPDK multi-queue RSS port model (`firebreak.dpdkqueue`,
+`firebreak dpdk-mq-replay`) adds multiple RX/TX rings sharing one mbuf
+pool, Toeplitz RSS/RETA queue steering, per-queue stalls, and queue-affine
+fail-closed TX, also differentially tested on the RTX 3090; see
+[docs/dpdk-multiqueue.md](docs/dpdk-multiqueue.md).
 Threaded producer/consumer ingestion (`firebreak.threaded`, `firebreak ingest
 --pipeline threaded`) fills the bounded ingress ring on a producer thread and
 classifies/enforces batches on a consumer thread with condition wakeups,
