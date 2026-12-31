@@ -137,7 +137,12 @@ port offload/RSS/queue configuration, and the ordered ethdev setup steps up to
 implemented in `firebreak.dpdkreta` / `firebreak dpdk-reta` (see
 [dpdk-reta.md](dpdk-reta.md)): `rte_eth_rss_reta_entry64` codecs,
 round-robin and weighted RETA builders, optional per-group masks, and the
-`rte_eth_dev_rss_reta_update` step packed for a real adapter. The AF_XDP
+`rte_eth_dev_rss_reta_update` step packed for a real adapter. The DPDK RSS
+hash configuration plan is implemented in `firebreak.dpdkrss` /
+`firebreak dpdk-rss` (see [dpdk-rss.md](dpdk-rss.md)): the 24-byte
+`rte_eth_rss_conf` codec, deterministic and random 40-byte key generation,
+port hash-cap validation, and the `rte_eth_dev_rss_hash_update` /
+`rte_eth_dev_rss_hash_conf_get` steps. The AF_XDP
 `poll()`/`sendto()` wakeup and readiness I/O layer is implemented in
 `firebreak.xdpio` (see [xdp-io.md](xdp-io.md)): `XdpSocketIo` wraps an open
 socket session with `kick()` (`sendto` wakeup), `poll()` readiness decoding,

@@ -1255,3 +1255,16 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     `tests/test_xdpsim.py`, `tests/test_xdpadapter.py`, and on the RTX 3090 in
     `tests/test_gpu_xdpadapter.py` (GPU-vs-CPU multi-buffer loop and CLI
     parity); full suite green. See [xdp-multibuffer.md](xdp-multibuffer.md).
+
+55. **Phase 4 DPDK RSS hash configuration plan (`firebreak.dpdkrss`,
+    `firebreak dpdk-rss`).** Plans the standalone
+    `rte_eth_dev_rss_hash_update` / `rte_eth_dev_rss_hash_conf_get` calls
+    next to `firebreak.dpdkreta`'s redirection table. `pack_rss_conf` /
+    `unpack_rss_conf` model the 24-byte 64-bit `struct rte_eth_rss_conf`;
+    `derive_rss_key` (SHA-256 counter mode) and `random_rss_key`
+    (`secrets.token_bytes`) produce 40-byte keys; `DpdkRssHashPlan`
+    validates the port, key length, `rss_hf` bits, and optional port
+    `rss_hash_caps`, renders the update and read-back steps plus a JSON
+    document, and `build_rss` returns the matching `DpdkRss` selector.
+    Tested in `tests/test_dpdkrss.py` (17 tests); full suite green on the
+    RTX 3090 host. See [dpdk-rss.md](dpdk-rss.md).
