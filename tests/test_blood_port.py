@@ -2477,3 +2477,169 @@ def test_blood_cli_nat_empty_export_paths_are_skipped_like_python(
         assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
         outputs.append(_normalize_newlines(result.stdout.decode("utf-8")))
     assert outputs[0] == outputs[1] == _nat_expected("nat-snat", "nat-sample", False)
+
+
+def _bench_suite_fixture_dir(tmp_path):
+    for name in (
+        "bench-suite.yaml",
+        "bench-cpu-baseline.json",
+        "bench-cpu-candidate.json",
+        "bench-cpu-slow.json",
+        "bench-gpu-baseline.json",
+        "bench-gpu-candidate.json",
+        "bench-gpu-candidate-auto.json",
+    ):
+        shutil.copy(FIXTURES / name, tmp_path / name)
+    return tmp_path
+
+
+def _run_bench_suite(cmd, args, cwd):
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(ROOT)
+    return subprocess.run(
+        cmd + ["bench-suite"] + args,
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "extra_args,expected_name",
+    [
+        (["--suite", "bench-suite.yaml"], "bench-suite.text.expected.txt"),
+        (
+            ["--suite", "bench-suite.yaml", "--json"],
+            "bench-suite.json.expected.json",
+        ),
+        (["-s", "bench-suite.yaml"], "bench-suite.text.expected.txt"),
+        (
+            ["--suite=bench-suite.yaml", "--json"],
+            "bench-suite.json.expected.json",
+        ),
+    ],
+)
+def test_blood_cli_bench_suite_matches_python_reference_and_golden(
+    tmp_path, blood_exe, extra_args, expected_name
+):
+    fix = _bench_suite_fixture_dir(tmp_path)
+    expected = _normalize_newlines((FIXTURES / expected_name).read_text(encoding="utf-8"))
+    outputs = []
+    for cmd in ([sys.executable, "-m", "firebreak"], [str(blood_exe)]):
+        result = _run_bench_suite(cmd, extra_args, fix)
+        assert result.returncode == 1, result.stderr.decode("utf-8", errors="replace")
+        outputs.append(_normalize_newlines(result.stdout.decode("utf-8")))
+    assert outputs[0] == outputs[1] == expected
+
+
+def test_blood_cli_bench_suite_passing_suite_exits_zero(tmp_path, blood_exe):
+    fix = _bench_suite_fixture_dir(tmp_path)
+    (fix / "pass.yaml").write_text(
+        "version: 1\n"
+        "name: pass suite\n"
+        "description: all green\n"
+        "checks:\n"
+        "  - name: cpu pass\n"
+        "    baseline: bench-cpu-baseline.json\n"
+        "    candidate: bench-cpu-candidate.json\n",
+        encoding="utf-8",
+    )
+    outputs = []
+    for cmd in ([sys.executable, "-m", "firebreak"], [str(blood_exe)]):
+        result = _run_bench_suite(cmd, ["--suite", "pass.yaml"], fix)
+        assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+        outputs.append(_normalize_newlines(result.stdout.decode("utf-8")))
+    assert outputs[0] == outputs[1]
+    assert outputs[0].startswith("Suite: pass suite (1 checks)\nDescription: all green\n")
+    assert outputs[0].endswith("Suite passed: 1/1 checks passed\n")
+
+
+def test_blood_cli_bench_suite_nested_paths_match_python_reference(blood_exe):
+    outputs = []
+    for cmd in ([sys.executable, "-m", "firebreak"], [str(blood_exe)]):
+        result = _run_bench_suite(
+            cmd,
+            ["--suite", "blood/fixtures/bench-suite.yaml", "--json"],
+            ROOT,
+        )
+        assert result.returncode == 1
+        outputs.append(_normalize_newlines(result.stdout.decode("utf-8")))
+    assert outputs[0] == outputs[1]
+    assert "bench-cpu-baseline.json" in outputs[0]
+
+
+@pytest.mark.parametrize(
+    "files,suite,error_fragment",
+    [
+        ({}, "missing.yaml", b"cannot read benchmark suite"),
+        (
+            {"bad.yaml": "version: 1\nname: x\nzeta: 1\nalpha: 2\nchecks: []\n"},
+            "bad.yaml",
+            b"unknown top-level key(s): alpha, zeta",
+        ),
+        (
+            {
+                "ver.yaml": (
+                    "version: 2\nname: x\nchecks:\n"
+                    "  - name: a\n    baseline: b\n    candidate: c\n"
+                )
+            },
+            "ver.yaml",
+            b"unsupported suite version 2",
+        ),
+        (
+            {
+                "bad.json": "not json",
+                "rep.yaml": (
+                    "version: 1\nname: x\nchecks:\n"
+                    "  - name: a\n    baseline: bad.json\n    candidate: bad.json\n"
+                ),
+            },
+            "rep.yaml",
+            b"invalid JSON",
+        ),
+    ],
+)
+def test_blood_cli_bench_suite_errors_match_python_exit_code(
+    tmp_path, blood_exe, files, suite, error_fragment
+):
+    fix = _bench_suite_fixture_dir(tmp_path)
+    for name, content in files.items():
+        (fix / name).write_text(content, encoding="utf-8")
+    for cmd in ([sys.executable, "-m", "firebreak"], [str(blood_exe)]):
+        result = _run_bench_suite(cmd, ["--suite", suite], fix)
+        assert result.returncode == 2
+        assert result.stdout == b""
+        assert error_fragment in result.stderr
+
+
+def test_blood_cli_bench_suite_missing_report_file_exit_two(tmp_path, blood_exe):
+    fix = _bench_suite_fixture_dir(tmp_path)
+    (fix / "ghost.yaml").write_text(
+        "version: 1\nname: x\nchecks:\n"
+        "  - name: a\n    baseline: ghost.json\n"
+        "    candidate: bench-cpu-candidate.json\n",
+        encoding="utf-8",
+    )
+    for cmd in ([sys.executable, "-m", "firebreak"], [str(blood_exe)]):
+        result = _run_bench_suite(cmd, ["--suite", "ghost.yaml"], fix)
+        assert result.returncode == 2
+        assert result.stdout == b""
+        assert b"cannot read benchmark suite" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        [],
+        ["--json"],
+        ["--suite"],
+        ["--suite", "bench-suite.yaml", "--bogus"],
+        ["--suite="],
+    ],
+)
+def test_blood_cli_bench_suite_usage_errors_exit_two(args, blood_exe):
+    for cmd in ([sys.executable, "-m", "firebreak"], [str(blood_exe)]):
+        result = _run_bench_suite(cmd, args, ROOT)
+        assert result.returncode == 2
+        assert result.stdout == b""

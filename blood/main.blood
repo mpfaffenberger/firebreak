@@ -256,7 +256,7 @@ fn sort_reload_specs(mut specs: Vec<ReloadSpec>) {
 
 fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(
-        "usage: firebreak pcap --rules RULES.yaml [--json] [--reload INDEX=FILE]... PCAPFILE\n       firebreak flows [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak nat --nat NAT.yaml [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak stream-scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] PCAPFILE\n       firebreak rulepack list|show|validate [--packs DIR] [--json] [NAME]"
+        "usage: firebreak pcap --rules RULES.yaml [--json] [--reload INDEX=FILE]... PCAPFILE\n       firebreak flows [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak nat --nat NAT.yaml [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak stream-scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] PCAPFILE\n       firebreak rulepack list|show|validate [--packs DIR] [--json] [NAME]\n       firebreak flows [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak nat --nat NAT.yaml [--json] PCAPFILE\n       firebreak scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak stream-scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] PCAPFILE\n       firebreak rulepack list|show|validate [--packs DIR] [--json] [NAME]\n       firebreak bench-suite --suite SUITE.yaml [--json]"
     )
 }
 
@@ -2118,6 +2118,9 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } 
     if args.len() < 1u64 {
         usage()
         return 2u8
+    }
+    if args[0] == "bench-suite" {
+        return run_bench_suite(args)?
     }
     if args[0] == "flows" {
         return run_flows(args)?

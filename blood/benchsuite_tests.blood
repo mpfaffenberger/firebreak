@@ -1,0 +1,284 @@
+namespace firebreak
+
+// Scenarios mirror firebreak/benchsuite.py and the Python oracle outputs in
+// blood/fixtures/bench-suite.*.expected.*
+
+fn bt_cpu_report(pps: str, mean: str, counters: str) -> str {
+    "{\"engine\": \"cpu-reference\", \"pcap\": \"a.pcap\", \"packets\": 4, \"rules_count\": 3, \"throughput\": {\"packets_per_second\": ${pps}}, \"timings_seconds\": {\"total\": {\"mean\": ${mean}}}, \"counters\": ${counters}}"
+}
+
+fn bt_gpu_report(best: str, sweeps: str, counters: str) -> str {
+    "{\"engine\": \"gpu-classifier\", \"gpu\": \"RTX 3090\", \"packets\": 20000, \"rules_count\": 120${best}, \"sweeps\": ${sweeps}, \"counters\": ${counters}}"
+}
+
+fn bt_sweep(batch: u64, pps: f64, mean: f64) -> str {
+    "{\"batch_size\": ${batch}, \"throughput\": {\"packets_per_second\": ${pps}}, \"timings_seconds\": {\"total\": {\"mean\": ${mean}}}}"
+}
+
+fn bt_suite(checks_yaml: str) -> str {
+    "version: 1\nname: unit suite\nchecks:\n${checks_yaml}"
+}
+
+fn bt_sweeps(sweeps: Vec<str>) -> str {
+    "[${std.text.join(sweeps, ", ")}]"
+}
+
+fn bt_check(name: str, extra: str) -> str {
+    "  - name: ${name}\n    baseline: b.json\n    candidate: a.json\n${extra}"
+}
+
+fn bt_counters() -> str {
+    "{\"packets\": 4, \"default_hits\": 1, \"rules\": [{\"name\": \"tcp-syn\", \"hits\": 2}]}"
+}
+
+fn bt_suite_error(text: str) -> str {
+    let suite: BenchSuite = try {
+        bench_parse_suite_text(text, "suite.yaml")?
+    } catch {
+        BenchSuiteError { msg } => return msg,
+    }
+    let _: BenchSuite = suite
+    return ""
+}
+
+fn bt_report_error(text: str, bs: Option<u64>) -> str {
+    let report: BenchReport = try {
+        bench_parse_report_text(text, "r.json", bs)?
+    } catch {
+        BenchSuiteError { msg } => return msg,
+    }
+    let _: BenchReport = report
+    return ""
+}
+
+fn bt_failures(suite_text: str, baseline_text: str, candidate_text: str, bs: Option<u64>) -> Vec<str> {
+    let suite: BenchSuite = try {
+        bench_parse_suite_text(suite_text, "bench-suite.yaml")?
+    } catch {
+        BenchSuiteError { msg } => return ["suite error: ${msg}"],
+    }
+    let baseline: BenchReport = try {
+        bench_parse_report_text(baseline_text, "b.json", bs)?
+    } catch {
+        BenchSuiteError { msg } => return ["baseline error: ${msg}"],
+    }
+    let candidate: BenchReport = try {
+        bench_parse_report_text(candidate_text, "a.json", bs)?
+    } catch {
+        BenchSuiteError { msg } => return ["candidate error: ${msg}"],
+    }
+    let result: BenchCheckResult = bench_evaluate_reports(suite.checks[0], baseline, candidate)
+    return result.failures
+}
+
+test "bench-suite parses manifest defaults and overrides" {
+    let text = bt_suite(bt_check("cpu pass", "    max_throughput_regression: 0.25\n    batch_size: 64\n"))
+    let suite = bench_parse_suite_text(text, "bench-suite.yaml")?
+    assert suite.name == "unit suite"
+    assert suite.description == ""
+    assert suite.path == "bench-suite.yaml"
+    assert suite.checks.len() == 1u64
+    assert suite.checks[0].name == "cpu pass"
+    assert suite.checks[0].baseline == "b.json"
+    assert suite.checks[0].candidate == "a.json"
+    assert suite.checks[0].thresholds.max_throughput_regression == 0.25
+    assert suite.checks[0].thresholds.max_latency_regression == 0.1
+    assert suite.checks[0].thresholds.min_packets_per_second == 0.0
+    assert suite.checks[0].batch_size is .Some(64u64)
+
+    let nested = bench_parse_suite_text(text, "blood/fixtures/bench.yaml")?
+    assert nested.checks[0].baseline.ends_with("b.json")
+    assert nested.checks[0].baseline.contains("fixtures")
+}
+
+test "bench-suite rejects invalid manifests" {
+    assert bt_suite_error("name: x\n").contains("checks must be a non-empty list")
+    assert bt_suite_error("version: 1.0\nname: x\nchecks:\n  - name: a\n    baseline: b\n    candidate: c\n").contains("unsupported suite version")
+    assert bt_suite_error("version: true\nname: x\nchecks:\n  - name: a\n    baseline: b\n    candidate: c\n").contains("unsupported suite version")
+    assert bt_suite_error("version: 1\nname: \"  \"\nchecks:\n  - name: a\n    baseline: b\n    candidate: c\n").contains("name must be a non-empty string")
+    assert bt_suite_error("version: 1\nname: x\ndescription: 5\nchecks:\n  - name: a\n    baseline: b\n    candidate: c\n").contains("description must be a string")
+    assert bt_suite_error("version: 1\nname: x\nchecks: []\n").contains("checks must be a non-empty list")
+    assert bt_suite_error("version: 1\nname: x\n").contains("checks must be a non-empty list")
+    let unknown = bt_suite_error("version: 1\nname: x\nzeta: 1\nalpha: 2\nchecks:\n  - name: a\n    baseline: b\n    candidate: c\n")
+    assert unknown.contains("unknown top-level key(s): alpha, zeta")
+    let check_unknown = bt_suite_error(bt_suite("  - name: a\n    baseline: b\n    candidate: c\n    zz: 1\n    aa: 2\n"))
+    assert check_unknown.contains("checks[0]: unknown key(s): aa, zz")
+    let defaults_unknown = bt_suite_error("version: 1\nname: x\ndefaults:\n  bogus: 1\nchecks:\n  - name: a\n    baseline: b\n    candidate: c\n")
+    assert defaults_unknown.contains("defaults: unknown key(s): bogus")
+    let dup_yaml: str = bt_check("a", "")
+    dup_yaml.push(bt_check(" a ", ""))
+    let dup = bt_suite_error(bt_suite(dup_yaml))
+    assert dup.contains("duplicate check name 'a'")
+    let missing_path = bt_suite_error(bt_suite("  - name: a\n    baseline: \" \"\n    candidate: c\n"))
+    assert missing_path.contains("baseline must be a non-empty path string")
+    let neg = bt_suite_error("version: 1\nname: x\ndefaults:\n  max_latency_regression: -0.1\nchecks:\n  - name: a\n    baseline: b\n    candidate: c\n")
+    assert neg.contains("defaults.max_latency_regression must be a finite non-negative number")
+    let bool_th = bt_suite_error("version: 1\nname: x\nchecks:\n  - name: a\n    baseline: b\n    candidate: c\n    min_packets_per_second: true\n")
+    assert bool_th.contains("a.min_packets_per_second must be a number")
+    let zero_bs = bt_suite_error(bt_suite(bt_check("a", "    batch_size: 0\n")))
+    assert zero_bs.contains("batch_size must be a positive integer")
+    let float_bs = bt_suite_error(bt_suite(bt_check("a", "    batch_size: 1.5\n")))
+    assert float_bs.contains("batch_size must be a positive integer")
+    let null_bs = bench_parse_suite_text(bt_suite(bt_check("a", "    batch_size: null\n")), "bench-suite.yaml")?
+    assert null_bs.checks[0].batch_size is .None
+}
+
+test "bench-suite parses cpu-reference reports" {
+    let text = bt_cpu_report("120000", "0.00045", bt_counters())
+    let report = bench_parse_report_text(text, "cpu.json", .None)?
+    assert report.engine == "cpu-reference"
+    assert report.pcap is .Some("a.pcap")
+    assert report.rules is .None
+    assert report.packets == 4u64
+    assert report.rules_count is .Some(3i64)
+    assert report.batch_size is .None
+    assert report.gpu is .None
+    assert report.packets_per_second == 120000.0
+    assert report.mean_total_seconds == 0.00045
+    assert report.counters_json.contains("\"default_hits\": 1")
+
+    let coerced = "{\"engine\": \"cpu-reference\", \"pcap\": 5, \"rules\": true, \"packets\": 1, \"rules_count\": null, \"throughput\": {\"packets_per_second\": 1}, \"timings_seconds\": {\"total\": {\"mean\": 1}}, \"counters\": {}}"
+    let r2 = bench_parse_report_text(coerced, "cpu.json", .None)?
+    assert r2.pcap is .Some("5")
+    assert r2.rules is .Some("True")
+    assert r2.rules_count is .None
+}
+
+test "bench-suite parses gpu-classifier sweep selection" {
+    let sweeps: str = bt_sweeps([bt_sweep(64u64, 50000000.0, 0.004), bt_sweep(128u64, 52000000.0, 0.00385), bt_sweep(256u64, 51000000.0, 0.00392)])
+    let base_text = bt_gpu_report(", \"best_batch_size\": 128", sweeps, bt_counters())
+    let base = bench_parse_report_text(base_text, "gpu.json", .None)?
+    assert base.engine == "gpu-classifier"
+    assert base.gpu is .Some("RTX 3090")
+    assert base.batch_size is .Some(128u64)
+    assert base.packets_per_second == 52000000.0
+    assert base.mean_total_seconds == 0.00385
+
+    let chosen = bench_parse_report_text(base_text, "gpu.json", .Some(64u64))?
+    assert chosen.batch_size is .Some(64u64)
+    assert chosen.packets_per_second == 50000000.0
+    let miss = bt_report_error(base_text, .Some(32u64))
+    assert miss.contains("batch_size 32 not present in sweeps")
+
+    let auto_text = bt_gpu_report("", sweeps, bt_counters())
+    let auto = bench_parse_report_text(auto_text, "gpu.json", .None)?
+    assert auto.batch_size is .Some(128u64)
+
+    let tied: str = bt_sweeps([bt_sweep(64u64, 50000000.0, 0.004), bt_sweep(128u64, 50000000.0, 0.004)])
+    let tied_report = bench_parse_report_text(bt_gpu_report("", tied, bt_counters()), "gpu.json", .None)?
+    assert tied_report.batch_size is .Some(64u64)
+
+    let bad_best = bench_parse_report_text(bt_gpu_report(", \"best_batch_size\": \"128\"", sweeps, bt_counters()), "gpu.json", .None)?
+    assert bad_best.batch_size is .Some(128u64)
+}
+
+test "bench-suite rejects invalid reports" {
+    assert bt_report_error("not json", .None).contains("invalid JSON")
+    assert bt_report_error("[]", .None).contains("report must be a mapping")
+    assert bt_report_error("{\"engine\": \"weird\", \"packets\": 1, \"counters\": {}}", .None).contains("unsupported engine 'weird'")
+    assert bt_report_error("{\"packets\": 1, \"counters\": {}}", .None).contains("unsupported engine None")
+    assert bt_report_error("{\"engine\": \"cpu-reference\", \"counters\": {}}", .None).contains("packets must be a non-negative integer, got None")
+    assert bt_report_error("{\"engine\": \"cpu-reference\", \"packets\": -1, \"counters\": {}}", .None).contains("packets must be a non-negative integer, got -1")
+    assert bt_report_error("{\"engine\": \"cpu-reference\", \"packets\": 1.0, \"counters\": {}}", .None).contains("packets must be a non-negative integer, got 1.0")
+    assert bt_report_error("{\"engine\": \"cpu-reference\", \"packets\": 1, \"counters\": []}", .None).contains("counters must be a mapping")
+    assert bt_report_error("{\"engine\": \"cpu-reference\", \"packets\": 1, \"counters\": {}, \"throughput\": {\"packets_per_second\": -5}, \"timings_seconds\": {\"total\": {\"mean\": 1}}}", .None).contains("throughput.packets_per_second must be a finite non-negative number")
+    assert bt_report_error("{\"engine\": \"cpu-reference\", \"packets\": 1, \"counters\": {}, \"throughput\": {\"packets_per_second\": 5}, \"timings_seconds\": {}}", .None).contains("timings_seconds.total must be a mapping")
+    assert bt_report_error("{\"engine\": \"gpu-classifier\", \"packets\": 1, \"counters\": {}, \"sweeps\": []}", .None).contains("sweeps must be a non-empty list")
+    let bad_sweep = bt_report_error("{\"engine\": \"gpu-classifier\", \"packets\": 1, \"counters\": {}, \"sweeps\": [{\"batch_size\": 0, \"throughput\": {\"packets_per_second\": 1}, \"timings_seconds\": {\"total\": {\"mean\": 1}}}]}", .None)
+    assert bad_sweep.contains("sweeps[0].batch_size must be a positive integer")
+}
+
+test "bench-suite counters equality follows Python dict semantics" {
+    assert bench_counters_equal("{\"a\": 1, \"b\": [1, 2]}", "{\"b\": [1, 2], \"a\": 1}")
+    assert bench_counters_equal("{\"a\": 1}", "{\"a\": 1.0}")
+    assert bench_counters_equal("{\"a\": true}", "{\"a\": 1}")
+    assert !bench_counters_equal("{\"a\": 1}", "{\"a\": 2}")
+    assert !bench_counters_equal("{\"a\": [1, 2]}", "{\"a\": [2, 1]}")
+    assert !bench_counters_equal("{\"a\": 1}", "{\"a\": 1, \"b\": 2}")
+    assert !bench_counters_equal("{\"a\": null}", "{\"a\": false}")
+}
+
+test "bench-suite passes a clean check and formats text and json" {
+    let suite_text = bt_suite(bt_check("cpu pass", "    max_throughput_regression: 0.05\n"))
+    let suite = bench_parse_suite_text(suite_text, "bench-suite.yaml")?
+    let baseline = bench_parse_report_text(bt_cpu_report("120000", "0.00045", bt_counters()), "b.json", .None)?
+    let candidate = bench_parse_report_text(bt_cpu_report("126000", "0.00042", "{\"rules\": [{\"hits\": 2, \"name\": \"tcp-syn\"}], \"default_hits\": 1, \"packets\": 4}"), "a.json", .None)?
+    let result = bench_evaluate_reports(suite.checks[0], baseline, candidate)
+    assert result.failures.len() == 0u64
+    assert result.counters_match
+    match result.throughput_change {
+        .Some(change) => assert change == 0.05,
+        .None => assert false,
+    }
+    let items: Vec<BenchCheckResult> = []
+    items.push(result)
+    let suite_result = BenchSuiteResult { suite: suite, results: items }
+    let text = bench_format_suite_text(suite_result)
+    assert text == "Suite: unit suite (1 checks)\nPASS cpu pass (cpu-reference): throughput 120000 -> 126000 packets/s (+5.0%), latency 0.450 -> 0.420 ms (-6.7%), counters match\n\nSuite passed: 1/1 checks passed"
+}
+
+test "bench-suite reports regressions and floor failures" {
+    let suite_text = bt_suite(bt_check("cpu regress", "    min_packets_per_second: 95000\n"))
+    let failures = bt_failures(
+        suite_text,
+        bt_cpu_report("120000", "0.00045", "{\"packets\": 4, \"default_hits\": 1}"),
+        bt_cpu_report("90000", "0.0006", "{\"packets\": 4, \"default_hits\": 2}"),
+        .None,
+    )
+    assert failures.len() == 4u64
+    assert failures[0] == "classification counters differ from the baseline"
+    assert failures[1] == "throughput regression 25.0% exceeds limit 10.0%"
+    assert failures[2] == "mean latency regression 33.3% exceeds limit 10.0%"
+    assert failures[3] == "throughput 90000.0 packets/s is below minimum 95000"
+}
+
+test "bench-suite detects engine and batch size changes" {
+    let suite_text = bt_suite(bt_check("swap", ""))
+    let failures = bt_failures(
+        suite_text,
+        bt_cpu_report("120000", "0.00045", "{\"packets\": 4}"),
+        bt_gpu_report(", \"best_batch_size\": 128", bt_sweeps([bt_sweep(128u64, 52000000.0, 0.00385)]), "{\"packets\": 20000}"),
+        .None,
+    )
+    assert failures[0] == "engine changed from cpu-reference to gpu-classifier"
+    assert failures[1] == "batch size changed from None to 128"
+    assert failures[2] == "classification counters differ from the baseline"
+    assert failures[3] == "mean latency regression 755.6% exceeds limit 10.0%"
+}
+
+test "bench-suite gpu auto selection changes batch size" {
+    let suite_text = bt_suite(bt_check("auto", ""))
+    let counters = bt_counters()
+    let base_text = bt_gpu_report(", \"best_batch_size\": 128", bt_sweeps([bt_sweep(128u64, 52000000.0, 0.00385), bt_sweep(256u64, 51000000.0, 0.00392)]), counters)
+    let cand_text = bt_gpu_report("", bt_sweeps([bt_sweep(128u64, 52500000.0, 0.0038), bt_sweep(256u64, 53000000.0, 0.00365)]), counters)
+    let failures = bt_failures(suite_text, base_text, cand_text, .None)
+    assert failures.len() == 1u64
+    assert failures[0] == "batch size changed from 128 to 256"
+}
+
+test "bench-suite json document order and floats" {
+    let suite_text = bt_suite(bt_check("cpu pass", ""))
+    let suite = bench_parse_suite_text(suite_text, "bench-suite.yaml")?
+    let baseline = bench_parse_report_text(bt_cpu_report("120000", "0.00045", "{\"packets\": 4, \"default_hits\": 1}"), "b.json", .None)?
+    let candidate = bench_parse_report_text(bt_cpu_report("90000", "0.0006", "{\"packets\": 4, \"default_hits\": 2}"), "a.json", .None)?
+    let result = bench_evaluate_reports(suite.checks[0], baseline, candidate)
+    let items: Vec<BenchCheckResult> = []
+    items.push(result)
+    let suite_result = BenchSuiteResult { suite: suite, results: items }
+    let doc = bench_suite_result_json(suite_result)
+    assert doc.starts_with("{\n  \"suite\": \"unit suite\",\n  \"description\": \"\",\n  \"path\": \"bench-suite.yaml\",\n  \"passed\": false,\n  \"checks\": 1,\n  \"failed\": 1,\n  \"results\": [\n    {\n      \"name\": \"cpu pass\",\n      \"passed\": false,\n      \"baseline_path\": \"b.json\",\n      \"candidate_path\": \"a.json\",\n      \"batch_size\": null,\n      \"thresholds\": {\n        \"max_throughput_regression\": 0.1,\n        \"max_latency_regression\": 0.1,\n        \"min_packets_per_second\": 0.0\n      },")
+    assert doc.contains("\"throughput_change_fraction\": -0.25")
+    assert doc.contains("\"mean_total_seconds\": 0.0006")
+    assert doc.contains("\"counters\": {\n          \"packets\": 4,\n          \"default_hits\": 2\n        }")
+    assert doc.contains("\"failures\": [\n        \"classification counters differ from the baseline\",")
+}
+
+test "bench-suite format_g and signed percent helpers" {
+    assert bench_format_g(95000.0) == "95000"
+    assert bench_format_g(1000000.0) == "1e+06"
+    assert bench_format_g(0.0001) == "0.0001"
+    assert bench_format_g(0.00001) == "1e-05"
+    assert bench_format_g(123456.0) == "123456"
+    assert bench_format_signed_pct(0.05) == "+5.0%"
+    assert bench_format_signed_pct(-0.25) == "-25.0%"
+}

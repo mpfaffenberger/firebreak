@@ -1,0 +1,29 @@
+{
+  "engine": "gpu-classifier",
+  "gpu": "NVIDIA GeForce RTX 3090",
+  "packets": 20000,
+  "rules_count": 120,
+  "sweeps": [
+    {
+      "batch_size": 64,
+      "throughput": {"packets_per_second": 49500000},
+      "timings_seconds": {"total": {"mean": 0.0042}}
+    },
+    {
+      "batch_size": 128,
+      "throughput": {"packets_per_second": 52500000},
+      "timings_seconds": {"total": {"mean": 0.0038}}
+    },
+    {
+      "batch_size": 256,
+      "throughput": {"packets_per_second": 53000000},
+      "timings_seconds": {"total": {"mean": 0.00365}}
+    }
+  ],
+  "counters": {
+    "packets": 20000,
+    "default_hits": 7,
+    "rules": [{"name": "tcp-syn", "hits": 19000}],
+    "batch_size_selected": 128
+  }
+}

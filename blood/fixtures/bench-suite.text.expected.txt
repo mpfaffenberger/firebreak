@@ -1,0 +1,22 @@
+Suite: golden gate (7 checks)
+Description: CPU and GPU benchmark regression suite
+PASS cpu pass (cpu-reference): throughput 120000 -> 126000 packets/s (+5.0%), latency 0.450 -> 0.420 ms (-6.7%), counters match
+FAIL cpu regress (cpu-reference): throughput 120000 -> 90000 packets/s (-25.0%), latency 0.450 -> 0.600 ms (+33.3%), counters differ
+  - classification counters differ from the baseline
+  - throughput regression 25.0% exceeds limit 10.0%
+  - mean latency regression 33.3% exceeds limit 10.0%
+  - throughput 90000.0 packets/s is below minimum 95000
+FAIL cpu floor (cpu-reference): throughput 120000 -> 126000 packets/s (+5.0%), latency 0.450 -> 0.420 ms (-6.7%), counters match
+  - throughput 126000.0 packets/s is below minimum 200000
+PASS gpu best (gpu-classifier, batch 128, NVIDIA GeForce RTX 3090): throughput 52000000 -> 54000000 packets/s (+3.8%), latency 3.850 -> 3.700 ms (-3.9%), counters match
+FAIL gpu batch 64 (gpu-classifier, batch 64, NVIDIA GeForce RTX 3090): throughput 50000000 -> 49000000 packets/s (-2.0%), latency 4.000 -> 4.100 ms (+2.5%), counters match
+  - throughput regression 2.0% exceeds limit 1.0%
+FAIL gpu auto (gpu-classifier, batch 256, NVIDIA GeForce RTX 3090): throughput 52000000 -> 53000000 packets/s (+1.9%), latency 3.850 -> 3.650 ms (-5.2%), counters match
+  - batch size changed from 128 to 256
+FAIL engine swap (gpu-classifier, batch 128, NVIDIA GeForce RTX 3090): throughput 120000 -> 52000000 packets/s (+43233.3%), latency 0.450 -> 3.850 ms (+755.6%), counters differ
+  - engine changed from cpu-reference to gpu-classifier
+  - batch size changed from None to 128
+  - classification counters differ from the baseline
+  - mean latency regression 755.6% exceeds limit 10.0%
+
+Suite failed: 2/7 checks passed

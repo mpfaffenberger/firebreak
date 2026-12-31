@@ -545,6 +545,54 @@ Known scope differences for this slice:
   exit codes and empty stdout match (`cannot write metrics file`,
   `cannot write dashboard file` and `cannot write OTLP file` prefixes match)
 
+## Phase 4a — `bench-suite` benchmark regression gate (done)
+
+- `benchsuite.blood` — `firebreak bench-suite --suite SUITE.yaml [--json]`
+  (also `-s` and `--suite=SUITE.yaml`) validates the YAML suite manifest
+  (version 1, name/description, `defaults`, per-check threshold overrides,
+  unknown-key and duplicate-name rejection, `batch_size`, relative report
+  paths resolved against the suite directory) the same way as
+  `firebreak.benchsuite` / `firebreak.cli::_run_bench_suite`
+- parses `cpu-reference` (`throughput.packets_per_second`,
+  `timings_seconds.total.mean`) and `gpu-classifier` reports (`sweeps` with a
+  positive `batch_size`, explicit `batch_size` lookup, `best_batch_size` or
+  highest-throughput sweep with Python's `(pps, -batch_size)` tie-break),
+  including `packets`/`rules_count`/`counters` validation and Python's `str()`
+  coercion for `pcap`/`rules`/`gpu`
+- evaluates engine and batch-size changes, counters deep equality (Python dict
+  semantics: key order ignored, `true == 1`), throughput/latency regression
+  limits with the `1e-12` slack and the `min_packets_per_second` floor
+- renders the text summary (`PASS`/`FAIL` lines, failure bullets, `Suite passed/failed: N/M checks passed`) and the `--json` document with Python's
+  key order, two-space `indent=2` layout (including nested `counters`
+  pretty-printing and float reprs via `push_json_f64`), and exits 0/1/2 like
+  the Python CLI
+
+Parity verification:
+
+- `blood/fixtures/bench-suite.yaml` with `bench-cpu-*` and `bench-gpu-*`
+  reports produces byte-identical LF-normalized text and `--json` output from
+  the Blood binary and `python -m firebreak bench-suite`
+  (`bench-suite.text.expected.txt`, `bench-suite.json.expected.json`), checked
+  in `tests/test_blood_port.py` together with a passing suite (exit 0), nested
+  suite paths from the repo root, `--suite=`/`-s` forms, manifest/report
+  errors (exit 2, empty stdout) and usage errors
+- `blood/benchsuite_tests.blood` covers manifest validation, report parsing,
+  sweep selection, counter equality, regression/floor failures, text/JSON
+  formatting and `format_g` helpers in memory
+- `blood check`, `blood test`, `blood lint` and `blood build firebreak.main` pass
+
+Known scope differences for the bench-suite slice:
+
+- `bench-suite` telemetry exports (`--prometheus`, `--dashboard`, `--otlp-file`)
+  are not ported yet; the Blood metric model is integer-only. Passing those flags
+  exits 2 like a usage error instead of writing exports
+- `bench` and `gpu-bench` report generation remain follow-ups; report parsing
+  accepts any JSON document matching the Python schema. Non-ASCII strings in
+  `counters` encode as UTF-8 instead of Python's `\uXXXX` escapes, and Python
+  accepts integers beyond `i64` where Blood reports a validation error. Usage/error
+  wording differs from Python's argparse and OS error messages while exit codes
+  and stdout parity hold
+
 ## Next Blood slices
 
 1. `scan --engine gpu`, `--serve` / `--otlp-endpoint` exporter modes, the

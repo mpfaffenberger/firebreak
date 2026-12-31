@@ -6,6 +6,10 @@ repeatable pass/fail gate. A small YAML suite manifest pairs each baseline
 report with a candidate report and the thresholds that candidate must stay
 within.
 
+The manifest validation, report evaluation and text/`--json` output are also
+ported to Blood (`blood/benchsuite.blood`, `firebreak bench-suite --suite FILE
+[--json]`); the `bench-suite` telemetry exports remain Python-only for now.
+
 ## Suite manifest
 
 ```yaml
