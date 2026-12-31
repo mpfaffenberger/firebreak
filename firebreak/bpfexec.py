@@ -447,6 +447,7 @@ def execute_bpf_load(
     plan: BpfXdpLoadPlan,
     *,
     program: bytes | bytearray | None = None,
+    program_for_map_fd: Callable[[int], bytes | bytearray] | None = None,
     syscall: SyscallFn | None = None,
     close_fd: CloseFn | None = None,
 ) -> BpfLoadSession:
@@ -457,6 +458,14 @@ def execute_bpf_load(
     ``BPF_MAP_CREATE`` -> ``BPF_PROG_LOAD`` -> ``BPF_LINK_CREATE`` with the
     fds the kernel returns. ``program`` defaults to the bytes the plan was
     built from; it must be exactly ``plan.program_size`` bytes.
+
+    ``program_for_map_fd``, when given, is called with the ``map_fd``
+    returned by ``BPF_MAP_CREATE`` and must return replacement instruction
+    bytes of exactly ``plan.program_size`` length. The buffer the kernel
+    reads during ``BPF_PROG_LOAD`` is rewritten in place with those bytes,
+    which lets a caller patch the map fd into ``BPF_PSEUDO_MAP_FD`` map
+    references before loading. A callback error or wrong-sized result rolls
+    back the map fd like any other failed step.
 
     ``syscall`` defaults to :class:`LinuxBpfSyscall` (so calling this on a
     non-Linux host without a simulated syscall raises
@@ -474,6 +483,8 @@ def execute_bpf_load(
         syscall = LinuxBpfSyscall()
     if not callable(syscall):
         raise ValueError("syscall must be callable")
+    if program_for_map_fd is not None and not callable(program_for_map_fd):
+        raise ValueError("program_for_map_fd must be callable")
     if close_fd is None:
         close_fd = os.close
 
@@ -503,6 +514,22 @@ def execute_bpf_load(
         )
         calls.append(map_call)
         opened.append(map_fd)
+
+        if program_for_map_fd is not None:
+            patched = program_for_map_fd(map_fd)
+            if not isinstance(patched, (bytes, bytearray)):
+                raise ValueError(
+                    "program_for_map_fd must return bytes, got "
+                    f"{type(patched).__name__}"
+                )
+            patched_data = bytes(patched)
+            if len(patched_data) != plan.program_size:
+                raise ValueError(
+                    f"patched program is {len(patched_data)} bytes but the "
+                    f"plan expects {plan.program_size} bytes"
+                )
+            ctypes.memmove(insns_addr, patched_data, len(patched_data))
+            data = patched_data
 
         prog_attr = replace(
             plan.prog_load_attr(), insns=insns_addr, license=license_addr

@@ -667,3 +667,59 @@ def test_cli_bpf_exec_requires_linux(capsys, tmp_path):
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "requires Linux" in captured.err or "require Linux" in captured.err
+
+
+def test_execute_bpf_load_program_for_map_fd_patches_instructions():
+    kernel = FakeKernel()
+    plan = make_plan(program=make_program(2))
+    patched = bytes([0xAA] * 8 + [0xBB] * 8)
+    seen = []
+
+    def patch(map_fd):
+        seen.append(map_fd)
+        return patched
+
+    session = bpfexec.execute_bpf_load(
+        plan, program_for_map_fd=patch, syscall=kernel, close_fd=Closer()
+    )
+    assert seen == [session.map_fd]
+    program = kernel.programs[session.prog_fd]
+    assert program["insns"] == patched
+    assert session.program == patched
+    assert session.insns_size == len(patched)
+    session.close()
+
+
+def test_execute_bpf_load_program_for_map_fd_errors_roll_back():
+    kernel = FakeKernel()
+    closer = Closer()
+    plan = make_plan(program=make_program(2))
+    with pytest.raises(ValueError) as exc_info:
+        bpfexec.execute_bpf_load(
+            plan,
+            program_for_map_fd=lambda map_fd: b"short",
+            syscall=kernel,
+            close_fd=closer,
+        )
+    assert "patched program" in str(exc_info.value)
+    assert len(kernel.maps) == 1
+    assert closer.closed == list(kernel.maps)
+    assert kernel.programs == {}
+    with pytest.raises(ValueError):
+        bpfexec.execute_bpf_load(
+            plan,
+            program_for_map_fd="not-callable",
+            syscall=kernel,
+            close_fd=closer,
+        )
+    assert len(kernel.maps) == 1
+    with pytest.raises(ValueError):
+        bpfexec.execute_bpf_load(
+            plan,
+            program_for_map_fd=lambda map_fd: "text",
+            syscall=kernel,
+            close_fd=closer,
+        )
+    assert len(kernel.maps) == 2
+    assert len(closer.closed) == 2
+    assert kernel.programs == {}
