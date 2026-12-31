@@ -1,0 +1,210 @@
+{
+  "engine": "cpu-flow-table",
+  "pcap": "blood/fixtures/sample-ns-be.pcap",
+  "packets": 5,
+  "unparsed": 0,
+  "flows_created": 5,
+  "flows_expired": 0,
+  "flows_closed": 0,
+  "flows_active": 5,
+  "active_states": {
+    "new": 4,
+    "established": 1,
+    "closing": 0,
+    "closed": 0
+  },
+  "updates": [
+    {
+      "index": 0,
+      "timestamp": "1700000000.000000001",
+      "protocol": "udp",
+      "src": "10.0.0.5",
+      "src_port": 53000,
+      "dst": "8.8.8.8",
+      "dst_port": 53,
+      "direction": "reverse",
+      "created": true,
+      "state": "new",
+      "tcp_state": null,
+      "flow_hash": "0x39baa25e5396ac08",
+      "expired": []
+    },
+    {
+      "index": 1,
+      "timestamp": "1700000001.000123456",
+      "protocol": "tcp",
+      "src": "10.0.1.2",
+      "src_port": 40000,
+      "dst": "93.184.216.34",
+      "dst_port": 443,
+      "direction": "forward",
+      "created": true,
+      "state": "new",
+      "tcp_state": "syn_sent",
+      "flow_hash": "0xa758ff8843d31980",
+      "expired": []
+    },
+    {
+      "index": 2,
+      "timestamp": "1700000002.000999999",
+      "protocol": "tcp",
+      "src": "10.0.2.3",
+      "src_port": 39999,
+      "dst": "93.184.216.34",
+      "dst_port": 443,
+      "direction": "forward",
+      "created": true,
+      "state": "established",
+      "tcp_state": "established",
+      "flow_hash": "0xc522b0701530b374",
+      "expired": []
+    },
+    {
+      "index": 3,
+      "timestamp": "1700000003.000500000",
+      "protocol": "tcp",
+      "src": "10.0.3.4",
+      "src_port": 5000,
+      "dst": "1.2.3.4",
+      "dst_port": 22,
+      "direction": "reverse",
+      "created": true,
+      "state": "new",
+      "tcp_state": "syn_sent",
+      "flow_hash": "0xbbd5c1046a82f31f",
+      "expired": []
+    },
+    {
+      "index": 4,
+      "timestamp": "1700000004.000000007",
+      "protocol": "icmp",
+      "src": "10.0.0.1",
+      "src_port": null,
+      "dst": "10.0.0.2",
+      "dst_port": null,
+      "direction": "forward",
+      "created": true,
+      "state": "new",
+      "tcp_state": null,
+      "flow_hash": "0x467e9c64e132d82f",
+      "expired": []
+    }
+  ],
+  "flows": [
+    {
+      "protocol": "udp",
+      "a": {
+        "ip": "8.8.8.8",
+        "port": 53
+      },
+      "b": {
+        "ip": "10.0.0.5",
+        "port": 53000
+      },
+      "initiator": "b",
+      "state": "new",
+      "tcp_state": null,
+      "packets": 1,
+      "forward_packets": 0,
+      "reverse_packets": 1,
+      "bytes": 44,
+      "forward_bytes": 0,
+      "reverse_bytes": 44,
+      "flow_hash": "0x39baa25e5396ac08",
+      "first_seen": 1700000000.0,
+      "last_seen": 1700000000.0
+    },
+    {
+      "protocol": "tcp",
+      "a": {
+        "ip": "10.0.1.2",
+        "port": 40000
+      },
+      "b": {
+        "ip": "93.184.216.34",
+        "port": 443
+      },
+      "initiator": "a",
+      "state": "new",
+      "tcp_state": "syn_sent",
+      "packets": 1,
+      "forward_packets": 1,
+      "reverse_packets": 0,
+      "bytes": 54,
+      "forward_bytes": 54,
+      "reverse_bytes": 0,
+      "flow_hash": "0xa758ff8843d31980",
+      "first_seen": 1700000001.0001235,
+      "last_seen": 1700000001.0001235
+    },
+    {
+      "protocol": "tcp",
+      "a": {
+        "ip": "10.0.2.3",
+        "port": 39999
+      },
+      "b": {
+        "ip": "93.184.216.34",
+        "port": 443
+      },
+      "initiator": "a",
+      "state": "established",
+      "tcp_state": "established",
+      "packets": 1,
+      "forward_packets": 1,
+      "reverse_packets": 0,
+      "bytes": 54,
+      "forward_bytes": 54,
+      "reverse_bytes": 0,
+      "flow_hash": "0xc522b0701530b374",
+      "first_seen": 1700000002.001,
+      "last_seen": 1700000002.001
+    },
+    {
+      "protocol": "tcp",
+      "a": {
+        "ip": "1.2.3.4",
+        "port": 22
+      },
+      "b": {
+        "ip": "10.0.3.4",
+        "port": 5000
+      },
+      "initiator": "b",
+      "state": "new",
+      "tcp_state": "syn_sent",
+      "packets": 1,
+      "forward_packets": 0,
+      "reverse_packets": 1,
+      "bytes": 54,
+      "forward_bytes": 0,
+      "reverse_bytes": 54,
+      "flow_hash": "0xbbd5c1046a82f31f",
+      "first_seen": 1700000003.0005,
+      "last_seen": 1700000003.0005
+    },
+    {
+      "protocol": "icmp",
+      "a": {
+        "ip": "10.0.0.1",
+        "port": null
+      },
+      "b": {
+        "ip": "10.0.0.2",
+        "port": null
+      },
+      "initiator": "a",
+      "state": "new",
+      "tcp_state": null,
+      "packets": 1,
+      "forward_packets": 1,
+      "reverse_packets": 0,
+      "bytes": 42,
+      "forward_bytes": 42,
+      "reverse_bytes": 0,
+      "flow_hash": "0x467e9c64e132d82f",
+      "first_seen": 1700000004.0,
+      "last_seen": 1700000004.0
+    }
+  ]
+}

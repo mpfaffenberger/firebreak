@@ -281,7 +281,8 @@ follow-ups.
 - [x] Double-buffered rule reload: generations, rollback and `pcap --reload
       INDEX=FILE` (text and `--json` documents) with per-generation summaries
       in `blood/`.
-- [ ] `flows --json` output parity.
+- [x] `flows --json` output parity in `blood/main.blood` (Python differential
+      fixtures and in-memory Blood tests).
 - [x] Phase 3: CPU payload signature scanner in `blood/signatures.blood`
       (YAML model/parser/validation, literal `content`/`hex` and byte-regex
       matching, header predicates, scanner counters/summary) with Python-oracle

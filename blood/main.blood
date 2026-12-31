@@ -256,7 +256,7 @@ fn sort_reload_specs(mut specs: Vec<ReloadSpec>) {
 
 fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(
-        "usage: firebreak pcap --rules RULES.yaml [--json] [--reload INDEX=FILE]... PCAPFILE\n       firebreak flows PCAPFILE"
+        "usage: firebreak pcap --rules RULES.yaml [--json] [--reload INDEX=FILE]... PCAPFILE\n       firebreak flows [--json] PCAPFILE"
     )
 }
 
@@ -365,16 +365,229 @@ pub fn run_flows_text(move packets: Vec<Packet>) -> str {
     out
 }
 
+/// Render a 64-bit hash as the Python reference does: "0x%016x".
+fn push_json_hash(mut out: std.bytes.Bytes, value: u64) {
+    out.push_str("\"0x")
+    let digits: str = "0123456789abcdef"
+    for i in 0..16u64 {
+        let shift: u64 = 60u64 - i * 4u64
+        let nibble: u64 = (value >> shift) & 15u64
+        out.push_byte(digits.byte(nibble))
+    }
+    out.push_byte(34u8)
+}
+
+/// Push one exponent digit run the way Python's repr zero-pads it to two digits.
+fn push_json_exponent_digits(mut out: std.bytes.Bytes, digits: str) {
+    if digits.len() < 2u64 {
+        out.push_str("0")
+    }
+    out.push_str(digits)
+}
+
+/// Push a float the way Python's `json.dumps` does (shortest round-trip repr,
+/// with a signed, at-least-two-digit exponent when the value uses one).
+fn push_json_f64(mut out: std.bytes.Bytes, value: f64) {
+    let text: str = std.text.show(value)
+    if !text.contains("e") {
+        out.push_str(text)
+        return
+    }
+    let at: u64 = std.text.find(text, "e") ?? 0u64
+    out.push_str(text[0..at])
+    out.push_str("e")
+    let rest: str = text[at + 1u64..text.len()]
+    if rest.len() > 0u64 && rest.byte(0) == '-' {
+        out.push_str("-")
+        push_json_exponent_digits(mut out, rest[1u64..rest.len()])
+    } else if rest.len() > 0u64 && rest.byte(0) == '+' {
+        out.push_str("+")
+        push_json_exponent_digits(mut out, rest[1u64..rest.len()])
+    } else {
+        out.push_str("+")
+        push_json_exponent_digits(mut out, rest)
+    }
+}
+
+/// One flow update object, matching `firebreak.flowtable.flow_update_to_dict`.
+fn push_json_flow_update(mut out: std.bytes.Bytes, update: FlowUpdate, packet: Packet) {
+    out.push_str("    {\n      \"index\": ")
+    out.push_u64(packet.index)
+    out.push_str(",\n      \"timestamp\": ")
+    push_json_string(mut out, timestamp_text(packet))
+    out.push_str(",\n      \"protocol\": ")
+    push_json_string(mut out, protocol_name(packet.protocol))
+    out.push_str(",\n      \"src\": ")
+    push_json_string(mut out, ipv4_text(packet.src_ip))
+    out.push_str(",\n      \"src_port\": ")
+    push_json_port(mut out, packet.src_port)
+    out.push_str(",\n      \"dst\": ")
+    push_json_string(mut out, ipv4_text(packet.dst_ip))
+    out.push_str(",\n      \"dst_port\": ")
+    push_json_port(mut out, packet.dst_port)
+    out.push_str(",\n      \"direction\": ")
+    push_json_string(mut out, update.direction.text())
+    out.push_str(",\n      \"created\": ")
+    if update.created {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+    out.push_str(",\n      \"state\": ")
+    push_json_string(mut out, update.state.text())
+    out.push_str(",\n      \"tcp_state\": ")
+    if update.tcp_state is .Some(ts) {
+        push_json_string(mut out, ts.text())
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\n      \"flow_hash\": ")
+    push_json_hash(mut out, update.key.hash())
+    out.push_str(",\n      \"expired\": ")
+    let expired_count: u64 = update.expired.len()
+    if expired_count == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..expired_count {
+            out.push_str("        ")
+            push_json_string(mut out, update.expired[i].text())
+            if i + 1u64 < expired_count {
+                out.push_str(",")
+            }
+            out.push_str("\n")
+        }
+        out.push_str("      ]")
+    }
+    out.push_str("\n    }")
+}
+
+/// One flow entry object, matching `firebreak.flowtable.flow_entry_to_dict`.
+fn push_json_flow_entry(mut out: std.bytes.Bytes, entry: FlowEntry) {
+    out.push_str("    {\n      \"protocol\": ")
+    push_json_string(mut out, flow_protocol_name(entry.key.protocol))
+    out.push_str(",\n      \"a\": {\n        \"ip\": ")
+    push_json_string(mut out, ipv4_text(entry.key.a.ip))
+    out.push_str(",\n        \"port\": ")
+    push_json_port(mut out, entry.key.a.port)
+    out.push_str("\n      },\n      \"b\": {\n        \"ip\": ")
+    push_json_string(mut out, ipv4_text(entry.key.b.ip))
+    out.push_str(",\n        \"port\": ")
+    push_json_port(mut out, entry.key.b.port)
+    out.push_str("\n      },\n      \"initiator\": ")
+    if entry.initiator_forward {
+        push_json_string(mut out, "a")
+    } else {
+        push_json_string(mut out, "b")
+    }
+    out.push_str(",\n      \"state\": ")
+    push_json_string(mut out, entry.state.text())
+    out.push_str(",\n      \"tcp_state\": ")
+    if entry.tcp_state is .Some(ts) {
+        push_json_string(mut out, ts.text())
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\n      \"packets\": ")
+    out.push_u64(entry.packets)
+    out.push_str(",\n      \"forward_packets\": ")
+    out.push_u64(entry.forward_packets)
+    out.push_str(",\n      \"reverse_packets\": ")
+    out.push_u64(entry.reverse_packets)
+    out.push_str(",\n      \"bytes\": ")
+    out.push_u64(entry.bytes)
+    out.push_str(",\n      \"forward_bytes\": ")
+    out.push_u64(entry.forward_bytes)
+    out.push_str(",\n      \"reverse_bytes\": ")
+    out.push_u64(entry.reverse_bytes)
+    out.push_str(",\n      \"flow_hash\": ")
+    push_json_hash(mut out, entry.key.hash())
+    out.push_str(",\n      \"first_seen\": ")
+    push_json_f64(mut out, entry.first_seen)
+    out.push_str(",\n      \"last_seen\": ")
+    push_json_f64(mut out, entry.last_seen)
+    out.push_str("\n    }")
+}
+
+/// Offline flow replay with the `--json` document shape of the Python reference
+/// (`firebreak flows --json`, pretty-printed with two-space indents).
+pub fn run_flows_json(move packets: Vec<Packet>, pcap_path: str) -> str {
+    let table: FlowTable = FlowTable.with_default_timeouts()
+    let updates = std.bytes.Bytes.new()
+    let update_count: u64 = 0
+    let count: u64 = packets.len()
+    for i in 0..count {
+        let packet: Packet = packets[i]
+        let maybe: Option<FlowUpdate> = table.process_packet(packet)
+        if maybe is .Some(update) {
+            if update_count > 0u64 {
+                updates.push_str(",\n")
+            }
+            push_json_flow_update(mut updates, update, packets[i])
+            update_count += 1u64
+        }
+    }
+    let summary: FlowSummary = table.summary()
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"engine\": \"cpu-flow-table\",\n  \"pcap\": ")
+    push_json_string(mut out, pcap_path)
+    out.push_str(",\n  \"packets\": ")
+    out.push_u64(summary.packets)
+    out.push_str(",\n  \"unparsed\": ")
+    out.push_u64(summary.unparsed)
+    out.push_str(",\n  \"flows_created\": ")
+    out.push_u64(summary.flows_created)
+    out.push_str(",\n  \"flows_expired\": ")
+    out.push_u64(summary.flows_expired)
+    out.push_str(",\n  \"flows_closed\": ")
+    out.push_u64(summary.flows_closed)
+    out.push_str(",\n  \"flows_active\": ")
+    out.push_u64(summary.flows_active)
+    out.push_str(",\n  \"active_states\": {\n    \"new\": ")
+    out.push_u64(summary.active_new)
+    out.push_str(",\n    \"established\": ")
+    out.push_u64(summary.active_established)
+    out.push_str(",\n    \"closing\": ")
+    out.push_u64(summary.active_closing)
+    out.push_str(",\n    \"closed\": ")
+    out.push_u64(summary.active_closed)
+    out.push_str("\n  },\n  \"updates\": ")
+    if update_count == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        out.push_str(std.text.from_utf8_lossy(std.bytes.Bytes.view_of(updates)))
+        out.push_str("\n  ]")
+    }
+    let flow_count: u64 = table.all_flows.len()
+    out.push_str(",\n  \"flows\": ")
+    if flow_count == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..flow_count {
+            let entry: FlowEntry = table.all_flows[i]
+            push_json_flow_entry(mut out, entry)
+            if i + 1u64 < flow_count {
+                out.push_str(",")
+            }
+            out.push_str("\n")
+        }
+        out.push_str("  ]")
+    }
+    out.push_str("\n}\n")
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}
+
 fn run_flows(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
     let pcap_path: Option<str> = .None
+    let want_json: bool = false
     let i: u64 = 1u64
     while i < args.len() {
         let arg: str = args[i]
         if arg == "--json" {
-            fail CliError {
-                msg: "--json is not supported by the Blood CLI yet",
-                code: 2u8,
-            }
+            want_json = true
+            i += 1u64
         } else if arg.len() > 1u64 && arg.byte(0) == '-' && arg.byte(1) == '-' {
             usage()
             return 2u8
@@ -399,7 +612,11 @@ fn run_flows(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { C
     let packets: Vec<Packet> = parse_pcap_bytes(data) catch {
         PcapError { msg } => fail CliError { msg: msg, code: 2u8 },
     }
-    let text: str = run_flows_text(move packets)
+    let text: str = if want_json {
+        run_flows_json(move packets, pcap_file)
+    } else {
+        run_flows_text(move packets)
+    }
     std.sys.Stdio.write_out(text) catch {
         std.sys.IoError { .. } => fail CliError {
             msg: "cannot write output",
