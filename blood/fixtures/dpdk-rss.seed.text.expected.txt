@@ -1,0 +1,6 @@
+DPDK RSS hash update: port 2, 2 hash function(s), key 40 bytes
+key: e859100c525d5ee716cc0deee29bfca39e1dda6d35cc6cc1b7aed41cf22484916c7e369ddea84b3d
+hash functions: tcp-ipv4, udp-ipv4 (0x30)
+call: rte_eth_dev_rss_hash_update(port_id=2, rss_conf=<24 bytes>, rss_key_len=40, rss_hf=0x30)
+rss_conf: 000000000000000028000000000000003000000000000000
+read-back: rte_eth_dev_rss_hash_conf_get(port_id=2, rss_key=40 bytes)

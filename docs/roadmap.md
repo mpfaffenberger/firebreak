@@ -336,6 +336,11 @@ follow-ups.
       backpressure, fault quarantine/reset, batch-boundary reloads) and the
       CPU `firebreak live-apply` text/`--json` CLI in `blood/livepath.blood`
       with Python-oracle parity fixtures and in-memory Blood tests.
+- [x] `firebreak dpdk-rss` DPDK RSS hash update planner in
+      `blood/dpdkrss.blood` (RSS flag parsing/formatting, `rte_eth_rss_conf`
+      pack/unpack, deterministic and OS-random keys, plan validation,
+      text/`--json` output) with Python differential fixtures and in-memory
+      Blood tests.
 - [ ] Live-path telemetry exports (`--prometheus`/`--dashboard`/`--otlp-file`/
       `--serve`), `ingest` ingress ring, executor models and the GPU batch path.
 

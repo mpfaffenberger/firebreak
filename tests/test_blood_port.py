@@ -1,3 +1,4 @@
+import json
 import os
 import pathlib
 import re
@@ -3488,3 +3489,161 @@ def test_blood_cli_live_gpu_engine_is_reported_as_out_of_scope(blood_exe):
     assert "GPU engine is not available" in result.stderr.decode(
         "utf-8", errors="replace"
     )
+
+DPDK_RSS_CASES = [
+    ([], "dpdk-rss.default"),
+    (["--key-seed", "rotate-2026", "--port", "2"], "dpdk-rss.seed"),
+    (
+        [
+            "--key-seed",
+            "steer-2026",
+            "--port",
+            "3",
+            "--rss-hash",
+            "ipv4,tcp-ipv4,tcp-ipv6",
+            "--rss-caps",
+            "ipv4,tcp-ipv4,tcp-ipv6,udp-ipv4",
+        ],
+        "dpdk-rss.caps",
+    ),
+    (
+        [
+            "--rss-key",
+            "aa" * 40,
+            "--port",
+            "1",
+            "--rss-hash",
+            "ipv4,tcp-ipv4,udp-ipv4",
+        ],
+        "dpdk-rss.key",
+    ),
+]
+
+
+def _run_dpdk_rss(cmd, extra):
+    return subprocess.run(
+        cmd + ["dpdk-rss"] + extra, cwd=ROOT, capture_output=True
+    )
+
+
+@pytest.mark.parametrize("extra_args,slug", DPDK_RSS_CASES)
+@pytest.mark.parametrize("json_output", [False, True], ids=["text", "json"])
+def test_blood_cli_dpdk_rss_matches_python_reference_and_golden(
+    extra_args, slug, json_output, blood_exe
+):
+    suffix = ".json.expected.json" if json_output else ".text.expected.txt"
+    extra = extra_args + (["--json"] if json_output else [])
+    expected = _normalize_newlines(
+        (FIXTURES / (slug + suffix)).read_text(encoding="utf-8")
+    )
+    outputs = []
+    for cmd in ([sys.executable, "-m", "firebreak"], [str(blood_exe)]):
+        result = _run_dpdk_rss(cmd, extra)
+        assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+        outputs.append(_normalize_newlines(result.stdout.decode("utf-8")))
+    assert outputs[0] == outputs[1] == expected
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["--port=7", "--json"],
+        ["--port", "+3"],
+        ["--port", "-0"],
+        ["--rss-key", " ".join(["aa"] * 40), "--json"],
+        ["--rss-key", ":".join(["AA"] * 40), "--json"],
+        ["--rss-key", "aa".join([" "] * 40) + "aa", "--json"],
+        ["--rss-hash", " tcp-ipv4 , udp-ipv4 ", "--json"],
+        ["--rss-hash", "IPv4,Frag_IPv4"],
+        ["--rss-hash", "ipv4,tcp_ipv4,ipv6,other-ipv6"],
+        [
+            "--rss-hash",
+            "tcp-ipv4",
+            "--rss-caps",
+            "tcp-ipv4,ipv6,other-ipv6",
+            "--json",
+        ],
+        ["--rss-hash=tcp-ipv4,udp-ipv4", "--json"],
+        ["--key-seed=rotate-2026", "--json"],
+        ["--rss-caps=tcp-ipv4,udp-ipv4", "--port", "31"],
+    ],
+)
+def test_blood_cli_dpdk_rss_flag_forms_match_python(extra, blood_exe):
+    outputs = []
+    for cmd in ([sys.executable, "-m", "firebreak"], [str(blood_exe)]):
+        result = _run_dpdk_rss(cmd, extra)
+        assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+        outputs.append(_normalize_newlines(result.stdout.decode("utf-8")))
+    assert outputs[0] == outputs[1]
+
+
+DPDK_RSS_ERRORS = [
+    (["--rss-key", "none"], b"40-byte hex RSS key"),
+    (["--rss-key", "zz"], b"40-byte hex RSS key"),
+    (["--rss-key", "aa"], b"40-byte hex RSS key"),
+    (["--rss-key", "aa" * 40 + "a"], b"40-byte hex RSS key"),
+    (["--rss-key="], b"40-byte hex RSS key"),
+    (["--rss-hash", "none"], b"at least one hash function"),
+    (["--rss-hash="], b"at least one hash function"),
+    (["--rss-caps="], b"not supported by the port"),
+    (["--rss-hash", "tcp-ipv4", "--rss-caps", "ipv4"], b"not supported by the port"),
+    (["--rss-hash", "tcp-ipv4", "--rss-caps", "none"], b"not supported by the port"),
+    (["--rss-hash", "tcp-ipv4,"], b"empty flag"),
+    (["--rss-hash", "bogus"], b"unknown flag"),
+    (["--rss-caps", "bogus"], b"unknown flag"),
+    (["--port", "32"], b"port_id must be below 32"),
+    (["--port", "-1"], b"non-negative integer"),
+    (["--port", "abc"], b"non-negative integer"),
+    (["--port=abc"], b"non-negative integer"),
+    (["--port="], b"non-negative integer"),
+    (["--key-seed", ""], b"seed must be a non-empty string"),
+    (["--key-seed="], b"seed must be a non-empty string"),
+    (["--rss-key", "aa" * 40, "--key-seed", "x"], b"not allowed with"),
+    (["--key-seed", "x", "--rss-key", "aa" * 40], b"not allowed with"),
+    (["--random-key", "--rss-key", "aa" * 40], b"not allowed with"),
+    (["--key-seed", "x", "--random-key"], b"not allowed with"),
+    (["--bogus"], b"usage:"),
+    (["--port"], b"usage:"),
+    (["--rss-hash"], b"usage:"),
+    (["--rss-key"], b"usage:"),
+    (["--key-seed"], b"usage:"),
+    (["extra"], b"usage:"),
+]
+
+
+@pytest.mark.parametrize("extra,fragment", DPDK_RSS_ERRORS)
+def test_blood_cli_dpdk_rss_errors_match_python_exit_code(
+    extra, fragment, blood_exe
+):
+    for cmd in ([sys.executable, "-m", "firebreak"], [str(blood_exe)]):
+        result = _run_dpdk_rss(cmd, extra)
+        assert result.returncode == 2, (extra, result.stderr)
+        assert result.stdout == b"", extra
+        assert fragment in result.stderr, (extra, result.stderr)
+
+
+def test_blood_cli_dpdk_rss_random_key_matches_python_shape(blood_exe):
+    normalized_docs = []
+    for cmd in ([sys.executable, "-m", "firebreak"], [str(blood_exe)]):
+        seen = set()
+        for _ in range(2):
+            result = _run_dpdk_rss(cmd, ["--random-key", "--json"])
+            assert result.returncode == 0, result.stderr.decode(
+                "utf-8", errors="replace"
+            )
+            doc = json.loads(result.stdout.decode("utf-8"))
+            key = doc["rss_key_hex"]
+            assert len(key) == 80
+            assert all(c in "0123456789abcdef" for c in key)
+            assert doc["rss_key_len"] == 40
+            assert doc["step"]["arguments"]["rss_key_hex"] == key
+            assert doc["steps"][0]["arguments"]["rss_key_hex"] == key
+            seen.add(key)
+            normalized_docs.append(
+                json.loads(json.dumps(doc).replace(key, "<key>"))
+            )
+        assert len(seen) == 2
+    assert normalized_docs[0] == normalized_docs[1]
+    assert normalized_docs[2] == normalized_docs[3]
+    assert normalized_docs[0] == normalized_docs[2]
+
