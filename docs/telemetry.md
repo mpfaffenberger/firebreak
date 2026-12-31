@@ -49,6 +49,13 @@ Counters always end in `_total`; gauges do not.
 | `fault_batches` | `firebreak_live_fault_batches_total` | counter |
 | `fault_packets` | `firebreak_live_fault_packets_total` | counter |
 | `recovered_batches` | `firebreak_live_recovered_batches_total` | counter |
+| `consecutive_faults` | `firebreak_live_consecutive_faults` | gauge |
+| `max_consecutive_faults` | `firebreak_live_max_consecutive_faults` | gauge |
+| `quarantined` | `firebreak_live_quarantined` | gauge |
+| `quarantine_events` | `firebreak_live_quarantine_events_total` | counter |
+| `quarantine_batches` | `firebreak_live_quarantine_batches_total` | counter |
+| `quarantine_packets` | `firebreak_live_quarantine_packets_total` | counter |
+| `quarantine_resets` | `firebreak_live_quarantine_resets_total` | counter |
 | `invalid_action_packets` | `firebreak_live_invalid_action_packets_total` | counter |
 | `unparsed_frames` | `firebreak_live_unparsed_frames_total` | counter |
 | `missing_verdict_packets` | `firebreak_live_missing_verdict_packets_total` | counter |
@@ -161,7 +168,7 @@ use an IPv6 socket automatically. Request logging is suppressed.
 
 ```
 firebreak live-apply --rules RULES.yaml [--engine cpu|gpu] [--batch-size N]
-    [--max-inflight N] [--threads N] [--json]
+    [--max-inflight N] [--quarantine-after N] [--threads N] [--json]
     [--prometheus FILE] [--dashboard FILE]
     [--serve [HOST:]PORT [--serve-seconds N]] PCAP
 ```

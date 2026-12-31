@@ -47,7 +47,10 @@ Phase 4 has started with the fail-closed live verdict application stage
 pass/drop enforcement plus log/mark flags, anything unexpected (unknown
 actions, unparsed frames, missing or mis-indexed verdicts, classifier faults)
 drops, batches move through a bounded queue that signals backpressure instead
-of growing, and fault/recovery counters are exposed. Both the CPU reference
+of growing, and fault/recovery counters are exposed. An opt-in
+consecutive-fault threshold (`max_consecutive_faults`, `--quarantine-after N`)
+latches persistent classifier failures into fail-closed quarantine until
+`reset()`. Both the CPU reference
 and the GPU rule tables can back the stage. The bounded ingress ring and
 pcap source contract (`firebreak.ingest`, `firebreak ingest`) defines what
 an AF_XDP/DPDK adapter plugs into and exercises it end to end. The

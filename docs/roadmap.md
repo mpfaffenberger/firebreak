@@ -56,8 +56,11 @@ and tested offline in `firebreak.dpdk` / `firebreak dpdk-replay` against the
 CPU reference and the RTX 3090 GPU engine (see [dpdk.md](dpdk.md)).
 Threaded producer/consumer ingestion is implemented in `firebreak.threaded` /
 `firebreak ingest --pipeline threaded` (see
-[threaded-ingest.md](threaded-ingest.md)). Attaching either model to real
-AF_XDP/DPDK sockets and kernel verdict application are still open.
+[threaded-ingest.md](threaded-ingest.md)). An opt-in consecutive-fault
+quarantine latch in `firebreak.livepath` (`max_consecutive_faults`,
+`live-apply --quarantine-after N`) halts repeated classifier faults and drops
+quarantined batches fail-closed until `reset()`. Attaching either model to
+real AF_XDP/DPDK sockets and kernel verdict application are still open.
 
 ## Phase 5 — Ecosystem
 

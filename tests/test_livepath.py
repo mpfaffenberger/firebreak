@@ -18,6 +18,7 @@ from firebreak.livepath import (
     REASON_INVALID_ACTION,
     REASON_MISMATCHED_VERDICT,
     REASON_MISSING_VERDICT,
+    REASON_QUARANTINE,
     REASON_RULE,
     REASON_UNPARSED,
     CpuBatchClassifier,
@@ -435,3 +436,167 @@ def test_live_apply_cli_missing_pcap(tmp_path, capsys):
     captured = capsys.readouterr()
     assert rc == 1
     assert "cannot read pcap file" in captured.err
+
+
+def test_consecutive_faults_latch_quarantine_until_reset():
+    ruleset = parse_rules_text(RULES)
+    real = CpuBatchClassifier(ruleset)
+
+    class _Flaky:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def classify_batch(self, frames):
+            self.calls += 1
+            if self.calls <= 2:
+                raise RuntimeError(f"fault {self.calls}")
+            return real.classify_batch(frames)
+
+    classifier = _Flaky()
+    frames = _fixture_frames()
+    path = LivePath(classifier, max_consecutive_faults=2)
+    first = path.process_batch(frames[:2])
+    assert [(d.action, d.reason, d.log) for d in first] == [
+        (DROP, REASON_FAULT, True),
+        (DROP, REASON_FAULT, True),
+    ]
+    assert path.quarantined is False
+    assert path.consecutive_faults == 1
+    metrics = path.metrics()
+    assert metrics["quarantined"] == 0
+    assert metrics["quarantine_events"] == 0
+
+    second = path.process_batch(frames[2:4])
+    assert [d.reason for d in second] == [REASON_FAULT, REASON_FAULT]
+    assert path.quarantined is True
+    assert path.consecutive_faults == 2
+    metrics = path.metrics()
+    assert metrics["quarantined"] == 1
+    assert metrics["max_consecutive_faults"] == 2
+    assert metrics["quarantine_events"] == 1
+    assert classifier.calls == 2
+
+    third = path.process_batch(frames[4:])
+    assert [
+        (d.index, d.action, d.reason, d.verdict_action, d.log)
+        for d in third
+    ] == [(4, DROP, REASON_QUARANTINE, None, True)]
+    assert classifier.calls == 2
+    metrics = path.metrics()
+    assert metrics["batches"] == 3
+    assert metrics["packets"] == 5
+    assert metrics["fault_batches"] == 2
+    assert metrics["fault_packets"] == 4
+    assert metrics["recovered_batches"] == 0
+    assert metrics["quarantine_batches"] == 1
+    assert metrics["quarantine_packets"] == 1
+    assert metrics["quarantine_events"] == 1
+
+    assert path.reset() is True
+    assert path.quarantined is False
+    assert path.consecutive_faults == 0
+    assert path.reset() is False
+    metrics = path.metrics()
+    assert metrics["quarantine_resets"] == 1
+    assert metrics["quarantined"] == 0
+
+    recovered = path.process_batch(frames[:3])
+    assert [d.action for d in recovered] == [PASS, DROP, PASS]
+    assert classifier.calls == 3
+    metrics = path.metrics()
+    assert metrics["recovered_batches"] == 1
+    assert metrics["quarantine_batches"] == 1
+
+
+def test_success_resets_consecutive_fault_streak():
+    ruleset = parse_rules_text(RULES)
+    real = CpuBatchClassifier(ruleset)
+    outcomes = ["fault", "ok", "fault", "fault"]
+
+    class _Scripted:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def classify_batch(self, frames):
+            outcome = outcomes[self.calls]
+            self.calls += 1
+            if outcome == "fault":
+                raise RuntimeError("boom")
+            return real.classify_batch(frames)
+
+    frames = _fixture_frames()[:2]
+    path = LivePath(_Scripted(), max_consecutive_faults=2)
+    assert path.process_batch(frames)[0].reason == REASON_FAULT
+    assert path.consecutive_faults == 1
+    assert path.quarantined is False
+    assert path.process_batch(frames)[0].action == PASS
+    assert path.consecutive_faults == 0
+    assert path.quarantined is False
+    assert path.process_batch(frames)[0].reason == REASON_FAULT
+    assert path.consecutive_faults == 1
+    assert path.quarantined is False
+    assert path.process_batch(frames)[0].reason == REASON_FAULT
+    assert path.quarantined is True
+    assert path.metrics()["quarantine_events"] == 1
+
+
+def test_quarantine_is_opt_in_and_validates_threshold():
+    ruleset = parse_rules_text(RULES)
+    frames = _fixture_frames()[:1]
+
+    class _AlwaysFault:
+        def classify_batch(self, frames):
+            raise RuntimeError("always failing")
+
+    path = LivePath(_AlwaysFault())
+    for _ in range(3):
+        assert path.process_batch(frames)[0].reason == REASON_FAULT
+    assert path.quarantined is False
+    assert path.metrics()["quarantined"] == 0
+    assert path.metrics()["max_consecutive_faults"] == 0
+
+    with pytest.raises(ValueError):
+        LivePath(CpuBatchClassifier(ruleset), max_consecutive_faults=0)
+    with pytest.raises(ValueError):
+        LivePath(CpuBatchClassifier(ruleset), max_consecutive_faults=-1)
+
+
+def test_live_apply_cli_quarantine_flag_and_metrics(tmp_path, capsys):
+    rules_path, pcap_path = _write_cli_fixtures(tmp_path)
+    rc = main(
+        [
+            "live-apply",
+            "--rules",
+            str(rules_path),
+            "--quarantine-after",
+            "2",
+            "--json",
+            str(pcap_path),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.err == ""
+    document = json.loads(captured.out)
+    assert document["quarantine_after"] == 2
+    assert document["max_consecutive_faults"] == 2
+    assert document["quarantined"] == 0
+    assert document["consecutive_faults"] == 0
+    assert document["quarantine_events"] == 0
+
+    rc = main(
+        [
+            "live-apply",
+            "--rules",
+            str(rules_path),
+            "--quarantine-after",
+            "2",
+            str(pcap_path),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    lines = captured.out.splitlines()
+    assert any(
+        line.startswith("Quarantine: clear (threshold 2, ") for line in lines
+    )

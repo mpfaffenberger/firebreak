@@ -18,7 +18,11 @@ live path must follow and gives them a tested reference implementation:
   ``False`` instead of growing or overwriting, so the producer sees
   backpressure and must drain before retrying;
 - a classifier fault is contained to its batch and the path recovers on the
-  next batch, with fault and recovery counters for metrics.
+  next batch, with fault and recovery counters for metrics;
+- an optional consecutive-fault threshold (``max_consecutive_faults``)
+  latches the path into quarantine after that many faults in a row: every
+  later batch is dropped fail-closed with reason ``quarantined`` without
+  calling the classifier again, until an operator calls ``reset()``.
 
 Real AF_XDP/DPDK ingestion and kernel enforcement remain follow-ups; see
 docs/live-path.md.
@@ -55,6 +59,7 @@ REASON_UNPARSED = "unparsed-frame"
 REASON_MISSING_VERDICT = "missing-verdict"
 REASON_MISMATCHED_VERDICT = "mismatched-verdict"
 REASON_FAULT = "fault"
+REASON_QUARANTINE = "quarantined"
 
 DECISION_REASONS = (
     REASON_RULE,
@@ -64,6 +69,7 @@ DECISION_REASONS = (
     REASON_MISSING_VERDICT,
     REASON_MISMATCHED_VERDICT,
     REASON_FAULT,
+    REASON_QUARANTINE,
 )
 
 
@@ -251,17 +257,34 @@ class LivePath:
     ``False`` without queueing; the caller must ``drain`` and retry. ``drain``
     processes queued batches in FIFO order. A classifier exception drops the
     whole batch with reason ``fault``; later batches are processed normally
-    and counted as recovered batches.
+    and counted as recovered batches unless ``max_consecutive_faults`` is
+    configured and reached. In that case the path latches into fail-closed
+    quarantine: later batches are dropped with reason ``quarantined`` without
+    calling the classifier until ``reset()`` is called. A successful batch
+    resets the consecutive-fault counter. ``max_consecutive_faults=None``
+    (the default) disables the latch.
     """
 
-    def __init__(self, classifier: Any, *, max_inflight_batches: int = 4) -> None:
+    def __init__(
+        self,
+        classifier: Any,
+        *,
+        max_inflight_batches: int = 4,
+        max_consecutive_faults: int | None = None,
+    ) -> None:
         if max_inflight_batches < 1:
             raise ValueError(
                 "max_inflight_batches must be at least 1, got "
                 f"{max_inflight_batches}"
             )
+        if max_consecutive_faults is not None and max_consecutive_faults < 1:
+            raise ValueError(
+                "max_consecutive_faults must be at least 1 or None, got "
+                f"{max_consecutive_faults}"
+            )
         self.classifier = classifier
         self.max_inflight_batches = max_inflight_batches
+        self.max_consecutive_faults = max_consecutive_faults
         self.applier = VerdictApplier()
         self._queue: deque[tuple[RawFrame, ...]] = deque()
         self._batches = 0
@@ -275,6 +298,12 @@ class LivePath:
         self._recovered_batches = 0
         self._backpressure_events = 0
         self._faults: list[dict[str, Any]] = []
+        self._consecutive_faults = 0
+        self._quarantined = False
+        self._quarantine_events = 0
+        self._quarantine_batches = 0
+        self._quarantine_packets = 0
+        self._quarantine_resets = 0
 
     @property
     def pending_batches(self) -> int:
@@ -283,6 +312,28 @@ class LivePath:
     @property
     def faults(self) -> tuple[dict[str, Any], ...]:
         return tuple(self._faults)
+
+    @property
+    def quarantined(self) -> bool:
+        return self._quarantined
+
+    @property
+    def consecutive_faults(self) -> int:
+        return self._consecutive_faults
+
+    def reset(self) -> bool:
+        """Clear a latched quarantine (operator recovery).
+
+        Returns True when the path was quarantined before the reset. Also
+        resets the consecutive-fault counter. The classifier is not tested
+        by reset; the next batch is classified normally.
+        """
+        was_quarantined = self._quarantined
+        self._quarantined = False
+        self._consecutive_faults = 0
+        if was_quarantined:
+            self._quarantine_resets += 1
+        return was_quarantined
 
     def submit(self, batch: Sequence[RawFrame]) -> bool:
         """Queue a batch; return False (backpressure) when the queue is full."""
@@ -318,11 +369,21 @@ class LivePath:
         batch_number = self._batches
         self._batches += 1
         self._packets += len(frames)
+        if self._quarantined:
+            self._quarantine_batches += 1
+            self._quarantine_packets += len(frames)
+            decisions = [
+                _fail_closed(frame.index, REASON_QUARANTINE)
+                for frame in frames
+            ]
+            self._record(decisions)
+            return decisions
         try:
             verdicts = list(self.classifier.classify_batch(frames))
         except Exception as exc:  # noqa: BLE001 - fail closed on any fault
             self._fault_batches += 1
             self._fault_packets += len(frames)
+            self._consecutive_faults += 1
             self._faults.append(
                 {
                     "batch": batch_number,
@@ -330,9 +391,17 @@ class LivePath:
                     "message": str(exc),
                 }
             )
+            if (
+                not self._quarantined
+                and self.max_consecutive_faults is not None
+                and self._consecutive_faults >= self.max_consecutive_faults
+            ):
+                self._quarantined = True
+                self._quarantine_events += 1
             decisions = fault_decisions(frames)
             self._record(decisions)
             return decisions
+        self._consecutive_faults = 0
         if self._fault_batches:
             self._recovered_batches += 1
         decisions = self.applier.apply_batch(frames, verdicts)
@@ -350,6 +419,13 @@ class LivePath:
             "fault_batches": self._fault_batches,
             "fault_packets": self._fault_packets,
             "recovered_batches": self._recovered_batches,
+            "consecutive_faults": self._consecutive_faults,
+            "max_consecutive_faults": self.max_consecutive_faults or 0,
+            "quarantined": 1 if self._quarantined else 0,
+            "quarantine_events": self._quarantine_events,
+            "quarantine_batches": self._quarantine_batches,
+            "quarantine_packets": self._quarantine_packets,
+            "quarantine_resets": self._quarantine_resets,
             "invalid_action_packets": self.applier.invalid_actions,
             "unparsed_frames": self.applier.unparsed_frames,
             "missing_verdict_packets": self.applier.missing_verdicts,

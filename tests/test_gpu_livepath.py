@@ -16,6 +16,7 @@ from firebreak.livepath import (  # noqa: E402
     DROP,
     PASS,
     REASON_FAULT,
+    REASON_QUARANTINE,
     CpuBatchClassifier,
     GpuBatchClassifier,
     LivePath,
@@ -320,3 +321,53 @@ def test_live_apply_cli_gpu_prometheus_export(tmp_path, capsys):
     assert 'firebreak_live_gpu_info{engine="gpu-live",gpu="' in text
     assert "RTX 3090" in text
     assert 'firebreak_build_info{version="' in text
+
+
+@requires_gpu
+def test_gpu_live_quarantine_latches_and_resumes_after_reset():
+    ruleset = parse_rules_text(RULES)
+    frames = _frames()[:2]
+    gpu_classifier = GpuBatchClassifier(ruleset, threads_per_block=64)
+    calls = []
+
+    class _FlakyGpu:
+        def classify_batch(self, batch):
+            calls.append(len(batch))
+            if len(calls) <= 2:
+                raise RuntimeError("simulated CUDA failure")
+            return gpu_classifier.classify_batch(batch)
+
+    path = LivePath(_FlakyGpu(), max_consecutive_faults=2)
+    for _ in range(2):
+        decisions = path.process_batch(frames)
+        assert [d.reason for d in decisions] == [
+            REASON_FAULT,
+            REASON_FAULT,
+        ]
+    assert path.quarantined is True
+    assert len(calls) == 2
+
+    quarantined = path.process_batch(frames)
+    assert [(d.action, d.reason) for d in quarantined] == [
+        (DROP, REASON_QUARANTINE),
+        (DROP, REASON_QUARANTINE),
+    ]
+    assert all(d.log for d in quarantined)
+    assert len(calls) == 2
+    metrics = path.metrics()
+    assert metrics["quarantine_batches"] == 1
+    assert metrics["quarantine_packets"] == 2
+
+    assert path.reset() is True
+    resumed = path.process_batch(frames)
+    assert [(d.action, d.rule, d.generation) for d in resumed] == [
+        (PASS, "allow-web", 1),
+        (DROP, None, 1),
+    ]
+    assert len(calls) == 3
+    metrics = path.metrics()
+    assert metrics["quarantined"] == 0
+    assert metrics["quarantine_resets"] == 1
+    assert metrics["recovered_batches"] == 1
+    assert metrics["fault_batches"] == 2
+    assert metrics["quarantine_batches"] == 1

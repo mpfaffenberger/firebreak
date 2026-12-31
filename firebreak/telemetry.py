@@ -99,6 +99,48 @@ LIVE_PATH_METRIC_SPECS: tuple[tuple[str, str, str, str], ...] = (
         "Successful batches processed after the first classifier fault.",
     ),
     (
+        "consecutive_faults",
+        "firebreak_live_consecutive_faults",
+        GAUGE,
+        "Consecutive classifier faults since the last successful batch.",
+    ),
+    (
+        "max_consecutive_faults",
+        "firebreak_live_max_consecutive_faults",
+        GAUGE,
+        "Consecutive classifier faults that trigger quarantine (0 = disabled).",
+    ),
+    (
+        "quarantined",
+        "firebreak_live_quarantined",
+        GAUGE,
+        "Whether the live path is latched in fail-closed quarantine (1 = yes, 0 = no).",
+    ),
+    (
+        "quarantine_events",
+        "firebreak_live_quarantine_events_total",
+        COUNTER,
+        "Times the live path latched into classifier-fault quarantine.",
+    ),
+    (
+        "quarantine_batches",
+        "firebreak_live_quarantine_batches_total",
+        COUNTER,
+        "Batches dropped because the live path was quarantined.",
+    ),
+    (
+        "quarantine_packets",
+        "firebreak_live_quarantine_packets_total",
+        COUNTER,
+        "Frames dropped because the live path was quarantined.",
+    ),
+    (
+        "quarantine_resets",
+        "firebreak_live_quarantine_resets_total",
+        COUNTER,
+        "Times the live path quarantine latch was cleared.",
+    ),
+    (
         "invalid_action_packets",
         "firebreak_live_invalid_action_packets_total",
         COUNTER,

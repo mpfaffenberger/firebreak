@@ -70,7 +70,10 @@ Firebreak is an experimental GPU-accelerated packet classifier and intrusion-det
   pass/drop decisions (plus log/mark flags), drops any frame it cannot
   classify or whose verdict is missing or malformed, queues batches in a
   bounded buffer that signals backpressure instead of growing, and counts
-  faults and recovery; see [live-path.md](live-path.md).
+  faults and recovery; see [live-path.md](live-path.md). An opt-in
+  `max_consecutive_faults` threshold latches repeated classifier faults into
+  quarantine (`reason=quarantined`) without calling the classifier until
+  `reset()`; the state and counters are exported by telemetry.
 - Real AF_XDP/DPDK socket ingestion and kernel verdict application remain
   open.
 
@@ -441,3 +444,18 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     against the CPU reference and the RTX 3090 GPU engine. Exact semantics are
     in [threaded-ingest.md](threaded-ingest.md); real socket adapters and kernel
     verdict application remain follow-ups.
+
+24. **Phase 4 safety: classifier fault quarantine latch (`firebreak.livepath`).**
+    `LivePath(..., max_consecutive_faults=N)` tracks consecutive classifier
+    faults and latches into fail-closed quarantine once the threshold is
+    reached: later batches drop every frame with reason `quarantined` and
+    `log` set without calling the classifier, until `reset()` clears the latch
+    and the consecutive-fault counter. A successful batch resets the streak;
+    `None` (the default) keeps the existing per-batch recovery behavior.
+    Metrics expose `quarantined`, `consecutive_faults`,
+    `max_consecutive_faults`, `quarantine_events`, `quarantine_batches`,
+    `quarantine_packets`, and `quarantine_resets`, with matching Prometheus
+    and dashboard families, and `--quarantine-after N` is available on
+    `live-apply`, `ingest`, `xdp-replay`, and `dpdk-replay`. Tested on the CPU
+    reference and the RTX 3090 GPU engine. Exact semantics are in
+    [live-path.md](live-path.md).

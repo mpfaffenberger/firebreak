@@ -120,12 +120,14 @@ after shutdown is `umem.in_use == fill.available` and
 
 ```
 firebreak xdp-replay --rules RULES.yaml [--engine cpu|gpu] [--batch-size N]
-    [--ring-capacity N] [--max-inflight N] [--chunk-size N] [--chunks N]
+    [--ring-capacity N] [--max-inflight N] [--quarantine-after N]
+    [--chunk-size N] [--chunks N]
     [--rx-ring-size N] [--tx-ring-size N] [--threads N] [--json] PCAP
 ```
 
 Defaults: `--engine cpu`, `--batch-size 256`, `--ring-capacity 1024`,
-`--max-inflight 4`, `--chunk-size 2048`, `--chunks 256`, `--rx-ring-size 64`,
+`--max-inflight 4`, `--quarantine-after` disabled, `--chunk-size 2048`,
+`--chunks 256`, `--rx-ring-size 64`,
 `--tx-ring-size 64`, `--threads 256`. Ring sizes must be powers of two; ring
 sizes, chunk size, and chunk count must be positive. The CLI loads the pcap
 into an `XdpPeer`, runs `XdpSource -> IngestRing -> LivePath ->

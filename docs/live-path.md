@@ -38,6 +38,7 @@ Anything unexpected drops the affected frame. Every fail-closed decision sets
 | Classifier raised any exception while classifying the batch | `drop` for the whole batch | `fault` |
 | Frame has no corresponding verdict | `drop` | `missing-verdict` |
 | Verdict index does not match its frame index | `drop` | `mismatched-verdict` |
+| Path is latched in quarantine after repeated classifier faults | `drop` | `quarantined` |
 
 Notes:
 
@@ -48,9 +49,27 @@ Notes:
 - Verdicts are aligned positionally with the input frames. Verdicts beyond the
   frame count are counted (`extra_verdicts`) and ignored; a frame is never
   matched to a verdict by scanning.
-- A fault is contained to its batch. The next successful batch is processed
-  normally and counted in `recovered_batches`; there is no sticky failure
-  state in this stage.
+- By default a fault is contained to its batch. The next successful batch is
+  processed normally and counted in `recovered_batches`; there is no sticky
+  failure state unless the opt-in quarantine threshold is configured.
+
+## Classifier fault quarantine
+
+`LivePath(..., max_consecutive_faults=N)` latches the path into quarantine when
+classifier faults persist, so a broken classifier is not retried forever:
+
+- Every classifier exception increments `consecutive_faults`; a successful
+  batch resets it to 0.
+- When `consecutive_faults` reaches `N`, the path sets `quarantined` and
+  increments `quarantine_events`.
+- While quarantined, `process_batch` and `drain` do not call the classifier:
+  every frame is dropped fail-closed with `log` set and reason `quarantined`,
+  counted in `quarantine_batches` and `quarantine_packets`.
+- `reset()` clears the latch and the consecutive-fault counter and returns
+  whether the path had been quarantined; each cleared latch increments
+  `quarantine_resets`. The next batch is classified normally.
+- `N` must be at least 1. The default `None` disables the latch and keeps the
+  per-batch recovery behavior above.
 
 ## Bounded queue and backpressure
 
@@ -77,6 +96,12 @@ Notes:
 | `logged`, `marked` | Decisions with the `log` / `mark` flag set (includes fail-closed drops) |
 | `fault_batches`, `fault_packets` | Batches/frames dropped because the classifier raised |
 | `recovered_batches` | Successful batches processed after the first fault |
+| `consecutive_faults` | Consecutive classifier faults since the last successful batch |
+| `max_consecutive_faults` | Configured quarantine threshold (`0` when disabled) |
+| `quarantined` | `1` while latched in quarantine, otherwise `0` |
+| `quarantine_events` | Times the path latched into quarantine |
+| `quarantine_batches`, `quarantine_packets` | Batches/frames dropped because the path was quarantined |
+| `quarantine_resets` | Times `reset()` cleared a latched quarantine |
 | `invalid_action_packets` | Fail-closed drops from unknown/missing actions |
 | `unparsed_frames` | Fail-closed drops from unparsed frames |
 | `missing_verdict_packets` | Fail-closed drops from missing verdicts |
@@ -107,12 +132,13 @@ for the verified run and `tests/test_gpu_livepath.py` for the tests.
 
 ```
 firebreak live-apply --rules RULES.yaml [--engine cpu|gpu] [--batch-size N]
-    [--max-inflight N] [--threads N] [--json]
+    [--max-inflight N] [--quarantine-after N] [--threads N] [--json]
     [--prometheus FILE] [--dashboard FILE] PCAP
 ```
 
 Defaults: `--engine cpu`, `--batch-size 256`, `--max-inflight 4`,
-`--threads 256`. Text output prints one line per frame, then metrics:
+`--quarantine-after` disabled, `--threads 256`. Text output prints one line
+per frame, then metrics:
 
 ```
 0 pass accept allow-web
@@ -124,8 +150,14 @@ Defaults: `--engine cpu`, `--batch-size 256`, `--max-inflight 4`,
 Packets: 5 (3 passed, 2 dropped; 2 logged, 1 marked)
 Batches: 1 (queue limit 4, backpressure events 0)
 Faults: 0 batches, 0 packets dropped (0 batches processed after faults)
+Quarantine: clear (threshold 0, consecutive faults 0, events 0, 0 batches / 0 packets dropped, 0 resets)
 Fail-closed: 0 invalid actions, 1 unparsed frames, 0 missing verdicts, 0 mismatched verdicts
 ```
+
+A quarantined decision prints with enforcement `drop`, verdict label
+`quarantined`, `log`, and `reason=quarantined`. `--quarantine-after N` sets
+`max_consecutive_faults=N` for the replay; the JSON document records
+`quarantine_after` alongside the metrics.
 
 Line format: `index enforcement verdict-action rule [log] [mark] [reason=...]`,
 where `reason` is printed only for non-`rule`/`default` decisions and `rule` is
