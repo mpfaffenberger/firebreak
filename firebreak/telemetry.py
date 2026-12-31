@@ -918,6 +918,304 @@ def stream_metrics(
     return samples
 
 
+# Phase 4 pipeline metric families ------------------------------------------
+#
+# The bounded ingress ring, threaded producer/consumer pipeline, AF_XDP
+# UMEM/ring model, and DPDK mbuf/port model publish flat counter dictionaries
+# from ``metrics()``.  These specs map each key to a Prometheus family so the
+# same samples flow through the Prometheus, dashboard, and OTLP writers.
+# Every sample carries an ``engine`` label naming the classifier backing the
+# pipeline.
+
+DEFAULT_INGEST_ENGINE = "cpu-live"
+DEFAULT_XDP_ENGINE = "cpu-live"
+DEFAULT_DPDK_ENGINE = "cpu-live"
+
+INGEST_METRIC_SPECS: tuple[tuple[str, str, str, str], ...] = (
+    ("ring_capacity", "firebreak_ingest_ring_capacity", GAUGE,
+     "Configured ingress ring capacity in frames."),
+    ("ring_enqueued", "firebreak_ingest_ring_enqueued_total", COUNTER,
+     "Frames enqueued into the ingress ring."),
+    ("ring_dequeued", "firebreak_ingest_ring_dequeued_total", COUNTER,
+     "Frames dequeued from the ingress ring."),
+    ("ring_occupancy", "firebreak_ingest_ring_occupancy", GAUGE,
+     "Frames currently queued in the ingress ring."),
+    ("ring_peak_occupancy", "firebreak_ingest_ring_peak_occupancy", GAUGE,
+     "Peak frames queued in the ingress ring."),
+    ("ring_full_events", "firebreak_ingest_ring_full_events_total", COUNTER,
+     "Times the ingress ring was full while frames were waiting."),
+    ("source_frames", "firebreak_ingest_source_frames_total", COUNTER,
+     "Frames received from the ingest source."),
+    ("batches_submitted", "firebreak_ingest_batches_submitted_total", COUNTER,
+     "Batches submitted to the live path."),
+    ("frames_submitted", "firebreak_ingest_frames_submitted_total", COUNTER,
+     "Frames submitted to the live path."),
+    ("live_backpressure_retries",
+     "firebreak_ingest_live_backpressure_retries_total", COUNTER,
+     "Batch submissions retried after live-path backpressure."),
+)
+
+THREADED_INGEST_METRIC_SPECS: tuple[tuple[str, str, str, str], ...] = (
+    ("producer_waits", "firebreak_ingest_producer_waits_total", COUNTER,
+     "Producer waits for free ingress ring space."),
+    ("consumer_waits", "firebreak_ingest_consumer_waits_total", COUNTER,
+     "Consumer waits for ingress ring data."),
+    ("idle_polls", "firebreak_ingest_idle_polls_total", COUNTER,
+     "Consumer idle polls while the producer was running."),
+    ("stopped_early", "firebreak_ingest_stopped_early", GAUGE,
+     "Whether the pipeline stopped before the source was exhausted "
+     "(1 = yes, 0 = no)."),
+    ("remaining_ring", "firebreak_ingest_remaining_ring", GAUGE,
+     "Frames left in the ingress ring when the pipeline stopped."),
+)
+
+XDP_METRIC_SPECS: tuple[tuple[str, str, str, str], ...] = (
+    ("xdp_chunk_size", "firebreak_xdp_chunk_size", GAUGE,
+     "UMEM chunk size in bytes."),
+    ("xdp_chunk_count", "firebreak_xdp_chunk_count", GAUGE,
+     "UMEM chunk count."),
+    ("xdp_fill_ring_size", "firebreak_xdp_fill_ring_size", GAUGE,
+     "FILL ring size in descriptors."),
+    ("xdp_rx_ring_size", "firebreak_xdp_rx_ring_size", GAUGE,
+     "RX ring size in descriptors."),
+    ("xdp_tx_ring_size", "firebreak_xdp_tx_ring_size", GAUGE,
+     "TX ring size in descriptors."),
+    ("xdp_completion_ring_size", "firebreak_xdp_completion_ring_size", GAUGE,
+     "COMPLETION ring size in descriptors."),
+    ("xdp_frames_received", "firebreak_xdp_frames_received_total", COUNTER,
+     "Frames received from the AF_XDP RX ring."),
+    ("xdp_frames_in_flight", "firebreak_xdp_frames_in_flight", GAUGE,
+     "Frames classified but not yet enforced."),
+    ("xdp_synthetic_metadata", "firebreak_xdp_synthetic_metadata_total",
+     COUNTER,
+     "Frames given synthetic metadata because no RX metadata matched."),
+    ("xdp_umem_chunks_in_use", "firebreak_xdp_umem_chunks_in_use", GAUGE,
+     "UMEM chunks currently in use."),
+    ("xdp_umem_free_chunks", "firebreak_xdp_umem_free_chunks", GAUGE,
+     "UMEM chunks currently free."),
+    ("xdp_umem_allocated", "firebreak_xdp_umem_allocated_total", COUNTER,
+     "UMEM chunks allocated."),
+    ("xdp_umem_freed", "firebreak_xdp_umem_freed_total", COUNTER,
+     "UMEM chunks freed."),
+    ("xdp_umem_alloc_failures", "firebreak_xdp_umem_alloc_failures_total",
+     COUNTER, "UMEM chunk allocation failures."),
+    ("xdp_fill_posted", "firebreak_xdp_fill_posted_total", COUNTER,
+     "Descriptors posted to the FILL ring."),
+    ("xdp_rx_consumed", "firebreak_xdp_rx_consumed_total", COUNTER,
+     "Descriptors consumed from the RX ring."),
+    ("xdp_tx_submitted", "firebreak_xdp_tx_submitted_total", COUNTER,
+     "Descriptors submitted to the TX ring."),
+    ("xdp_completions_recycled", "firebreak_xdp_completions_recycled_total",
+     COUNTER, "TX completions recycled back into the UMEM pool."),
+    ("xdp_fill_reserve_failures",
+     "firebreak_xdp_fill_reserve_failures_total", COUNTER,
+     "FILL ring reserve failures."),
+    ("xdp_rx_reserve_failures",
+     "firebreak_xdp_rx_reserve_failures_total", COUNTER,
+     "RX ring reserve failures."),
+    ("xdp_tx_reserve_failures",
+     "firebreak_xdp_tx_reserve_failures_total", COUNTER,
+     "TX ring reserve failures."),
+    ("xdp_completion_reserve_failures",
+     "firebreak_xdp_completion_reserve_failures_total", COUNTER,
+     "COMPLETION ring reserve failures."),
+    ("xdp_peer_offered", "firebreak_xdp_peer_offered_total", COUNTER,
+     "Frames offered to the simulated AF_XDP peer."),
+    ("xdp_peer_delivered", "firebreak_xdp_peer_delivered_total", COUNTER,
+     "Frames delivered into the RX ring."),
+    ("xdp_peer_pending", "firebreak_xdp_peer_pending", GAUGE,
+     "Frames the peer still holds."),
+    ("xdp_peer_tx_consumed", "firebreak_xdp_peer_tx_consumed_total", COUNTER,
+     "TX descriptors consumed by the peer."),
+    ("xdp_peer_tx_bytes", "firebreak_xdp_peer_tx_bytes_total", COUNTER,
+     "Bytes transmitted through the TX ring."),
+    ("xdp_peer_completions_posted",
+     "firebreak_xdp_peer_completions_posted_total", COUNTER,
+     "TX completions posted by the peer."),
+    ("xdp_peer_pending_completions",
+     "firebreak_xdp_peer_pending_completions", GAUGE,
+     "TX completions not yet recycled."),
+    ("xdp_enforced_passed", "firebreak_xdp_enforced_passed_total", COUNTER,
+     "Passed frames queued for TX reinjection."),
+    ("xdp_enforced_dropped", "firebreak_xdp_enforced_dropped_total", COUNTER,
+     "Dropped frames whose UMEM chunk was freed."),
+    ("xdp_tx_full_drops", "firebreak_xdp_tx_full_drops_total", COUNTER,
+     "Fail-closed drops caused by a full TX ring."),
+    ("xdp_unmatched_decisions", "firebreak_xdp_unmatched_decisions_total",
+     COUNTER, "Decisions with no in-flight frame to enforce."),
+    ("xdp_logged", "firebreak_xdp_logged_total", COUNTER,
+     "Enforced decisions with the log flag set."),
+    ("xdp_marked", "firebreak_xdp_marked_total", COUNTER,
+     "Enforced decisions with the mark flag set."),
+)
+
+DPDK_METRIC_SPECS: tuple[tuple[str, str, str, str], ...] = (
+    ("dpdk_mbuf_size", "firebreak_dpdk_mbuf_size", GAUGE,
+     "Mbuf data size in bytes."),
+    ("dpdk_pool_size", "firebreak_dpdk_pool_size", GAUGE,
+     "Mbuf pool size."),
+    ("dpdk_rx_desc_size", "firebreak_dpdk_rx_desc_size", GAUGE,
+     "RX descriptor ring size."),
+    ("dpdk_tx_desc_size", "firebreak_dpdk_tx_desc_size", GAUGE,
+     "TX descriptor ring size."),
+    ("dpdk_frames_received", "firebreak_dpdk_frames_received_total", COUNTER,
+     "Frames received from the DPDK RX burst port."),
+    ("dpdk_frames_in_flight", "firebreak_dpdk_frames_in_flight", GAUGE,
+     "Frames classified but not yet enforced."),
+    ("dpdk_synthetic_metadata", "firebreak_dpdk_synthetic_metadata_total",
+     COUNTER,
+     "Frames given synthetic metadata because no RX metadata matched."),
+    ("dpdk_mbufs_in_use", "firebreak_dpdk_mbufs_in_use", GAUGE,
+     "Mbufs currently in use."),
+    ("dpdk_mbufs_free", "firebreak_dpdk_mbufs_free", GAUGE,
+     "Mbufs currently free."),
+    ("dpdk_mbufs_allocated", "firebreak_dpdk_mbufs_allocated_total", COUNTER,
+     "Mbufs allocated."),
+    ("dpdk_mbufs_freed", "firebreak_dpdk_mbufs_freed_total", COUNTER,
+     "Mbufs freed."),
+    ("dpdk_mbuf_alloc_failures",
+     "firebreak_dpdk_mbuf_alloc_failures_total", COUNTER,
+     "Mbuf allocation failures."),
+    ("dpdk_rx_refilled", "firebreak_dpdk_rx_refilled_total", COUNTER,
+     "RX descriptors refilled from the mbuf pool."),
+    ("dpdk_rx_consumed", "firebreak_dpdk_rx_consumed_total", COUNTER,
+     "RX descriptors consumed from the burst port."),
+    ("dpdk_tx_enqueued", "firebreak_dpdk_tx_enqueued_total", COUNTER,
+     "TX descriptors enqueued."),
+    ("dpdk_tx_dequeued", "firebreak_dpdk_tx_dequeued_total", COUNTER,
+     "TX descriptors dequeued."),
+    ("dpdk_tx_short_bursts", "firebreak_dpdk_tx_short_bursts_total", COUNTER,
+     "Partial TX bursts accepted by the TX ring."),
+    ("dpdk_tx_full_events", "firebreak_dpdk_tx_full_events_total", COUNTER,
+     "TX enqueue attempts that found the ring full."),
+    ("dpdk_refill_shortfalls", "firebreak_dpdk_refill_shortfalls_total",
+     COUNTER, "RX refills limited by free mbufs."),
+    ("dpdk_rx_burst_packets", "firebreak_dpdk_rx_burst_packets_total",
+     COUNTER, "Packets returned by RX bursts."),
+    ("dpdk_tx_burst_packets", "firebreak_dpdk_tx_burst_packets_total",
+     COUNTER, "Packets accepted by TX bursts."),
+    ("dpdk_peer_offered", "firebreak_dpdk_peer_offered_total", COUNTER,
+     "Frames offered to the simulated DPDK peer."),
+    ("dpdk_peer_delivered", "firebreak_dpdk_peer_delivered_total", COUNTER,
+     "Frames delivered into the RX ring."),
+    ("dpdk_peer_pending", "firebreak_dpdk_peer_pending", GAUGE,
+     "Frames the peer still holds."),
+    ("dpdk_peer_tx_consumed", "firebreak_dpdk_peer_tx_consumed_total",
+     COUNTER, "TX descriptors consumed by the peer."),
+    ("dpdk_peer_tx_bytes", "firebreak_dpdk_peer_tx_bytes_total", COUNTER,
+     "Bytes transmitted through the TX port."),
+    ("dpdk_peer_rx_missed", "firebreak_dpdk_peer_rx_missed_total", COUNTER,
+     "RX descriptors missed because the RX ring was empty."),
+    ("dpdk_peer_rx_nombuf", "firebreak_dpdk_peer_rx_nombuf_total", COUNTER,
+     "RX delivery stalls caused by an empty mbuf pool."),
+    ("dpdk_enforced_passed", "firebreak_dpdk_enforced_passed_total", COUNTER,
+     "Passed frames queued for TX."),
+    ("dpdk_enforced_dropped", "firebreak_dpdk_enforced_dropped_total",
+     COUNTER, "Dropped frames whose mbuf was freed."),
+    ("dpdk_tx_full_drops", "firebreak_dpdk_tx_full_drops_total", COUNTER,
+     "Fail-closed drops caused by a full TX ring."),
+    ("dpdk_unmatched_decisions",
+     "firebreak_dpdk_unmatched_decisions_total", COUNTER,
+     "Decisions with no in-flight frame to enforce."),
+    ("dpdk_logged", "firebreak_dpdk_logged_total", COUNTER,
+     "Enforced decisions with the log flag set."),
+    ("dpdk_marked", "firebreak_dpdk_marked_total", COUNTER,
+     "Enforced decisions with the mark flag set."),
+)
+
+
+def ingest_metrics(
+    summary: Mapping[str, Any],
+    *,
+    engine: str = DEFAULT_INGEST_ENGINE,
+    version: str | None = None,
+    include_build_info: bool = True,
+) -> list[Metric]:
+    """Build exporter metrics from an ``IngestLoop.metrics()`` mapping.
+
+    Ring, source, and submission counters all carry an ``engine`` label. A
+    ``ThreadedIngest.metrics()`` mapping (``summary["threaded"]`` is true)
+    also adds the threaded producer/consumer families
+    (``firebreak_ingest_producer_waits_total``, ``..._consumer_waits_total``,
+    ``..._idle_polls_total``, ``..._stopped_early``, ``..._remaining_ring``).
+    Pass ``include_build_info=False`` when combining families into one scrape.
+    """
+    keys = tuple(spec[0] for spec in INGEST_METRIC_SPECS)
+    _require_summary_keys("ingest", summary, keys)
+    labels = (("engine", engine),)
+    samples = _summary_samples(summary, INGEST_METRIC_SPECS, labels, "ingest")
+    if summary.get("threaded"):
+        threaded_keys = tuple(spec[0] for spec in THREADED_INGEST_METRIC_SPECS)
+        _require_summary_keys("threaded ingest", summary, threaded_keys)
+        for key, name, kind, help_text in THREADED_INGEST_METRIC_SPECS:
+            raw = _lookup_summary(summary, key)
+            if key == "stopped_early":
+                if not isinstance(raw, bool):
+                    raise ValueError(
+                        "threaded ingest metric 'stopped_early' must be a "
+                        f"boolean, got {raw!r}"
+                    )
+                value: int | float = 1 if raw else 0
+            else:
+                value = _check_number("threaded ingest", key, raw)
+            samples.append(
+                Metric(
+                    name=name,
+                    value=value,
+                    kind=kind,
+                    help_text=help_text,
+                    labels=labels,
+                )
+            )
+    if include_build_info:
+        samples.append(_build_info_sample(version))
+    return samples
+
+
+def xdp_model_metrics(
+    summary: Mapping[str, Any],
+    *,
+    engine: str = DEFAULT_XDP_ENGINE,
+    version: str | None = None,
+    include_build_info: bool = True,
+) -> list[Metric]:
+    """Build exporter metrics from an ``xdp_metrics()`` mapping.
+
+    UMEM/ring configuration gauges plus the source, simulated peer, and
+    fail-closed verdict sink counters all carry an ``engine`` label. Pass
+    ``include_build_info=False`` when combining families into one scrape.
+    """
+    keys = tuple(spec[0] for spec in XDP_METRIC_SPECS)
+    _require_summary_keys("AF_XDP", summary, keys)
+    labels = (("engine", engine),)
+    samples = _summary_samples(summary, XDP_METRIC_SPECS, labels, "AF_XDP")
+    if include_build_info:
+        samples.append(_build_info_sample(version))
+    return samples
+
+
+def dpdk_model_metrics(
+    summary: Mapping[str, Any],
+    *,
+    engine: str = DEFAULT_DPDK_ENGINE,
+    version: str | None = None,
+    include_build_info: bool = True,
+) -> list[Metric]:
+    """Build exporter metrics from a ``dpdk_metrics()`` mapping.
+
+    Mbuf-pool/ring configuration gauges plus the source, simulated peer, and
+    fail-closed verdict sink counters all carry an ``engine`` label. Pass
+    ``include_build_info=False`` when combining families into one scrape.
+    """
+    keys = tuple(spec[0] for spec in DPDK_METRIC_SPECS)
+    _require_summary_keys("DPDK", summary, keys)
+    labels = (("engine", engine),)
+    samples = _summary_samples(summary, DPDK_METRIC_SPECS, labels, "DPDK")
+    if include_build_info:
+        samples.append(_build_info_sample(version))
+    return samples
+
+
 # Benchmark-suite metric families -------------------------------------------
 #
 # The benchmark-suite gate compares baseline and candidate benchmark reports

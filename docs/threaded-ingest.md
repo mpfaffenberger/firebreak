@@ -110,12 +110,15 @@ counters alongside the existing ingest and live-path metrics; decisions match
   live-path metrics, ring counters, and CLI JSON/text output against the CPU
   reference.
 
+`firebreak ingest --pipeline threaded` accepts `--prometheus FILE`,
+`--dashboard FILE`, and `--otlp-file FILE`; `ingest_metrics` exports the
+threaded producer/consumer families alongside the ring and live-path
+counters when `threaded` is true (see [telemetry.md](telemetry.md)).
+
 ## Follow-ups
 
 - Real AF_XDP/DPDK socket adapters feeding `ThreadedIngest`: `XdpSource` and
   `DpdkSource` already implement `FrameSource`; wiring them to kernel sockets
   remains open (see [xdp.md](xdp.md) and [dpdk.md](dpdk.md)).
 - Kernel verdict application in `VerdictSink`.
-- Prometheus/HTML metric families for the threaded pipeline and ring
-  counters.
 - Live rule reload wiring inside `LivePath`.

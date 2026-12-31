@@ -80,12 +80,15 @@ from .telemetry import (
     OtlpExportError,
     OtlpHttpExporter,
     bench_suite_metrics,
+    dpdk_model_metrics,
     flow_table_metrics,
+    ingest_metrics as build_ingest_metrics,
     live_path_metrics,
     nat_metrics,
     signature_metrics,
     stream_metrics,
     validate_otlp_endpoint,
+    xdp_model_metrics,
     write_dashboard,
     write_otlp,
     write_prometheus,
@@ -535,6 +538,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="emit one JSON document with decisions, ring and live metrics",
     )
+    _add_stage_export_arguments(ingest_parser)
     ingest_parser.add_argument(
         "pcap", metavar="PCAP", help="classic pcap file to replay"
     )
@@ -623,6 +627,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="emit one JSON document with decisions, xdp, ring, and live metrics",
     )
+    _add_stage_export_arguments(xdp_parser)
     xdp_parser.add_argument(
         "pcap", metavar="PCAP", help="classic pcap file to replay"
     )
@@ -711,6 +716,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="emit one JSON document with decisions, dpdk, ring, and live metrics",
     )
+    _add_stage_export_arguments(dpdk_parser)
     dpdk_parser.add_argument(
         "pcap", metavar="PCAP", help="classic pcap file to replay"
     )
@@ -2197,6 +2203,16 @@ def _run_ingest(args: argparse.Namespace) -> int:
     ingest_metrics = loop.metrics()
     live_metrics = path.metrics()
 
+    if args.prometheus or args.dashboard or args.otlp_file:
+        samples = live_path_metrics(live_metrics, engine=engine, gpu=gpu_name)
+        samples.extend(
+            build_ingest_metrics(
+                ingest_metrics, engine=engine, include_build_info=False
+            )
+        )
+        if not _write_stage_exports(samples, args):
+            return 1
+
     if args.json:
         document = {
             "engine": engine,
@@ -2307,6 +2323,21 @@ def _run_xdp_replay(args: argparse.Namespace) -> int:
     live_metrics = path.metrics()
     xdp_doc = xdp_metrics(socket, peer, source, sink)
 
+    if args.prometheus or args.dashboard or args.otlp_file:
+        samples = live_path_metrics(live_metrics, engine=engine, gpu=gpu_name)
+        samples.extend(
+            build_ingest_metrics(
+                ingest_metrics, engine=engine, include_build_info=False
+            )
+        )
+        samples.extend(
+            xdp_model_metrics(
+                xdp_doc, engine=engine, include_build_info=False
+            )
+        )
+        if not _write_stage_exports(samples, args):
+            return 1
+
     if args.json:
         document = {
             "engine": engine,
@@ -2415,6 +2446,21 @@ def _run_dpdk_replay(args: argparse.Namespace) -> int:
     ingest_metrics = loop.metrics()
     live_metrics = path.metrics()
     dpdk_doc = dpdk_metrics(port, peer, source, sink)
+
+    if args.prometheus or args.dashboard or args.otlp_file:
+        samples = live_path_metrics(live_metrics, engine=engine, gpu=gpu_name)
+        samples.extend(
+            build_ingest_metrics(
+                ingest_metrics, engine=engine, include_build_info=False
+            )
+        )
+        samples.extend(
+            dpdk_model_metrics(
+                dpdk_doc, engine=engine, include_build_info=False
+            )
+        )
+        if not _write_stage_exports(samples, args):
+            return 1
 
     if args.json:
         document = {

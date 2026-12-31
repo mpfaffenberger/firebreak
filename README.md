@@ -99,7 +99,12 @@ scan`, and `firebreak stream-scan` (`--prometheus`/`--dashboard`/`--otlp-file`).
 Benchmark-suite metric families (`bench_suite_metrics`, `firebreak bench-suite
 --prometheus/--dashboard/--otlp-file`) export the regression gate's pass/fail,
 counter-match, throughput/latency, and signed change-fraction gauges labeled
-with the suite, check, and benchmark engine. Environment and packaging checks
+with the suite, check, and benchmark engine. Pipeline metric families
+(`ingest_metrics`, `xdp_model_metrics`, `dpdk_model_metrics`) export the
+bounded ingress ring, threaded pipeline, AF_XDP, and DPDK counters through
+`firebreak ingest`, `firebreak xdp-replay`, and `firebreak dpdk-replay`
+(`--prometheus`/`--dashboard`/`--otlp-file`), combining them with the
+live-path samples. Environment and packaging checks
 (`firebreak.setupcheck`, `firebreak doctor`) plus the RTX 3090 setup and
 packaging guide round out Phase 5. See [docs/setup.md](docs/setup.md).
 
