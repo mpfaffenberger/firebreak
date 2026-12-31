@@ -30,6 +30,7 @@ pub struct Packet {
     pub dst_port: Option<u16>
     pub tcp_flags: Option<u8>
     pub tcp_seq: Option<u32>
+    pub payload: Vec<u8>
 }
 
 fn unparsed_packet(
@@ -53,6 +54,7 @@ fn unparsed_packet(
         dst_port: .None,
         tcp_flags: .None,
         tcp_seq: .None,
+        payload: [],
     }
 }
 
@@ -117,6 +119,10 @@ fn parse_l4(move packet: Packet, l4: [u8], protocol: u8) -> Packet {
         out.dst_port = .Some(be16_at(l4, 2u64))
         out.tcp_seq = .Some(be32_at(l4, 4u64))
         out.tcp_flags = .Some(l4[13])
+        if data_offset < l4.len() {
+            let body: [u8] = l4[data_offset..l4.len()]
+            out.payload = body.to_vec()
+        }
         out
     } else if protocol == 17u8 {
         // UDP
@@ -126,9 +132,13 @@ fn parse_l4(move packet: Packet, l4: [u8], protocol: u8) -> Packet {
         let out: Packet = packet
         out.src_port = .Some(be16_at(l4, 0u64))
         out.dst_port = .Some(be16_at(l4, 2u64))
+        let body: [u8] = l4[8u64..l4.len()]
+        out.payload = body.to_vec()
         out
     } else {
-        packet
+        let out: Packet = packet
+        out.payload = l4.to_vec()
+        out
     }
 }
 
@@ -202,13 +212,15 @@ fn parse_ipv4(
     packet.dst_ip = be32_at(payload, 16u64)
     packet.protocol = payload[9]
 
+    let l4: [u8] = ip_bytes[ihl..ip_len]
     let frag_field: u16 = be16_at(payload, 6u64)
     let frag_offset: u64 = (frag_field & 0x1FFFu16).to_u64() * 8u64
     if frag_offset != 0u64 {
+        // Non-first fragments have no L4 header; the whole IP payload is data.
+        packet.payload = l4.to_vec()
         return packet
     }
 
-    let l4: [u8] = ip_bytes[ihl..ip_len]
     let proto: u8 = packet.protocol
     parse_l4(move packet, l4, proto)
 }

@@ -287,7 +287,9 @@ follow-ups.
       (YAML model/parser/validation, literal `content`/`hex` and byte-regex
       matching, header predicates, scanner counters/summary) with Python-oracle
       parity tests.
-- [ ] Payload capture and signature-scanner CLI/alert wiring, stream scanning.
+- [x] Payload capture on the core `Packet` and the CPU `firebreak scan` text
+      CLI with alert records (`blood/alerts.blood`) and scan fixtures.
+- [ ] `scan --json` / `--alerts` JSONL and stream-level scanning.
 - [x] Phase 1: flow hash, flow table / TCP conntrack, idle-timeout expiry and
       `firebreak flows` text CLI in `blood/`.
 - [x] Phase 2: CPU reference NAT stage in `blood/nat.blood` (SNAT/DNAT

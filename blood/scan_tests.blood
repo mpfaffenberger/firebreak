@@ -1,0 +1,109 @@
+namespace firebreak
+
+fn scan_frame(hex_text: str, index: u64, ts_sec: u64, ts_frac: u64) -> Packet {
+    let data: Vec<u8> = std.enc.hex_decode_vec(hex_text) catch { std.Malformed { .. } => [] }
+    let len: u64 = data.len()
+    parse_frame(data, index, ts_sec, ts_frac, TS_RES_MICROS, len)
+}
+
+const TCP_EMPTY_HEX: str = "02000000000202000000000108004500002800010000400600000a0000010a00000204d2005000000001000000005018ffff00000000"
+const TCP_OPTS_HEX: str = "02000000000202000000000108004500003f00010000400600000a0000010a00000204d2005000000001000000006018ffff0000000001010101474554202f61646d696e20485454502f312e31"
+const UDP_HEX: str = "02000000000202000000000108004500002500010000401100000a0000010a000002003514e90011000041646d696e41726561"
+const ICMP_HEX: str = "02000000000202000000000108004500002000010000400100000a0000010a000002080000000001000170696e67"
+const FRAGMENT_HEX: str = "02000000000202000000000108004500001c00010001400600000a0000010a0000026672616764617461"
+const ARP_HEX: str = "020000000002020000000001080600000000000000000000000000000000000000000000000000000000"
+const TCP_PADDED_HEX: str = "02000000000202000000000108004500002c00010000400600000a0000010a00000204d2005000000001000000005018ffff0000000064617461504144"
+
+test "packet payload follows transport headers" {
+    let tcp_empty = scan_frame(TCP_EMPTY_HEX, 0u64, 1u64, 0u64)
+    assert tcp_empty.parsed
+    assert tcp_empty.payload.len() == 0u64
+
+    let tcp_opts = scan_frame(TCP_OPTS_HEX, 0u64, 1u64, 0u64)
+    assert tcp_opts.parsed
+    assert std.text.from_utf8_lossy(tcp_opts.payload) == "GET /admin HTTP/1.1"
+
+    let udp = scan_frame(UDP_HEX, 0u64, 1u64, 0u64)
+    assert udp.parsed
+    assert std.text.from_utf8_lossy(udp.payload) == "AdminArea"
+
+    let icmp = scan_frame(ICMP_HEX, 0u64, 1u64, 0u64)
+    assert icmp.parsed
+    assert icmp.payload.len() == 12u64
+    assert std.text.from_utf8_lossy(icmp.payload[8u64..12u64]) == "ping"
+
+    let fragment = scan_frame(FRAGMENT_HEX, 0u64, 1u64, 0u64)
+    assert fragment.parsed
+    assert std.text.from_utf8_lossy(fragment.payload) == "fragdata"
+
+    let arp = scan_frame(ARP_HEX, 0u64, 1u64, 0u64)
+    assert !arp.parsed
+    assert arp.payload.len() == 0u64
+
+    let padded = scan_frame(TCP_PADDED_HEX, 0u64, 1u64, 0u64)
+    assert padded.parsed
+    assert std.text.from_utf8_lossy(padded.payload) == "data"
+}
+
+test "signature packet adapter copies payload and headers" {
+    let probe = SignaturePacket.from_packet(scan_frame(TCP_OPTS_HEX, 0u64, 1u64, 0u64))
+    assert probe.parsed
+    assert probe.src_ip == 0x0A00_0001u32
+    assert probe.dst_ip == 0x0A00_0002u32
+    match probe.protocol {
+        .Some(p) => assert p == 6u8,
+        .None => assert false,
+    }
+    match probe.src_port {
+        .Some(p) => assert p == 1234u16,
+        .None => assert false,
+    }
+    match probe.dst_port {
+        .Some(p) => assert p == 80u16,
+        .None => assert false,
+    }
+    match probe.tcp_flags {
+        .Some(f) => assert f == 0x18u8,
+        .None => assert false,
+    }
+    assert std.text.from_utf8_lossy(probe.payload) == "GET /admin HTTP/1.1"
+
+    let unparsed = SignaturePacket.from_packet(scan_frame(ARP_HEX, 0u64, 1u64, 0u64))
+    assert !unparsed.parsed
+    assert unparsed.protocol is .None
+    assert unparsed.src_port is .None
+    assert unparsed.payload.len() == 0u64
+}
+
+const SCAN_YAML: str = "signatures:\n  - name: admin-uri\n    content: \"/admin\"\n    severity: high\n    description: \"Admin URI\"\n  - name: area-nocase\n    content: \"adminarea\"\n    nocase: true\n    severity: low\n  - name: never\n    content: \"zzz\"\n    severity: critical\n"
+
+test "scan text report matches python layout" {
+    let sigs = parse_signatures_text(SCAN_YAML, "<test>")?
+    let packets: Vec<Packet> = []
+    packets.push(scan_frame(TCP_OPTS_HEX, 0u64, 10u64, 500000u64))
+    packets.push(scan_frame(UDP_HEX, 1u64, 11u64, 250000u64))
+    packets.push(scan_frame(ARP_HEX, 2u64, 12u64, 0u64))
+    let text = run_scan_text(sigs, packets)
+    let expected: str = "0 10.500000 tcp 10.0.0.1:1234 -> 10.0.0.2:80 admin-uri content offset=4 len=6 severity=high\n1 11.250000 udp 10.0.0.1:53 -> 10.0.0.2:5353 area-nocase content offset=0 len=9 severity=low\n\nPackets: 3 (2 with matches, 1 unparsed)\nMatches: 2\nAlerts: 2 (info 0, low 1, medium 0, high 1, critical 0)\nSignature admin-uri (content, severity=high): 1 matches\nSignature area-nocase (content, severity=low): 1 matches\nSignature never (content, severity=critical): 0 matches\n"
+    assert text == expected
+}
+
+test "scan with no matches omits alert block" {
+    let sigs = parse_signatures_text("signatures:\n  - name: never\n    content: \"zzz\"\n    severity: info\n", "<test>")?
+    let packets: Vec<Packet> = []
+    packets.push(scan_frame(TCP_EMPTY_HEX, 0u64, 1u64, 0u64))
+    let text = run_scan_text(sigs, packets)
+    let expected: str = "Packets: 1 (0 with matches, 0 unparsed)\nMatches: 0\nAlerts: 0 (info 0, low 0, medium 0, high 0, critical 0)\nSignature never (content, severity=info): 0 matches\n"
+    assert text == expected
+}
+
+test "alert log starts with zero counts for all severities" {
+    let log = new_alert_log()
+    assert log.alerts.len() == 0u64
+    assert log.severity_counts.len() == SEVERITY_COUNT
+    for i in 0..SEVERITY_COUNT {
+        assert log.severity_counts[i] == 0u64
+    }
+    assert severity_name(0u64) == "info"
+    assert severity_name(4u64) == "critical"
+}

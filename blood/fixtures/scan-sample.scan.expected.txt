@@ -1,0 +1,23 @@
+0 1700000100.100000 tcp 10.0.0.5:53000 -> 93.184.216.34:80 web-admin-uri content offset=4 len=6 severity=high
+0 1700000100.100000 tcp 10.0.0.5:53000 -> 93.184.216.34:80 login-password-nocase content offset=48 len=8 severity=medium
+0 1700000100.100000 tcp 10.0.0.5:53000 -> 93.184.216.34:80 dns-admin-label hex offset=5 len=5 severity=low
+1 1700000100.200000 udp 10.0.0.5:53000 -> 8.8.8.8:53 dns-admin-label hex offset=4 len=5 severity=low
+3 1700000100.400000 icmp 10.0.0.1 -> 10.0.0.2 icmp-ping-payload content offset=8 len=5 severity=info
+4 1700000100.500000 tcp 10.0.0.5:53002 -> 93.184.216.34:443 tcp-to-https-secret content offset=21 len=6 severity=critical
+4 1700000100.500000 tcp 10.0.0.5:53002 -> 93.184.216.34:443 pe-marker hex offset=29 len=4 severity=high
+4 1700000100.500000 tcp 10.0.0.5:53002 -> 93.184.216.34:443 auth-basic-regex regex offset=0 len=27 severity=low
+6 1700000100.700000 tcp 10.0.0.5 -> 10.0.0.9 dns-admin-label hex offset=13 len=5 severity=low
+7 1700000100.800000 tcp 10.0.0.5:53003 -> 10.0.0.44:8080 admin-area content offset=1 len=9 severity=medium
+
+Packets: 8 (6 with matches, 1 unparsed)
+Matches: 10
+Alerts: 10 (info 1, low 4, medium 2, high 2, critical 1)
+Signature web-admin-uri (content, severity=high): 1 matches
+Signature login-password-nocase (content, severity=medium): 1 matches
+Signature dns-admin-label (hex, severity=low): 3 matches
+Signature icmp-ping-payload (content, severity=info): 1 matches
+Signature tcp-to-https-secret (content, severity=critical): 1 matches
+Signature pe-marker (hex, severity=high): 1 matches
+Signature auth-basic-regex (regex, severity=low): 1 matches
+Signature admin-area (content, severity=medium): 1 matches
+Signature never-matches (content, severity=info): 0 matches
