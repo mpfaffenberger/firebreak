@@ -91,8 +91,12 @@ Firebreak is an experimental GPU-accelerated packet classifier and intrusion-det
   dashboard at `/`, `ok` at `/healthz`), and exports them as OTLP/HTTP JSON
   (`otlp_metrics_request`/`render_otlp_json`/`write_otlp`,
   `live-apply --otlp-file`; `OtlpHttpExporter`,
-  `live-apply --otlp-endpoint/--otlp-header`); see [telemetry.md](telemetry.md).
-  Exporters for other stages remain open.
+  `live-apply --otlp-endpoint/--otlp-header`); stage metric families for the
+  flow table, NAT stage, payload signature scanner, and TCP stream scanner
+  (`flow_table_metrics`, `nat_metrics`, `signature_metrics`, `stream_metrics`)
+  export through the same writers from `firebreak flows`/`nat`/`scan`/
+  `stream-scan` (`--prometheus`/`--dashboard`/`--otlp-file`); see
+  [telemetry.md](telemetry.md). Benchmark-suite metric families remain open.
 
 ### IDS path
 
@@ -485,3 +489,18 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     Tested on the CPU reference and differentially on the RTX 3090 GPU engine
     (`tests/test_gpu_live_reload.py`). See [live-path.md](live-path.md) and
     [rule-reload.md](rule-reload.md).
+
+26. **Phase 5 telemetry: stage metric families for flow, NAT, and IDS stages.**
+    `flow_table_metrics`, `nat_metrics`, `signature_metrics`, and
+    `stream_metrics` map the `summary()` dictionaries of `firebreak.flowtable`,
+    `firebreak.nat`, `firebreak.signatures`, and `firebreak.streams` onto the
+    existing `Metric` model (`firebreak_flow_*`, `firebreak_nat_*`,
+    `firebreak_ids_*`, `firebreak_stream_*`, per-state/per-rule/per-signature/
+    per-severity labels, an `engine` label on every sample, and
+    `firebreak_build_info` with an `include_build_info` opt-out). Builders
+    validate inputs and raise `ValueError` for missing keys or non-numeric
+    values. `firebreak flows`, `firebreak nat`, `firebreak scan`, and
+    `firebreak stream-scan` gain `--prometheus`, `--dashboard`, and
+    `--otlp-file` exports with the same error/exit-code behavior as
+    `live-apply`. Exact semantics are in [telemetry.md](telemetry.md).
+    Benchmark-suite metric families remain open.

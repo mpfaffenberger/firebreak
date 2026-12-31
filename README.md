@@ -91,7 +91,12 @@ serving `/metrics`, the dashboard at `/`, and `/healthz`, and an OTLP/HTTP JSON
 metrics exporter (`otlp_metrics_request`/`write_otlp`/`OtlpHttpExporter`,
 `live-apply --otlp-file`/`--otlp-endpoint`/`--otlp-header`) for pushing the
 same samples to an OpenTelemetry collector; see
-[docs/telemetry.md](docs/telemetry.md). Environment and packaging checks
+[docs/telemetry.md](docs/telemetry.md). Stage metric families
+(`flow_table_metrics`, `nat_metrics`, `signature_metrics`, `stream_metrics`)
+export the flow table, NAT, payload signature, and TCP stream stage summaries
+with the same writers from `firebreak flows`, `firebreak nat`, `firebreak
+scan`, and `firebreak stream-scan` (`--prometheus`/`--dashboard`/`--otlp-file`).
+Environment and packaging checks
 (`firebreak.setupcheck`, `firebreak doctor`) plus the RTX 3090 setup and
 packaging guide round out Phase 5. See [docs/setup.md](docs/setup.md).
 
@@ -110,6 +115,8 @@ python -m firebreak scan --signatures path\to\signatures.yaml path\to\trace.pcap
 python -m firebreak scan --signatures path\to\signatures.yaml --alerts path\to\alerts.jsonl path\to\trace.pcap
 python -m firebreak stream-scan --signatures path\to\signatures.yaml path\to\trace.pcap
 python -m firebreak stream-scan --signatures path\to\signatures.yaml --alerts path\to\stream-alerts.jsonl path\to\trace.pcap
+python -m firebreak flows --prometheus flows.prom path\to\trace.pcap
+python -m firebreak scan --signatures path\to\signatures.yaml --prometheus scan.prom path\to\trace.pcap
 python -m firebreak live-apply --rules path\to\rules.yaml path\to\trace.pcap
 python -m firebreak live-apply --rules path\to\rules.yaml --reload 2=path\to\strict.yaml path\to\trace.pcap
 python -m firebreak live-apply --engine gpu --rules path\to\rules.yaml path\to\trace.pcap
@@ -147,8 +154,10 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
   manifest validation, example packs, and `firebreak rulepack`.
 - [Telemetry](docs/telemetry.md) — Phase 5 live-path Prometheus text exporter,
   static HTML dashboard, HTTP `/metrics` scrape endpoint, OTLP/HTTP JSON
-  metrics export, metric names/labels, and
-  `live-apply --prometheus`/`--dashboard`/`--serve`/`--otlp-*`.
+  metrics export, metric names/labels, stage metric families for the flow
+  table, NAT, payload signatures, and TCP streams, and
+  `live-apply`/`flows`/`nat`/`scan`/`stream-scan`
+  `--prometheus`/`--dashboard`/`--serve`/`--otlp-*`.
 - [Live path](docs/live-path.md) — Phase 4 fail-closed verdict application,
   action mapping, fail-closed drop rules, backpressure, live rule reload,
   metrics, and `firebreak live-apply`.

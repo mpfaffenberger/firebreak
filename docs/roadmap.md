@@ -81,7 +81,12 @@ Phase 5 note: live-path telemetry exporters are implemented in
 export, a self-contained HTML dashboard, an HTTP scrape endpoint serving
 `/metrics`, the dashboard at `/`, and `/healthz`, and an OTLP/HTTP JSON metrics
 exporter for pushing the same samples to an OpenTelemetry collector; see
-[telemetry.md](telemetry.md)). Metric families for other stages remain open.
+[telemetry.md](telemetry.md)). Stage metric families for the flow table, NAT,
+payload signature scanner, and TCP stream scanner are exported through
+`flow_table_metrics`/`nat_metrics`/`signature_metrics`/`stream_metrics` and the
+`--prometheus`/`--dashboard`/`--otlp-file` flags on `firebreak flows`,
+`firebreak nat`, `firebreak scan`, and `firebreak stream-scan`; see
+[telemetry.md](telemetry.md). Benchmark-suite metric families remain open.
 
 Packaging and setup docs for the 3090 host are in
 [setup.md](setup.md), with the `firebreak doctor` environment self-check

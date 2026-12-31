@@ -344,6 +344,580 @@ def live_path_metrics(
     return samples
 
 
+# Stage metric families -----------------------------------------------------
+#
+# The flow table, NAT, signature, and stream stages publish flat summary
+# dictionaries. Each spec below maps a summary key (dotted keys read nested
+# mappings) to a Prometheus family, mirroring LIVE_PATH_METRIC_SPECS:
+# counters end in _total and every sample carries an engine label.
+
+DEFAULT_FLOW_TABLE_ENGINE = "cpu-flow-table"
+DEFAULT_NAT_ENGINE = "cpu-nat"
+DEFAULT_SIGNATURE_ENGINE = "cpu-signatures"
+DEFAULT_STREAM_ENGINE = "cpu-stream-signatures"
+
+FLOW_TABLE_METRIC_SPECS: tuple[tuple[str, str, str, str], ...] = (
+    (
+        "packets",
+        "firebreak_flow_packets_total",
+        COUNTER,
+        "Packets processed by the flow table.",
+    ),
+    (
+        "unparsed",
+        "firebreak_flow_unparsed_total",
+        COUNTER,
+        "Packets the flow table could not parse.",
+    ),
+    (
+        "flows_created",
+        "firebreak_flow_created_total",
+        COUNTER,
+        "Flows created by the flow table.",
+    ),
+    (
+        "flows_expired",
+        "firebreak_flow_expired_total",
+        COUNTER,
+        "Flows expired by idle timeout.",
+    ),
+    (
+        "flows_closed",
+        "firebreak_flow_closed_total",
+        COUNTER,
+        "Flows closed by TCP teardown.",
+    ),
+    (
+        "flows_active",
+        "firebreak_flow_active",
+        GAUGE,
+        "Flows currently active in the flow table.",
+    ),
+)
+
+FLOW_STATE_METRIC_NAME = "firebreak_flow_state_active"
+FLOW_STATE_HELP_TEXT = "Active flows in each flow state."
+
+NAT_METRIC_SPECS: tuple[tuple[str, str, str, str], ...] = (
+    (
+        "packets",
+        "firebreak_nat_packets_total",
+        COUNTER,
+        "Packets processed by the NAT stage.",
+    ),
+    (
+        "unparsed",
+        "firebreak_nat_unparsed_total",
+        COUNTER,
+        "Packets the NAT stage could not parse.",
+    ),
+    (
+        "translated",
+        "firebreak_nat_translated_total",
+        COUNTER,
+        "Packets translated by the NAT stage.",
+    ),
+    (
+        "forward",
+        "firebreak_nat_forward_total",
+        COUNTER,
+        "Forward packets translated by the NAT stage.",
+    ),
+    (
+        "reverse",
+        "firebreak_nat_reverse_total",
+        COUNTER,
+        "Return packets reverse-translated by the NAT stage.",
+    ),
+    (
+        "passthrough",
+        "firebreak_nat_passthrough_total",
+        COUNTER,
+        "Packets left unchanged because no NAT rule matched.",
+    ),
+    (
+        "exhausted",
+        "firebreak_nat_exhausted_total",
+        COUNTER,
+        "Packets left unchanged because no mapping could be allocated.",
+    ),
+    (
+        "mappings_created",
+        "firebreak_nat_mappings_created_total",
+        COUNTER,
+        "NAT mappings created.",
+    ),
+    (
+        "mappings_active",
+        "firebreak_nat_mappings_active",
+        GAUGE,
+        "NAT mappings currently active.",
+    ),
+    (
+        "mappings_expired",
+        "firebreak_nat_mappings_expired_total",
+        COUNTER,
+        "NAT mappings expired by idle timeout.",
+    ),
+)
+
+NAT_RULE_METRIC_NAME = "firebreak_nat_rule_translations_total"
+NAT_RULE_HELP_TEXT = "Translations performed by each NAT rule."
+
+SIGNATURE_METRIC_SPECS: tuple[tuple[str, str, str, str], ...] = (
+    (
+        "packets",
+        "firebreak_ids_packets_total",
+        COUNTER,
+        "Packets scanned for payload signatures.",
+    ),
+    (
+        "unparsed",
+        "firebreak_ids_unparsed_total",
+        COUNTER,
+        "Packets the signature scanner could not parse.",
+    ),
+    (
+        "packets_with_matches",
+        "firebreak_ids_packets_with_matches_total",
+        COUNTER,
+        "Packets with at least one signature match.",
+    ),
+    (
+        "total_matches",
+        "firebreak_ids_matches_total",
+        COUNTER,
+        "Signature matches across all packets.",
+    ),
+)
+
+SIGNATURE_MATCH_METRIC_NAME = "firebreak_ids_signature_matches_total"
+SIGNATURE_MATCH_HELP_TEXT = "Matches reported for each signature."
+SIGNATURE_ALERT_METRIC_NAME = "firebreak_ids_alerts_total"
+SIGNATURE_ALERT_HELP_TEXT = "Alert records emitted per severity."
+
+STREAM_METRIC_SPECS: tuple[tuple[str, str, str, str], ...] = (
+    (
+        "packets",
+        "firebreak_stream_packets_total",
+        COUNTER,
+        "Packets submitted to the stream scanner.",
+    ),
+    (
+        "unparsed",
+        "firebreak_stream_unparsed_total",
+        COUNTER,
+        "Packets the stream scanner could not parse.",
+    ),
+    (
+        "ignored",
+        "firebreak_stream_ignored_total",
+        COUNTER,
+        "Packets ignored by stream reassembly.",
+    ),
+    (
+        "tracked_packets",
+        "firebreak_stream_tracked_packets_total",
+        COUNTER,
+        "TCP packets tracked by stream reassembly.",
+    ),
+    (
+        "streams",
+        "firebreak_stream_streams",
+        GAUGE,
+        "TCP streams tracked by reassembly.",
+    ),
+    (
+        "streams_with_matches",
+        "firebreak_stream_streams_with_matches",
+        GAUGE,
+        "Streams with at least one signature match.",
+    ),
+    (
+        "total_matches",
+        "firebreak_stream_matches_total",
+        COUNTER,
+        "Signature matches across all streams.",
+    ),
+    (
+        "reassembly.payload_packets",
+        "firebreak_stream_payload_packets_total",
+        COUNTER,
+        "Packets that delivered stream payload.",
+    ),
+    (
+        "reassembly.out_of_order_segments",
+        "firebreak_stream_out_of_order_segments_total",
+        COUNTER,
+        "Out-of-order TCP segments buffered.",
+    ),
+    (
+        "reassembly.retransmitted_segments",
+        "firebreak_stream_retransmitted_segments_total",
+        COUNTER,
+        "Retransmitted TCP segments merged.",
+    ),
+    (
+        "reassembly.overlap_bytes",
+        "firebreak_stream_overlap_bytes_total",
+        COUNTER,
+        "Overlapping stream bytes dropped.",
+    ),
+    (
+        "reassembly.duplicate_bytes",
+        "firebreak_stream_duplicate_bytes_total",
+        COUNTER,
+        "Duplicate stream bytes dropped.",
+    ),
+    (
+        "reassembly.reassembled_bytes",
+        "firebreak_stream_reassembled_bytes_total",
+        COUNTER,
+        "Contiguous stream bytes reassembled.",
+    ),
+    (
+        "reassembly.buffered_bytes",
+        "firebreak_stream_buffered_bytes",
+        GAUGE,
+        "Stream bytes waiting in the reassembly buffer.",
+    ),
+    (
+        "reassembly.buffered_segments",
+        "firebreak_stream_buffered_segments",
+        GAUGE,
+        "Segments waiting in the reassembly buffer.",
+    ),
+    (
+        "reassembly.streams_with_gaps",
+        "firebreak_stream_streams_with_gaps",
+        GAUGE,
+        "Streams with an unresolved sequence gap.",
+    ),
+)
+
+STREAM_MATCH_METRIC_NAME = "firebreak_stream_signature_matches_total"
+STREAM_ALERT_METRIC_NAME = "firebreak_stream_alerts_total"
+
+_MISSING = object()
+
+
+def _lookup_summary(summary: Mapping[str, Any], key: str) -> Any:
+    current: Any = summary
+    for part in key.split("."):
+        if not isinstance(current, Mapping) or part not in current:
+            return _MISSING
+        current = current[part]
+    return current
+
+
+def _require_summary_keys(
+    source: str, summary: Mapping[str, Any], keys: Iterable[str]
+) -> None:
+    missing = [key for key in keys if _lookup_summary(summary, key) is _MISSING]
+    if missing:
+        raise ValueError(f"missing {source} metrics: " + ", ".join(missing))
+
+
+def _check_number(source: str, key: str, value: Any) -> int | float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(
+            f"{source} metric {key!r} must be a number, got {value!r}"
+        )
+    return value
+
+
+def _summary_samples(
+    summary: Mapping[str, Any],
+    specs: tuple[tuple[str, str, str, str], ...],
+    labels: tuple[tuple[str, str], ...],
+    source: str,
+) -> list[Metric]:
+    samples = []
+    for key, name, kind, help_text in specs:
+        value = _check_number(source, key, _lookup_summary(summary, key))
+        samples.append(
+            Metric(
+                name=name,
+                value=value,
+                kind=kind,
+                help_text=help_text,
+                labels=labels,
+            )
+        )
+    return samples
+
+
+def _build_info_sample(version: str | None = None) -> Metric:
+    return Metric(
+        name=BUILD_INFO_NAME,
+        value=1,
+        kind=GAUGE,
+        help_text="Firebreak build information.",
+        labels=(("version", version or __version__),),
+    )
+
+
+def flow_table_metrics(
+    summary: Mapping[str, Any],
+    *,
+    engine: str = DEFAULT_FLOW_TABLE_ENGINE,
+    version: str | None = None,
+    include_build_info: bool = True,
+) -> list[Metric]:
+    """Build exporter metrics from a ``FlowTable.summary()`` mapping.
+
+    Every sample carries an ``engine`` label; each state in
+    ``summary["active_states"]`` becomes a
+    ``firebreak_flow_state_active{engine=...,state=...}`` gauge. Pass
+    ``include_build_info=False`` when combining families into one scrape.
+    """
+    keys = tuple(spec[0] for spec in FLOW_TABLE_METRIC_SPECS) + (
+        "active_states",
+    )
+    _require_summary_keys("flow-table", summary, keys)
+    labels = (("engine", engine),)
+    samples = _summary_samples(summary, FLOW_TABLE_METRIC_SPECS, labels, "flow-table")
+    states = summary["active_states"]
+    if not isinstance(states, Mapping):
+        raise ValueError(
+            "flow-table active_states must be a mapping of state counts"
+        )
+    for state, count in states.items():
+        value = _check_number(
+            "flow-table", f"active_states[{state!r}]", count
+        )
+        samples.append(
+            Metric(
+                name=FLOW_STATE_METRIC_NAME,
+                value=value,
+                kind=GAUGE,
+                help_text=FLOW_STATE_HELP_TEXT,
+                labels=labels + (("state", str(state)),),
+            )
+        )
+    if include_build_info:
+        samples.append(_build_info_sample(version))
+    return samples
+
+
+def nat_metrics(
+    summary: Mapping[str, Any],
+    *,
+    engine: str = DEFAULT_NAT_ENGINE,
+    version: str | None = None,
+    include_build_info: bool = True,
+) -> list[Metric]:
+    """Build exporter metrics from a ``NatTable.summary()`` mapping.
+
+    Counter and gauge families cover packets, translations, and mappings;
+    each entry in ``summary["rules"]`` becomes a
+    ``firebreak_nat_rule_translations_total{engine=...,rule=...,action=...}``
+    sample. Pass ``include_build_info=False`` when combining families.
+    """
+    keys = tuple(spec[0] for spec in NAT_METRIC_SPECS) + ("rules",)
+    _require_summary_keys("NAT", summary, keys)
+    labels = (("engine", engine),)
+    samples = _summary_samples(summary, NAT_METRIC_SPECS, labels, "NAT")
+    rules = summary["rules"]
+    if isinstance(rules, (str, bytes)) or not isinstance(rules, Iterable):
+        raise ValueError("NAT rules summary must be a list of rule entries")
+    for index, entry in enumerate(rules):
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"NAT rule entry {index} must be a mapping")
+        for field in ("name", "action", "translations"):
+            if field not in entry:
+                raise ValueError(f"NAT rule entry {index} is missing {field!r}")
+        translations = _check_number(
+            "NAT", f"rule {entry['name']!r} translations", entry["translations"]
+        )
+        samples.append(
+            Metric(
+                name=NAT_RULE_METRIC_NAME,
+                value=translations,
+                kind=COUNTER,
+                help_text=NAT_RULE_HELP_TEXT,
+                labels=labels
+                + (("rule", str(entry["name"])), ("action", str(entry["action"]))),
+            )
+        )
+    if include_build_info:
+        samples.append(_build_info_sample(version))
+    return samples
+
+
+def _signature_entry_samples(
+    summary: Mapping[str, Any],
+    *,
+    metric_name: str,
+    help_text: str,
+    engine: str,
+    source: str,
+) -> list[Metric]:
+    items = summary["signatures"]
+    if isinstance(items, (str, bytes)) or not isinstance(items, Iterable):
+        raise ValueError(
+            f"{source} signatures summary must be a list of signature entries"
+        )
+    labels = (("engine", engine),)
+    samples = []
+    for index, entry in enumerate(items):
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"{source} signature entry {index} must be a mapping")
+        for field in ("name", "kind", "severity", "matches"):
+            if field not in entry:
+                raise ValueError(
+                    f"{source} signature entry {index} is missing {field!r}"
+                )
+        matches = _check_number(
+            source,
+            f"signature {entry['name']!r} matches",
+            entry["matches"],
+        )
+        samples.append(
+            Metric(
+                name=metric_name,
+                value=matches,
+                kind=COUNTER,
+                help_text=help_text,
+                labels=labels
+                + (
+                    ("signature", str(entry["name"])),
+                    ("kind", str(entry["kind"])),
+                    ("severity", str(entry["severity"])),
+                ),
+            )
+        )
+    return samples
+
+
+def _alert_samples(
+    alerts: Mapping[str, Any] | None,
+    *,
+    metric_name: str,
+    help_text: str,
+    engine: str,
+    source: str,
+) -> list[Metric]:
+    if alerts is None:
+        return []
+    if not isinstance(alerts, Mapping):
+        raise ValueError(f"{source} alerts summary must be a mapping")
+    for field in ("alerts", "severities"):
+        if field not in alerts:
+            raise ValueError(f"missing {source} alerts metric {field!r}")
+    severities = alerts["severities"]
+    if not isinstance(severities, Mapping):
+        raise ValueError(
+            f"{source} alert severities must be a mapping of counts"
+        )
+    labels = (("engine", engine),)
+    samples = []
+    for level, count in severities.items():
+        value = _check_number(source, f"alert severity {level!r}", count)
+        samples.append(
+            Metric(
+                name=metric_name,
+                value=value,
+                kind=COUNTER,
+                help_text=help_text,
+                labels=labels + (("severity", str(level)),),
+            )
+        )
+    return samples
+
+
+def signature_metrics(
+    summary: Mapping[str, Any],
+    *,
+    alerts: Mapping[str, Any] | None = None,
+    engine: str = DEFAULT_SIGNATURE_ENGINE,
+    version: str | None = None,
+    include_build_info: bool = True,
+) -> list[Metric]:
+    """Build exporter metrics from a ``SignatureScanner.summary()`` mapping.
+
+    Per-signature hits become
+    ``firebreak_ids_signature_matches_total{engine=...,signature=...,kind=...,severity=...}``
+    samples. When ``alerts`` is an ``AlertLog.summary()`` mapping, per-severity
+    ``firebreak_ids_alerts_total{engine=...,severity=...}`` samples are added.
+    Pass ``include_build_info=False`` when combining families into one scrape.
+    """
+    keys = tuple(spec[0] for spec in SIGNATURE_METRIC_SPECS) + ("signatures",)
+    _require_summary_keys("signature", summary, keys)
+    labels = (("engine", engine),)
+    samples = _summary_samples(
+        summary, SIGNATURE_METRIC_SPECS, labels, "signature"
+    )
+    samples.extend(
+        _signature_entry_samples(
+            summary,
+            metric_name=SIGNATURE_MATCH_METRIC_NAME,
+            help_text=SIGNATURE_MATCH_HELP_TEXT,
+            engine=engine,
+            source="signature",
+        )
+    )
+    samples.extend(
+        _alert_samples(
+            alerts,
+            metric_name=SIGNATURE_ALERT_METRIC_NAME,
+            help_text=SIGNATURE_ALERT_HELP_TEXT,
+            engine=engine,
+            source="signature",
+        )
+    )
+    if include_build_info:
+        samples.append(_build_info_sample(version))
+    return samples
+
+
+def stream_metrics(
+    summary: Mapping[str, Any],
+    *,
+    alerts: Mapping[str, Any] | None = None,
+    engine: str = DEFAULT_STREAM_ENGINE,
+    version: str | None = None,
+    include_build_info: bool = True,
+) -> list[Metric]:
+    """Build exporter metrics from a ``StreamScanner.summary()`` mapping.
+
+    Stream, match, and nested ``reassembly`` counters and gauges all carry an
+    ``engine`` label, per-stream-signature hits become
+    ``firebreak_stream_signature_matches_total{engine=...,signature=...,kind=...,severity=...}``
+    samples, and an ``AlertLog.summary()`` mapping adds per-severity
+    ``firebreak_stream_alerts_total{engine=...,severity=...}`` samples. Pass
+    ``include_build_info=False`` when combining families into one scrape.
+    """
+    reassembly = summary.get("reassembly")
+    if reassembly is not None and not isinstance(reassembly, Mapping):
+        raise ValueError("stream reassembly summary must be a mapping")
+    keys = tuple(spec[0] for spec in STREAM_METRIC_SPECS) + ("signatures",)
+    _require_summary_keys("stream", summary, keys)
+    labels = (("engine", engine),)
+    samples = _summary_samples(summary, STREAM_METRIC_SPECS, labels, "stream")
+    samples.extend(
+        _signature_entry_samples(
+            summary,
+            metric_name=STREAM_MATCH_METRIC_NAME,
+            help_text=SIGNATURE_MATCH_HELP_TEXT,
+            engine=engine,
+            source="stream",
+        )
+    )
+    samples.extend(
+        _alert_samples(
+            alerts,
+            metric_name=STREAM_ALERT_METRIC_NAME,
+            help_text=SIGNATURE_ALERT_HELP_TEXT,
+            engine=engine,
+            source="stream",
+        )
+    )
+    if include_build_info:
+        samples.append(_build_info_sample(version))
+    return samples
+
+
 def render_prometheus(
     metrics: Iterable[Metric], *, timestamp_ms: int | None = None
 ) -> str:

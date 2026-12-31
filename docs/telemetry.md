@@ -1,8 +1,8 @@
 # Telemetry: Prometheus, dashboard, HTTP scrape, and OTLP export (Phase 5)
 
 Phase 5 adds optional dashboards and telemetry exporters. `firebreak.telemetry`
-turns the `LivePath.metrics()` dictionary into a small, stable metric model and
-exports it in several ways:
+turns the `LivePath.metrics()` dictionary and the stage `summary()` dictionaries
+into a small, stable metric model and exports it in several ways:
 
 - **Prometheus text exposition format** for Prometheus or any
   OpenMetrics-compatible collector (`--prometheus FILE`);
@@ -14,7 +14,12 @@ external assets (`--dashboard FILE`);
 - an **OTLP/HTTP JSON metrics exporter** (`otlp_metrics_request`,
   `render_otlp_json`, `write_otlp`, `OtlpHttpExporter`, `--otlp-file`,
   `--otlp-endpoint`) for pushing the same samples to an OpenTelemetry
-  collector.
+  collector;
+- **stage metric families** for the flow table, NAT stage, payload signature
+  scanner, and TCP stream scanner (`flow_table_metrics`, `nat_metrics`,
+  `signature_metrics`, `stream_metrics`), exported by `firebreak flows`,
+  `firebreak nat`, `firebreak scan`, and `firebreak stream-scan` with the same
+  writers.
 
 All exports are generated from the same metric samples, so the numbers in the
 dashboard, the scraped file, and the HTTP endpoint always agree.
@@ -77,6 +82,130 @@ Counters always end in `_total`; gauges do not.
 See [live-path.md](live-path.md) for what each counter means. Metric semantics
 match the `LivePath.metrics()` values exactly; the exporter never adds or
 derives counts.
+
+## Stage metric families
+
+The flow table, NAT, payload signature, and TCP stream stages each publish a
+`summary()` dictionary. Four builders mirror `live_path_metrics`: they
+validate their input (`ValueError` naming every missing key or non-numeric
+value), tag every sample with an `engine` label, add
+`firebreak_build_info{version=...}` (pass `include_build_info=False` to skip
+it when combining families into one scrape), and return the same `Metric`
+samples accepted by every exporter above.
+
+### Flow table
+
+`flow_table_metrics(summary, *, engine="cpu-flow-table", version=None,
+include_build_info=True)` builds samples from `FlowTable.summary()`:
+
+| Summary key | Prometheus metric | Type |
+| --- | --- | --- |
+| `packets` | `firebreak_flow_packets_total` | counter |
+| `unparsed` | `firebreak_flow_unparsed_total` | counter |
+| `flows_created` | `firebreak_flow_created_total` | counter |
+| `flows_expired` | `firebreak_flow_expired_total` | counter |
+| `flows_closed` | `firebreak_flow_closed_total` | counter |
+| `flows_active` | `firebreak_flow_active` | gauge |
+| `active_states[state]` | `firebreak_flow_state_active{engine=...,state=...}` | gauge |
+
+### NAT
+
+`nat_metrics(summary, *, engine="cpu-nat", version=None,
+include_build_info=True)` builds samples from `NatTable.summary()`:
+
+| Summary key | Prometheus metric | Type |
+| --- | --- | --- |
+| `packets` | `firebreak_nat_packets_total` | counter |
+| `unparsed` | `firebreak_nat_unparsed_total` | counter |
+| `translated` | `firebreak_nat_translated_total` | counter |
+| `forward` | `firebreak_nat_forward_total` | counter |
+| `reverse` | `firebreak_nat_reverse_total` | counter |
+| `passthrough` | `firebreak_nat_passthrough_total` | counter |
+| `exhausted` | `firebreak_nat_exhausted_total` | counter |
+| `mappings_created` | `firebreak_nat_mappings_created_total` | counter |
+| `mappings_active` | `firebreak_nat_mappings_active` | gauge |
+| `mappings_expired` | `firebreak_nat_mappings_expired_total` | counter |
+| `rules[].translations` | `firebreak_nat_rule_translations_total{engine=...,rule=...,action=...}` | counter |
+
+### Payload signatures
+
+`signature_metrics(summary, *, alerts=None, engine="cpu-signatures",
+version=None, include_build_info=True)` builds samples from
+`SignatureScanner.summary()`:
+
+| Summary key | Prometheus metric | Type |
+| --- | --- | --- |
+| `packets` | `firebreak_ids_packets_total` | counter |
+| `unparsed` | `firebreak_ids_unparsed_total` | counter |
+| `packets_with_matches` | `firebreak_ids_packets_with_matches_total` | counter |
+| `total_matches` | `firebreak_ids_matches_total` | counter |
+| `signatures[].matches` | `firebreak_ids_signature_matches_total{engine=...,signature=...,kind=...,severity=...}` | counter |
+
+When `alerts` is an `AlertLog.summary()` mapping
+(`{"alerts": N, "severities": {level: count}}`), each severity becomes a
+`firebreak_ids_alerts_total{engine=...,severity=...}` counter (all five
+severity levels are present, including zeros).
+
+### TCP streams
+
+`stream_metrics(summary, *, alerts=None, engine="cpu-stream-signatures",
+version=None, include_build_info=True)` builds samples from
+`StreamScanner.summary()`:
+
+| Summary key | Prometheus metric | Type |
+| --- | --- | --- |
+| `packets` | `firebreak_stream_packets_total` | counter |
+| `unparsed` | `firebreak_stream_unparsed_total` | counter |
+| `ignored` | `firebreak_stream_ignored_total` | counter |
+| `tracked_packets` | `firebreak_stream_tracked_packets_total` | counter |
+| `streams` | `firebreak_stream_streams` | gauge |
+| `streams_with_matches` | `firebreak_stream_streams_with_matches` | gauge |
+| `total_matches` | `firebreak_stream_matches_total` | counter |
+| `reassembly.payload_packets` | `firebreak_stream_payload_packets_total` | counter |
+| `reassembly.out_of_order_segments` | `firebreak_stream_out_of_order_segments_total` | counter |
+| `reassembly.retransmitted_segments` | `firebreak_stream_retransmitted_segments_total` | counter |
+| `reassembly.overlap_bytes` | `firebreak_stream_overlap_bytes_total` | counter |
+| `reassembly.duplicate_bytes` | `firebreak_stream_duplicate_bytes_total` | counter |
+| `reassembly.reassembled_bytes` | `firebreak_stream_reassembled_bytes_total` | counter |
+| `reassembly.buffered_bytes` | `firebreak_stream_buffered_bytes` | gauge |
+| `reassembly.buffered_segments` | `firebreak_stream_buffered_segments` | gauge |
+| `reassembly.streams_with_gaps` | `firebreak_stream_streams_with_gaps` | gauge |
+| `signatures[].matches` | `firebreak_stream_signature_matches_total{engine=...,signature=...,kind=...,severity=...}` | counter |
+
+An `AlertLog.summary()` mapping adds
+`firebreak_stream_alerts_total{engine=...,severity=...}` counters.
+
+### Stage CLI exports
+
+`firebreak flows`, `firebreak nat`, `firebreak scan`, and `firebreak
+stream-scan` accept the same export flags:
+
+```
+firebreak flows [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAP
+firebreak nat --nat FILE [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAP
+firebreak scan --signatures FILE [--alerts FILE] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAP
+firebreak stream-scan --signatures FILE [--alerts FILE] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAP
+```
+
+Exports are written before the normal text or `--json` output. The error
+messages and exit codes match `live-apply`: an unwritable `--prometheus`,
+`--dashboard`, or `--otlp-file` destination prints `error: cannot write
+metrics file ...`, `error: cannot write dashboard file ...`, or `error:
+cannot write OTLP file ...` to stderr, prints nothing to stdout, and exits
+`1`.
+
+Example (`firebreak flows --prometheus flows.prom trace.pcap`):
+
+```
+# HELP firebreak_flow_packets_total Packets processed by the flow table.
+# TYPE firebreak_flow_packets_total counter
+firebreak_flow_packets_total{engine="cpu-flow-table"} 5
+# HELP firebreak_flow_state_active Active flows in each flow state.
+# TYPE firebreak_flow_state_active gauge
+firebreak_flow_state_active{engine="cpu-flow-table",state="new"} 0
+firebreak_flow_state_active{engine="cpu-flow-table",state="established"} 1
+...
+```
 
 ## Prometheus text format
 
@@ -314,6 +443,5 @@ server.stop()
 - A background exporter process that scrapes a running pipeline without a
   replay run, and per-stage HTTP endpoints.
 - StatsD shipping and multi-run time-series history.
-- Metric families for other stages (flow table, NAT, signature alerts,
-  benchmark suite) following the same exporter model.
+- Metric families for the benchmark suite following the same exporter model.
 - Grafana dashboard JSON built on the metric names above.
