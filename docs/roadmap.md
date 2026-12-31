@@ -191,7 +191,15 @@ bytecode, and enforces its `XDP_PASS`/`XDP_DROP` result, failing closed on
 stale generations, invalid decisions, and a closed map, using the
 reusable simulated `bpf()` kernel
 `firebreak.bpfsim.SimulatedBpfKernel`; tested on the CPU reference and the
-RTX 3090 (see [xdp-program-path.md](xdp-program-path.md)). A live Linux
+RTX 3090 (see [xdp-program-path.md](xdp-program-path.md)). The reloadable
+verdict program path is implemented in
+`firebreak.xdpload.ReloadableProgramVerdictPath` /
+`program_session_loader` and wired into `firebreak xdp-adapter
+--verdict-program --reload`: each new policy generation loads and verifies a
+fresh verdict program and map, closes the previous session, fails closed on
+load failures without retrying the same generation, and aggregates counters
+across generations; tested on the CPU reference and the RTX 3090 (see
+[xdp-program-path.md](xdp-program-path.md)). A live Linux
 socket beyond
 that offline adapter, a Linux `libdpdk` runtime behind the DPDK executor,
 and running the loader and its verifier against a real Linux kernel remain

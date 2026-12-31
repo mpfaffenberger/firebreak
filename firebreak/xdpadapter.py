@@ -46,7 +46,7 @@ from .pcap import RawFrame
 from .rules import RuleSet
 from .xdpaction import VerdictShimPath, verdict_shim_metrics
 from .xdpexec import XdpExecError
-from .xdpload import ProgramVerdictPath
+from .xdpload import ProgramVerdictPath, ReloadableProgramVerdictPath
 from .xdpio import POLLIN, POLLOUT
 from .xdppump import XdpRingPump
 
@@ -272,17 +272,26 @@ class XdpPumpSink:
     def __init__(
         self,
         source: XdpPumpSource,
-        verdict_path: VerdictShimPath | ProgramVerdictPath | None = None,
+        verdict_path: (
+            VerdictShimPath | ProgramVerdictPath
+            | ReloadableProgramVerdictPath | None
+        ) = None,
     ) -> None:
         if not isinstance(source, XdpPumpSource):
             raise ValueError(
                 f"expected XdpPumpSource, got {type(source).__name__}"
             )
         if verdict_path is not None and not isinstance(
-            verdict_path, (VerdictShimPath, ProgramVerdictPath)
+            verdict_path,
+            (
+                VerdictShimPath,
+                ProgramVerdictPath,
+                ReloadableProgramVerdictPath,
+            ),
         ):
             raise ValueError(
-                "expected VerdictShimPath or ProgramVerdictPath, got "
+                "expected VerdictShimPath, ProgramVerdictPath, or "
+                "ReloadableProgramVerdictPath, got "
                 f"{type(verdict_path).__name__}"
             )
         self.source = source

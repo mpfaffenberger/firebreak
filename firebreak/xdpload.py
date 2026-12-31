@@ -29,6 +29,7 @@ no Linux ``bpf()``. See docs/xdp-load.md.
 from __future__ import annotations
 
 import errno as errno_module
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -577,6 +578,268 @@ class ProgramVerdictPath:
         }
 
 
+class ReloadableProgramVerdictPath:
+    """Program-backed verdict path that reloads the verdict program per generation.
+
+    ``loader(generation)`` must return a freshly loaded
+    :class:`XdpProgramSession` for that policy generation (for example the
+    callable returned by :func:`program_session_loader`). The initial session
+    is loaded in the constructor. When :meth:`apply` receives a decision from
+    a different generation, a new program and verdict map are loaded for that
+    generation, the previous session is closed, and later decisions use the
+    new :class:`ProgramVerdictPath`. A failed load fails closed (``XDP_DROP``
+    with the log flag, reason ``program-error``) and is retried only when the
+    generation changes again. ``stats()`` keeps the same keys as
+    :class:`~firebreak.xdpaction.VerdictShimPath` by summing counters across
+    all loaded generations, so ``verdict_shim_metrics`` and the adapter's
+    ``adapter_verdict_*`` telemetry work unchanged.
+    """
+
+    def __init__(
+        self,
+        loader: Callable[[int], XdpProgramSession],
+        *,
+        generation: int,
+    ) -> None:
+        if not callable(loader):
+            raise ValueError(
+                f"loader must be callable, got {type(loader).__name__}"
+            )
+        _check_uint32("generation", generation)
+        self.loader = loader
+        self._paths: list[ProgramVerdictPath] = []
+        self._sessions: list[XdpProgramSession] = []
+        self.reloads = 0
+        self.load_failures = 0
+        self.close_failures = 0
+        self.last_load_error: str | None = None
+        self._failed_generation: int | None = None
+        self._own_applied = 0
+        self._extra_fail_closed = 0
+        self._closed = False
+        self._active = self._load(generation)
+
+    def _load(self, generation: int) -> ProgramVerdictPath:
+        session = self.loader(generation)
+        if not isinstance(session, XdpProgramSession):
+            raise ValueError(
+                "loader must return XdpProgramSession, got "
+                f"{type(session).__name__}"
+            )
+        try:
+            if session.generation != generation:
+                raise ValueError(
+                    f"loader returned program generation "
+                    f"{session.generation}, expected {generation}"
+                )
+            if self._sessions:
+                first = self._sessions[0]
+                if session.map_slots != first.map_slots:
+                    raise ValueError(
+                        f"loader returned {session.map_slots} map slots, "
+                        f"expected {first.map_slots}"
+                    )
+                if session.ifindex != first.ifindex:
+                    raise ValueError(
+                        f"loader returned ifindex {session.ifindex}, "
+                        f"expected {first.ifindex}"
+                    )
+        except BaseException:
+            try:
+                session.close()
+            except BpfExecError:
+                pass
+            raise
+        path = ProgramVerdictPath(session)
+        self._sessions.append(session)
+        self._paths.append(path)
+        return path
+
+    @property
+    def session(self) -> XdpProgramSession:
+        return self._active.session
+
+    @property
+    def generation(self) -> int:
+        return self._active.generation
+
+    @property
+    def closed(self) -> bool:
+        return self._closed or self._active.closed
+
+    @property
+    def sessions(self) -> tuple[XdpProgramSession, ...]:
+        return tuple(self._sessions)
+
+    @property
+    def applied(self) -> int:
+        return sum(path.applied for path in self._paths) + self._own_applied
+
+    @property
+    def passed(self) -> int:
+        return sum(path.passed for path in self._paths)
+
+    @property
+    def verdict_drops(self) -> int:
+        return sum(path.verdict_drops for path in self._paths)
+
+    @property
+    def dropped(self) -> int:
+        return (
+            sum(path.dropped for path in self._paths)
+            + self._extra_fail_closed
+        )
+
+    @property
+    def logged(self) -> int:
+        return (
+            sum(path.logged for path in self._paths)
+            + self._extra_fail_closed
+        )
+
+    @property
+    def marked(self) -> int:
+        return sum(path.marked for path in self._paths)
+
+    @property
+    def mark_ignored(self) -> int:
+        return sum(path.mark_ignored for path in self._paths)
+
+    @property
+    def published(self) -> int:
+        return sum(path.published for path in self._paths)
+
+    @property
+    def map_overwrites(self) -> int:
+        return sum(path.map_overwrites for path in self._paths)
+
+    @property
+    def fail_closed_drops(self) -> int:
+        return (
+            sum(path.fail_closed_drops for path in self._paths)
+            + self._extra_fail_closed
+        )
+
+    def _switch(self, generation: int) -> bool:
+        if self._failed_generation == generation:
+            return False
+        old = self._active
+        try:
+            new_path = self._load(generation)
+        except (BpfExecError, ValueError, OSError) as exc:
+            self.load_failures += 1
+            self.last_load_error = str(exc)
+            self._failed_generation = generation
+            return False
+        try:
+            old.session.close()
+        except BpfExecError as exc:
+            self.close_failures += 1
+            self.last_load_error = str(exc)
+        self._active = new_path
+        self.reloads += 1
+        self._failed_generation = None
+        return True
+
+    def _fail_closed(self, index: int) -> XdpActionResult:
+        self._own_applied += 1
+        self._extra_fail_closed += 1
+        return XdpActionResult(
+            index=index,
+            action=XdpAction.DROP,
+            flags=VERDICT_FLAG_LOG,
+            reason=REASON_PROGRAM_ERROR,
+        )
+
+    def apply(
+        self, decision: LiveDecision, generation: int | None = None
+    ) -> XdpActionResult:
+        """Apply ``decision`` through the program for its policy generation."""
+        if not isinstance(decision, LiveDecision):
+            raise ValueError(
+                f"expected LiveDecision, got {type(decision).__name__}"
+            )
+        active_generation = self.generation if generation is None else generation
+        _check_uint32("generation", active_generation)
+        if self._closed or self._active.closed:
+            return self._fail_closed(decision.index)
+        if active_generation != self._active.generation:
+            if not self._switch(active_generation):
+                return self._fail_closed(decision.index)
+        return self._active.apply(decision, generation=active_generation)
+
+    def stats(self) -> dict[str, int]:
+        """Flatten the program path counters across all loaded generations."""
+        return {
+            "map_slots": self._active.session.map_slots,
+            "map_overwrites": self.map_overwrites,
+            "published": self.published,
+            "invalid_decisions": sum(
+                path.invalid_decisions for path in self._paths
+            ),
+            "fail_closed_drops": self.fail_closed_drops,
+            "missing_verdicts": sum(
+                path.missing_verdicts for path in self._paths
+            ),
+            "stale_verdicts": sum(
+                path.stale_verdicts for path in self._paths
+            ),
+            "mismatched_verdicts": sum(
+                path.mismatched_verdicts for path in self._paths
+            ),
+            "invalid_actions": sum(
+                path.invalid_actions for path in self._paths
+            ),
+        }
+
+    def close(self) -> list[int]:
+        """Close every loaded session; idempotent and attempts all closes."""
+        self._closed = True
+        closed: list[int] = []
+        errors: list[str] = []
+        for session in self._sessions:
+            if session.closed:
+                continue
+            try:
+                closed.extend(session.close())
+            except BpfExecError as exc:
+                self.close_failures += 1
+                errors.append(str(exc))
+        if errors:
+            raise BpfExecError(
+                "failed to close loaded XDP program sessions: "
+                + "; ".join(errors)
+            )
+        return closed
+
+    def to_dict(self) -> dict[str, Any]:
+        """Render the active program session plus per-generation history."""
+        active = self._active.session
+        document = active.to_dict()
+        document.update(
+            {
+                "reloads": self.reloads,
+                "load_failures": self.load_failures,
+                "closed_sessions": sum(
+                    1 for session in self._sessions if session.closed
+                ),
+                "last_load_error": self.last_load_error,
+                "generations": [
+                    {
+                        "generation": session.generation,
+                        "map_fd": session.map_fd,
+                        "prog_fd": session.prog_fd,
+                        "link_fd": session.link_fd,
+                        "closed": session.closed,
+                        "active": session is active,
+                    }
+                    for session in self._sessions
+                ],
+            }
+        )
+        return document
+
+
 def load_xdp_program(
     ifindex: int = 1,
     *,
@@ -637,6 +900,44 @@ def load_xdp_program(
     except BaseException:
         session.close()
         raise
+
+
+def program_session_loader(
+    ifindex: int = 1,
+    *,
+    map_slots: int = DEFAULT_XDP_MAP_SLOTS,
+    map_flags: int = 0,
+    map_name: str = "firebreak_vmap",
+    license: str = "GPL",
+    prog_name: str = "firebreak_xdp",
+    prog_flags: int = 0,
+    verify: bool = False,
+    syscall: SyscallFn | None = None,
+    close_fd: CloseFn | None = None,
+) -> Callable[[int], XdpProgramSession]:
+    """Return a ``loader(generation) -> XdpProgramSession`` for reloads.
+
+    Every call runs :func:`load_xdp_program` with the same load parameters
+    (and the same injected ``syscall``/``close_fd`` boundary, so simulated
+    kernels share one fd table across generations).
+    """
+
+    def load(generation: int) -> XdpProgramSession:
+        return load_xdp_program(
+            ifindex,
+            map_slots=map_slots,
+            generation=generation,
+            map_flags=map_flags,
+            map_name=map_name,
+            license=license,
+            prog_name=prog_name,
+            prog_flags=prog_flags,
+            verify=verify,
+            syscall=syscall,
+            close_fd=close_fd,
+        )
+
+    return load
 
 
 def describe_xdp_program_load(

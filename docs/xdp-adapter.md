@@ -138,11 +138,14 @@ the session after the run to exercise teardown.
 
 With `--verdict-program`, the `LivePath` is built first and its initial
 `policy_generation` is loaded into a verdict program through
-`load_xdp_program(..., verify=True, syscall=SimulatedBpfKernel(...))` with
+`program_session_loader(ifindex=1, map_slots=slots, verify=True,
+syscall=SimulatedBpfKernel(...), close_fd=...)` and
+`ReloadableProgramVerdictPath(loader, generation=path.policy_generation)` with
 `--verdict-map-slots` as the map size (default 256); sink decisions are routed
-through `ProgramVerdictPath` instead of `VerdictShimPath`, and the program
-session is closed with the AF_XDP session. `--verdict-program` cannot be
-combined with `--reload` (exit `2`).
+through the reloadable path instead of `VerdictShimPath`, every loaded program
+session is closed with the AF_XDP session, and with `--reload` each new
+policy generation loads and verifies a fresh program/map and closes the
+previous session at the adapter batch boundary.
 
 With `--reload INDEX=FILE` (repeatable), the reload rule files are loaded and
 validated up front and every index must refer to an existing pcap frame (an
@@ -162,7 +165,8 @@ suffix when `--reload` is set), the live-path metrics
   polls, and closed flag;
 - `Verdict shim: ...` when `--verdict-map-slots` is enabled;
 - `Verdict program: ...` when `--verdict-program` is enabled (slots, slot
-  mask, generation, fds, published and fail-closed counts, closed flag).
+  mask, active generation, fds, published and fail-closed counts, closed flag,
+  plus reload/load-failure counts when nonzero).
 
 `--json` emits one document with `engine`, `gpu`, `pcap`, `rules`,
 `batch_size`, `max_polls`, `idle_polls`, `closed`, nested `source` /
@@ -170,8 +174,10 @@ suffix when `--reload` is set), the live-path metrics
 `decisions`. With `--reload`, the flattened live-path metrics include
 `policy_generation`, `policy_reloads`, and the `reloads` event list, and every
 decision carries its `generation`. With `--verdict-program` the document also
-carries `verdict_program` (`XdpProgramSession.to_dict()` plus a `bpf_kernel`
-`SimulatedBpfKernel.to_dict()`). Invalid rules, socket configuration, or oversized frames exit
+carries `verdict_program` (`ReloadableProgramVerdictPath.to_dict()` plus a
+`bpf_kernel` `SimulatedBpfKernel.to_dict()`, including `reloads`,
+`load_failures`, and the per-generation `generations` list). Invalid rules,
+socket configuration, or oversized frames exit
 `2` with `error: ...` on stderr; a missing pcap or a runtime/teardown failure
 exits `1`.
 
@@ -225,7 +231,8 @@ allocated `ctypes` buffers:
   `--prometheus`/`--serve` byte parity.
 - `tests/test_xdpverdictpath.py` and `tests/test_bpfsim.py` cover the
   program-backed verdict path and the simulated `bpf()` kernel, including
-  adapter parity and the `xdp-adapter --verdict-program` CLI.
+  adapter parity, the `xdp-adapter --verdict-program` CLI, and
+  `--verdict-program --reload` generation switching.
 - `tests/test_gpu_xdpadapter.py` classifies the adapter-received frames on the
   RTX 3090 with `GpuBatchClassifier` and asserts the same decisions, captured
   TX payloads, sink counters, chunk state, and live-path metrics as the CPU
@@ -247,6 +254,5 @@ python -m pytest tests/test_gpu_xdpadapter.py tests/test_gpu_pipeline_export.py 
 
 Real Linux AF_XDP syscalls against a NIC, multi-queue socket groups with
 `XDP_SHARED_UMEM` (open issue #105), a live blocking adapter loop, the DPDK
-runtime behind `firebreak.dpdkexec`, a real kernel program load for the
-emitted verdict program, and reloading/recompiling the loaded verdict program
-per policy generation.
+runtime behind `firebreak.dpdkexec`, and a real kernel program load/swap for
+the emitted verdict program.

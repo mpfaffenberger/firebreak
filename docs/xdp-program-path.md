@@ -85,50 +85,92 @@ frame, because each decision is applied right after it is published.
 
 ## Adapter integration
 
-`XdpPumpSink(source, verdict_path=None)` accepts either
-`VerdictShimPath` or `ProgramVerdictPath` (anything else raises
+`XdpPumpSink(source, verdict_path=None)` accepts `VerdictShimPath`,
+`ProgramVerdictPath`, or `ReloadableProgramVerdictPath` (anything else raises
 `ValueError`). With a program path, `emit` passes the decision's generation
 to `apply`, so entries are stamped with the producing policy generation; the
 sink enforces the returned action (TX on pass, release on drop), sets the
 returned log/mark flags, and exposes the same `adapter_verdict_*` counters.
 
-A loaded program pins one compiled generation: if `LivePath` activates a new
-policy generation behind it (for example via `run_xdp_adapter(...,
-reloads=...)`), entries from the new generation are stale and the program
-fails those frames closed (drop + log, counted in `stale_verdicts`).
-`LivePath.policy_generation` exposes the active generation for callers that
-load a program against a path.
+A loaded `ProgramVerdictPath` pins one compiled generation: if `LivePath`
+activates a new policy generation behind it (for example via
+`run_xdp_adapter(..., reloads=...)`), entries from the new generation are
+stale and the program fails those frames closed (drop + log, counted in
+`stale_verdicts`). `LivePath.policy_generation` exposes the active generation
+for callers that load a program against a path; use
+`ReloadableProgramVerdictPath` when the adapter reloads policy.
+
+## `ReloadableProgramVerdictPath`
+
+`ReloadableProgramVerdictPath(loader, *, generation)` wraps one loaded
+verdict program per policy generation and reloads it at policy-generation
+boundaries:
+
+- `loader(generation)` must return a freshly loaded `XdpProgramSession` for
+  that generation. `program_session_loader(ifindex=1, *, map_slots=256,
+  verify=False, syscall=None, close_fd=None, ...)` returns such a loader
+  bound to one shared simulated `bpf()` kernel (so every generation uses the
+  same fd table); the constructor loads the initial generation eagerly and
+  propagates load errors.
+- `apply(decision, generation=None)` switches only when the active
+generation differs from the requested one: it calls `loader(generation)`,
+  verifies the returned session's generation, `map_slots`, and `ifindex`
+  match the first session (closing a rejected session), closes the previous
+  session, and delegates publish/evaluate to a `ProgramVerdictPath` for the
+  new session. Decisions already at the active generation go straight through.
+- Fail closed: a loader exception, wrong-type result, or mismatched session
+  fails the decision closed (`XDP_DROP` with the log flag, reason
+  `program-error`) without switching; the failed generation is remembered so
+  the loader is not retried until the generation changes again. Applying
+  after `close()` also fails closed.
+- `stats()` returns the `VerdictShimPath` key shape by summing counters
+  across all loaded generations (`fail_closed_drops` includes failed
+  switches), so `adapter_verdict_*` telemetry is unchanged. `reloads`,
+  `load_failures`, `close_failures`, and `last_load_error` expose reload
+  health; `sessions` lists the loaded sessions in order.
+- `close()` is idempotent, closes every loaded session (retrying a session
+  whose close failed during a switch), attempts all closes before raising a
+  combined `BpfExecError`, and returns the closed fds. `to_dict()` reports
+  the active session's fields plus `reloads`, `load_failures`,
+  `closed_sessions`, `last_load_error`, and a `generations` list of
+  `{generation, map_fd, prog_fd, link_fd, closed, active}` entries.
 
 ## `firebreak xdp-adapter --verdict-program`
 
 ```
 firebreak xdp-adapter --rules FILE --verdict-program [--verdict-map-slots N]
-  [--engine cpu|gpu] [--batch-size N] [--chunk-size N] [--chunks N]
-  [--rx-ring-size N] [--tx-ring-size N] [--json] PCAP
+  [--reload INDEX=FILE]... [--engine cpu|gpu] [--batch-size N]
+  [--chunk-size N] [--chunks N] [--rx-ring-size N] [--tx-ring-size N]
+  [--json] PCAP
 ```
 
 With `--verdict-program` the CLI:
 
 - builds the `LivePath` first and reads its initial `policy_generation`;
-- loads and verifies the verdict program through
-  `load_xdp_program(ifindex=1, map_slots=slots, generation=policy_generation,
-  verify=True, syscall=SimulatedBpfKernel(...), close_fd=...)`, where `slots`
-  is `--verdict-map-slots` or the default 256;
-- routes sink decisions through `ProgramVerdictPath(program_session)` instead
-  of `VerdictShimPath`;
-- closes the program session (link, program, map fds) alongside the AF_XDP
-  session;
-- prints a `Verdict program: ...` text line (slots, slot mask, generation,
-  fds, published and fail-closed counts, closed flag) instead of the
+- builds one `SimulatedBpfKernel` and a `program_session_loader(ifindex=1,
+  map_slots=slots, verify=True, syscall=kernel, close_fd=kernel.close_fd)`,
+  where `slots` is `--verdict-map-slots` or the default 256, then creates
+  `ReloadableProgramVerdictPath(loader, generation=path.policy_generation)`
+  (which loads and verifies the initial program);
+- routes sink decisions through the reloadable path instead of
+  `VerdictShimPath`; when `--reload` activates a new policy generation at a
+  batch boundary, the first decision of that generation loads and verifies a
+  fresh program and map, closes the previous program session, and later
+  decisions use the new session;
+- closes every loaded program session (link, program, map fds) alongside the
+  AF_XDP session;
+- prints a `Verdict program: ...` text line (slots, slot mask, active
+  generation, fds, published and fail-closed counts, closed flag; appends
+  `N program reload(s), M load failure(s)` when nonzero) instead of the
   `Verdict shim:` line, and adds a `verdict_program` object to the `--json`
-  document (`XdpProgramSession.to_dict()` nested with a `bpf_kernel`
-  `SimulatedBpfKernel.to_dict()`).
+  document (`ReloadableProgramVerdictPath.to_dict()` — the active
+  `XdpProgramSession.to_dict()` fields plus `reloads`, `load_failures`,
+  `closed_sessions`, `last_load_error`, and `generations` — nested with a
+  `bpf_kernel` `SimulatedBpfKernel.to_dict()`).
 
-`--verdict-program` cannot be combined with `--reload`: a loaded verdict
-program pins one policy generation, and reloading would fail every later
-frame closed. The CLI rejects the combination with exit `2` before loading
-rules (`error: --verdict-program cannot be combined with --reload ...`).
-Reloading/recompiling the verdict program per generation is a follow-up.
+`--verdict-program` combines with `--reload`: the program path follows staged
+policy reloads instead of dropping later generations as stale. Invalid or
+out-of-range reload indexes still exit `2` before loading anything.
 
 ## Testing on the RTX 3090 host
 
@@ -142,14 +184,18 @@ Reloading/recompiling the verdict program per generation is a follow-up.
   overwrites, stale generation fail-closed, invalid decisions, closed-map
   `program-error`, stats/metrics compatibility with `VerdictShimPath`, adapter
   parity with the direct and shim paths, stale-generation behavior after a
-  staged reload, and the `xdp-adapter --verdict-program` CLI JSON/text/default
-  slots/reload-rejection paths.
+  staged reload, `ReloadableProgramVerdictPath` generation switches, session
+  closes, counter aggregation, failed loads with per-generation retry
+  suppression, loader/session validation, close failures, adapter reload
+  parity with captured TX payloads and per-generation verdict maps, and the
+  `xdp-adapter --verdict-program` CLI JSON/text/default slots/reload paths.
 - `tests/test_gpu_xdpverdictpath.py` runs real RTX 3090 tests: GPU
   `GpuBatchClassifier` decisions run through `ProgramVerdictPath` and the
   adapter with identical decisions, captured TX payloads, sink and program
   counters, and verdict-map entries as the CPU reference, plus an end-to-end
   `xdp-adapter --engine gpu --verdict-program` JSON and text run compared with
-  the CPU CLI.
+  the CPU CLI, including a `--verdict-program --reload` run that reloads the
+  program for generation 2 and matches the CPU CLI document and decisions.
 
 ```
 python -m pytest tests/test_bpfsim.py tests/test_xdpverdictpath.py -q
@@ -158,7 +204,8 @@ python -m pytest tests/test_gpu_xdpverdictpath.py -v
 
 ## Out of scope
 
-Real Linux kernel attach and a live AF_XDP packet loop wired to the loaded
-program, kernel verifier behavior beyond `firebreak.xdpverify`, recompiling
-or reloading the verdict program on policy generation changes, and routing
-the DPDK or sharded multi-queue sinks through the loaded program.
+Real Linux kernel attach or swapping a new program on a live NIC, a live
+AF_XDP packet loop wired to the loaded program, kernel verifier behavior
+beyond `firebreak.xdpverify`, keeping previous program generations loaded
+after a reload, and routing the DPDK or sharded multi-queue sinks through the
+loaded program.
