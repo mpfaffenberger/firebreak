@@ -96,8 +96,8 @@ kernel-shim path (`VerdictShimPath`, `xdp-replay`/`dpdk-replay
 shard its verdict map and action shim per RX queue
 (`ShardedVerdictMap`, `ShardedActionShim`,
 `dpdk-mq-replay --verdict-map-slots N`). `ingest`, `xdp-replay`,
-`xdp-apply`, `dpdk-replay`, and `dpdk-mq-replay` can serve their combined
-metric families over HTTP with `--serve [HOST:]PORT` /
+`xdp-apply`, `xdp-adapter`, `dpdk-replay`, and `dpdk-mq-replay` can serve
+their combined metric families over HTTP with `--serve [HOST:]PORT` /
 `--serve-seconds N` (the same `/metrics`, `/`, and `/healthz` routes as
 `live-apply --serve`), and `flows`, `nat`, `scan`, and `stream-scan` do the
 same for their stage metric families.
@@ -158,8 +158,9 @@ them; `XdpPumpSink` can also route each decision through the kernel
 verdict map and action shim (`verdict_path=...`, `adapter_verdict_*`
 counters); the adapter can also be replayed from the CLI over a reusable
 simulated kernel (`firebreak.xdpsim.SimulatedXdpKernel`, `firebreak
-xdp-adapter`) with CPU or RTX 3090 GPU classification; see
-[docs/xdp-adapter.md](docs/xdp-adapter.md).
+xdp-adapter`) with CPU or RTX 3090 GPU classification, plus live-path and
+adapter metric exports (`--prometheus`/`--dashboard`/`--otlp-file`) and
+`--serve`; see [docs/xdp-adapter.md](docs/xdp-adapter.md).
 The DPDK bring-up planner (`firebreak.dpdkinit`, `firebreak dpdk-plan`)
 validates EAL argv, mempool sizing, port offloads/RSS/queues, and renders the
 ordered ethdev bring-up steps; see [docs/dpdk-init.md](docs/dpdk-init.md).
@@ -218,12 +219,13 @@ Benchmark-suite metric families (`bench_suite_metrics`, `firebreak bench-suite
 counter-match, throughput/latency, and signed change-fraction gauges labeled
 with the suite, check, and benchmark engine. Pipeline metric families
 (`ingest_metrics`, `xdp_model_metrics`, `xdp_action_model_metrics`,
-`dpdk_model_metrics`, `dpdk_queue_model_metrics`) export the bounded
-ingress ring, threaded pipeline, AF_XDP, DPDK, DPDK multi-queue, and
-XDP action shim counters through `firebreak ingest`, `firebreak
-xdp-replay`, `firebreak xdp-apply`, `firebreak dpdk-replay`, and
-`firebreak dpdk-mq-replay` (`--prometheus`/`--dashboard`/
-`--otlp-file`/`--serve`), combining them with the live-path samples. Environment and packaging checks
+`xdp_adapter_metrics`, `dpdk_model_metrics`, `dpdk_queue_model_metrics`)
+export the bounded ingress ring, threaded pipeline, AF_XDP, AF_XDP pump
+adapter, DPDK, DPDK multi-queue, and XDP action shim counters through
+`firebreak ingest`, `firebreak xdp-replay`, `firebreak xdp-apply`,
+`firebreak xdp-adapter`, `firebreak dpdk-replay`, and `firebreak
+dpdk-mq-replay` (`--prometheus`/`--dashboard`/`--otlp-file`/`--serve`),
+combining them with the live-path samples. Environment and packaging checks
 (`firebreak.setupcheck`, `firebreak doctor`) plus the RTX 3090 setup and
 packaging guide round out Phase 5. See [docs/setup.md](docs/setup.md).
 
@@ -274,6 +276,7 @@ python -m firebreak xdp-replay --rules path\to\rules.yaml --verdict-map-slots 64
 python -m firebreak dpdk-replay --rules path\to\rules.yaml --verdict-map-slots 64 path\to\trace.pcap
 python -m firebreak dpdk-mq-replay --rules path\to\rules.yaml --verdict-map-slots 64 path\to\trace.pcap
 python -m firebreak dpdk-mq-replay --rules path\to\rules.yaml --serve 127.0.0.1:9105 --serve-seconds 5 path\to\trace.pcap
+python -m firebreak xdp-adapter --rules path\to\rules.yaml --serve 127.0.0.1:9105 --serve-seconds 5 path\to\trace.pcap
 python -m firebreak rulepack list --packs examples\rulepacks
 python -m firebreak rulepack show web-baseline --packs examples\rulepacks
 python -m firebreak rulepack validate --packs examples\rulepacks
@@ -305,8 +308,10 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
   static HTML dashboard, HTTP `/metrics` scrape endpoint, OTLP/HTTP JSON
   metrics export, metric names/labels, stage metric families for the flow
   table, NAT, payload signatures, TCP streams, and the benchmark suite, and
-  `live-apply`/`flows`/`nat`/`scan`/`stream-scan`/`bench-suite`
-  `--prometheus`/`--dashboard`/`--serve`/`--otlp-*`.
+  `live-apply`/`flows`/`nat`/`scan`/`stream-scan`/`bench-suite` and the
+  pipeline commands (`ingest`, `xdp-replay`, `xdp-apply`, `xdp-adapter`,
+  `dpdk-replay`, `dpdk-mq-replay`) `--prometheus`/`--dashboard`/`--serve`/
+  `--otlp-*`.
 - [Live path](docs/live-path.md) — Phase 4 fail-closed verdict application,
   action mapping, fail-closed drop rules, backpressure, live rule reload,
   metrics, and `firebreak live-apply`.
@@ -351,7 +356,8 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
   `XdpPumpSink` / `run_xdp_adapter`: wiring the ring pump to the ingest
   `FrameSource`/`VerdictSink` contract and `LivePath`, with TX fail-closed
   handling, an optional kernel verdict-shim path, CPU/RTX 3090 tests, the
-  simulated kernel, and the `firebreak xdp-adapter` CLI.
+  simulated kernel, and the `firebreak xdp-adapter` CLI with metric
+  exports and `--serve`.
 - [DPDK model](docs/dpdk.md) — Phase 4 DPDK mbuf pool, RX/TX burst
   descriptor rings, partial bursts, fail-closed verdict sink, and
   `firebreak dpdk-replay`.

@@ -21,13 +21,14 @@ external assets (`--dashboard FILE`);
   `firebreak nat`, `firebreak scan`, and `firebreak stream-scan` with the same
   writers;
 - **pipeline metric families** for the bounded ingress ring, threaded
-  pipeline, AF_XDP model, DPDK model, and multi-queue DPDK RSS model
-  (`ingest_metrics`, `xdp_model_metrics`, `dpdk_model_metrics`,
-  `dpdk_queue_model_metrics`), exported by `firebreak ingest`, `firebreak
-  xdp-replay`, `firebreak dpdk-replay`, and `firebreak dpdk-mq-replay`,
+  pipeline, AF_XDP model, AF_XDP pump adapter, DPDK model, and multi-queue
+  DPDK RSS model (`ingest_metrics`, `xdp_model_metrics`,
+  `xdp_adapter_metrics`, `dpdk_model_metrics`, `dpdk_queue_model_metrics`),
+  exported by `firebreak ingest`, `firebreak xdp-replay`, `firebreak
+  xdp-adapter`, `firebreak dpdk-replay`, and `firebreak dpdk-mq-replay`,
   and served over HTTP from `firebreak ingest`, `firebreak xdp-replay`,
-  `firebreak xdp-apply`, `firebreak dpdk-replay`, and `firebreak
-  dpdk-mq-replay` with `--serve [HOST:]PORT`.
+  `firebreak xdp-apply`, `firebreak xdp-adapter`, `firebreak dpdk-replay`,
+  and `firebreak dpdk-mq-replay` with `--serve [HOST:]PORT`.
 
 All exports are generated from the same metric samples, so the numbers in the
 dashboard, the scraped file, and the HTTP endpoint always agree.
@@ -439,6 +440,72 @@ key or non-numeric value; `stopped_early` must be a boolean), tag every
 sample with the `engine` label, and add `firebreak_build_info` unless
 `include_build_info=False`.
 
+`xdp_adapter_metrics(source, sink, pump, kernel, *, engine="cpu-live",
+version=None, include_build_info=True)` builds samples from the AF_XDP pump
+adapter's `XdpPumpSource.stats()`, `XdpPumpSink.metrics()`,
+`XdpRingPump.stats()`, and `SimulatedXdpKernel.to_dict()` mappings (the
+dotted summary keys below map into those four argument mappings).
+Configuration and UMEM chunk gauges plus source, sink, verdict shim, pump,
+and simulated-kernel counters carry the classifier `engine` label; boolean
+flags (`exhausted`, `closed`) are exported as 0/1 gauges and missing or
+non-numeric inputs raise `ValueError`. `firebreak xdp-adapter` exports this
+family with the live-path families (there is no ingest ring on this path)
+using `--prometheus`, `--dashboard`, `--otlp-file`, and `--serve`.
+
+| Summary key | Prometheus metric | Type |
+| --- | --- | --- |
+| `pump.chunk_size` | `firebreak_xdp_adapter_chunk_size` | gauge |
+| `pump.chunk_count` | `firebreak_xdp_adapter_chunk_count` | gauge |
+| `pump.free_chunks` | `firebreak_xdp_adapter_umem_free_chunks` | gauge |
+| `pump.owned_chunks` | `firebreak_xdp_adapter_umem_owned_chunks` | gauge |
+| `source.receives` | `firebreak_xdp_adapter_source_receives_total` | counter |
+| `source.frames_received` | `firebreak_xdp_adapter_frames_received_total` | counter |
+| `source.empty_receives` | `firebreak_xdp_adapter_source_empty_receives_total` | counter |
+| `source.poll_ready` | `firebreak_xdp_adapter_source_poll_ready_total` | counter |
+| `source.fill_posted` | `firebreak_xdp_adapter_source_fill_posted_total` | counter |
+| `source.completions_recycled` | `firebreak_xdp_adapter_source_completions_recycled_total` | counter |
+| `source.in_flight` | `firebreak_xdp_adapter_frames_in_flight` | gauge |
+| `source.exhausted` | `firebreak_xdp_adapter_source_exhausted` | gauge |
+| `source.closed` | `firebreak_xdp_adapter_source_closed` | gauge |
+| `sink.adapter_transmitted` | `firebreak_xdp_adapter_transmitted_total` | counter |
+| `sink.adapter_dropped_freed` | `firebreak_xdp_adapter_dropped_freed_total` | counter |
+| `sink.adapter_tx_full_drops` | `firebreak_xdp_adapter_tx_full_drops_total` | counter |
+| `sink.adapter_unmatched_decisions` | `firebreak_xdp_adapter_unmatched_decisions_total` | counter |
+| `sink.adapter_logged` | `firebreak_xdp_adapter_logged_total` | counter |
+| `sink.adapter_marked` | `firebreak_xdp_adapter_marked_total` | counter |
+| `sink.adapter_verdict_map_slots` | `firebreak_xdp_adapter_verdict_map_slots` | gauge |
+| `sink.adapter_verdict_published` | `firebreak_xdp_adapter_verdict_published_total` | counter |
+| `sink.adapter_verdict_map_overwrites` | `firebreak_xdp_adapter_verdict_map_overwrites_total` | counter |
+| `sink.adapter_verdict_invalid_decisions` | `firebreak_xdp_adapter_verdict_invalid_decisions_total` | counter |
+| `sink.adapter_verdict_fail_closed_drops` | `firebreak_xdp_adapter_verdict_fail_closed_drops_total` | counter |
+| `sink.adapter_verdict_missing_verdicts` | `firebreak_xdp_adapter_verdict_missing_verdicts_total` | counter |
+| `sink.adapter_verdict_stale_verdicts` | `firebreak_xdp_adapter_verdict_stale_verdicts_total` | counter |
+| `sink.adapter_verdict_mismatched_verdicts` | `firebreak_xdp_adapter_verdict_mismatched_verdicts_total` | counter |
+| `sink.adapter_verdict_invalid_actions` | `firebreak_xdp_adapter_verdict_invalid_actions_total` | counter |
+| `pump.fill_posted` | `firebreak_xdp_adapter_pump_fill_posted_total` | counter |
+| `pump.rx_consumed` | `firebreak_xdp_adapter_pump_rx_consumed_total` | counter |
+| `pump.rx_bytes` | `firebreak_xdp_adapter_pump_rx_bytes_total` | counter |
+| `pump.tx_submitted` | `firebreak_xdp_adapter_pump_tx_submitted_total` | counter |
+| `pump.tx_bytes` | `firebreak_xdp_adapter_pump_tx_bytes_total` | counter |
+| `pump.completions_recycled` | `firebreak_xdp_adapter_pump_completions_recycled_total` | counter |
+| `pump.chunks_freed` | `firebreak_xdp_adapter_pump_chunks_freed_total` | counter |
+| `pump.alloc_failures` | `firebreak_xdp_adapter_pump_alloc_failures_total` | counter |
+| `pump.kicks` | `firebreak_xdp_adapter_pump_kicks_total` | counter |
+| `pump.polls` | `firebreak_xdp_adapter_pump_polls_total` | counter |
+| `pump.timed_out_polls` | `firebreak_xdp_adapter_pump_timed_out_polls_total` | counter |
+| `pump.poll_ready` | `firebreak_xdp_adapter_pump_poll_ready_total` | counter |
+| `kernel.frames_queued` | `firebreak_xdp_adapter_kernel_frames_queued_total` | counter |
+| `kernel.frames_pending` | `firebreak_xdp_adapter_kernel_frames_pending` | gauge |
+| `kernel.delivered` | `firebreak_xdp_adapter_kernel_delivered_total` | counter |
+| `kernel.tx_consumed` | `firebreak_xdp_adapter_kernel_tx_consumed_total` | counter |
+| `kernel.completions_posted` | `firebreak_xdp_adapter_kernel_completions_posted_total` | counter |
+| `kernel.captured_tx_frames` | `firebreak_xdp_adapter_kernel_captured_tx_frames` | gauge |
+| `kernel.captured_tx_bytes` | `firebreak_xdp_adapter_kernel_captured_tx_bytes` | gauge |
+| `kernel.kicks` | `firebreak_xdp_adapter_kernel_kicks_total` | counter |
+| `kernel.polls` | `firebreak_xdp_adapter_kernel_polls_total` | counter |
+| `kernel.poll_timeouts` | `firebreak_xdp_adapter_kernel_poll_timeouts_total` | counter |
+| `kernel.closed` | `firebreak_xdp_adapter_kernel_closed` | gauge |
+
 ### Stage CLI exports
 
 `firebreak flows`, `firebreak nat`, `firebreak scan`, and `firebreak
@@ -453,30 +520,34 @@ firebreak bench-suite --suite FILE [--json] [--prometheus FILE] [--dashboard FIL
 ```
 
 `firebreak ingest`, `firebreak xdp-replay`, `firebreak xdp-apply`,
-`firebreak dpdk-replay`, and `firebreak dpdk-mq-replay` accept the same
-export flags:
+`firebreak xdp-adapter`, `firebreak dpdk-replay`, and `firebreak
+dpdk-mq-replay` accept the same export flags:
 
 ```
 firebreak ingest --rules FILE [--pipeline serial|threaded] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT [--serve-seconds N]] PCAP
 firebreak xdp-replay --rules FILE [--verdict-map-slots N] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT [--serve-seconds N]] PCAP
 firebreak xdp-apply --rules FILE [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT [--serve-seconds N]] PCAP
+firebreak xdp-adapter --rules FILE [--verdict-map-slots N] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT [--serve-seconds N]] PCAP
 firebreak dpdk-replay --rules FILE [--verdict-map-slots N] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT [--serve-seconds N]] PCAP
 firebreak dpdk-mq-replay --rules FILE [--rx-queues N] [--tx-queues N] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT [--serve-seconds N]] PCAP
 ```
 
 A pipeline export combines the live-path families (so
 `firebreak_live_gpu_info` and one `firebreak_build_info` are included when
-relevant) with the ingest families, plus the XDP, XDP action shim, DPDK,
-or DPDK multi-queue families for the model commands, all labeled with the
-classifier `engine` (`cpu-live` or `gpu-live`).
+relevant) with the ingest families (every pipeline command except
+`xdp-adapter`, which has no ingest ring), plus the XDP, XDP action shim,
+XDP pump adapter, DPDK, or DPDK multi-queue families for the model
+commands, all labeled with the classifier `engine` (`cpu-live` or
+`gpu-live`).
 
 ### Pipeline HTTP scrape endpoint
 
 `firebreak ingest`, `firebreak xdp-replay`, `firebreak xdp-apply`,
-`firebreak dpdk-replay`, and `firebreak dpdk-mq-replay` also accept
-`--serve [HOST:]PORT` and `--serve-seconds N` and serve the same combined
-samples (including the model family for the model commands, such as
-`firebreak_dpdk_mq_*`) over HTTP with the `MetricsHttpServer` routes:
+`firebreak xdp-adapter`, `firebreak dpdk-replay`, and `firebreak
+dpdk-mq-replay` also accept `--serve [HOST:]PORT` and `--serve-seconds N`
+and serve the same combined samples (including the model family for the
+model commands, such as `firebreak_dpdk_mq_*` or
+`firebreak_xdp_adapter_*`) over HTTP with the `MetricsHttpServer` routes:
 `/metrics` (Prometheus text), `/` and `/dashboard` (HTML dashboard), and
 `/healthz` (`ok`). The served bytes at
 `/metrics` match the `--prometheus FILE` export for the same run, and the

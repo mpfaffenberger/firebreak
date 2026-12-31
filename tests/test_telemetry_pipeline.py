@@ -36,6 +36,7 @@ from firebreak.telemetry import (
     GAUGE,
     INGEST_METRIC_SPECS,
     THREADED_INGEST_METRIC_SPECS,
+    XDP_ADAPTER_METRIC_SPECS,
     XDP_METRIC_SPECS,
     dpdk_model_metrics,
     dpdk_queue_model_metrics,
@@ -133,6 +134,7 @@ def test_pipeline_metric_specs_names_and_kinds():
         INGEST_METRIC_SPECS,
         THREADED_INGEST_METRIC_SPECS,
         XDP_METRIC_SPECS,
+        XDP_ADAPTER_METRIC_SPECS,
         DPDK_METRIC_SPECS,
         DPDK_QUEUE_METRIC_SPECS,
     ):
