@@ -1,0 +1,27 @@
+version: 1
+default_action: drop
+rules:
+  - name: allow-dns
+    action: accept
+    protocol: udp
+    dst_port: 53
+  - name: allow-web
+    action: accept
+    protocol: tcp
+    dst_port: 80-443
+    tcp_flags: syn
+  - name: allow-ack-psh
+    action: log
+    protocol: tcp
+    tcp_flags: [ack, psh]
+  - name: from-admin
+    action: mark
+    src: 10.0.0.0/8
+    protocol: 6
+    src_port: 1024-65535
+  - name: deny-icmp
+    action: drop
+    protocol: icmp
+  - name: catch-tail
+    action: log
+    dst: 192.168.0.0/16

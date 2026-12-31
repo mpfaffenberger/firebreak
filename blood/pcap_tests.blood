@@ -1,0 +1,137 @@
+namespace firebreak
+
+fn bytes_of(hex_text: str) -> Vec<u8> {
+    std.enc.hex_decode_vec(hex_text) catch { std.Malformed { .. } => [] }
+}
+
+fn parse_one(hex_text: str) -> Packet {
+    let data = bytes_of(hex_text)
+    parse_frame(data, 0u64, 1u64, 0u64, TS_RES_MICROS, 0u64)
+}
+
+fn pcap_rejected(data: [u8]) -> bool {
+    try {
+        let _ps = parse_pcap_bytes(data)?
+        false
+    } catch {
+        PcapError { .. } => true,
+    }
+}
+
+test "parse_frame parses TCP, UDP, ICMP and VLAN frames" {
+    let tcp_pkt = parse_one("02000000000202000000000108004500002800010000400600000a0000010a00000204d2005001020304000000005012000000000000")
+    assert tcp_pkt.parsed
+    assert tcp_pkt.src_ip == 0x0A00_0001u32
+    assert tcp_pkt.dst_ip == 0x0A00_0002u32
+    assert tcp_pkt.protocol == 6u8
+    match tcp_pkt.src_port {
+        .Some(p) => assert p == 1234u16,
+        .None => assert false,
+    }
+    match tcp_pkt.dst_port {
+        .Some(p) => assert p == 80u16,
+        .None => assert false,
+    }
+    match tcp_pkt.tcp_flags {
+        .Some(f) => assert f == 0x12u8,
+        .None => assert false,
+    }
+    match tcp_pkt.tcp_seq {
+        .Some(s) => assert s == 0x0102_0304u32,
+        .None => assert false,
+    }
+
+    let udp_pkt = parse_one("02000000000202000000000108004500001c00010000401100000a0000010a000002003514e900080000")
+    assert udp_pkt.parsed
+    assert udp_pkt.protocol == 17u8
+    match udp_pkt.src_port {
+        .Some(p) => assert p == 53u16,
+        .None => assert false,
+    }
+    match udp_pkt.dst_port {
+        .Some(p) => assert p == 5353u16,
+        .None => assert false,
+    }
+    assert udp_pkt.tcp_flags is .None
+    assert udp_pkt.tcp_seq is .None
+
+    let icmp_pkt = parse_one("02000000000202000000000108004500001c00010000400100000a0000010a0000020800000000000000")
+    assert icmp_pkt.parsed
+    assert icmp_pkt.protocol == 1u8
+    assert icmp_pkt.src_port is .None
+    assert icmp_pkt.dst_port is .None
+
+    let vlan_pkt = parse_one("0200000000020200000000018100000a8100001408004500002800010000400600000a0000010a0000020001000200000000000000005002000000000000")
+    assert vlan_pkt.parsed
+    assert vlan_pkt.protocol == 6u8
+    match vlan_pkt.src_port {
+        .Some(p) => assert p == 1u16,
+        .None => assert false,
+    }
+    match vlan_pkt.dst_port {
+        .Some(p) => assert p == 2u16,
+        .None => assert false,
+    }
+}
+
+test "parse_frame mirrors Python unparsed cases" {
+    // Non-first fragment: parsed, but ports/flags stay absent.
+    let frag = parse_one("02000000000202000000000108004500002800010001400600000a0000010a0000020001000200000000000000005002000000000000")
+    assert frag.parsed
+    assert frag.protocol == 6u8
+    assert frag.src_port is .None
+    assert frag.dst_port is .None
+    assert frag.tcp_flags is .None
+
+    // TCP data offset < 5, short UDP, bad IHL, total_length < ihl.
+    let bad_tcp = parse_one("02000000000202000000000108004500002800010000400600000a0000010a0000020001000200000000000000004002000000000000")
+    assert !bad_tcp.parsed
+    let short_udp = parse_one("02000000000202000000000108004500001800010000401100000a0000010a00000200000000")
+    assert !short_udp.parsed
+    let small_len = parse_one("02000000000202000000000108004500000c00010000400600000a0000010a0000020001000200000000000000005002000000000000")
+    assert !small_len.parsed
+    let bad_ihl = parse_one("020000000002020000000001080044000028000000000000000000000000000000000000000000000000000000000000000000000000")
+    assert !bad_ihl.parsed
+
+    // ARP, tiny frame: unparsed with zeroed fields.
+    let arp = parse_one("ffffffffffff020000000001080600000000000000000000000000000000000000000000000000000000")
+    assert !arp.parsed
+    assert arp.src_ip == 0u32
+    assert arp.src_port is .None
+    let tiny = parse_one("00000000000000000000")
+    assert !tiny.parsed
+}
+
+test "timestamps pad microseconds and nanoseconds" {
+    let data = bytes_of("02000000000202000000000108004500002800010000400600000a0000010a00000204d2005001020304000000005012000000000000")
+    let micro = parse_frame(data, 0u64, 1_700_000_000u64, 1u64, TS_RES_MICROS, 0u64)
+    assert timestamp_text(micro) == "1700000000.000001"
+    let nano = parse_frame(data, 0u64, 1_700_000_000u64, 7u64, TS_RES_NANOS, 0u64)
+    assert timestamp_text(nano) == "1700000000.000000007"
+    let zero = parse_frame(data, 0u64, 0u64, 0u64, TS_RES_MICROS, 0u64)
+    assert timestamp_text(zero) == "0.000000"
+}
+
+test "parse_pcap_bytes reads big-endian nanosecond pcap" {
+    let data = bytes_of("a1b23c4d0002000400000000000000000000ffff000000016553f100075bcd15000000360000003602000000000202000000000108004500002800010000400600000a0000010a00000204d2005001020304000000005012000000000000")
+    let packets = parse_pcap_bytes(data)?
+    assert packets.len() == 1u64
+    assert packets[0].ts_sec == 1_700_000_000u64
+    assert packets[0].ts_frac == 123_456_789u64
+    assert packets[0].ts_resolution == TS_RES_NANOS
+    assert packets[0].index == 0u64
+    assert packets[0].parsed
+    assert timestamp_text(packets[0]) == "1700000000.123456789"
+
+    let empty = parse_pcap_bytes(bytes_of("d4c3b2a1020004000000000000000000ffff000001000000"))?
+    assert empty.len() == 0u64
+}
+
+test "parse_pcap_bytes rejects bad headers and truncated records" {
+    assert pcap_rejected(bytes_of(""))
+    assert pcap_rejected(bytes_of("d4c3b2a1"))
+    assert pcap_rejected(bytes_of("0a0d0d0a0000000000000000000000000000000000000000"))
+    assert pcap_rejected(bytes_of("d4c3b2a1020004000000000000000000ffff000065000000"))
+    assert pcap_rejected(bytes_of("d4c3b2a1020004000000000000000000ffff0000010000000000000000000000"))
+    assert pcap_rejected(bytes_of("d4c3b2a1020004000000000000000000ffff00000100000001000000000000003b0000003b00000002000000000202000000000108004500002800010000400600000a0000010a00000204d2005001020304000000005012000000000000"))
+}

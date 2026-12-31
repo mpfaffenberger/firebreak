@@ -1,0 +1,111 @@
+namespace firebreak
+
+fn must_cidr(text: str) -> Cidr {
+    parse_cidr(text) ?? Cidr { network: 0u32, mask: 0u32, prefixlen: 255u8 }
+}
+
+fn must_port(text: str) -> PortRange {
+    parse_port_range(text) ?? PortRange { start: 65535u16, end: 0u16 }
+}
+
+test "cidr parsing matches ip_network strict=False" {
+    let c8 = must_cidr("10.0.0.0/8")
+    assert c8.prefixlen == 8u8
+    assert c8.network == 0x0A00_0000u32
+    assert c8.mask == 0xFF00_0000u32
+
+    let c_host = must_cidr("10.0.0.1/8")
+    assert c_host.network == 0x0A00_0000u32
+
+    let c25 = must_cidr("192.168.1.130/25")
+    assert c25.prefixlen == 25u8
+    assert c25.network == 0xC0A8_0180u32
+    assert c25.mask == 0xFFFF_FF80u32
+
+    let c0 = must_cidr("1.2.3.4/0")
+    assert c0.network == 0u32
+    assert c0.mask == 0u32
+
+    let c32 = must_cidr("1.2.3.4")
+    assert c32.prefixlen == 32u8
+    assert c32.network == 0x0102_0304u32
+    assert c32.mask == 0xFFFF_FFFFu32
+
+    assert parse_cidr("10.0.0.0/33") is .None
+    assert parse_cidr("10.0.0.256/8") is .None
+    assert parse_cidr("10.0.0.1.2/8") is .None
+    assert parse_cidr("010.0.0.1/8") is .None
+    assert parse_cidr("10.0.0.0/-1") is .None
+    assert parse_cidr("10.0.0.0/") is .None
+    assert parse_cidr("") is .None
+    assert parse_cidr("a.b.c.d") is .None
+    assert parse_cidr("10.0.0.0/8/2") is .None
+}
+
+test "cidr_matches honours prefix boundaries" {
+    let c8 = must_cidr("10.0.0.0/8")
+    assert cidr_matches(c8, 0x0A00_0000u32)
+    assert cidr_matches(c8, 0x0AFF_FFFFu32)
+    assert !cidr_matches(c8, 0x0B00_0000u32)
+    assert !cidr_matches(c8, 0x0900_0000u32)
+
+    let c25 = must_cidr("192.168.1.130/25")
+    assert !cidr_matches(c25, 0xC0A8_017Fu32)
+    assert cidr_matches(c25, 0xC0A8_0180u32)
+    assert cidr_matches(c25, 0xC0A8_01FFu32)
+    assert !cidr_matches(c25, 0xC0A8_0200u32)
+
+    let c0 = must_cidr("0.0.0.0/0")
+    assert cidr_matches(c0, 0u32)
+    assert cidr_matches(c0, 0xFFFF_FFFFu32)
+}
+
+test "port ranges and protocol parsing" {
+    let single = must_port("80")
+    assert single.start == 80u16 && single.end == 80u16
+    let range = must_port("1024-65535")
+    assert range.start == 1024u16 && range.end == 65535u16
+    let spaced = must_port(" 1 - 2 ")
+    assert spaced.start == 1u16 && spaced.end == 2u16
+    let zero = must_port("0-0")
+    assert zero.start == 0u16 && zero.end == 0u16
+
+    assert parse_port_range("0-65536") is .None
+    assert parse_port_range("10-9") is .None
+    assert parse_port_range("-1") is .None
+    assert parse_port_range("abc") is .None
+    assert parse_port_range("") is .None
+    assert parse_port_range("1-2-3") is .None
+
+    match parse_protocol("any") {
+        .Some(.None) => { },
+        _ => assert false,
+    }
+    match parse_protocol("TCP") {
+        .Some(.Some(p)) => assert p == 6u8,
+        _ => assert false,
+    }
+    match parse_protocol("udp") {
+        .Some(.Some(p)) => assert p == 17u8,
+        _ => assert false,
+    }
+    match parse_protocol("icmp") {
+        .Some(.Some(p)) => assert p == 1u8,
+        _ => assert false,
+    }
+    match parse_protocol("255") {
+        .Some(.Some(p)) => assert p == 255u8,
+        _ => assert false,
+    }
+    assert parse_protocol("256") is .None
+    assert parse_protocol("ipv4") is .None
+    assert parse_protocol("-1") is .None
+
+    assert parse_action("accept") is .Some(ACTION_ACCEPT)
+    assert parse_action("drop") is .Some(ACTION_DROP)
+    assert parse_action("mark") is .Some(ACTION_MARK)
+    assert parse_action("log") is .Some(ACTION_LOG)
+    assert parse_action("Accept") is .None
+    assert action_name(ACTION_ACCEPT) == "accept"
+    assert action_name(ACTION_LOG) == "log"
+}

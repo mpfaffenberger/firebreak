@@ -263,6 +263,26 @@ Packaging and setup docs for the 3090 host are in
 [setup.md](setup.md), with the `firebreak doctor` environment self-check
 in `firebreak.setupcheck` / `firebreak doctor`.
 
+## Blood rewrite
+
+Firebreak is being ported from Python to Blood slice by slice; the Python
+implementation remains the differential oracle until parity. See
+[blood-rewrite.md](blood-rewrite.md) for toolchain details, parity notes and
+follow-ups.
+
+- [x] Blood 0.0.28 toolchain on the RTX 3090 Windows host (clang/lld-link,
+      MSVC Build-Tools, Windows SDK).
+- [x] Phase 0 slice 1: v1 YAML rule model and parser in `blood/`.
+- [x] Classic pcap reader and Ethernet/stacked-VLAN/IPv4/TCP/UDP/ICMP frame
+      parser in `blood/`.
+- [x] CPU first-match classifier with per-rule/default counters in `blood/`.
+- [x] `firebreak pcap` text CLI output and Python differential fixtures
+      (`blood/fixtures/`, `tests/test_blood_port.py`).
+- [ ] `pcap --json` output and `--reload` parity.
+- [ ] Payload capture and signature scanner parity.
+- [ ] Flow table / conntrack / TCP state / NAT.
+- [ ] Live-path/executor models and GPU batch path.
+
 ## First three tasks
 
 1. Choose the rule format and implement the CPU reference classifier + pcap replay.

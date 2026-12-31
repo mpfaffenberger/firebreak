@@ -1,0 +1,14 @@
+0 1700000000.000000001 udp 10.0.0.5:53000 -> 8.8.8.8:53 accept allow-dns
+1 1700000001.000123456 tcp 10.0.1.2:40000 -> 93.184.216.34:443 accept allow-web
+2 1700000002.000999999 tcp 10.0.2.3:39999 -> 93.184.216.34:443 log allow-ack-psh
+3 1700000003.000500000 tcp 10.0.3.4:5000 -> 1.2.3.4:22 mark from-admin
+4 1700000004.000000007 icmp 10.0.0.1 -> 10.0.0.2 drop deny-icmp
+
+Packets: 5
+Default (drop): 0
+Rule allow-dns (accept): 1
+Rule allow-web (accept): 1
+Rule allow-ack-psh (log): 1
+Rule from-admin (mark): 1
+Rule deny-icmp (drop): 1
+Rule catch-tail (log): 0

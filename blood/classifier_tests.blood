@@ -1,0 +1,135 @@
+namespace firebreak
+
+fn c_lines(parts: Vec<str>) -> str {
+    std.text.join(parts, "\n")
+}
+
+fn c_bytes(hex_text: str) -> Vec<u8> {
+    std.enc.hex_decode_vec(hex_text) catch { std.Malformed { .. } => [] }
+}
+
+fn c_parse(hex_text: str) -> Packet {
+    let data = c_bytes(hex_text)
+    parse_frame(data, 0u64, 1u64, 0u64, TS_RES_MICROS, 0u64)
+}
+
+const C_TCP_SYN: str = "02000000000202000000000108004500002800010000400600000a0000010a00000204d2005001020304000000005012000000000000"
+const C_UDP: str = "02000000000202000000000108004500001c00010000401100000a0000010a000002003514e900080000"
+const C_ARP: str = "ffffffffffff020000000001080600000000000000000000000000000000000000000000000000000000"
+
+test "rule_matches predicates and boundaries" {
+    let rs = parse_rules_text(c_lines([
+        "default_action: drop",
+        "rules:",
+        "  - name: wildcard",
+        "    action: accept",
+        "  - name: flags-ack",
+        "    action: accept",
+        "    protocol: tcp",
+        "    tcp_flags: [ack]",
+        "  - name: flags-psh",
+        "    action: accept",
+        "    protocol: tcp",
+        "    tcp_flags: psh",
+        "  - name: cidr-match",
+        "    action: accept",
+        "    src: 10.0.0.0/8",
+        "    protocol: tcp",
+        "    dst_port: 80",
+        "  - name: cidr-miss",
+        "    action: accept",
+        "    src: 10.0.0.2/32",
+        "  - name: port-match",
+        "    action: accept",
+        "    src_port: 1234",
+        "    dst_port: 80",
+        "  - name: port-miss",
+        "    action: accept",
+        "    src_port: 1235",
+        "  - name: udp-only",
+        "    action: accept",
+        "    protocol: udp",
+        "    dst_port: 5353",
+    ]), "rules.yaml")?
+
+    let tcp = c_parse(C_TCP_SYN)
+    let udp = c_parse(C_UDP)
+    let arp = c_parse(C_ARP)
+    assert tcp.parsed && udp.parsed && !arp.parsed
+
+    assert rule_matches(rs.rules[0], tcp)
+    assert !rule_matches(rs.rules[0], arp)
+    assert rule_matches(rs.rules[1], tcp)
+    assert !rule_matches(rs.rules[2], tcp)
+    assert !rule_matches(rs.rules[1], udp)
+    assert rule_matches(rs.rules[3], tcp)
+    assert !rule_matches(rs.rules[4], tcp)
+    assert rule_matches(rs.rules[5], tcp)
+    assert !rule_matches(rs.rules[6], tcp)
+    assert rule_matches(rs.rules[7], udp)
+    assert !rule_matches(rs.rules[7], tcp)
+}
+
+test "first-match verdicts and counters" {
+    let rs = parse_rules_text(c_lines([
+        "default_action: drop",
+        "rules:",
+        "  - name: accept-tcp",
+        "    action: accept",
+        "    protocol: tcp",
+        "  - name: shadowed-tcp",
+        "    action: log",
+        "    protocol: tcp",
+        "  - name: udp-rule",
+        "    action: mark",
+        "    protocol: udp",
+        "    dst_port: 5353",
+    ]), "rules.yaml")?
+    let classifier = new_classifier(move rs)
+
+    let tcp = c_parse(C_TCP_SYN)
+    let v1 = classify_packet(mut classifier, tcp)
+    assert v1.index == 0u64
+    assert v1.action == ACTION_ACCEPT
+    assert v1.rule_index is .Some(0)
+
+    let udp = c_parse(C_UDP)
+    let v2 = classify_packet(mut classifier, udp)
+    assert v2.action == ACTION_MARK
+    assert v2.rule_index is .Some(2)
+
+    let arp = c_parse(C_ARP)
+    let v3 = classify_packet(mut classifier, arp)
+    assert v3.action == ACTION_DROP
+    assert v3.rule_index is .None
+
+    assert classifier.total == 3u64
+    assert classifier.default_hits == 1u64
+    assert classifier.hits[0] == 1u64
+    assert classifier.hits[1] == 0u64
+    assert classifier.hits[2] == 1u64
+}
+
+test "run_text formats default verdicts and zero-hit rules" {
+    let rs = parse_rules_text(c_lines([
+        "default_action: log",
+        "rules:",
+        "  - name: never",
+        "    action: accept",
+        "    protocol: icmp",
+    ]), "rules.yaml")?
+    let tcp = c_parse(C_TCP_SYN)
+    let arp = c_parse(C_ARP)
+    let packets: Vec<Packet> = [tcp, arp]
+    let text = run_text(move rs, move packets)
+    let expected: str = std.text.join([
+        "0 1.000000 tcp 10.0.0.1:1234 -> 10.0.0.2:80 log default",
+        "0 1.000000 unparsed - -> - log default",
+        "",
+        "Packets: 2",
+        "Default (log): 2",
+        "Rule never (accept): 0",
+        "",
+    ], "\n")
+    assert text == expected
+}
