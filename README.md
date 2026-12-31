@@ -216,6 +216,12 @@ models `rte_eth_rss_conf` and plans `rte_eth_dev_rss_hash_update` /
 `rte_eth_dev_rss_hash_conf_get` for post-bring-up key rotation or hash-function
 changes (deterministic or random 40-byte keys, optional port hash caps); see
 [docs/dpdk-rss.md](docs/dpdk-rss.md).
+The DPDK port statistics and link-status read side (`firebreak.dpdkstats`,
+`firebreak dpdk-stats`) models `struct rte_eth_stats` and
+`struct rte_eth_link`, plans `rte_eth_stats_get` / `rte_eth_stats_reset` /
+`rte_eth_link_get(_nowait)`, diffs counter snapshots, and folds polled
+snapshots into a fail-closed `PortHealthMonitor`; see
+[docs/dpdk-stats.md](docs/dpdk-stats.md).
 A live Linux AF_XDP adapter loop wired to a real socket beyond the offline
 pump adapter, a real DPDK/EAL packet pump loop beyond the offline
 `dpdk-adapter` model, and loading the emitted eBPF
@@ -320,6 +326,7 @@ python -m firebreak dpdk-plan --rx-queues 2 --tx-queues 2 --rss --rx-offloads ip
 python -m firebreak dpdk-exec --fault rte_eth_dev_start:ENODEV --json
 python -m firebreak dpdk-reta --port 0 --rx-queues 2 --reta-size 128 --weights 3,1 --json
 python -m firebreak dpdk-rss --port 0 --rss-hash tcp-ipv4,udp-ipv4 --json
+python -m firebreak dpdk-stats --port 0 --reset-stats --json
 python -m firebreak dpdk-replay --rules path\to\rules.yaml --mbuf-size 2048 --mbuf-segments 4 path\to\trace.pcap
 python -m firebreak xdp-replay --rules path\to\rules.yaml --verdict-map-slots 64 path\to\trace.pcap
 python -m firebreak dpdk-replay --rules path\to\rules.yaml --verdict-map-slots 64 path\to\trace.pcap
@@ -442,6 +449,10 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
   hash-function update plan, `rte_eth_rss_conf` codec, key derivation,
   `rte_eth_dev_rss_hash_update`/`rte_eth_dev_rss_hash_conf_get` steps, and
   `firebreak dpdk-rss`.
+- [DPDK port stats and link health](docs/dpdk-stats.md) — Phase 4 DPDK
+  `rte_eth_stats`/`rte_eth_link` codecs, stats/link query plan,
+  `PortHealthMonitor` with fail-closed health verdicts, and
+  `firebreak dpdk-stats`.
 - [DPDK multi-queue pump adapter](docs/dpdk-adapter.md) — Phase 4
   `DpdkPumpAdapter`: direct `LivePath` pump over the multi-queue DPDK
   port with staged reloads at batch boundaries, backpressure retry,

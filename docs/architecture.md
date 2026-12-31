@@ -1268,3 +1268,25 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     document, and `build_rss` returns the matching `DpdkRss` selector.
     Tested in `tests/test_dpdkrss.py` (17 tests); full suite green on the
     RTX 3090 host. See [dpdk-rss.md](dpdk-rss.md).
+
+56. **Phase 4 DPDK port statistics and link health (`firebreak.dpdkstats`,
+    `firebreak dpdk-stats`).** Adds the read side next to the bring-up and
+    RSS plans. `EthStats` models the 704-byte little-endian
+    `struct rte_eth_stats` (eight u64 scalars plus five 16-entry per-queue
+    arrays) with `pack_eth_stats`/`unpack_eth_stats`, validation,
+    `error_total`/`drop_total`, JSON `to_dict`, and `stats_delta` rejecting
+    counters that decreased; `EthLink` models the 8-byte
+    `struct rte_eth_link` (u32 speed, duplex/autoneg/status bitfield) over
+    the known `RTE_ETH_SPEED_NUM_*` speeds. `DpdkStatsPlan` validates the
+    port id and renders `rte_eth_stats_reset` (optional),
+    `rte_eth_stats_get`, and `rte_eth_link_get`/`rte_eth_link_get_nowait`
+    as `DpdkInitStep` records. `PortHealthMonitor` folds polled snapshots
+    into a fail-closed verdict (`up` only when the link is up and matches
+    `expected_speed`/`require_full_duplex`, else `degraded`/`down`), counts
+    link/speed/duplex/autoneg transitions, diffs stats (recording and
+    re-arming on `stats-reset` instead of raising), and keeps a poll-indexed
+    event log; `describe_dpdk_stats` and the CLI render the plan plus
+    decoded `--stats-hex`/`--stats-prev-hex`/`--link-hex` blobs as text or
+    JSON. No GPU code changed; `tests/test_dpdkstats.py` (38 tests) and the
+    full suite including `tests/test_gpu_smoke.py` passed on the RTX 3090
+    host. See [dpdk-stats.md](dpdk-stats.md).

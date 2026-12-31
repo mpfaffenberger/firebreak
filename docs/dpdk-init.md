@@ -158,7 +158,9 @@ test alongside the full test suite.
 
 Calling real DPDK/EAL libraries (none is installed on the Windows RTX 3090
 host), packet I/O bursts (`rte_eth_rx_burst`/`rte_eth_tx_burst` are driven by
-`DpdkSource`/`DpdkVerdictSink`), hardware link/descriptor status polling,
+`DpdkSource`/`DpdkVerdictSink`), hardware link/descriptor status polling
+(port statistics and link status are modelled in
+[dpdk-stats.md](dpdk-stats.md)),
 RSS RETA redirection-table programming (see [dpdk-reta.md](dpdk-reta.md)),
 post-bring-up RSS hash updates (see [dpdk-rss.md](dpdk-rss.md)), the AF_XDP
 socket setup executor
