@@ -14,6 +14,7 @@ from firebreak.xdpexec import execute_xdp_socket
 from firebreak.xdppump import XdpRingPump
 from firebreak.xdpsim import SimulatedXdpKernel
 from tests import pcapgen
+from tests.test_xdppump import RELOAD_RULES
 
 RULES = """
 version: 1
@@ -399,3 +400,188 @@ def test_xdp_adapter_cli_errors(tmp_path, capsys):
                 str(pcap_path),
             ]
         )
+
+
+def test_xdp_adapter_cli_reload_text_and_json(tmp_path, capsys):
+    rules_path, pcap_path = _write_cli_fixtures(tmp_path)
+    reload_path = tmp_path / "reload.yaml"
+    reload_path.write_text(RELOAD_RULES, encoding="utf-8")
+    common = [
+        "xdp-adapter",
+        "--rules",
+        str(rules_path),
+        "--reload",
+        f"2={reload_path}",
+        "--batch-size",
+        "2",
+        "--chunk-size",
+        "2048",
+        "--chunks",
+        "8",
+        "--rx-ring-size",
+        "4",
+        "--tx-ring-size",
+        "4",
+    ]
+
+    rc = main([*common, "--json", str(pcap_path)])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.err == ""
+    document = json.loads(captured.out)
+    assert [d["generation"] for d in document["decisions"]] == [
+        1,
+        1,
+        2,
+        2,
+        2,
+    ]
+    assert [d["rule"] for d in document["decisions"]] == [
+        "allow-web",
+        None,
+        None,
+        "allow-icmp",
+        None,
+    ]
+    assert [d["action"] for d in document["decisions"]] == [
+        "pass",
+        "drop",
+        "pass",
+        "pass",
+        "drop",
+    ]
+    assert document["policy_generation"] == 2
+    assert document["policy_reloads"] == 1
+    assert document["policy_rollbacks"] == 0
+    assert document["staged_policy"] == 0
+    assert document["reloads"] == [
+        {
+            "generation": 2,
+            "previous_generation": 1,
+            "rule_count": 2,
+            "default_action": "accept",
+            "source": str(reload_path),
+            "activated_at": 1,
+        }
+    ]
+    assert document["sink"]["adapter_transmitted"] == 3
+    assert document["sink"]["adapter_dropped_freed"] == 2
+    assert document["sink"]["adapter_logged"] == 1
+    assert document["sink"]["adapter_marked"] == 0
+    assert document["kernel"]["tx_consumed"] == 3
+    assert document["source"]["frames_received"] == 5
+
+    rc = main([*common, str(pcap_path)])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.err == ""
+    lines = captured.out.splitlines()
+    assert lines[0] == "0 pass accept allow-web generation=1"
+    assert "1 drop drop - generation=1" in lines
+    assert "2 pass accept - generation=2" in lines
+    assert "3 pass accept allow-icmp generation=2" in lines
+    assert (
+        "4 drop accept - log reason=unparsed-frame generation=2" in lines
+    )
+    assert any(
+        line.startswith(
+            "Policy: generation 2 (reloads 1, rollbacks 0, staged no)"
+        )
+        for line in lines
+    )
+    assert any(
+        line.startswith(
+            "Adapter: 5 frames received, 3 transmitted, 2 dropped/freed"
+        )
+        for line in lines
+    )
+
+
+def test_xdp_adapter_cli_reload_multiple_in_batch(tmp_path, capsys):
+    rules_path, pcap_path = _write_cli_fixtures(tmp_path)
+    reload_path = tmp_path / "reload.yaml"
+    reload_path.write_text(RELOAD_RULES, encoding="utf-8")
+    rc = main(
+        [
+            "xdp-adapter",
+            "--rules",
+            str(rules_path),
+            "--reload",
+            f"0={reload_path}",
+            "--reload",
+            f"1={rules_path}",
+            "--batch-size",
+            "2",
+            "--chunk-size",
+            "2048",
+            "--chunks",
+            "8",
+            "--rx-ring-size",
+            "4",
+            "--tx-ring-size",
+            "4",
+            "--json",
+            str(pcap_path),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.err == ""
+    document = json.loads(captured.out)
+    assert [d["generation"] for d in document["decisions"]] == [
+        3,
+        3,
+        3,
+        3,
+        3,
+    ]
+    assert document["policy_reloads"] == 2
+    assert [event["source"] for event in document["reloads"]] == [
+        str(reload_path),
+        str(rules_path),
+    ]
+    assert [event["activated_at"] for event in document["reloads"]] == [0, 0]
+    assert document["sink"]["adapter_marked"] == 1
+
+
+def test_xdp_adapter_cli_reload_errors(tmp_path, capsys):
+    rules_path, pcap_path = _write_cli_fixtures(tmp_path)
+    reload_path = tmp_path / "reload.yaml"
+    reload_path.write_text(RELOAD_RULES, encoding="utf-8")
+    common = [
+        "xdp-adapter",
+        "--rules",
+        str(rules_path),
+        "--chunk-size",
+        "2048",
+        "--chunks",
+        "8",
+        "--rx-ring-size",
+        "4",
+        "--tx-ring-size",
+        "4",
+    ]
+
+    rc = main([*common, "--reload", f"5={reload_path}", str(pcap_path)])
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert captured.out == ""
+    assert "reload index 5 is out of range for 5 packets" in captured.err
+
+    missing = tmp_path / "missing.yaml"
+    rc = main([*common, "--reload", f"2={missing}", str(pcap_path)])
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert captured.out == ""
+    assert "cannot read rules file" in captured.err
+
+    bad_reload = tmp_path / "bad-reload.yaml"
+    bad_reload.write_text("version: 1\n", encoding="utf-8")
+    rc = main([*common, "--reload", f"2={bad_reload}", str(pcap_path)])
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert captured.out == ""
+    assert "error:" in captured.err
+
+    with pytest.raises(SystemExit):
+        main([*common, "--reload", "2", str(pcap_path)])

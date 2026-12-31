@@ -67,7 +67,8 @@ the same pump:
 
 ## `run_xdp_adapter`
 
-`run_xdp_adapter(source, sink, path, *, batch_size=256, max_polls=1000)` drives
+`run_xdp_adapter(source, sink, path, *, batch_size=256, max_polls=1000,
+reloads=None)` drives
 a `LivePath` from the adapter. Each round pulls up to `batch_size` frames with
 `source.receive`, submits them to the path (draining and retrying when
 `LivePath.submit` reports backpressure), and drains the path so decisions
@@ -76,6 +77,17 @@ UMEM chunks, keeping in-flight ownership bounded by one batch. The loop stops
 when the source is exhausted or `max_polls` receives have run (`None` means
 no bound); a final drain collects queued decisions, and every decision is
 returned in order. `sink` must wrap the same `source`.
+
+`reloads` is an optional sequence of `(packet_index, ruleset, source)` entries
+applied in index order with the same staged semantics as `run_live`
+(`docs/live-path.md`): before a received batch is submitted, queued decisions
+are drained (so they keep the generation that produced them), then every
+reload whose `packet_index` is at or before the last frame of that batch is
+staged and activated, so the whole batch containing `packet_index` uses the
+newest rules. Multiple reloads in the same batch apply in order with the last
+one winning; with `batch_size=1` the switch is exact at `packet_index`. Invalid
+reload indexes raise `ValueError`; a reload never reached before the source
+stops raises `ValueError` after the remaining decisions are drained.
 
 ## Simulated AF_XDP kernel
 
@@ -105,10 +117,10 @@ The pump/adapter tests import this class as `FakeRingKernel`, and the
 ```
 firebreak xdp-adapter --rules FILE [--engine cpu|gpu] [--batch-size N]
   [--max-polls N] [--idle-polls N] [--max-inflight N]
-  [--quarantine-after N] [--verdict-map-slots N] [--chunk-size N]
-  [--chunks N] [--rx-ring-size N] [--tx-ring-size N] [--threads N]
-  [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE]
-  [--serve [HOST:]PORT [--serve-seconds N]] PCAP
+  [--reload INDEX=FILE]... [--quarantine-after N] [--verdict-map-slots N]
+  [--chunk-size N] [--chunks N] [--rx-ring-size N] [--tx-ring-size N]
+  [--threads N] [--json] [--prometheus FILE] [--dashboard FILE]
+  [--otlp-file FILE] [--serve [HOST:]PORT [--serve-seconds N]] PCAP
 ```
 
 The CLI loads the YAML rules and classic pcap, plans one AF_XDP socket
@@ -119,7 +131,14 @@ The CLI loads the YAML rules and classic pcap, plans one AF_XDP socket
 using the CPU reference or `GpuBatchClassifier` (`--engine gpu`). It closes
 the session after the run to exercise teardown.
 
-Text output prints one decision line per frame, the live-path metrics
+With `--reload INDEX=FILE` (repeatable), the reload rule files are loaded and
+validated up front and every index must refer to an existing pcap frame (an
+out-of-range index exits `2`). `run_xdp_adapter` applies each reload at the
+adapter receive-batch boundary containing the frame, so earlier batches keep
+the old policy and the whole batch containing `INDEX` uses the new one.
+
+Text output prints one decision line per frame (with a ` generation=N`
+suffix when `--reload` is set), the live-path metrics
 (`Packets`, `Batches`, `Faults`, `Quarantine`, `Fail-closed`, `Policy`), then:
 
 - `Adapter: ...` — frames received, transmitted, dropped/freed, tx-full drops,
@@ -133,7 +152,9 @@ Text output prints one decision line per frame, the live-path metrics
 `--json` emits one document with `engine`, `gpu`, `pcap`, `rules`,
 `batch_size`, `max_polls`, `idle_polls`, `closed`, nested `source` /
 `sink` / `pump` / `kernel` counters, the flattened live-path metrics, and
-`decisions`. Invalid rules, socket configuration, or oversized frames exit
+`decisions`. With `--reload`, the flattened live-path metrics include
+`policy_generation`, `policy_reloads`, and the `reloads` event list, and every
+decision carries its `generation`. Invalid rules, socket configuration, or oversized frames exit
 `2` with `error: ...` on stderr; a missing pcap or a runtime/teardown failure
 exits `1`.
 
@@ -171,11 +192,15 @@ allocated `ctypes` buffers:
   verdict-shim path (direct-vs-shimmed parity, small-map overwrite
   harmlessness, every shim fail-closed result, invalid and unmatched
   decisions, per-decision generation stamping, and following a live policy
-  reload).
+  reload), and staged `run_xdp_adapter` reloads at adapter batch boundaries
+  (reload before frame 0, multiple reloads in one batch, verdict-map
+  generation tagging, invalid/unreached indexes, and non-reloadable
+  classifiers).
 - `tests/test_xdpsim.py` covers the simulated kernel (validation, ring
   service, close, `to_dict`, bad boundary calls) and the `firebreak
   xdp-adapter` CLI: text and JSON output, decision parity with `xdp-replay`,
-  the verdict-shim flag, an empty pcap, and error exit codes.
+  the verdict-shim flag, `--reload` text/JSON output and multiple same-batch
+  reloads, an empty pcap, and reload/error exit codes.
 - `tests/test_telemetry_xdp_adapter.py` covers the adapter metric family
   (spec names/kinds, value mapping, boolean gauges, validation, renderers)
   and the `xdp-adapter` `--prometheus`/`--dashboard`/`--otlp-file` exports
@@ -185,9 +210,11 @@ allocated `ctypes` buffers:
   RTX 3090 with `GpuBatchClassifier` and asserts the same decisions, captured
   TX payloads, sink counters, chunk state, and live-path metrics as the CPU
   reference, both with and without the kernel verdict shim enabled, plus an
-  end-to-end `xdp-adapter --engine gpu` CLI run compared with the CPU CLI;
-  `tests/test_gpu_pipeline_export.py` and `tests/test_gpu_pipeline_serve.py`
-  add real RTX 3090 adapter export and scrape tests.
+  end-to-end `xdp-adapter --engine gpu` CLI run compared with the CPU CLI,
+  plus GPU-vs-CPU reload parity through the verdict-shim path and
+  `xdp-adapter --engine gpu --reload`; `tests/test_gpu_pipeline_export.py`
+  and `tests/test_gpu_pipeline_serve.py` add real RTX 3090 adapter export and
+  scrape tests.
 
 ```
 python -m pytest tests/test_xdpsim.py tests/test_xdpadapter.py -q

@@ -1110,6 +1110,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="maximum queued batches before backpressure (default: 4)",
     )
     xdp_adapter_parser.add_argument(
+        "--reload",
+        action="append",
+        type=_reload_spec,
+        default=None,
+        metavar="INDEX=FILE",
+        help=(
+            "stage and activate a new rules file at the adapter batch "
+            "boundary containing frame INDEX (repeatable)"
+        ),
+    )
+    xdp_adapter_parser.add_argument(
         "--quarantine-after",
         type=_positive_int,
         default=None,
@@ -4469,6 +4480,23 @@ def _run_xdp_adapter(args: argparse.Namespace) -> int:
         )
         return 1
 
+    reload_specs = sorted(args.reload or [], key=lambda item: item[0])
+    reload_rules: list[tuple[int, Any, str]] = []
+    for index, reload_file in reload_specs:
+        try:
+            reload_rules.append(
+                (index, load_rules_file(reload_file), reload_file)
+            )
+        except RuleError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        except OSError as exc:
+            print(
+                f"error: cannot read rules file {reload_file}: {exc}",
+                file=sys.stderr,
+            )
+            return 1
+
     gpu_name: str | None = None
     if args.engine == "gpu":
         try:
@@ -4503,6 +4531,15 @@ def _run_xdp_adapter(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
+
+    for index, _, _ in reload_rules:
+        if index >= len(frames):
+            print(
+                f"error: reload index {index} is out of range for "
+                f"{len(frames)} packets",
+                file=sys.stderr,
+            )
+            return 2
 
     try:
         plan = XdpSocketPlan(
@@ -4548,6 +4585,7 @@ def _run_xdp_adapter(args: argparse.Namespace) -> int:
             path,
             batch_size=args.batch_size,
             max_polls=args.max_polls,
+            reloads=reload_rules or None,
         )
     except (XdpAdapterError, XdpExecError, ValueError) as exc:
         runtime_error = exc
@@ -4615,8 +4653,13 @@ def _run_xdp_adapter(args: argparse.Namespace) -> int:
         json.dump(document, sys.stdout, indent=2)
         sys.stdout.write("\n")
     else:
+        show_generation = bool(reload_rules)
         for decision in decisions:
-            print(format_live_decision_text(decision))
+            print(
+                format_live_decision_text(
+                    decision, show_generation=show_generation
+                )
+            )
         if decisions:
             print()
         for line in format_live_metrics_lines(live_metrics, gpu_name):

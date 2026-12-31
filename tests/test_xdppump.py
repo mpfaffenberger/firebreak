@@ -42,6 +42,19 @@ rules:
     protocol: icmp
 """
 
+RELOAD_RULES = """
+version: 1
+default_action: accept
+rules:
+  - name: block-telnet
+    action: drop
+    protocol: tcp
+    dst_port: 23
+  - name: allow-icmp
+    action: accept
+    protocol: icmp
+"""
+
 
 def make_plan(**overrides):
     options = {
