@@ -251,6 +251,31 @@ class DoubleBufferedPolicy:
                 raise RuntimeError("staged policy vanished before activation")
             return snapshot
 
+    def rollback(self, *, at: int | None = None) -> PolicySnapshot | None:
+        """Re-activate the previously active rule set as a new generation.
+
+        The previous rule set is the second-most-recent entry in
+        ``history`` (the rules that were active before the current
+        generation). It is staged in the inactive buffer with the prepare
+        hook running again, then activated, so the new active generation has
+        the old rules and a fresh generation number. Returns ``None`` without
+        changing anything when no previous generation exists. A prepare
+        failure leaves the active and any pending policy unchanged.
+        """
+        with self._lock:
+            if len(self._history) < 2:
+                return None
+            previous = self._history[-2]
+        payload = self._prepare_payload(previous.ruleset)
+        with self._lock:
+            self._install_staged_locked(
+                previous.ruleset, previous.source, payload
+            )
+            snapshot = self._activate_locked(at)
+            if snapshot is None:
+                raise RuntimeError("staged policy vanished before activation")
+            return snapshot
+
     def summary(self) -> dict[str, Any]:
         with self._lock:
             active = self._active_slot_locked()

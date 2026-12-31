@@ -73,7 +73,12 @@ Firebreak is an experimental GPU-accelerated packet classifier and intrusion-det
   faults and recovery; see [live-path.md](live-path.md). An opt-in
   `max_consecutive_faults` threshold latches repeated classifier faults into
   quarantine (`reason=quarantined`) without calling the classifier until
-  `reset()`; the state and counters are exported by telemetry.
+  `reset()`; the state and counters are exported by telemetry. Rule reloads
+  are staged into the inactive buffer and activated at a batch boundary
+  (`LivePath.stage`/`activate`/`rollback`, `run_live(..., reloads=...)`,
+  `live-apply --reload INDEX=FILE`), so a batch is classified against one
+  generation and every decision records it; policy generation, reload,
+  rollback, and staged-policy metrics are exported by telemetry.
 - Real AF_XDP/DPDK socket ingestion and kernel verdict application remain
   open.
 
@@ -459,3 +464,21 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     `live-apply`, `ingest`, `xdp-replay`, and `dpdk-replay`. Tested on the CPU
     reference and the RTX 3090 GPU engine. Exact semantics are in
     [live-path.md](live-path.md).
+
+25. **Phase 4 live rule reload (`firebreak.livepath`, `firebreak.policy`).**
+    `DoubleBufferedPolicy.rollback()` re-activates the previous generation's
+    rule set as a new generation (prepare hook runs first; failures leave the
+    active and pending policies untouched). `CpuBatchClassifier` now uses a
+    `DoubleBufferedPolicy` too, and both batch engines share
+    `stage`/`activate`/`rollback`/`reload`, `generation`, and `reloads`.
+    `LivePath` exposes those control-plane methods, records reload events with
+    the processed-batch count as `activated_at`, and adds
+    `policy_generation`, `policy_reloads`, `policy_rollbacks`, `staged_policy`,
+    and `reloads` to its metrics (exported as Prometheus/dashboard families).
+    Batch classification grabs the active snapshot once, so a batch never mixes
+    generations. `run_live(..., reloads=[(index, ruleset, source), ...])` drains
+    queued batches and applies each reload at the batch boundary containing
+    `index`; `firebreak live-apply --reload INDEX=FILE` mirrors `pcap --reload`.
+    Tested on the CPU reference and differentially on the RTX 3090 GPU engine
+    (`tests/test_gpu_live_reload.py`). See [live-path.md](live-path.md) and
+    [rule-reload.md](rule-reload.md).

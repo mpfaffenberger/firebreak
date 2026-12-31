@@ -31,8 +31,9 @@ Two info gauges are added on top of the live-path families:
 | `firebreak_build_info` | `version` | Always `1`; identifies the Firebreak version |
 | `firebreak_live_gpu_info` | `engine`, `gpu` | Only when the GPU engine named a device; always `1` |
 
-The per-fault record list (`faults`) is not a numeric metric and is not
-exported; `fault_batches` and `fault_packets` carry the counts.
+The per-fault and per-reload record lists (`faults`, `reloads`) are not
+numeric metrics and are not exported; `fault_batches`, `fault_packets`,
+and the policy metrics carry the counts.
 
 ## Live-path metric names
 
@@ -64,6 +65,10 @@ Counters always end in `_total`; gauges do not.
 | `backpressure_events` | `firebreak_live_backpressure_events_total` | counter |
 | `pending_batches` | `firebreak_live_pending_batches` | gauge |
 | `max_inflight_batches` | `firebreak_live_max_inflight_batches` | gauge |
+| `policy_generation` | `firebreak_live_policy_generation` | gauge |
+| `policy_reloads` | `firebreak_live_policy_reloads_total` | counter |
+| `policy_rollbacks` | `firebreak_live_policy_rollbacks_total` | counter |
+| `staged_policy` | `firebreak_live_staged_policy` | gauge |
 
 See [live-path.md](live-path.md) for what each counter means. Metric semantics
 match the `LivePath.metrics()` values exactly; the exporter never adds or
@@ -168,8 +173,8 @@ use an IPv6 socket automatically. Request logging is suppressed.
 
 ```
 firebreak live-apply --rules RULES.yaml [--engine cpu|gpu] [--batch-size N]
-    [--max-inflight N] [--quarantine-after N] [--threads N] [--json]
-    [--prometheus FILE] [--dashboard FILE]
+    [--max-inflight N] [--quarantine-after N] [--reload INDEX=FILE]...
+    [--threads N] [--json] [--prometheus FILE] [--dashboard FILE]
     [--serve [HOST:]PORT [--serve-seconds N]] PCAP
 ```
 
@@ -233,6 +238,6 @@ server.stop()
 - A background exporter process that scrapes a running pipeline without a
   replay run, and per-stage HTTP endpoints.
 - OTLP / StatsD shipping and multi-run time-series history.
-- Metric families for other stages (flow table, NAT, signature alerts, rule
-  generations, benchmark suite) following the same exporter model.
+- Metric families for other stages (flow table, NAT, signature alerts,
+  benchmark suite) following the same exporter model.
 - Grafana dashboard JSON built on the metric names above.

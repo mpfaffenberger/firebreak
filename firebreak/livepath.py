@@ -22,7 +22,12 @@ live path must follow and gives them a tested reference implementation:
 - an optional consecutive-fault threshold (``max_consecutive_faults``)
   latches the path into quarantine after that many faults in a row: every
   later batch is dropped fail-closed with reason ``quarantined`` without
-  calling the classifier again, until an operator calls ``reset()``.
+  calling the classifier again, until an operator calls ``reset()``;
+- rule reloads are staged off the fast path (``stage``) and swapped in at a
+  batch boundary (``activate``), so a batch is classified against a single
+  policy generation, every verdict carries that generation, and
+  ``rollback`` re-activates the previous generation; a failed stage leaves
+  the active policy untouched.
 
 Real AF_XDP/DPDK ingestion and kernel enforcement remain follow-ups; see
 docs/live-path.md.
@@ -36,6 +41,7 @@ from typing import Any, Sequence
 
 from .classifier import Classifier
 from .pcap import RawFrame, parse_frame
+from .policy import DoubleBufferedPolicy, PolicySnapshot, ReloadEvent
 from .rules import RuleSet
 
 PASS = "pass"
@@ -304,6 +310,8 @@ class LivePath:
         self._quarantine_batches = 0
         self._quarantine_packets = 0
         self._quarantine_resets = 0
+        self._policy_reloads = 0
+        self._policy_rollbacks = 0
 
     @property
     def pending_batches(self) -> int:
@@ -334,6 +342,66 @@ class LivePath:
         if was_quarantined:
             self._quarantine_resets += 1
         return was_quarantined
+
+    def _require_reload_method(self, name: str) -> Any:
+        method = getattr(self.classifier, name, None)
+        if not callable(method):
+            raise TypeError(
+                f"classifier {type(self.classifier).__name__} does not "
+                f"support live rule reload ({name})"
+            )
+        return method
+
+    def stage(
+        self, ruleset: RuleSet, *, source: str | None = None
+    ) -> PolicySnapshot:
+        """Stage the next rule set in the inactive buffer.
+
+        The active policy keeps classifying until ``activate`` is called at
+        a batch boundary. If the engine prepare hook fails, the active and
+        any pending staged policy are left unchanged and the error surfaces
+        to the caller.
+        """
+        stage = self._require_reload_method("stage")
+        return stage(ruleset, source=source)
+
+    def activate(self) -> PolicySnapshot | None:
+        """Swap a staged rule set in at the current batch boundary."""
+        activate = self._require_reload_method("activate")
+        snapshot = activate(at=self._batches)
+        if snapshot is not None:
+            self._policy_reloads += 1
+        return snapshot
+
+    def reload(
+        self, ruleset: RuleSet, *, source: str | None = None
+    ) -> PolicySnapshot:
+        """Stage and activate a rule set in one call."""
+        self.stage(ruleset, source=source)
+        snapshot = self.activate()
+        if snapshot is None:
+            raise RuntimeError("staged policy vanished before activation")
+        return snapshot
+
+    def rollback(self) -> PolicySnapshot | None:
+        """Re-activate the previous rule set generation at this boundary."""
+        rollback = self._require_reload_method("rollback")
+        snapshot = rollback(at=self._batches)
+        if snapshot is not None:
+            self._policy_rollbacks += 1
+        return snapshot
+
+    def _policy_generation(self) -> int:
+        generation = getattr(self.classifier, "generation", None)
+        return generation if isinstance(generation, int) else 0
+
+    def _policy_staged(self) -> bool:
+        policy = getattr(self.classifier, "policy", None)
+        return getattr(policy, "staged", None) is not None
+
+    def _policy_reload_events(self) -> list[dict[str, Any]]:
+        events = getattr(self.classifier, "reloads", ())
+        return [event.to_dict() for event in events]
 
     def submit(self, batch: Sequence[RawFrame]) -> bool:
         """Queue a batch; return False (backpressure) when the queue is full."""
@@ -434,20 +502,88 @@ class LivePath:
             "backpressure_events": self._backpressure_events,
             "pending_batches": len(self._queue),
             "max_inflight_batches": self.max_inflight_batches,
+            "policy_generation": self._policy_generation(),
+            "policy_reloads": self._policy_reloads,
+            "policy_rollbacks": self._policy_rollbacks,
+            "staged_policy": 1 if self._policy_staged() else 0,
             "faults": list(self._faults),
+            "reloads": self._policy_reload_events(),
         }
 
 
-class CpuBatchClassifier:
-    """CPU reference engine adapter: parse frames and classify per frame."""
+class ReloadableBatchEngine:
+    """Control-plane rule reload shared by the batch classifier engines.
 
-    def __init__(self, ruleset: RuleSet) -> None:
-        self.ruleset = ruleset
-        self.classifier = Classifier(ruleset)
+    Both engines keep their rules in a ``DoubleBufferedPolicy`` (the CPU
+    reference directly, the GPU engine through ``GpuRuleBuffers``) and expose
+    the same ``stage`` / ``activate`` / ``rollback`` / ``reload`` methods,
+    the active ``generation``, and the ``reloads`` events, so ``LivePath``
+    drives either engine the same way.
+    """
+
+    policy: DoubleBufferedPolicy
+
+    @property
+    def generation(self) -> int:
+        return self.policy.generation
+
+    @property
+    def reloads(self) -> tuple[ReloadEvent, ...]:
+        return self.policy.reloads
+
+    def stage(
+        self, ruleset: RuleSet, *, source: str | None = None
+    ) -> PolicySnapshot:
+        return self.policy.stage(ruleset, source=source)
+
+    def activate(self, *, at: int | None = None) -> PolicySnapshot | None:
+        return self.policy.activate(at=at)
+
+    def rollback(self, *, at: int | None = None) -> PolicySnapshot | None:
+        return self.policy.rollback(at=at)
+
+    def reload(
+        self,
+        ruleset: RuleSet,
+        *,
+        source: str | None = None,
+        at: int | None = None,
+    ) -> PolicySnapshot:
+        return self.policy.reload(ruleset, source=source, at=at)
+
+
+class CpuBatchClassifier(ReloadableBatchEngine):
+    """CPU reference engine adapter with double-buffered rule reload.
+
+    The rule set lives in a ``DoubleBufferedPolicy``: ``stage`` prepares the
+    next generation in the inactive buffer and ``activate`` swaps it in at a
+    batch boundary. ``classify_batch`` takes the active snapshot once per
+    batch, so every frame in a batch is classified against the same
+    generation and every verdict carries the generation that produced it.
+    """
+
+    def __init__(self, ruleset: RuleSet, *, source: str | None = None) -> None:
+        self.policy = DoubleBufferedPolicy(ruleset, source=source)
+        self._classifiers: dict[int, Classifier] = {}
+
+    @property
+    def ruleset(self) -> RuleSet:
+        return self.policy.active.ruleset
+
+    def _classifier_for(self, snapshot: PolicySnapshot) -> Classifier:
+        classifier = self._classifiers.get(snapshot.generation)
+        if classifier is None:
+            classifier = Classifier(snapshot.ruleset)
+            self._classifiers[snapshot.generation] = classifier
+        return classifier
 
     def classify_batch(
         self, frames: Sequence[RawFrame]
     ) -> list[EngineVerdict]:
+        if not frames:
+            return []
+        snapshot = self.policy.active_slot.snapshot
+        classifier = self._classifier_for(snapshot)
         verdicts: list[EngineVerdict] = []
         for frame in frames:
             packet = parse_frame(
@@ -458,24 +594,28 @@ class CpuBatchClassifier:
                 ts_resolution=frame.ts_resolution,
                 orig_len=frame.orig_len,
             )
-            verdict = self.classifier.classify_packet(packet)
+            verdict = classifier.classify_packet(packet)
             verdicts.append(
                 EngineVerdict(
                     index=verdict.index,
                     action=verdict.action,
                     rule=verdict.rule,
-                    generation=verdict.generation,
+                    generation=snapshot.generation,
                     parsed=packet.parsed,
                 )
             )
         return verdicts
 
 
-class GpuBatchClassifier:
+class GpuBatchClassifier(ReloadableBatchEngine):
     """GPU fast path adapter using double-buffered device rule tables."""
 
     def __init__(
-        self, ruleset: RuleSet, *, threads_per_block: int = 256
+        self,
+        ruleset: RuleSet,
+        *,
+        threads_per_block: int = 256,
+        source: str | None = None,
     ) -> None:
         if threads_per_block < 1:
             raise ValueError(
@@ -484,23 +624,25 @@ class GpuBatchClassifier:
             )
         from .gpu import GpuRuleBuffers
 
-        self.buffers = GpuRuleBuffers(ruleset)
+        self.buffers = GpuRuleBuffers(ruleset, source=source)
         self.threads_per_block = threads_per_block
 
     @property
-    def generation(self) -> int:
-        return self.buffers.generation
+    def policy(self) -> DoubleBufferedPolicy:
+        return self.buffers
 
     def classify_batch(
         self, frames: Sequence[RawFrame]
     ) -> list[EngineVerdict]:
         if not frames:
             return []
-        batch = self.buffers.classify_frames(
+        slot = self.buffers.active_slot
+        generation = slot.snapshot.generation
+        batch = self.buffers.classify_frames_for_slot(
+            slot,
             [frame.data for frame in frames],
             threads_per_block=self.threads_per_block,
         )
-        generation = self.buffers.generation
         verdicts: list[EngineVerdict] = []
         for position, frame in enumerate(frames):
             verdicts.append(
@@ -520,13 +662,44 @@ def run_live(
     frames: Sequence[RawFrame],
     *,
     batch_size: int,
+    reloads: Sequence[tuple[int, RuleSet, str | None]] | None = None,
 ) -> list[LiveDecision]:
-    """Feed frames through ``path`` in batches, honoring backpressure."""
+    """Feed frames through ``path`` in batches, honoring backpressure.
+
+    ``reloads`` is an optional sequence of ``(packet_index, ruleset, source)``
+    reloads applied in index order. Before a batch is submitted, queued
+    batches are drained, then every reload whose ``packet_index`` is at or
+    before the last frame of that batch is staged and activated, so earlier
+    batches keep the old policy and the whole batch uses the newest one.
+    ``packet_index`` must refer to an existing frame in the sequence.
+    """
     if batch_size < 1:
         raise ValueError(f"batch_size must be at least 1, got {batch_size}")
+    pending = sorted(reloads or (), key=lambda item: item[0])
+    if pending:
+        if not frames:
+            raise ValueError(
+                "reloads require at least one frame, got an empty sequence"
+            )
+        first = frames[0].index
+        last = frames[-1].index
+        for index, _ruleset, _source in pending:
+            if index < first or index > last:
+                raise ValueError(
+                    f"reload index {index} is out of range for frames "
+                    f"{first}..{last}"
+                )
     decisions: list[LiveDecision] = []
     for start in range(0, len(frames), batch_size):
         batch = frames[start:start + batch_size]
+        due: list[tuple[int, RuleSet, str | None]] = []
+        while pending and pending[0][0] <= batch[-1].index:
+            due.append(pending.pop(0))
+        if due:
+            decisions.extend(path.drain())
+            for _index, ruleset, source in due:
+                path.stage(ruleset, source=source)
+                path.activate()
         while not path.submit(batch):
             decisions.extend(path.drain())
     decisions.extend(path.drain())

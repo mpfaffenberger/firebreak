@@ -384,7 +384,7 @@ def test_live_apply_cli_json(tmp_path, capsys):
         "action": "drop",
         "verdict_action": "drop",
         "rule": None,
-        "generation": None,
+        "generation": 1,
         "log": True,
         "mark": False,
         "reason": "unparsed-frame",

@@ -364,6 +364,17 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     live_apply_parser.add_argument(
+        "--reload",
+        action="append",
+        type=_reload_spec,
+        default=None,
+        metavar="INDEX=FILE",
+        help=(
+            "stage and activate a new rules file at the batch boundary "
+            "containing packet INDEX (repeatable)"
+        ),
+    )
+    live_apply_parser.add_argument(
         "--threads",
         type=_positive_int,
         default=256,
@@ -1036,7 +1047,9 @@ def format_stream_match_text(
     return text
 
 
-def format_live_decision_text(decision: LiveDecision) -> str:
+def format_live_decision_text(
+    decision: LiveDecision, *, show_generation: bool = False
+) -> str:
     fallback = "quarantined" if decision.reason == REASON_QUARANTINE else "fault"
     verdict_label = decision.verdict_action or fallback
     rule_label = decision.rule if decision.rule is not None else "-"
@@ -1047,6 +1060,8 @@ def format_live_decision_text(decision: LiveDecision) -> str:
         text += " mark"
     if decision.reason not in ("rule", "default"):
         text += f" reason={decision.reason}"
+    if show_generation and decision.generation is not None:
+        text += f" generation={decision.generation}"
     return text
 
 
@@ -1085,6 +1100,12 @@ def format_live_metrics_lines(
         f"{metrics['unparsed_frames']} unparsed frames, "
         f"{metrics['missing_verdict_packets']} missing verdicts, "
         f"{metrics['mismatched_verdict_packets']} mismatched verdicts"
+    )
+    lines.append(
+        f"Policy: generation {metrics['policy_generation']} "
+        f"(reloads {metrics['policy_reloads']}, "
+        f"rollbacks {metrics['policy_rollbacks']}, "
+        f"staged {'yes' if metrics['staged_policy'] else 'no'})"
     )
     return lines
 
@@ -1776,6 +1797,21 @@ def _run_live_apply(args: argparse.Namespace) -> int:
         print(f"error: cannot read rules file {args.rules}: {exc}", file=sys.stderr)
         return 1
 
+    reload_specs = sorted(args.reload or [], key=lambda item: item[0])
+    reload_rules: list[tuple[int, Any, str]] = []
+    for index, path in reload_specs:
+        try:
+            reload_rules.append((index, load_rules_file(path), path))
+        except RuleError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        except OSError as exc:
+            print(
+                f"error: cannot read rules file {path}: {exc}",
+                file=sys.stderr,
+            )
+            return 1
+
     try:
         frames = list(iter_pcap_frames_file(args.pcap))
     except PcapError as exc:
@@ -1784,6 +1820,15 @@ def _run_live_apply(args: argparse.Namespace) -> int:
     except OSError as exc:
         print(f"error: cannot read pcap file {args.pcap}: {exc}", file=sys.stderr)
         return 1
+
+    for index, _, _ in reload_rules:
+        if index >= len(frames):
+            print(
+                f"error: reload index {index} is out of range for "
+                f"{len(frames)} packets",
+                file=sys.stderr,
+            )
+            return 2
 
     gpu_name: str | None = None
     if args.engine == "gpu":
@@ -1813,7 +1858,12 @@ def _run_live_apply(args: argparse.Namespace) -> int:
         max_inflight_batches=args.max_inflight,
         max_consecutive_faults=args.quarantine_after,
     )
-    decisions = run_live(path, frames, batch_size=args.batch_size)
+    decisions = run_live(
+        path,
+        frames,
+        batch_size=args.batch_size,
+        reloads=reload_rules or None,
+    )
     metrics = path.metrics()
 
     export_metrics = None
@@ -1876,8 +1926,13 @@ def _run_live_apply(args: argparse.Namespace) -> int:
         json.dump(document, sys.stdout, indent=2)
         sys.stdout.write("\n")
     else:
+        show_generation = bool(reload_rules)
         for decision in decisions:
-            print(format_live_decision_text(decision))
+            print(
+                format_live_decision_text(
+                    decision, show_generation=show_generation
+                )
+            )
         if decisions:
             print()
         for line in format_live_metrics_lines(metrics, gpu_name):

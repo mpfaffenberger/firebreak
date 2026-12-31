@@ -51,7 +51,10 @@ of growing, and fault/recovery counters are exposed. An opt-in
 consecutive-fault threshold (`max_consecutive_faults`, `--quarantine-after N`)
 latches persistent classifier failures into fail-closed quarantine until
 `reset()`. Both the CPU reference
-and the GPU rule tables can back the stage. The bounded ingress ring and
+and the GPU rule tables can back the stage, and rules can be reloaded live
+at batch boundaries (`LivePath.stage`/`activate`/`rollback`,
+`live-apply --reload INDEX=FILE`) with per-decision generations and policy
+metrics. The bounded ingress ring and
 pcap source contract (`firebreak.ingest`, `firebreak ingest`) defines what
 an AF_XDP/DPDK adapter plugs into and exercises it end to end. The
 AF_XDP UMEM and descriptor-ring reference model (`firebreak.xdp`,
@@ -105,6 +108,7 @@ python -m firebreak scan --signatures path\to\signatures.yaml --alerts path\to\a
 python -m firebreak stream-scan --signatures path\to\signatures.yaml path\to\trace.pcap
 python -m firebreak stream-scan --signatures path\to\signatures.yaml --alerts path\to\stream-alerts.jsonl path\to\trace.pcap
 python -m firebreak live-apply --rules path\to\rules.yaml path\to\trace.pcap
+python -m firebreak live-apply --rules path\to\rules.yaml --reload 2=path\to\strict.yaml path\to\trace.pcap
 python -m firebreak live-apply --engine gpu --rules path\to\rules.yaml path\to\trace.pcap
 python -m firebreak live-apply --rules path\to\rules.yaml --prometheus metrics.prom --dashboard dashboard.html path\to\trace.pcap
 python -m firebreak live-apply --rules path\to\rules.yaml --serve 127.0.0.1:9105 path\to\trace.pcap
@@ -132,7 +136,7 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
 - [Benchmark suite](docs/bench-suite.md) — Phase 5 benchmark suite manifest, regression thresholds, and `firebreak bench-suite`.
 - [Flow table](docs/flow-table.md) — Phase 2 CPU reference flow table, full TCP state tracking, per-state timeouts, and `firebreak flows`.
 - [NAT](docs/nat.md) — Phase 2 CPU reference SNAT/DNAT stage, mapping table, port allocation, and `firebreak nat`.
-- [Rule reload](docs/rule-reload.md) — Phase 2 double-buffered rule reload, generations, per-generation counters, and `firebreak pcap --reload`.
+- [Rule reload](docs/rule-reload.md) — Phase 2 double-buffered rule reload, generations, per-generation counters, rollback, and `firebreak pcap --reload`.
 - [Payload signatures](docs/signatures.md) — Phase 3 CPU reference literal/hex/regex payload matcher, payload extraction, severity metadata, alert records, and `firebreak scan`.
 - [TCP streams](docs/streams.md) — Phase 3 CPU reference directional TCP stream reassembly (out-of-order segments, retransmissions/overlaps, sequence wrap) and stream-level signature scanning with `firebreak stream-scan`.
 - [Rule packs](docs/rule-packs.md) — Phase 5 rule/signature packs, `pack.yaml`
@@ -141,7 +145,8 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
   static HTML dashboard, HTTP `/metrics` scrape endpoint, metric names/labels,
   and `live-apply --prometheus`/`--dashboard`/`--serve`.
 - [Live path](docs/live-path.md) — Phase 4 fail-closed verdict application,
-  action mapping, fail-closed drop rules, backpressure, metrics, and `firebreak live-apply`.
+  action mapping, fail-closed drop rules, backpressure, live rule reload,
+  metrics, and `firebreak live-apply`.
 - [Ingest](docs/ingest.md) — Phase 4 bounded ingress ring, pcap source,
   AF_XDP/DPDK adapter contract, and `firebreak ingest`.
 - [Threaded ingestion](docs/threaded-ingest.md) — Phase 4 producer/consumer

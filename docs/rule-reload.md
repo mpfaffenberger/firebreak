@@ -21,6 +21,14 @@ two steps:
 call. Activating with nothing staged is a no-op returning `None` and does not
 increment `reload_count`.
 
+`rollback(at=...)` re-activates the rule set that was active before the
+current generation (the second-most-recent entry in `history`) as a fresh
+generation: it runs the prepare hook again, stages the old rule set,
+activates it, and records a `ReloadEvent`. It returns `None` without changing
+anything when there is no previous generation, and a prepare failure leaves
+the active and any pending staged policy unchanged. Calling `rollback()` twice
+returns to the rule set you rolled back from, as a new generation each time.
+
 ## Generations and counters
 
 Generation 1 is the rule set passed to `DoubleBufferedPolicy` at construction.
@@ -53,6 +61,10 @@ so staging a reload does not touch the active device table and an in-flight
 batch keeps its table reference until it finishes. `activate()` swaps the
 slots on the host; the next batch uses the new table. Device compilation and
 upload happen in `stage`/`reload` (control plane), not per batch.
+`classify_frames_for_slot(slot, frames)` classifies against a slot the caller
+already grabbed, so `GpuBatchClassifier` stamps a whole batch with the
+generation of the table that classified it even if a reload is activated
+concurrently.
 
 ## CLI
 
@@ -94,7 +106,8 @@ With `--reload`, `--json` emits the usual document plus:
 
 ## Scope and follow-ups
 
-Stateful matching against flow state and NAT are still open Phase 2 items. The
-GPU path uses the double-buffered rule table only inside `GpuRuleBuffers`
-(offline replay); wiring it into a live ingestion loop and adding rollback to
-the previous generation are follow-ups once the live path exists.
+Stateful matching against flow state and NAT are still open Phase 2 items.
+The live loop wiring (`LivePath.stage`/`activate`/`rollback`,
+`run_live(..., reloads=...)`, and `firebreak live-apply --reload INDEX=FILE`)
+is documented in [live-path.md](live-path.md); both the CPU reference and the
+GPU rule tables support it, with rollback tested on the RTX 3090.

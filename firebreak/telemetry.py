@@ -188,6 +188,30 @@ LIVE_PATH_METRIC_SPECS: tuple[tuple[str, str, str, str], ...] = (
         GAUGE,
         "Maximum queued batches before backpressure.",
     ),
+    (
+        "policy_generation",
+        "firebreak_live_policy_generation",
+        GAUGE,
+        "Active rule policy generation (0 = not reported).",
+    ),
+    (
+        "policy_reloads",
+        "firebreak_live_policy_reloads_total",
+        COUNTER,
+        "Rule policy activations performed through the live path.",
+    ),
+    (
+        "policy_rollbacks",
+        "firebreak_live_policy_rollbacks_total",
+        COUNTER,
+        "Rule policy rollbacks to the previous generation.",
+    ),
+    (
+        "staged_policy",
+        "firebreak_live_staged_policy",
+        GAUGE,
+        "Whether a staged rule policy is waiting for activation (1 = yes, 0 = no).",
+    ),
 )
 
 LIVE_PATH_METRIC_KEYS = tuple(spec[0] for spec in LIVE_PATH_METRIC_SPECS)
@@ -277,9 +301,9 @@ def live_path_metrics(
     Every live-path sample carries an ``engine`` label (``cpu-live`` or
     ``gpu-live``). A ``firebreak_build_info{version=...}`` gauge is always
     included, and a ``firebreak_live_gpu_info{engine=...,gpu=...}`` gauge is
-    added when ``gpu`` names the device. The per-fault record list is not a
-    numeric metric and is not exported; ``fault_batches`` and
-    ``fault_packets`` carry the counts.
+    added when ``gpu`` names the device. The per-fault and per-reload record
+    lists are not numeric metrics and are not exported; ``fault_batches``,
+    ``fault_packets``, and the policy metrics carry the counts.
     """
     missing = [key for key in LIVE_PATH_METRIC_KEYS if key not in metrics]
     if missing:

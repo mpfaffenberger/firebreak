@@ -89,7 +89,10 @@ def _live_metrics() -> dict[str, object]:
 
 def test_metric_specs_cover_live_path_metrics():
     metrics = _live_metrics()
-    assert set(LIVE_PATH_METRIC_KEYS) == set(metrics) - {"faults"}
+    assert set(LIVE_PATH_METRIC_KEYS) == set(metrics) - {
+        "faults",
+        "reloads",
+    }
     assert len(LIVE_PATH_METRIC_KEYS) == len(set(LIVE_PATH_METRIC_KEYS))
     names = [spec[1] for spec in LIVE_PATH_METRIC_SPECS]
     assert len(names) == len(set(names))
