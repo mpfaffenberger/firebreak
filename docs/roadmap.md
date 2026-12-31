@@ -324,6 +324,11 @@ follow-ups.
       YAML rule parsing/validation, stateful mapping table with SNAT port
       pools and idle expiry, `firebreak nat` text/JSON CLI) with Python-oracle
       parity tests.
+- [x] `firebreak bench` CPU reference replay benchmark (`blood/bench.blood`:
+      warmup + repeated timed replays, parse/classify/total stage stats,
+      throughput, counter-stability check, environment fingerprint, text and
+      `--json` reports) with Python-oracle parity tests in
+      `tests/test_blood_bench.py` and `blood/bench_tests.blood`.
 - [ ] Live-path/executor models and GPU batch path.
 
 ## First three tasks

@@ -1,0 +1,555 @@
+namespace firebreak
+
+/// Engine label used in benchmark reports (`firebreak.benchmark`).
+pub const BENCH_ENGINE: str = "cpu-reference"
+/// Runtime label recorded in benchmark environment blocks.
+pub const BENCH_RUNTIME: str = "blood"
+
+/// Timings and counters from one full classic pcap replay.
+pub struct ReplayRun {
+    pub parse_seconds: f64
+    pub classify_seconds: f64
+    pub total_seconds: f64
+    pub packets: u64
+    pub default_action: u8
+    pub default_hits: u64
+    pub rules: Vec<RuleHitSummary>
+}
+
+/// Mean/min/max aggregation of one replay timing stage.
+@derive(Copy)
+pub struct TimingStats {
+    pub mean: f64
+    pub min: f64
+    pub max: f64
+}
+
+/// Throughput derived from the mean total replay time.
+@derive(Copy)
+pub struct Throughput {
+    pub packets_per_second: f64
+    pub nanoseconds_per_packet: f64
+    pub pcap_bytes_per_second: f64
+}
+
+/// GPU identity reported by nvidia-smi.
+pub struct GpuInfo {
+    pub name: str
+    pub driver_version: str
+    pub compute_capability: str
+}
+
+/// Host/runtime fingerprint recorded in benchmark reports. The GPU fields are
+/// kept flat so the option of strings stays cheap to read and render.
+pub struct Environment {
+    pub firebreak_version: str
+    pub runtime: str
+    pub os: str
+    pub gpu_name: Option<str>
+    pub gpu_driver_version: Option<str>
+    pub gpu_compute_capability: Option<str>
+}
+
+/// Aggregate result of a warmup plus repeated CPU replay benchmark.
+pub struct BenchmarkResult {
+    pub pcap_path: str
+    pub rules_path: Option<str>
+    pub rules_count: u64
+    pub default_action: u8
+    pub pcap_bytes: u64
+    pub repeats: u64
+    pub warmup: u64
+    pub runs: Vec<ReplayRun>
+    pub environment: Environment
+}
+
+/// Fails when a classification counter changed between replay runs.
+@derive(Copy)
+pub struct CounterMismatch {}
+
+/// Fails when a benchmark parameter is out of range.
+pub struct BenchParamError {
+    pub msg: str
+}
+
+fn bench_ns_to_seconds(ns: u64) -> f64 {
+    std.u64.to_f64(ns) / 1000000000.0
+}
+
+/// Read, parse and classify one entire pcap once, timing each stage.
+pub fn run_cpu_replay(
+    ruleset: RuleSet,
+    pcap_path: str,
+) -> ReplayRun needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, PcapError } {
+    let timer = std.time.Timer.start()
+    let data: Vec<u8> = std.sys.Fs.read(pcap_path)?
+    let packets: Vec<Packet> = parse_pcap_bytes(data)?
+    let parse_ns: u64 = timer.elapsed_ns()
+    let classify_timer = std.time.Timer.start()
+    let classifier: Classifier = new_classifier(clone_ruleset(ruleset))
+    let count: u64 = packets.len()
+    for i in 0..count {
+        let _verdict: Verdict = classify_packet(mut classifier, packets[i])
+    }
+    let classify_ns: u64 = classify_timer.elapsed_ns()
+    let parse_seconds: f64 = bench_ns_to_seconds(parse_ns)
+    let classify_seconds: f64 = bench_ns_to_seconds(classify_ns)
+    let total_seconds: f64 = parse_seconds + classify_seconds
+    let rule_count: u64 = classifier.ruleset.rules.len()
+    let rules: Vec<RuleHitSummary> = []
+    for i in 0..rule_count {
+        rules.push(RuleHitSummary {
+            name: classifier.ruleset.rules[i].name.clone(),
+            action: classifier.ruleset.rules[i].action,
+            hits: classifier.hits[i],
+        })
+    }
+    ReplayRun {
+        parse_seconds: parse_seconds,
+        classify_seconds: classify_seconds,
+        total_seconds: total_seconds,
+        packets: count,
+        default_action: classifier.ruleset.default_action,
+        default_hits: classifier.default_hits,
+        rules: rules,
+    }
+}
+
+/// True when both runs produced the same counters (`Classifier.summary()`).
+fn bench_counters_match(a: ReplayRun, b: ReplayRun) -> bool {
+    if a.packets != b.packets {
+        return false
+    }
+    if a.default_action != b.default_action || a.default_hits != b.default_hits {
+        return false
+    }
+    let n: u64 = a.rules.len()
+    if n != b.rules.len() {
+        return false
+    }
+    for i in 0..n {
+        if a.rules[i].name != b.rules[i].name {
+            return false
+        }
+        if a.rules[i].action != b.rules[i].action {
+            return false
+        }
+        if a.rules[i].hits != b.rules[i].hits {
+            return false
+        }
+    }
+    true
+}
+
+/// Parse the first nvidia-smi CSV row (`name, driver_version, compute_cap`).
+pub fn parse_gpu_csv(text: str) -> Option<GpuInfo> {
+    let lines: Vec<str> = std.text.split(text, "\n")
+    let n: u64 = lines.len()
+    for i in 0..n {
+        let line: str = lines[i].trim()
+        if line.len() > 0u64 {
+            let parts: Vec<str> = std.text.split(line, ",")
+            if parts.len() != 3u64 {
+                return .None
+            }
+            let name: str = parts[0u64].trim()
+            let driver: str = parts[1u64].trim()
+            let capability: str = parts[2u64].trim()
+            if name.len() == 0u64 || driver.len() == 0u64 || capability.len() == 0u64 {
+                return .None
+            }
+            return .Some(GpuInfo {
+                name: name.clone(),
+                driver_version: driver.clone(),
+                compute_capability: capability.clone(),
+            })
+        }
+    }
+    .None
+}
+
+/// Best-effort GPU identity through nvidia-smi; `.None` when unavailable.
+pub fn detect_gpu() -> Option<GpuInfo> needs { std.sys.Process } {
+    let cmd = std.sys.command("nvidia-smi")
+    std.sys.arg(mut cmd, "--query-gpu=name,driver_version,compute_cap")
+    std.sys.arg(mut cmd, "--format=csv,noheader")
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return .None,
+        std.sys.Nonzero { .. } => return .None,
+    }
+    parse_gpu_csv(out.stdout)
+}
+
+/// Name of the OS this build targets, for the environment block.
+pub fn target_os_name() -> str {
+    let os: u8 = std.os.target_os()
+    if os == 0u8 {
+        "linux"
+    } else if os == 1u8 {
+        "macos"
+    } else if os == 2u8 {
+        "windows"
+    } else if os == 3u8 {
+        "wasm"
+    } else {
+        "unknown"
+    }
+}
+
+/// Capture the host/runtime fields recorded in Blood benchmark reports.
+pub fn collect_environment() -> Environment needs { std.sys.Process } {
+    let gpu: Option<GpuInfo> = detect_gpu()
+    let gpu_name: Option<str> = .None
+    let gpu_driver: Option<str> = .None
+    let gpu_capability: Option<str> = .None
+    if gpu is .Some(info) {
+        gpu_name = .Some(info.name.clone())
+        gpu_driver = .Some(info.driver_version.clone())
+        gpu_capability = .Some(info.compute_capability.clone())
+    }
+    Environment {
+        firebreak_version: FIREBREAK_VERSION.clone(),
+        runtime: BENCH_RUNTIME.clone(),
+        os: target_os_name(),
+        gpu_name: gpu_name,
+        gpu_driver_version: gpu_driver,
+        gpu_compute_capability: gpu_capability,
+    }
+}
+
+/// Run warmup flights, then repeat and aggregate CPU replay timings.
+pub fn benchmark_cpu_replay(
+    ruleset: RuleSet,
+    pcap_path: str,
+    repeats: u64,
+    warmup: u64,
+    rules_path: Option<str>,
+) -> BenchmarkResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process }
+    fails { std.sys.IoError, PcapError, CounterMismatch, BenchParamError } {
+    if repeats < 1u64 {
+        fail BenchParamError { msg: "repeats must be at least 1, got ${repeats}" }
+    }
+    let probe: Vec<u8> = std.sys.Fs.read(pcap_path)?
+    let pcap_bytes: u64 = probe.len()
+    for _w in 0..warmup {
+        let _warm: ReplayRun = run_cpu_replay(clone_ruleset(ruleset), pcap_path)?
+    }
+    let runs: Vec<ReplayRun> = []
+    for _r in 0..repeats {
+        let run: ReplayRun = run_cpu_replay(clone_ruleset(ruleset), pcap_path)?
+        if runs.len() > 0u64 && !bench_counters_match(run, runs[0u64]) {
+            fail CounterMismatch {}
+        }
+        runs.push(run)
+    }
+    let environment: Environment = collect_environment()
+    BenchmarkResult {
+        pcap_path: pcap_path.clone(),
+        rules_path: clone_opt_str(rules_path),
+        rules_count: ruleset.rules.len(),
+        default_action: ruleset.default_action,
+        pcap_bytes: pcap_bytes,
+        repeats: repeats,
+        warmup: warmup,
+        runs: runs,
+        environment: environment,
+    }
+}
+
+fn bench_stage_value(run: ReplayRun, stage: u8) -> f64 {
+    if stage == 0u8 {
+        run.parse_seconds
+    } else if stage == 1u8 {
+        run.classify_seconds
+    } else {
+        run.total_seconds
+    }
+}
+
+/// Mean/min/max of one stage across runs (`stage`: 0 parse, 1 classify, 2 total).
+pub fn timing_stats(runs: Vec<ReplayRun>, stage: u8) -> TimingStats {
+    let n: u64 = runs.len()
+    if n == 0u64 {
+        return TimingStats { mean: 0.0, min: 0.0, max: 0.0 }
+    }
+    let first: f64 = bench_stage_value(runs[0u64], stage)
+    let sum: f64 = 0.0
+    let lo: f64 = first
+    let hi: f64 = first
+    for i in 0..n {
+        let value: f64 = bench_stage_value(runs[i], stage)
+        sum = sum + value
+        if value < lo {
+            lo = value
+        }
+        if value > hi {
+            hi = value
+        }
+    }
+    TimingStats {
+        mean: sum / std.u64.to_f64(n),
+        min: lo,
+        max: hi,
+    }
+}
+
+/// Throughput derived from the mean total replay time.
+pub fn compute_throughput(
+    packets: u64,
+    pcap_bytes: u64,
+    mean_total_seconds: f64,
+) -> Throughput {
+    if mean_total_seconds <= 0.0 {
+        return Throughput {
+            packets_per_second: 0.0,
+            nanoseconds_per_packet: 0.0,
+            pcap_bytes_per_second: 0.0,
+        }
+    }
+    let pps: f64 = if packets > 0u64 {
+        std.u64.to_f64(packets) / mean_total_seconds
+    } else {
+        0.0
+    }
+    let ns_per_packet: f64 = if packets > 0u64 {
+        (mean_total_seconds / std.u64.to_f64(packets)) * 1000000000.0
+    } else {
+        0.0
+    }
+    Throughput {
+        packets_per_second: pps,
+        nanoseconds_per_packet: ns_per_packet,
+        pcap_bytes_per_second: std.u64.to_f64(pcap_bytes) / mean_total_seconds,
+    }
+}
+
+fn bench_push_ms(mut out: str, seconds: f64) {
+    std.text.push_f64_ties_even(mut out, seconds * 1000.0, 3u8)
+}
+
+/// Text report matching `firebreak.cli.format_benchmark_text` (without the
+/// trailing newline the CLI prints).
+pub fn format_benchmark_text(result: BenchmarkResult) -> str {
+    let parse_stats: TimingStats = timing_stats(result.runs, 0u8)
+    let classify_stats: TimingStats = timing_stats(result.runs, 1u8)
+    let total_stats: TimingStats = timing_stats(result.runs, 2u8)
+    let packets: u64 = result.runs[0u64].packets
+    let throughput: Throughput = compute_throughput(
+        packets,
+        result.pcap_bytes,
+        total_stats.mean,
+    )
+    let out: str = ""
+    out.push("Engine: ")
+    out.push(BENCH_ENGINE)
+    out.push("\n")
+    out.push("Pcap: ")
+    out.push(result.pcap_path)
+    out.push(" (")
+    out.push_u64(packets)
+    out.push(" packets, ")
+    out.push_u64(result.pcap_bytes)
+    out.push(" bytes)\n")
+    out.push("Rules: ")
+    if result.rules_path is .Some(path) {
+        out.push(path)
+    } else {
+        out.push("None")
+    }
+    out.push(" (")
+    out.push_u64(result.rules_count)
+    out.push(" rules, default ")
+    out.push(action_name(result.default_action))
+    out.push(")\n")
+    out.push("Repeats: ")
+    out.push_u64(result.repeats)
+    out.push(" (warmup ")
+    out.push_u64(result.warmup)
+    out.push(")\n\n")
+    let run_count: u64 = result.runs.len()
+    for i in 0..run_count {
+        let run_total: f64 = result.runs[i].total_seconds
+        let run_packets: u64 = result.runs[i].packets
+        let run_pps: f64 = if run_packets > 0u64 && run_total > 0.0 {
+            std.u64.to_f64(run_packets) / run_total
+        } else {
+            0.0
+        }
+        out.push("Run ")
+        out.push_u64(i)
+        out.push(": ")
+        bench_push_ms(mut out, run_total)
+        out.push(" ms (parse ")
+        bench_push_ms(mut out, result.runs[i].parse_seconds)
+        out.push(" ms, classify ")
+        bench_push_ms(mut out, result.runs[i].classify_seconds)
+        out.push(" ms) ")
+        std.text.push_f64_ties_even(mut out, run_pps, 0u8)
+        out.push(" packets/s\n")
+    }
+    out.push("\nMean: total ")
+    bench_push_ms(mut out, total_stats.mean)
+    out.push(" ms (parse ")
+    bench_push_ms(mut out, parse_stats.mean)
+    out.push(" ms, classify ")
+    bench_push_ms(mut out, classify_stats.mean)
+    out.push(" ms)\nThroughput: ")
+    std.text.push_f64_ties_even(mut out, throughput.packets_per_second, 0u8)
+    out.push(" packets/s, ")
+    std.text.push_f64_ties_even(mut out, throughput.nanoseconds_per_packet, 0u8)
+    out.push(" ns/packet, ")
+    std.text.push_f64_ties_even(
+        mut out,
+        throughput.pcap_bytes_per_second / 1048576.0,
+        3u8,
+    )
+    out.push(" MiB/s\nCounters: ")
+    out.push_u64(packets)
+    out.push(" packets, default (")
+    out.push(action_name(result.runs[0u64].default_action))
+    out.push(") ")
+    out.push_u64(result.runs[0u64].default_hits)
+    let rule_count: u64 = result.runs[0u64].rules.len()
+    for i in 0..rule_count {
+        out.push("\nRule ")
+        out.push(result.runs[0u64].rules[i].name)
+        out.push(" (")
+        out.push(action_name(result.runs[0u64].rules[i].action))
+        out.push("): ")
+        out.push_u64(result.runs[0u64].rules[i].hits)
+    }
+    out
+}
+
+fn bench_push_env_json(mut out: std.bytes.Bytes, env: Environment) {
+    out.push_str("  \"environment\": {\n    \"firebreak_version\": ")
+    push_json_string(mut out, env.firebreak_version)
+    out.push_str(",\n    \"runtime\": ")
+    push_json_string(mut out, env.runtime)
+    out.push_str(",\n    \"os\": ")
+    push_json_string(mut out, env.os)
+    out.push_str(",\n    \"gpu\": ")
+    if env.gpu_name is .Some(name) {
+        out.push_str("{\n      \"name\": ")
+        push_json_string(mut out, name)
+        out.push_str(",\n      \"driver_version\": ")
+        if env.gpu_driver_version is .Some(driver) {
+            push_json_string(mut out, driver)
+        } else {
+            out.push_str("null")
+        }
+        out.push_str(",\n      \"compute_capability\": ")
+        if env.gpu_compute_capability is .Some(capability) {
+            push_json_string(mut out, capability)
+        } else {
+            out.push_str("null")
+        }
+        out.push_str("\n    }")
+    } else {
+        out.push_str("null")
+    }
+    out.push_str("\n  }")
+}
+
+fn bench_push_stats_json(mut out: std.bytes.Bytes, stats: TimingStats, indent: u64) {
+    push_json_spaces(mut out, indent)
+    out.push_str("\"mean\": ")
+    push_json_f64(mut out, stats.mean)
+    out.push_str(",\n")
+    push_json_spaces(mut out, indent)
+    out.push_str("\"min\": ")
+    push_json_f64(mut out, stats.min)
+    out.push_str(",\n")
+    push_json_spaces(mut out, indent)
+    out.push_str("\"max\": ")
+    push_json_f64(mut out, stats.max)
+    out.push_byte(10u8)
+}
+
+fn bench_push_counters_json(mut out: std.bytes.Bytes, run: ReplayRun) {
+    out.push_str("    \"packets\": ")
+    out.push_u64(run.packets)
+    out.push_str(",\n    \"default_action\": ")
+    push_json_string(mut out, action_name(run.default_action))
+    out.push_str(",\n    \"default_hits\": ")
+    out.push_u64(run.default_hits)
+    out.push_str(",\n    \"rules\": ")
+    push_json_summary_rules(mut out, run.rules, 4u64)
+}
+
+/// JSON report document matching `firebreak.benchmark.result_to_dict`,
+/// pretty-printed with two-space indents and a trailing newline.
+pub fn bench_result_to_json(result: BenchmarkResult) -> str {
+    let packets: u64 = result.runs[0u64].packets
+    let parse_stats: TimingStats = timing_stats(result.runs, 0u8)
+    let classify_stats: TimingStats = timing_stats(result.runs, 1u8)
+    let total_stats: TimingStats = timing_stats(result.runs, 2u8)
+    let throughput: Throughput = compute_throughput(
+        packets,
+        result.pcap_bytes,
+        total_stats.mean,
+    )
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"engine\": ")
+    push_json_string(mut out, BENCH_ENGINE)
+    out.push_str(",\n  \"pcap\": ")
+    push_json_string(mut out, result.pcap_path)
+    out.push_str(",\n  \"rules\": ")
+    if result.rules_path is .Some(rules_file) {
+        push_json_string(mut out, rules_file)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\n  \"packets\": ")
+    out.push_u64(packets)
+    out.push_str(",\n  \"pcap_bytes\": ")
+    out.push_u64(result.pcap_bytes)
+    out.push_str(",\n  \"rules_count\": ")
+    out.push_u64(result.rules_count)
+    out.push_str(",\n  \"default_action\": ")
+    push_json_string(mut out, action_name(result.default_action))
+    out.push_str(",\n  \"repeats\": ")
+    out.push_u64(result.repeats)
+    out.push_str(",\n  \"warmup\": ")
+    out.push_u64(result.warmup)
+    out.push_str(",\n")
+    bench_push_env_json(mut out, result.environment)
+    out.push_str(",\n  \"timings_seconds\": {\n    \"parse\": {\n")
+    bench_push_stats_json(mut out, parse_stats, 6u64)
+    out.push_str("    },\n    \"classify\": {\n")
+    bench_push_stats_json(mut out, classify_stats, 6u64)
+    out.push_str("    },\n    \"total\": {\n")
+    bench_push_stats_json(mut out, total_stats, 6u64)
+    out.push_str("    }\n  },\n  \"throughput\": {\n    \"packets_per_second\": ")
+    push_json_f64(mut out, throughput.packets_per_second)
+    out.push_str(",\n    \"nanoseconds_per_packet\": ")
+    push_json_f64(mut out, throughput.nanoseconds_per_packet)
+    out.push_str(",\n    \"pcap_bytes_per_second\": ")
+    push_json_f64(mut out, throughput.pcap_bytes_per_second)
+    out.push_str("\n  },\n  \"runs\": ")
+    let run_count: u64 = result.runs.len()
+    if run_count == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..run_count {
+            out.push_str("    {\n      \"parse_seconds\": ")
+            push_json_f64(mut out, result.runs[i].parse_seconds)
+            out.push_str(",\n      \"classify_seconds\": ")
+            push_json_f64(mut out, result.runs[i].classify_seconds)
+            out.push_str(",\n      \"total_seconds\": ")
+            push_json_f64(mut out, result.runs[i].total_seconds)
+            out.push_str("\n    }")
+            if i + 1u64 < run_count {
+                out.push_byte(44u8)
+            }
+            out.push_byte(10u8)
+        }
+        out.push_str("  ]")
+    }
+    out.push_str(",\n  \"counters\": {\n")
+    bench_push_counters_json(mut out, result.runs[0u64])
+    out.push_str("\n  }\n}\n")
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}

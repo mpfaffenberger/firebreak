@@ -1,0 +1,240 @@
+namespace firebreak
+
+fn bench_make_run(parse: f64, classify: f64, total: f64, packets: u64) -> ReplayRun {
+    let rules: Vec<RuleHitSummary> = []
+    rules.push(RuleHitSummary {
+        name: "r1",
+        action: ACTION_ACCEPT,
+        hits: 3u64,
+    })
+    ReplayRun {
+        parse_seconds: parse,
+        classify_seconds: classify,
+        total_seconds: total,
+        packets: packets,
+        default_action: ACTION_DROP,
+        default_hits: 1u64,
+        rules: rules,
+    }
+}
+
+fn bench_env_with_gpu() -> Environment {
+    Environment {
+        firebreak_version: FIREBREAK_VERSION.clone(),
+        runtime: BENCH_RUNTIME.clone(),
+        os: "windows",
+        gpu_name: .Some("NVIDIA GeForce RTX 3090"),
+        gpu_driver_version: .Some("556.12"),
+        gpu_compute_capability: .Some("8.6"),
+    }
+}
+
+fn bench_sample_result() -> BenchmarkResult {
+    let runs: Vec<ReplayRun> = []
+    runs.push(bench_make_run(0.25, 0.5, 0.75, 4u64))
+    runs.push(bench_make_run(0.5, 0.5, 1.0, 4u64))
+    BenchmarkResult {
+        pcap_path: "sample.pcap",
+        rules_path: .Some("rules.yaml"),
+        rules_count: 1u64,
+        default_action: ACTION_DROP,
+        pcap_bytes: 100u64,
+        repeats: 2u64,
+        warmup: 0u64,
+        runs: runs,
+        environment: bench_env_with_gpu(),
+    }
+}
+
+test "bench: timing stats aggregate each stage" {
+    let runs: Vec<ReplayRun> = []
+    runs.push(bench_make_run(0.25, 1.0, 1.25, 4u64))
+    runs.push(bench_make_run(0.5, 2.0, 2.5, 4u64))
+    runs.push(bench_make_run(0.75, 3.0, 3.75, 4u64))
+    let parse_stats: TimingStats = timing_stats(runs, 0u8)
+    assert parse_stats.mean == 0.5
+    assert parse_stats.min == 0.25
+    assert parse_stats.max == 0.75
+    let classify_stats: TimingStats = timing_stats(runs, 1u8)
+    assert classify_stats.mean == 2.0
+    assert classify_stats.min == 1.0
+    assert classify_stats.max == 3.0
+    let total_stats: TimingStats = timing_stats(runs, 2u8)
+    assert total_stats.mean == 2.5
+    assert total_stats.min == 1.25
+    assert total_stats.max == 3.75
+}
+
+test "bench: throughput derives from mean total" {
+    let t: Throughput = compute_throughput(4u64, 100u64, 0.875)
+    assert t.packets_per_second == 4.0 / 0.875
+    assert t.nanoseconds_per_packet == (0.875 / 4.0) * 1000000000.0
+    assert t.pcap_bytes_per_second == 100.0 / 0.875
+}
+
+test "bench: zero packets and zero duration throughput" {
+    let empty: Throughput = compute_throughput(0u64, 100u64, 0.5)
+    assert empty.packets_per_second == 0.0
+    assert empty.nanoseconds_per_packet == 0.0
+    assert empty.pcap_bytes_per_second == 200.0
+    let instant: Throughput = compute_throughput(4u64, 100u64, 0.0)
+    assert instant.packets_per_second == 0.0
+    assert instant.nanoseconds_per_packet == 0.0
+    assert instant.pcap_bytes_per_second == 0.0
+}
+
+test "bench: counters match compares summary fields" {
+    let a: ReplayRun = bench_make_run(0.25, 0.5, 0.75, 4u64)
+    let b: ReplayRun = bench_make_run(0.5, 0.5, 1.0, 4u64)
+    assert bench_counters_match(a, b)
+    let c: ReplayRun = bench_make_run(0.25, 0.5, 0.75, 5u64)
+    assert !bench_counters_match(a, c)
+    let d_rules: Vec<RuleHitSummary> = []
+    d_rules.push(RuleHitSummary { name: "r1", action: ACTION_ACCEPT, hits: 4u64 })
+    let d: ReplayRun = ReplayRun {
+        parse_seconds: 0.25,
+        classify_seconds: 0.5,
+        total_seconds: 0.75,
+        packets: 4u64,
+        default_action: ACTION_DROP,
+        default_hits: 1u64,
+        rules: d_rules,
+    }
+    assert !bench_counters_match(a, d)
+}
+
+test "bench: parse_gpu_csv handles nvidia-smi output" {
+    let ok: Option<GpuInfo> = parse_gpu_csv("\n  NVIDIA GeForce RTX 3090, 556.12, 8.6\r\n\n")
+    if ok is .Some(info) {
+        assert info.name == "NVIDIA GeForce RTX 3090"
+        assert info.driver_version == "556.12"
+        assert info.compute_capability == "8.6"
+    } else {
+        assert false
+    }
+    assert parse_gpu_csv("") is .None
+    assert parse_gpu_csv("NVIDIA GeForce RTX 3090, 556.12") is .None
+    assert parse_gpu_csv("GPU, , 8.6") is .None
+}
+
+test "bench: target os name is known" {
+    let name: str = target_os_name()
+    assert name == "linux" || name == "macos" || name == "windows" || name == "wasm"
+}
+
+test "bench: text report matches python format" {
+    let expected: str = r#"Engine: cpu-reference
+Pcap: sample.pcap (4 packets, 100 bytes)
+Rules: rules.yaml (1 rules, default drop)
+Repeats: 2 (warmup 0)
+
+Run 0: 750.000 ms (parse 250.000 ms, classify 500.000 ms) 5 packets/s
+Run 1: 1000.000 ms (parse 500.000 ms, classify 500.000 ms) 4 packets/s
+
+Mean: total 875.000 ms (parse 375.000 ms, classify 500.000 ms)
+Throughput: 5 packets/s, 218750000 ns/packet, 0.000 MiB/s
+Counters: 4 packets, default (drop) 1
+Rule r1 (accept): 3"#
+    assert format_benchmark_text(bench_sample_result()) == expected
+}
+
+test "bench: json report matches python document" {
+    let expected: str = r#"{
+  "engine": "cpu-reference",
+  "pcap": "sample.pcap",
+  "rules": "rules.yaml",
+  "packets": 4,
+  "pcap_bytes": 100,
+  "rules_count": 1,
+  "default_action": "drop",
+  "repeats": 2,
+  "warmup": 0,
+  "environment": {
+    "firebreak_version": "0.1.0",
+    "runtime": "blood",
+    "os": "windows",
+    "gpu": {
+      "name": "NVIDIA GeForce RTX 3090",
+      "driver_version": "556.12",
+      "compute_capability": "8.6"
+    }
+  },
+  "timings_seconds": {
+    "parse": {
+      "mean": 0.375,
+      "min": 0.25,
+      "max": 0.5
+    },
+    "classify": {
+      "mean": 0.5,
+      "min": 0.5,
+      "max": 0.5
+    },
+    "total": {
+      "mean": 0.875,
+      "min": 0.75,
+      "max": 1.0
+    }
+  },
+  "throughput": {
+    "packets_per_second": 4.571428571428571,
+    "nanoseconds_per_packet": 218750000.0,
+    "pcap_bytes_per_second": 114.28571428571429
+  },
+  "runs": [
+    {
+      "parse_seconds": 0.25,
+      "classify_seconds": 0.5,
+      "total_seconds": 0.75
+    },
+    {
+      "parse_seconds": 0.5,
+      "classify_seconds": 0.5,
+      "total_seconds": 1.0
+    }
+  ],
+  "counters": {
+    "packets": 4,
+    "default_action": "drop",
+    "default_hits": 1,
+    "rules": [
+      {
+        "name": "r1",
+        "action": "accept",
+        "hits": 3
+      }
+    ]
+  }
+}
+"#
+    let actual: str = bench_result_to_json(bench_sample_result())
+    assert actual == expected
+}
+
+test "bench: json report renders null rules and gpu" {
+    let runs: Vec<ReplayRun> = []
+    runs.push(bench_make_run(0.25, 0.5, 0.75, 4u64))
+    let result: BenchmarkResult = BenchmarkResult {
+        pcap_path: "sample.pcap",
+        rules_path: .None,
+        rules_count: 1u64,
+        default_action: ACTION_DROP,
+        pcap_bytes: 100u64,
+        repeats: 1u64,
+        warmup: 0u64,
+        runs: runs,
+        environment: Environment {
+            firebreak_version: FIREBREAK_VERSION.clone(),
+            runtime: BENCH_RUNTIME.clone(),
+            os: "linux",
+            gpu_name: .None,
+            gpu_driver_version: .None,
+            gpu_compute_capability: .None,
+        },
+    }
+    let document: str = bench_result_to_json(result)
+    assert document.contains("\"rules\": null")
+    assert document.contains("\"gpu\": null")
+    let text: str = format_benchmark_text(result)
+    assert text.contains("Rules: None (1 rules, default drop)")
+}

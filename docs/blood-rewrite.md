@@ -545,6 +545,52 @@ Known scope differences for this slice:
   exit codes and empty stdout match (`cannot write metrics file`,
   `cannot write dashboard file` and `cannot write OTLP file` prefixes match)
 
+## Phase 3j — `firebreak bench` CPU reference replay benchmark (done)
+
+- `bench.blood` — port of `firebreak.benchmark`: `run_cpu_replay` (read + parse +
+  classify one pcap, timing parse/classify stages), `benchmark_cpu_replay`
+  (warmup runs then `--repeat` timed runs, counter-stability check across runs),
+  timing aggregation (`TimingStats` mean/min/max), throughput derivation
+  (packets/s, ns/packet, bytes/s), environment fingerprint (`firebreak_version`,
+  `runtime` `blood`, target OS, best-effort `nvidia-smi` GPU identity),
+  `format_benchmark_text` and `bench_result_to_json` (two-space pretty JSON,
+  Python `repr` float formatting, trailing newline)
+- `main.blood` — `firebreak bench --rules RULES.yaml [--repeat N] [--warmup N]
+  [--json] PCAPFILE` (`-r` accepted) with Python defaults (`--repeat 3`,
+  `--warmup 1`), usage/exit codes (0 ok, 1 unreadable rules/pcap, 2 invalid
+  rules/pcap/usage/zero or negative repeat) and empty stdout on errors
+
+Parity verification:
+
+- deterministic fields (`engine`, `pcap`, `rules`, `packets`, `pcap_bytes`,
+  `rules_count`, `default_action`, `repeats`, `warmup`, `counters`, key order and
+  document layout) match `python -m firebreak bench --json` on
+  `blood/fixtures/sample-us.pcap` and an empty pcap; text output matches the
+  deterministic lines (`Engine`, `Pcap`, `Rules`, `Repeats`, `Counters`, per-rule
+  rows) with identical `%.3f ms` / `%.0f` / `%.3f` formatting
+- timing values are measured live: tests assert Blood's invariants
+  (`total_seconds == parse_seconds + classify_seconds`, `min <= mean <= max`,
+  throughput formulas) and that the Blood `--json` report loads cleanly into
+  `firebreak.benchsuite.load_report_file`
+- `blood/bench_tests.blood` covers timing aggregation, throughput (including zero
+  packets and zero duration), counter matching, nvidia-smi CSV parsing, target OS
+  naming, and exact Python-generated text and JSON reports;
+  `tests/test_blood_bench.py` runs the CLI differential tests and error exit-code
+  parity
+
+Known scope differences for this slice:
+
+- `environment` records the Blood runtime (`firebreak_version`, `runtime`, `os`,
+  `gpu`) instead of Python's interpreter fingerprint (`python_version`,
+  `platform`, `machine`, `processor`, `cpu_count`); timings and throughput are
+  live measurements and are not byte-compared
+- Blood runs re-clone the parsed rule set inside the classifier stage (move-only
+  structs), and the pcap byte count comes from reading the file once before timed
+  runs instead of `stat()`
+- usage/error wording differs from Python's argparse and OS error messages while
+  exit codes and empty stdout match (missing-file messages omit Python's OS
+  detail)
+
 ## Phase 4a — `bench-suite` benchmark regression gate (done)
 
 - `benchsuite.blood` — `firebreak bench-suite --suite SUITE.yaml [--json]`
@@ -634,6 +680,6 @@ Known scope differences for this slice:
 
 1. `scan --engine gpu`, `--serve` / `--otlp-endpoint` exporter modes and the GPU stream path
 2. Stream helpers on top of the flow table
-3. Live-path/executor models and the GPU batch path (`gpu-parse`, `gpu-classify`, `bench`)
+3. Live-path/executor models and the GPU batch path (`gpu-parse`, `gpu-classify`, `gpu-bench`)
 
 Until parity is reached the Python tests and benchmarks remain the source of truth for the README.
