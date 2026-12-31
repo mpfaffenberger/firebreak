@@ -1,0 +1,807 @@
+namespace firebreak
+
+/// Failure raised while loading or validating a rule pack.
+pub struct RulePackError {
+    pub msg: str
+}
+
+/// A loaded rule pack: manifest metadata plus the parsed rule set and/or
+/// signature set it references.
+pub struct RulePack {
+    pub name: str
+    pub version: u64
+    pub description: str
+    pub path: str
+    pub rules_file: Option<str>
+    pub signatures_file: Option<str>
+    pub ruleset: Option<RuleSet>
+    pub signatures: Option<SignatureSet>
+}
+
+/// One `rulepack validate` entry: the loaded pack or the error text.
+pub struct RulePackValidation {
+    pub path: str
+    pub name: Option<str>
+    pub pack: Option<RulePack>
+    pub error: Option<str>
+}
+
+struct RulePackManifest {
+    pub name: str
+    pub version: u64
+    pub description: str
+    pub rules: Option<str>
+    pub signatures: Option<str>
+}
+
+struct ResolvedPackFile {
+    pub path: str
+    pub relative: str
+}
+
+fn rp_host_is_windows() -> bool {
+    match std.path.host_flavor() {
+        .Windows => true,
+        .Posix => false,
+    }
+}
+
+fn rp_sep() -> str {
+    if rp_host_is_windows() { "\\" } else { "/" }
+}
+
+fn rp_ends_with(text: str, suffix: str) -> bool {
+    let sn: u64 = suffix.len()
+    if text.len() < sn {
+        return false
+    }
+    let off: u64 = text.len() - sn
+    for i in 0..sn {
+        if text.byte(off + i) != suffix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+fn rp_contains_byte(text: str, needle: u8) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Normalize a path for display like Python's `Path(path)` on the host:
+/// collapse repeated separators, fold `/` on Windows, drop `.` parts and
+/// strip trailing separators (except a root).
+fn rp_host_norm(path: str) -> str {
+    let is_win: bool = rp_host_is_windows()
+    let sep_text: str = rp_sep()
+    let leading: bool = path.len() > 0u64 && (
+        path.byte(0u64) == 47u8 || (is_win && path.byte(0u64) == 92u8)
+    )
+    let parts: Vec<str> = []
+    let start: u64 = 0u64
+    let n: u64 = path.len()
+    for i in 0..n + 1u64 {
+        let at_end: bool = i == n
+        let c: u8 = if at_end { 47u8 } else { path.byte(i) }
+        let is_sep: bool = c == 47u8 || (is_win && c == 92u8)
+        if at_end || is_sep {
+            let part: str = path[start..i]
+            if part.len() > 0u64 && part != "." {
+                parts.push(part.clone())
+            }
+            start = i + 1u64
+        }
+    }
+    let out: str = ""
+    for i in 0..parts.len() {
+        if i > 0u64 {
+            out.push(sep_text)
+        }
+        out.push(parts[i])
+    }
+    let drive_only: bool = is_win && out.len() == 2u64 && out.byte(1u64) == ':'
+    if leading {
+        let res: str = ""
+        res.push(sep_text)
+        res.push(out)
+        if drive_only && n > 2u64 {
+            res.push(sep_text)
+        }
+        return res
+    }
+    if drive_only && n > 2u64 && (path.byte(2u64) == 92u8 || path.byte(2u64) == 47u8) {
+        return "${out}${sep_text}"
+    }
+    out
+}
+
+fn rp_host_join(base: str, child: str) -> str {
+    let norm: str = rp_host_norm(base)
+    let sep: str = rp_sep()
+    if norm.len() == 0u64 {
+        return rp_host_norm(child)
+    }
+    if rp_ends_with(norm, sep) {
+        return "${norm}${child}"
+    }
+    "${norm}${sep}${child}"
+}
+
+/// Render a relative manifest path with `/` separators like
+/// `Path(value).as_posix()`.
+fn rp_posix_relative(value: str) -> str {
+    let is_win: bool = rp_host_is_windows()
+    let trimmed: str = value.trim()
+    let out: str = ""
+    let start: u64 = 0u64
+    let n: u64 = trimmed.len()
+    for i in 0..n + 1u64 {
+        let at_end: bool = i == n
+        let c: u8 = if at_end { 47u8 } else { trimmed.byte(i) }
+        let is_sep: bool = c == 47u8 || (is_win && c == 92u8)
+        if at_end || is_sep {
+            let part: str = trimmed[start..i]
+            if part.len() > 0u64 && part != "." {
+                if out.len() > 0u64 {
+                    out.push("/")
+                }
+                out.push(part)
+            }
+            start = i + 1u64
+        }
+    }
+    out
+}
+
+fn rp_path_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn rp_try_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let st: std.sys.Stat = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    .Some(st)
+}
+
+fn rp_path_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let resolved_opt: Option<str> = try {
+        let resolved: str = std.sys.Fs.resolve(path)?
+        .Some(resolved)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if resolved_opt is .Some(resolved) {
+        if rp_try_stat(resolved) is .Some(st) {
+            return .Some(st.kind)
+        }
+    }
+    .None
+}
+
+fn rp_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match rp_path_kind(path) {
+        .Some(kind) => match kind {
+            .Dir => true,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+fn rp_is_file(path: str) -> bool needs { std.sys.Fs } {
+    match rp_path_kind(path) {
+        .Some(kind) => match kind {
+            .File => true,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+fn rp_python_quote(value: str) -> str {
+    let has_single: bool = rp_contains_byte(value, 39u8)
+    let has_double: bool = rp_contains_byte(value, 34u8)
+    let quote: u8 = if has_single && !has_double { 34u8 } else { 39u8 }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(quote)
+    for i in 0..value.len() {
+        let c: u8 = value.byte(i)
+        if c == 92u8 {
+            out.push_str("\\")
+        } else if c == quote {
+            out.push_str("\\")
+            out.push_byte(c)
+        } else if c == 10u8 {
+            out.push_str("\n")
+        } else if c == 13u8 {
+            out.push_str("\r")
+        } else if c == 9u8 {
+            out.push_str("\t")
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte(quote)
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}
+
+/// Render a scalar YAML node the way Python's `repr()` would.
+fn rp_python_repr(doc: yaml.Doc, id: yaml.NodeId) -> str {
+    if doc.is_null(id) {
+        return "None"
+    }
+    if doc.as_bool(id) is .Some(b) {
+        if b {
+            return "True"
+        }
+        return "False"
+    }
+    match doc.kind(id) {
+        .Seq => {
+            let out: str = "["
+            let count: u64 = doc.child_count(id)
+            for i in 0..count {
+                if i > 0u64 {
+                    out.push(", ")
+                }
+                if doc.at(id, i) is .Some(child) {
+                    out.push(rp_python_repr(doc, child))
+                }
+            }
+            out.push("]")
+            return out
+        }
+        .Map => {
+            let out: str = "{"
+            let count: u64 = doc.pair_count(id)
+            for i in 0..count {
+                if i > 0u64 {
+                    out.push(", ")
+                }
+                if doc.at(id, i * 2u64) is .Some(key_id) {
+                    out.push(rp_python_repr(doc, key_id))
+                    out.push(": ")
+                }
+                if doc.at(id, i * 2u64 + 1u64) is .Some(val_id) {
+                    out.push(rp_python_repr(doc, val_id))
+                }
+            }
+            out.push("}")
+            return out
+        }
+        _ => { }
+    }
+    let style: yaml.ScalarStyle = doc.scalar_style(id)
+    let quoted: bool = style == .Single || style == .Double
+    if !quoted {
+        if doc.as_u64(id) is .Some(v) {
+            return "${v}"
+        }
+        if doc.as_i64(id) is .Some(v) {
+            return "${v}"
+        }
+        if doc.as_f64(id) is .Some(v) {
+            return std.text.show(v)
+        }
+        if doc.as_str(id) is .Some(s) {
+            if s == "true" || s == "True" || s == "TRUE" {
+                return "True"
+            }
+            if s == "false" || s == "False" || s == "FALSE" {
+                return "False"
+            }
+        }
+    }
+    if doc.as_str(id) is .Some(s) {
+        return rp_python_quote(s)
+    }
+    "None"
+}
+
+/// Python `str` value of a plain/quoted scalar node, or None for other types.
+fn rp_scalar_string(doc: yaml.Doc, id: yaml.NodeId) -> Option<str> {
+    match doc.kind(id) {
+        .Scalar => {
+            let style: yaml.ScalarStyle = doc.scalar_style(id)
+            let quoted: bool = style == .Single || style == .Double
+            if !quoted {
+                if doc.as_bool(id) is .Some(_) {
+                    return .None
+                }
+                if doc.as_u64(id) is .Some(_) {
+                    return .None
+                }
+                if doc.as_i64(id) is .Some(_) {
+                    return .None
+                }
+                if doc.as_f64(id) is .Some(_) {
+                    return .None
+                }
+            }
+            doc.as_str(id)
+        }
+        _ => .None,
+    }
+}
+
+fn rp_valid_pack_name(name: str) -> bool {
+    if name.len() == 0u64 {
+        return false
+    }
+    let first: u8 = name.byte(0u64)
+    let first_ok: bool = (first >= 'a' && first <= 'z') || (first >= '0' && first <= '9')
+    if !first_ok {
+        return false
+    }
+    for i in 1..name.len() {
+        let c: u8 = name.byte(i)
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+fn rp_is_known_manifest_key(key: str) -> bool {
+    key == "version" || key == "name" || key == "description" || key == "rules" || key == "signatures"
+}
+
+fn rp_parse_manifest(text: str, source: str) -> RulePackManifest fails { RulePackError } {
+    let doc: yaml.Doc = yaml.parse(text) catch {
+        yaml.Error { msg, .. } => fail RulePackError { msg: "${source}: invalid YAML: ${msg}" },
+    }
+    let root: yaml.NodeId = doc.root_id() ?? {
+        fail RulePackError { msg: "${source}: top level must be a mapping" }
+    }
+    let is_map: bool = false
+    match doc.kind(root) {
+        .Map => { is_map = true },
+        _ => { }
+    }
+    if !is_map || doc.is_null(root) {
+        fail RulePackError { msg: "${source}: top level must be a mapping" }
+    }
+    let unknown: Vec<str> = []
+    let pair_count: u64 = doc.pair_count(root)
+    for i in 0..pair_count {
+        if doc.at(root, i * 2u64) is .Some(key_id) {
+            let key: str = doc.as_str(key_id) ?? ""
+            if !rp_is_known_manifest_key(key) {
+                unknown.push(key)
+            }
+        }
+    }
+    if unknown.len() > 0u64 {
+        unknown.sort()
+        let list: str = ""
+        for i in 0..unknown.len() {
+            if i > 0u64 {
+                list.push(", ")
+            }
+            list.push(unknown[i])
+        }
+        fail RulePackError { msg: "${source}: unknown top-level key(s): ${list}" }
+    }
+    let version: u64 = 1u64
+    if doc.get(root, "version") is .Some(ver_id) {
+        if doc.is_null(ver_id) {
+            fail RulePackError { msg: "${source}: unsupported rule pack version None (expected 1)" }
+        }
+        let style: yaml.ScalarStyle = doc.scalar_style(ver_id)
+        let quoted: bool = style == .Single || style == .Double
+        if !quoted && doc.as_bool(ver_id) is .None {
+            if doc.as_u64(ver_id) is .Some(v) {
+                if v != 1u64 {
+                    fail RulePackError { msg: "${source}: unsupported rule pack version ${v} (expected 1)" }
+                }
+            } else if doc.as_i64(ver_id) is .Some(v) {
+                if v != 1 {
+                    fail RulePackError { msg: "${source}: unsupported rule pack version ${v} (expected 1)" }
+                }
+            } else {
+                fail RulePackError { msg: "${source}: unsupported rule pack version ${rp_python_repr(doc, ver_id)} (expected 1)" }
+            }
+        } else {
+            fail RulePackError { msg: "${source}: unsupported rule pack version ${rp_python_repr(doc, ver_id)} (expected 1)" }
+        }
+    }
+    let name_value: Option<yaml.NodeId> = doc.get(root, "name")
+    let name_id: yaml.NodeId = name_value ?? {
+        fail RulePackError { msg: "${source}: missing required top-level key 'name'" }
+    }
+    if doc.is_null(name_id) {
+        fail RulePackError { msg: "${source}: name must be a non-empty string, got None" }
+    }
+    let name_opt: Option<str> = rp_scalar_string(doc, name_id)
+    if name_opt is .None {
+        fail RulePackError { msg: "${source}: name must be a non-empty string, got ${rp_python_repr(doc, name_id)}" }
+    }
+    let raw_name: str = name_opt ?? ""
+    let name: str = raw_name.trim()
+    if name.len() == 0u64 {
+        fail RulePackError { msg: "${source}: name must be a non-empty string, got ${rp_python_quote(raw_name)}" }
+    }
+    if !rp_valid_pack_name(name) {
+        fail RulePackError { msg: "${source}: name ${rp_python_quote(name)} must contain only lowercase letters, digits, '.', '_' or '-'" }
+    }
+    let description: str = ""
+    if doc.get(root, "description") is .Some(desc_id) {
+        if !doc.is_null(desc_id) {
+            let desc_opt: Option<str> = rp_scalar_string(doc, desc_id)
+            if desc_opt is .None {
+                fail RulePackError { msg: "${source}: description must be a string, got ${rp_python_repr(doc, desc_id)}" }
+            }
+            description = (desc_opt ?? "").trim()
+        }
+    }
+    let rules: Option<str> = rp_manifest_path_field(doc, root, source, "rules")?
+    let signatures: Option<str> = rp_manifest_path_field(doc, root, source, "signatures")?
+    if rules is .None && signatures is .None {
+        fail RulePackError { msg: "${source}: at least one of 'rules' or 'signatures' is required" }
+    }
+    RulePackManifest {
+        name: name,
+        version: version,
+        description: description,
+        rules: rules,
+        signatures: signatures,
+    }
+}
+
+fn rp_manifest_path_field(
+    doc: yaml.Doc,
+    root: yaml.NodeId,
+    source: str,
+    field: str,
+) -> Option<str> fails { RulePackError } {
+    if doc.get(root, field) is .Some(value_id) {
+        if !doc.is_null(value_id) {
+            let text_opt: Option<str> = rp_scalar_string(doc, value_id)
+            if text_opt is .None {
+                fail RulePackError { msg: "${source}: ${field} must be a non-empty relative path string, got ${rp_python_repr(doc, value_id)}" }
+            }
+            let value: str = text_opt ?? ""
+            if value.trim().len() == 0u64 {
+                fail RulePackError { msg: "${source}: ${field} must be a non-empty relative path string, got ${rp_python_quote(value)}" }
+            }
+            return .Some(value)
+        }
+    }
+    .None
+}
+fn rp_is_absolute(value: str) -> bool {
+    let n: u64 = value.len()
+    if n == 0u64 {
+        return false
+    }
+    let first: u8 = value.byte(0u64)
+    if first == 47u8 {
+        return true
+    }
+    if rp_host_is_windows() {
+        if first == 92u8 {
+            return true
+        }
+        if n >= 2u64 && value.byte(1u64) == ':' {
+            return true
+        }
+    }
+    false
+}
+
+fn rp_has_parent_ref(value: str) -> bool {
+    let is_win: bool = rp_host_is_windows()
+    let trimmed: str = value.trim()
+    let start: u64 = 0u64
+    let n: u64 = trimmed.len()
+    for i in 0..n + 1u64 {
+        let at_end: bool = i == n
+        let c: u8 = if at_end { 47u8 } else { trimmed.byte(i) }
+        let is_sep: bool = c == 47u8 || (is_win && c == 92u8)
+        if at_end || is_sep {
+            let part: str = trimmed[start..i]
+            if part == ".." {
+                return true
+            }
+            start = i + 1u64
+        }
+    }
+    false
+}
+
+fn rp_is_within(root: str, path: str) -> bool {
+    let rn: u64 = root.len()
+    if path.len() <= rn {
+        return false
+    }
+    for i in 0..rn {
+        if path.byte(i) != root.byte(i) {
+            return false
+        }
+    }
+    let c: u8 = path.byte(rn)
+    c == 47u8 || c == 92u8
+}
+
+struct RpPathSpec {
+    pub value: str
+    pub field: str
+    pub source: str
+}
+
+fn rp_resolve_pack_file(root_resolved: str, spec: RpPathSpec) -> ResolvedPackFile needs { std.sys.Fs } fails { RulePackError } {
+    let value: str = spec.value
+    let field: str = spec.field
+    let source: str = spec.source
+    if rp_is_absolute(value) {
+        fail RulePackError { msg: "${source}: ${field} path ${rp_python_quote(value)} must be relative to the pack directory" }
+    }
+    if rp_has_parent_ref(value) {
+        fail RulePackError { msg: "${source}: ${field} path ${rp_python_quote(value)} must not contain '..'" }
+    }
+    let relative_posix: str = rp_posix_relative(value)
+    if relative_posix.len() == 0u64 {
+        fail RulePackError { msg: "${source}: ${field} path ${rp_python_quote(value)} escapes the pack directory" }
+    }
+    let joined: str = rp_host_join(root_resolved, relative_posix)
+    let resolved_opt: Option<str> = try {
+        let resolved: str = std.sys.Fs.resolve(joined)?
+        .Some(resolved)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if resolved_opt is .Some(resolved) {
+        if rp_is_within(root_resolved, resolved) {
+            return ResolvedPackFile { path: resolved, relative: relative_posix }
+        }
+    }
+    fail RulePackError { msg: "${source}: ${field} path ${rp_python_quote(value)} escapes the pack directory" }
+}
+
+pub fn rp_manifest_path(pack_dir: str) -> str needs { std.sys.Fs } fails { NotFound, RulePackError } {
+    if !rp_path_exists(pack_dir) {
+        fail NotFound {}
+    }
+    if !rp_is_dir(pack_dir) {
+        fail RulePackError { msg: "${pack_dir}: rule pack path is not a directory" }
+    }
+    let first: str = rp_host_join(pack_dir, "pack.yaml")
+    if rp_is_file(first) {
+        return first
+    }
+    let second: str = rp_host_join(pack_dir, "pack.yml")
+    if rp_is_file(second) {
+        return second
+    }
+    fail RulePackError { msg: "${pack_dir}: missing pack.yaml manifest" }
+}
+
+pub fn rp_load_rule_pack(pack_dir: str) -> RulePack needs { std.sys.Fs } fails { NotFound, RulePackError } {
+    let directory: str = rp_host_norm(pack_dir)
+    let manifest: str = rp_manifest_path(directory) catch {
+        NotFound { .. } => fail NotFound {},
+        RulePackError { msg } => fail RulePackError { msg: msg },
+    }
+    let text: str = std.sys.Fs.read_text(manifest) catch {
+        std.sys.IoError { .. } => fail RulePackError { msg: "${manifest}: cannot read manifest" },
+        std.Malformed { .. } => fail RulePackError { msg: "${manifest}: cannot read manifest: not valid UTF-8" },
+    }
+    let parsed: RulePackManifest = rp_parse_manifest(text, manifest) catch {
+        RulePackError { msg } => fail RulePackError { msg: msg },
+    }
+    let root_resolved: str = std.sys.Fs.resolve(directory) catch {
+        std.sys.IoError { .. } => directory,
+    }
+    let rules_file: Option<str> = .None
+    let ruleset: Option<RuleSet> = .None
+    if parsed.rules is .Some(rules_value) {
+        let resolved: ResolvedPackFile = rp_resolve_pack_file(root_resolved, RpPathSpec { value: rules_value, field: "rules", source: manifest.clone() }) catch {
+            RulePackError { msg } => fail RulePackError { msg: msg },
+        }
+        let rules_text: str = std.sys.Fs.read_text(resolved.path) catch {
+            std.sys.IoError { .. } => fail RulePackError { msg: "${manifest}: cannot read rules file ${rp_python_quote(resolved.relative)}" },
+            std.Malformed { .. } => fail RulePackError { msg: "${manifest}: cannot read rules file ${rp_python_quote(resolved.relative)}: not valid UTF-8" },
+        }
+        let loaded: RuleSet = parse_rules_text(rules_text, resolved.path) catch {
+            RuleError { msg } => fail RulePackError { msg: "${manifest}: invalid rules file: ${msg}" },
+        }
+        rules_file = .Some(resolved.relative)
+        ruleset = .Some(loaded)
+    }
+    let signatures_file: Option<str> = .None
+    let signatures: Option<SignatureSet> = .None
+    if parsed.signatures is .Some(signatures_value) {
+        let resolved: ResolvedPackFile = rp_resolve_pack_file(root_resolved, RpPathSpec { value: signatures_value, field: "signatures", source: manifest.clone() }) catch {
+            RulePackError { msg } => fail RulePackError { msg: msg },
+        }
+        let signatures_text: str = std.sys.Fs.read_text(resolved.path) catch {
+            std.sys.IoError { .. } => fail RulePackError { msg: "${manifest}: cannot read signatures file ${rp_python_quote(resolved.relative)}" },
+            std.Malformed { .. } => fail RulePackError { msg: "${manifest}: cannot read signatures file ${rp_python_quote(resolved.relative)}: not valid UTF-8" },
+        }
+        let loaded: SignatureSet = parse_signatures_text(signatures_text, resolved.path) catch {
+            SignatureError { message } => fail RulePackError { msg: "${manifest}: invalid signatures file: ${message}" },
+        }
+        signatures_file = .Some(resolved.relative)
+        signatures = .Some(loaded)
+    }
+    RulePack {
+        name: parsed.name,
+        version: parsed.version,
+        description: parsed.description,
+        path: directory,
+        rules_file: rules_file,
+        signatures_file: signatures_file,
+        ruleset: ruleset,
+        signatures: signatures,
+    }
+}
+pub fn rp_pack_directories(packs_dir: str) -> Vec<str> needs { std.sys.Fs } fails { NotFound, RulePackError } {
+    let root: str = rp_host_norm(packs_dir)
+    if !rp_path_exists(root) {
+        fail NotFound {}
+    }
+    if !rp_is_dir(root) {
+        fail RulePackError { msg: "${root}: rule packs path is not a directory" }
+    }
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(root) catch {
+        std.sys.IoError { .. } => fail NotFound {},
+    }
+    let dirs: Vec<str> = []
+    for i in 0..entries.len() {
+        let candidate: str = rp_host_join(root, entries[i].name)
+        if rp_is_dir(candidate) {
+            let has_manifest: bool = rp_is_file(rp_host_join(candidate, "pack.yaml")) || rp_is_file(rp_host_join(candidate, "pack.yml"))
+            if has_manifest {
+                dirs.push(candidate)
+            }
+        }
+    }
+    dirs
+}
+
+fn rp_name_index(names: Vec<str>, name: str) -> Option<u64> {
+    for i in 0..names.len() {
+        if names[i] == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn rp_discover_rule_packs(packs_dir: str) -> Vec<RulePack> needs { std.sys.Fs } fails { NotFound, RulePackError } {
+    let dirs: Vec<str> = rp_pack_directories(packs_dir) catch {
+        NotFound { .. } => fail NotFound {},
+        RulePackError { msg } => fail RulePackError { msg: msg },
+    }
+    let packs: Vec<RulePack> = []
+    let names: Vec<str> = []
+    let paths: Vec<str> = []
+    for i in 0..dirs.len() {
+        let pack: RulePack = rp_load_rule_pack(dirs[i]) catch {
+            NotFound { .. } => fail RulePackError { msg: "rule pack directory not found: ${dirs[i]}" },
+            RulePackError { msg } => fail RulePackError { msg: msg },
+        }
+        match rp_name_index(names, pack.name) {
+            .Some(k) => fail RulePackError { msg: "${dirs[i]}: duplicate rule pack name ${rp_python_quote(pack.name)} (already defined by ${paths[k]})" },
+            .None => {
+                names.push(pack.name.clone())
+                paths.push(dirs[i].clone())
+                packs.push(pack)
+            }
+        }
+    }
+    packs
+}
+
+pub fn rp_find_rule_pack(packs_dir: str, name: str) -> RulePack needs { std.sys.Fs } fails { NotFound, RulePackError } {
+    let packs: Vec<RulePack> = rp_discover_rule_packs(packs_dir) catch {
+        NotFound { .. } => fail NotFound {},
+        RulePackError { msg } => fail RulePackError { msg: msg },
+    }
+    let available: str = ""
+    let found: Option<RulePack> = .None
+    for i in 0..packs.len() {
+        if i > 0u64 {
+            available.push(", ")
+        }
+        available.push(packs[i].name)
+        if packs[i].name == name {
+            found = .Some(packs[i].clone())
+        }
+    }
+    match found {
+        .Some(pack) => pack,
+        .None => {
+            let list: str = if available.len() == 0u64 { "none" } else { available }
+            fail RulePackError { msg: "unknown rule pack ${rp_python_quote(name)} in ${rp_host_norm(packs_dir)} (available: ${list})" }
+        }
+    }
+}
+
+struct RpLoadOutcome {
+    pub pack: Option<RulePack>
+    pub error: Option<str>
+}
+
+fn rp_try_load(pack_dir: str) -> RpLoadOutcome needs { std.sys.Fs } {
+    let pack: RulePack = rp_load_rule_pack(pack_dir) catch {
+        NotFound { .. } => return RpLoadOutcome { pack: .None, error: .Some("rule pack directory not found: ${pack_dir}") },
+        RulePackError { msg } => return RpLoadOutcome { pack: .None, error: .Some(msg) },
+    }
+    RpLoadOutcome { pack: .Some(pack), error: .None }
+}
+
+pub fn rp_validate_rule_packs(packs_dir: str) -> Vec<RulePackValidation> needs { std.sys.Fs } fails { NotFound, RulePackError } {
+    let dirs: Vec<str> = rp_pack_directories(packs_dir) catch {
+        NotFound { .. } => fail NotFound {},
+        RulePackError { msg } => fail RulePackError { msg: msg },
+    }
+    let results: Vec<RulePackValidation> = []
+    let names: Vec<str> = []
+    let paths: Vec<str> = []
+    for i in 0..dirs.len() {
+        let directory: str = dirs[i].clone()
+        let outcome: RpLoadOutcome = rp_try_load(directory)
+        if outcome.error.clone() is .Some(message) {
+            results.push(RulePackValidation {
+                path: directory.clone(),
+                name: .None,
+                pack: .None,
+                error: .Some(message.clone()),
+            })
+        } else if outcome.pack.clone() is .Some(pack) {
+            let pack_name: str = pack.name.clone()
+            match rp_name_index(names, pack_name) {
+                .Some(k) => {
+                    let msg: str = "${directory}: duplicate rule pack name ${rp_python_quote(pack_name)} (already defined by ${paths[k]})"
+                    results.push(RulePackValidation {
+                        path: directory.clone(),
+                        name: .Some(pack_name.clone()),
+                        pack: .None,
+                        error: .Some(msg),
+                    })
+                }
+                .None => {
+                    names.push(pack_name.clone())
+                    paths.push(directory.clone())
+                    results.push(RulePackValidation {
+                        path: directory.clone(),
+                        name: .Some(pack_name.clone()),
+                        pack: .Some(pack.clone()),
+                        error: .None,
+                    })
+                }
+            }
+        }
+    }
+    results
+}
+
+pub fn rp_pack_rule_count(pack: RulePack) -> u64 {
+    match pack.ruleset.clone() {
+        .Some(ruleset) => ruleset.rules.len(),
+        .None => 0u64,
+    }
+}
+
+pub fn rp_pack_signature_count(pack: RulePack) -> u64 {
+    match pack.signatures.clone() {
+        .Some(signatures) => signatures.signatures.len(),
+        .None => 0u64,
+    }
+}
+
+pub fn rp_pack_default_action(pack: RulePack) -> Option<u8> {
+    match pack.ruleset.clone() {
+        .Some(ruleset) => .Some(ruleset.default_action),
+        .None => .None,
+    }
+}

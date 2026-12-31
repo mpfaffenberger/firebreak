@@ -1,0 +1,11 @@
+Pack: web-baseline v1
+Description: Allow HTTP/HTTPS web traffic, log ICMP, and flag common web exploits.
+Path: examples/rulepacks/web-baseline
+Rules: rules.yaml (3 rules, default drop)
+  allow-http (accept)
+  allow-https (accept)
+  log-icmp (log)
+Signatures: signatures.yaml (3 signatures)
+  http-get-request (content, severity=info)
+  sql-injection-union-select (content, severity=high)
+  path-traversal (content, severity=medium)

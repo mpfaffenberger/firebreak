@@ -1,0 +1,37 @@
+{
+  "name": "dns-guard",
+  "version": 1,
+  "description": "Allow DNS queries and answers, log DNS over TCP, and flag DNS abuse patterns.",
+  "path": "examples//rulepacks//dns-guard",
+  "rules_file": "rules.yaml",
+  "signatures_file": "signatures.yaml",
+  "rule_count": 3,
+  "signature_count": 2,
+  "default_action": "drop",
+  "rules": [
+    {
+      "name": "allow-dns-queries",
+      "action": "accept"
+    },
+    {
+      "name": "allow-dns-answers",
+      "action": "accept"
+    },
+    {
+      "name": "log-dns-tcp",
+      "action": "log"
+    }
+  ],
+  "signatures": [
+    {
+      "name": "dns-long-label",
+      "kind": "regex",
+      "severity": "medium"
+    },
+    {
+      "name": "dns-version-bind",
+      "kind": "hex",
+      "severity": "low"
+    }
+  ]
+}

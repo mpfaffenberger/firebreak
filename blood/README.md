@@ -14,10 +14,12 @@ This directory is the Blood workspace for the Firebreak rewrite. The Python pack
 | `firebreak.flow` | `flow.blood` | 64-bit FNV-1a 5-tuple flow hash |
 | `firebreak.flowtable` | `flowtable.blood` | bidirectional flow table, TCP state machine, idle-timeout expiry |
 | `firebreak.nat` | `nat.blood` | CPU reference SNAT/DNAT stage: YAML rule parsing/validation, ordered first-match rules, stateful mapping table with SNAT port pools and idle expiry, `nat` text/JSON report |
+| `firebreak.rulepacks` | `rulepacks.blood` | rule pack discovery and loading: `pack.yaml`/`pack.yml` manifest parsing and validation (unknown keys, version, name, description, relative `rules`/`signatures` paths, escape checks), rules/signatures loading through the existing parsers, duplicate-name detection and `validate` entries |
 | `firebreak.signatures` | `signatures.blood` | signature YAML model/parser/validation, literal `content`/`hex` and byte-regex matching with `nocase`, header predicates, scanner counters and summary; verified against Python `firebreak.signatures` by unit + generated parity tests |
 | `firebreak.streams` | `streams.blood` | CPU directional TCP stream reassembly (SYN anchor, 32-bit sequence wrap, out-of-order buffering, first-seen-wins overlap/retransmission trimming, gap/counter summary) and stream-level signature scanning (per-stream header eligibility, earliest match per signature, packet attribution) |
 | `firebreak.telemetry` (signature stage) | `telemetry.blood` | integer Prometheus metric model, value/label/HELP formatting, `signature_metrics` samples and `render_prometheus` family grouping for the CPU scan stage |
 | `firebreak.policy` | `policy.blood` | double-buffered policy: active/staging generations, `stage`/`activate`/`reload`/`rollback`, reload events, per-generation summaries and `ReloadableClassifier` counters |
+| `firebreak.cli` (`rulepack list` / `show` / `validate`, text + `--json`) | `main.blood` | `rulepack list [--packs DIR] [--json]`, `rulepack show NAME [--packs DIR] [--json]` and `rulepack validate [--packs DIR] [--json]` text output and JSON documents (`packs_dir`, `count` / `valid` / `validated`, `packs` with `rule_pack_to_dict` fields) |
 | `firebreak.cli` (`pcap --reload`, text + `--json`) | `main.blood` | `--reload INDEX=FILE` (repeatable) sorted by index, staged/activated at packet boundaries, ` generation=N` verdict suffix and per-generation summary block in text mode; reload JSON document (`generation`, `generations`, `reloads`, per-verdict `generation`) with `--json` |
 
 Not ported yet: the Python `prepare` reload hook, `scan --engine gpu` / `--batch-size` / `--threads`, the `--dashboard` / `--otlp-file` / `--serve` metrics exports, `stream-scan --json` / `--alerts` / metrics export, stream/live-path/GPU slices, `bench`, `doctor`, and the rest of the CLI. The Blood policy model is single-threaded. See [`docs/blood-rewrite.md`](../docs/blood-rewrite.md) for the phase plan and follow-ups.
@@ -47,6 +49,9 @@ firebreak.exe scan --signatures fixtures/signatures.yaml --json fixtures/scan-sa
 firebreak.exe scan --signatures fixtures/signatures.yaml --alerts alerts.jsonl fixtures/scan-sample.pcap
 firebreak.exe stream-scan --signatures fixtures/signatures.yaml fixtures/stream-sample.pcap
 firebreak.exe scan --signatures fixtures/signatures.yaml --prometheus scan.prom fixtures/scan-sample.pcap
+firebreak.exe rulepack list --packs ../examples/rulepacks
+firebreak.exe rulepack show dns-guard --packs ../examples/rulepacks --json
+firebreak.exe rulepack validate --packs ../examples/rulepacks
 ```
 
 The `yaml` dependency is pinned to Blood `v0.0.28` in `package.lock`. On non-Windows hosts install Blood from https://github.com/anomalyco/blood and the platform toolchain per its `docs/`.
@@ -76,6 +81,7 @@ The `yaml` dependency is pinned to Blood `v0.0.28` in `package.lock`. On non-Win
 - `fixtures/*.stream.expected.txt` — exact Python `firebreak stream-scan --signatures fixtures/signatures.yaml` text output (LF-normalized)
 - `fixtures/scan-empty.pcap` — header-only pcap for zero-match scan fixtures
 - `fixtures/*.scan.expected.prom` — exact Python `firebreak scan --prometheus` Prometheus text metrics (LF-normalized)
+- `fixtures/rulepack-*.expected.txt` / `fixtures/rulepack-*.expected.json` — exact Python `firebreak rulepack list|show|validate [--json]` output on `examples/rulepacks` (LF-normalized, path separators folded to `/`)
 
 With Blood installed, `python -m pytest tests/test_blood_port.py -q` runs `blood check`/`test`/`lint`, builds the binary, and compares its output against the Python oracle. Set `BLOOD_BIN` if `blood` is not on `PATH`.
 
@@ -88,5 +94,6 @@ The NAT fixtures and expected outputs are generated from the Python reference (`
 `fixtures/stream-sample.pcap` and the `*.stream.expected.txt` files are generated from the Python reference (`firebreak stream-scan`) by `blood/parity/make_stream_fixtures.py`; regenerate with `python blood/parity/make_stream_fixtures.py` from the repo root.
 
 `fixtures/*.scan.expected.prom` are generated from the Python reference (`firebreak.telemetry`) by `blood/parity/make_scan_prom_fixtures.py`; regenerate with `python blood/parity/make_scan_prom_fixtures.py` from the repo root.
+`fixtures/rulepack-*.expected.txt` / `fixtures/rulepack-*.expected.json` are generated by `blood/parity/make_rulepack_fixtures.py`; regenerate with `python blood/parity/make_rulepack_fixtures.py` from the repo root.
 
 Blood's `*_tests.blood` files are pure in-memory tests and embed the same golden fixture, so `blood test` passes without a filesystem or Python.

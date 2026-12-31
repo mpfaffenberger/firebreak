@@ -1,0 +1,76 @@
+namespace firebreak
+
+fn rp_test_error(text: str) -> str {
+    try {
+        let _manifest = rp_parse_manifest(text, "test.yaml")?
+        "<no error>"
+    } catch {
+        RulePackError { msg } => msg.clone(),
+    }
+}
+
+test "rulepack manifest parses defaults" {
+    let manifest = rp_parse_manifest("name: demo\nrules: rules.yaml\n", "test.yaml")?
+    assert manifest.name == "demo"
+    assert manifest.version == 1u64
+    assert manifest.description == ""
+    if manifest.rules is .Some(rules) {
+        assert rules == "rules.yaml"
+    } else {
+        assert false
+    }
+    assert manifest.signatures is .None
+}
+
+test "rulepack manifest strips description and allows signatures only" {
+    let manifest = rp_parse_manifest(
+        "name: demo\ndescription:  spaced text \nsignatures: sigs.yaml\n",
+        "test.yaml",
+    )?
+    assert manifest.description == "spaced text"
+    assert manifest.rules is .None
+    if manifest.signatures is .Some(signatures) {
+        assert signatures == "sigs.yaml"
+    } else {
+        assert false
+    }
+}
+
+test "rulepack manifest ignores null rules when signatures are present" {
+    let manifest = rp_parse_manifest(
+        "name: demo\nrules: null\nsignatures: sigs.yaml\n",
+        "test.yaml",
+    )?
+    assert manifest.rules is .None
+    if manifest.signatures is .Some(signatures) {
+        assert signatures == "sigs.yaml"
+    } else {
+        assert false
+    }
+}
+
+test "rulepack manifest rejects unknown keys sorted" {
+    assert rp_test_error("name: demo\nrules: r.yaml\nzeta: 1\nalpha: 2\n") == "test.yaml: unknown top-level key(s): alpha, zeta"
+}
+
+test "rulepack manifest rejects unsupported versions" {
+    assert rp_test_error("name: demo\nversion: 2\nrules: r.yaml\n") == "test.yaml: unsupported rule pack version 2 (expected 1)"
+    assert rp_test_error("name: demo\nversion: true\nrules: r.yaml\n") == "test.yaml: unsupported rule pack version True (expected 1)"
+    assert rp_test_error("name: demo\nversion: \"1\"\nrules: r.yaml\n") == "test.yaml: unsupported rule pack version '1' (expected 1)"
+    assert rp_test_error("name: demo\nversion: 1.0\nrules: r.yaml\n") == "test.yaml: unsupported rule pack version 1.0 (expected 1)"
+}
+
+test "rulepack manifest requires a valid name" {
+    assert rp_test_error("rules: r.yaml\n") == "test.yaml: missing required top-level key 'name'"
+    assert rp_test_error("name: \"  \"\nrules: r.yaml\n") == "test.yaml: name must be a non-empty string, got '  '"
+    assert rp_test_error("name: Bad Name\nrules: r.yaml\n") == "test.yaml: name 'Bad Name' must contain only lowercase letters, digits, '.', '_' or '-'"
+    assert rp_test_error("name: [a, b]\nrules: r.yaml\n") == "test.yaml: name must be a non-empty string, got ['a', 'b']"
+}
+
+test "rulepack manifest validates description and paths" {
+    assert rp_test_error("name: demo\ndescription: 3\nrules: r.yaml\n") == "test.yaml: description must be a string, got 3"
+    assert rp_test_error("name: demo\n") == "test.yaml: at least one of 'rules' or 'signatures' is required"
+    assert rp_test_error("name: demo\nrules: \"\"\n") == "test.yaml: rules must be a non-empty relative path string, got ''"
+    assert rp_test_error("- a\n- b\n") == "test.yaml: top level must be a mapping"
+    assert rp_test_error("") == "test.yaml: top level must be a mapping"
+}

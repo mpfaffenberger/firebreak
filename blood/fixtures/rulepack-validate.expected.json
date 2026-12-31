@@ -1,0 +1,86 @@
+{
+  "packs_dir": "examples/rulepacks",
+  "valid": true,
+  "validated": 2,
+  "packs": [
+    {
+      "name": "dns-guard",
+      "version": 1,
+      "description": "Allow DNS queries and answers, log DNS over TCP, and flag DNS abuse patterns.",
+      "path": "examples//rulepacks//dns-guard",
+      "rules_file": "rules.yaml",
+      "signatures_file": "signatures.yaml",
+      "rule_count": 3,
+      "signature_count": 2,
+      "default_action": "drop",
+      "rules": [
+        {
+          "name": "allow-dns-queries",
+          "action": "accept"
+        },
+        {
+          "name": "allow-dns-answers",
+          "action": "accept"
+        },
+        {
+          "name": "log-dns-tcp",
+          "action": "log"
+        }
+      ],
+      "signatures": [
+        {
+          "name": "dns-long-label",
+          "kind": "regex",
+          "severity": "medium"
+        },
+        {
+          "name": "dns-version-bind",
+          "kind": "hex",
+          "severity": "low"
+        }
+      ]
+    },
+    {
+      "name": "web-baseline",
+      "version": 1,
+      "description": "Allow HTTP/HTTPS web traffic, log ICMP, and flag common web exploits.",
+      "path": "examples//rulepacks//web-baseline",
+      "rules_file": "rules.yaml",
+      "signatures_file": "signatures.yaml",
+      "rule_count": 3,
+      "signature_count": 3,
+      "default_action": "drop",
+      "rules": [
+        {
+          "name": "allow-http",
+          "action": "accept"
+        },
+        {
+          "name": "allow-https",
+          "action": "accept"
+        },
+        {
+          "name": "log-icmp",
+          "action": "log"
+        }
+      ],
+      "signatures": [
+        {
+          "name": "http-get-request",
+          "kind": "content",
+          "severity": "info"
+        },
+        {
+          "name": "sql-injection-union-select",
+          "kind": "content",
+          "severity": "high"
+        },
+        {
+          "name": "path-traversal",
+          "kind": "content",
+          "severity": "medium"
+        }
+      ]
+    }
+  ]
+}
