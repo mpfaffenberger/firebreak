@@ -69,6 +69,7 @@ from .dpdkinit import (
     describe_dpdk_init,
     parse_offload_flags as parse_dpdk_flags,
 )
+from .dpdkreta import DpdkRetaPlan, describe_dpdk_reta
 from .ingest import IngestLoop, PcapSource
 from .threaded import ThreadedIngest
 from .livepath import (
@@ -277,6 +278,30 @@ def _dpdk_rss_key_arg(value: str) -> bytes:
             f"got {len(key)} bytes"
         )
     return key
+
+
+def _int_list_arg(name: str, value: str) -> tuple[int, ...]:
+    parts = [part.strip() for part in value.split(",")]
+    if not parts or any(not part for part in parts):
+        raise argparse.ArgumentTypeError(
+            f"{name} must be a comma-separated list of integers, "
+            f"got {value!r}"
+        )
+    try:
+        return tuple(int(part, 10) for part in parts)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"{name} must be a comma-separated list of integers, "
+            f"got {value!r}"
+        ) from exc
+
+
+def _dpdk_reta_entries_arg(value: str) -> tuple[int, ...]:
+    return _int_list_arg("--entries", value)
+
+
+def _dpdk_reta_weights_arg(value: str) -> tuple[int, ...]:
+    return _int_list_arg("--weights", value)
 
 
 def _serve_endpoint(value: str) -> tuple[str, int]:
@@ -1481,6 +1506,52 @@ def build_parser() -> argparse.ArgumentParser:
         help="emit one JSON document with the bring-up plan",
     )
 
+    dpdk_reta_parser = subparsers.add_parser(
+        "dpdk-reta",
+        help="build a DPDK RSS redirection table (RETA) update plan",
+    )
+    dpdk_reta_parser.add_argument(
+        "--port",
+        type=_nonnegative_int,
+        default=0,
+        metavar="N",
+        help="port id (default: 0)",
+    )
+    dpdk_reta_parser.add_argument(
+        "--rx-queues",
+        type=_positive_int,
+        default=2,
+        metavar="N",
+        help="RX queue count (default: 2)",
+    )
+    dpdk_reta_parser.add_argument(
+        "--reta-size",
+        type=_positive_int,
+        default=128,
+        metavar="N",
+        help="redirection table entries, power of two (default: 128)",
+    )
+    reta_source = dpdk_reta_parser.add_mutually_exclusive_group()
+    reta_source.add_argument(
+        "--entries",
+        type=_dpdk_reta_entries_arg,
+        default=None,
+        metavar="Q,Q,...",
+        help="explicit RX queue index per RETA entry",
+    )
+    reta_source.add_argument(
+        "--weights",
+        type=_dpdk_reta_weights_arg,
+        default=None,
+        metavar="W,W,...",
+        help="per-RX-queue weights for a weighted RETA",
+    )
+    dpdk_reta_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="emit one JSON document with the RETA update plan",
+    )
+
     dpdk_parser = subparsers.add_parser(
         "dpdk-replay",
         help="replay a pcap through the modelled DPDK mbuf/burst path",
@@ -2468,6 +2539,39 @@ def format_dpdk_init_lines(document: dict[str, Any]) -> list[str]:
             for key, value in step["arguments"].items()
         )
         lines.append(f"  {index}. {step['function']}({args_text})")
+    return lines
+
+
+def format_dpdk_reta_lines(document: dict[str, Any]) -> list[str]:
+    summary = document["summary"]
+    lines = [
+        f"DPDK RSS RETA update: port {summary['port_id']}, "
+        f"{summary['rx_queues']} RX queue(s), reta_size "
+        f"{summary['reta_size']} ({summary['groups']} group(s), "
+        f"{summary['payload_bytes']} bytes)",
+        "queue counts: "
+        + ", ".join(
+            f"{queue}={count}"
+            for queue, count in enumerate(document["queue_counts"])
+        ),
+        "call: rte_eth_dev_rss_reta_update("
+        f"port_id={summary['port_id']}, "
+        f"reta_conf=<{summary['payload_bytes']} bytes>, "
+        f"reta_size={summary['reta_size']})",
+    ]
+    for index, group in enumerate(document["groups"]):
+        mask = group["mask_value"]
+        counts: dict[int, int] = {}
+        for slot, entry in enumerate(group["entries"]):
+            if mask & (1 << slot):
+                counts[entry] = counts.get(entry, 0) + 1
+        per_queue = " ".join(
+            f"{queue}:{count}"
+            for queue, count in sorted(counts.items())
+        )
+        lines.append(
+            f"group {index}: mask=0x{mask:016x} {per_queue}"
+        )
     return lines
 
 
@@ -4211,6 +4315,29 @@ def _run_bpf_exec(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_dpdk_reta(args: argparse.Namespace) -> int:
+    try:
+        plan = DpdkRetaPlan(
+            port_id=args.port,
+            rx_queues=args.rx_queues,
+            reta_size=args.reta_size,
+            entries=args.entries,
+            weights=args.weights,
+        )
+        document = describe_dpdk_reta(plan)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        json.dump(document, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+    else:
+        for line in format_dpdk_reta_lines(document):
+            print(line)
+    sys.stdout.flush()
+    return 0
+
+
 def _run_dpdk_plan(args: argparse.Namespace) -> int:
     try:
         eal = DpdkEalConfig(
@@ -4954,6 +5081,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_xdp_exec(args)
     if args.command == "dpdk-plan":
         return _run_dpdk_plan(args)
+    if args.command == "dpdk-reta":
+        return _run_dpdk_reta(args)
     if args.command == "dpdk-replay":
         return _run_dpdk_replay(args)
     if args.command == "dpdk-mq-replay":

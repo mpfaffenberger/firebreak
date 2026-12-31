@@ -191,4 +191,5 @@ With `--serve` the same combined samples are served over HTTP on `/metrics`,
   `--json` stdout.
 - Still open: a real DPDK/EAL adapter with real queues, hardware
   offload/descriptor-status flags, and this model
-  (`dpdk_model_metrics` does not yet include `dpdk_mq_*`).
+  (`dpdk_model_metrics` does not yet include `dpdk_mq_*`). Programming a
+  real NIC's redirection table is planned in [dpdk-reta.md](dpdk-reta.md).
