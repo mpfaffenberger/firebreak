@@ -311,8 +311,10 @@ follow-ups.
       `gpu-classifier` report parsing, sweep selection, threshold and
       counter evaluation, text and `--json` output) with Python differential
       fixtures and in-memory Blood tests.
-- [ ] `scan --engine gpu`, `--serve` / `--otlp-endpoint` exporter modes and the
-      stream telemetry exports.
+- [x] `stream-scan --dashboard` / `--otlp-file` telemetry exports
+      (`blood/telemetry.blood`, Python-oracle parity fixtures and in-memory
+      Blood tests).
+- [ ] `scan --engine gpu`, `--serve` / `--otlp-endpoint` exporter modes.
 - [x] `nat --prometheus` / `--dashboard` / `--otlp-file` telemetry exports
       (`blood/telemetry.blood`, Python-oracle parity fixtures and in-memory
       Blood tests).

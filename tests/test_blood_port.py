@@ -2234,6 +2234,8 @@ def test_blood_cli_flows_empty_export_paths_are_skipped_like_python(
         assert _normalize_newlines(result.stdout.decode("utf-8")) == (
             _expected_flows("sample-us.pcap")
         )
+
+
 NAT_EXPORT_KINDS = ("prom", "html", "otlp")
 
 
@@ -2643,3 +2645,404 @@ def test_blood_cli_bench_suite_usage_errors_exit_two(args, blood_exe):
         result = _run_bench_suite(cmd, args, ROOT)
         assert result.returncode == 2
         assert result.stdout == b""
+
+
+STREAM_EXPORT_PCAPS = STREAM_PCAPS
+
+
+def _expected_stream_dashboard(pcap_name: str) -> str:
+    name = pcap_name.replace(".pcap", ".stream.expected.html")
+    return _normalize_newlines((FIXTURES / name).read_text(encoding="utf-8"))
+
+
+def _expected_stream_otlp(pcap_name: str) -> str:
+    name = pcap_name.replace(".pcap", ".stream.expected.otlp.json")
+    return _normalize_newlines((FIXTURES / name).read_text(encoding="utf-8"))
+
+
+def _normalize_stream_dashboard(text: str) -> str:
+    return _DASHBOARD_STAMP.sub(" at __GENERATED_AT__", _normalize_newlines(text))
+
+
+def _normalize_stream_otlp(text: str) -> str:
+    return _OTLP_STAMP.sub(r'"\1":"__TIME_UNIX_NANO__"', _normalize_newlines(text))
+
+
+def _stream_export_args(
+    pcap_name: str,
+    dashboard_path,
+    otlp_path,
+    prometheus_path=None,
+    alerts_path=None,
+    json_output: bool = False,
+):
+    args = [
+        "stream-scan",
+        "--signatures",
+        "blood/fixtures/signatures.yaml",
+        "--dashboard",
+        str(dashboard_path),
+        "--otlp-file",
+        str(otlp_path),
+    ]
+    if prometheus_path is not None:
+        args.extend(["--prometheus", str(prometheus_path)])
+    if alerts_path is not None:
+        args.extend(["--alerts", str(alerts_path)])
+    if json_output:
+        args.append("--json")
+    args.append(f"blood/fixtures/{pcap_name}")
+    return args
+
+
+@pytest.mark.parametrize("pcap_name", STREAM_EXPORT_PCAPS)
+def test_stream_dashboard_and_otlp_fixtures_match_python_reference(
+    pcap_name, tmp_path
+):
+    dashboard = tmp_path / "out.html"
+    otlp = tmp_path / "out.otlp.json"
+    result = subprocess.run(
+        [sys.executable, "-m", "firebreak"]
+        + _stream_export_args(pcap_name, dashboard, otlp),
+        cwd=ROOT,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+    html = dashboard.read_text(encoding="utf-8")
+    body = otlp.read_text(encoding="utf-8")
+    assert _normalize_stream_dashboard(html) == _expected_stream_dashboard(pcap_name)
+    assert _normalize_stream_otlp(body) == _expected_stream_otlp(pcap_name)
+    assert "\r\n" not in html
+    assert "\r\n" not in body
+    assert html.endswith("</html>\n")
+    assert body.endswith("}\n")
+
+
+@pytest.mark.parametrize("pcap_name", STREAM_EXPORT_PCAPS)
+def test_blood_cli_stream_scan_exports_match_python_reference(
+    pcap_name, tmp_path, blood_exe
+):
+    blood_dashboard = tmp_path / "blood.html"
+    blood_otlp = tmp_path / "blood.otlp.json"
+    python_dashboard = tmp_path / "python.html"
+    python_otlp = tmp_path / "python.otlp.json"
+    blood_result = subprocess.run(
+        [str(blood_exe)]
+        + _stream_export_args(pcap_name, blood_dashboard, blood_otlp),
+        cwd=ROOT,
+        capture_output=True,
+    )
+    python_result = subprocess.run(
+        [sys.executable, "-m", "firebreak"]
+        + _stream_export_args(pcap_name, python_dashboard, python_otlp),
+        cwd=ROOT,
+        capture_output=True,
+    )
+    assert blood_result.returncode == 0, blood_result.stderr.decode(
+        "utf-8", errors="replace"
+    )
+    assert python_result.returncode == 0
+    blood_html = _normalize_stream_dashboard(
+        blood_dashboard.read_text(encoding="utf-8")
+    )
+    python_html = _normalize_stream_dashboard(
+        python_dashboard.read_text(encoding="utf-8")
+    )
+    assert blood_html == _expected_stream_dashboard(pcap_name)
+    assert python_html == _expected_stream_dashboard(pcap_name)
+    assert blood_html == python_html
+    blood_body = _normalize_stream_otlp(blood_otlp.read_text(encoding="utf-8"))
+    python_body = _normalize_stream_otlp(python_otlp.read_text(encoding="utf-8"))
+    assert blood_body == _expected_stream_otlp(pcap_name)
+    assert python_body == _expected_stream_otlp(pcap_name)
+    assert blood_body == python_body
+    assert _normalize_newlines(blood_result.stdout.decode("utf-8")) == (
+        _normalize_newlines(python_result.stdout.decode("utf-8"))
+    )
+    assert "\r\n" not in blood_dashboard.read_text(encoding="utf-8")
+    assert "\r\n" not in blood_otlp.read_text(encoding="utf-8")
+    assert blood_dashboard.read_text(encoding="utf-8").endswith("</html>\n")
+    assert blood_otlp.read_text(encoding="utf-8").endswith("}\n")
+
+
+def test_blood_cli_stream_scan_exports_with_text_match_python_reference(
+    tmp_path, blood_exe
+):
+    pcap_name = "stream-sample.pcap"
+    outputs = {}
+    for label in ("blood", "python"):
+        outputs[label] = {
+            "alerts": tmp_path / f"{label}.alerts.jsonl",
+            "prom": tmp_path / f"{label}.prom",
+            "html": tmp_path / f"{label}.html",
+            "otlp": tmp_path / f"{label}.otlp.json",
+        }
+
+    def export_args(label):
+        paths = outputs[label]
+        return _stream_export_args(
+            pcap_name,
+            paths["html"],
+            paths["otlp"],
+            prometheus_path=paths["prom"],
+            alerts_path=paths["alerts"],
+        )
+
+    blood_result = subprocess.run(
+        [str(blood_exe)] + export_args("blood"), cwd=ROOT, capture_output=True
+    )
+    python_result = subprocess.run(
+        [sys.executable, "-m", "firebreak"] + export_args("python"),
+        cwd=ROOT,
+        capture_output=True,
+    )
+    assert blood_result.returncode == 0, blood_result.stderr.decode(
+        "utf-8", errors="replace"
+    )
+    assert python_result.returncode == 0
+    blood_out = _normalize_newlines(blood_result.stdout.decode("utf-8"))
+    python_out = _normalize_newlines(python_result.stdout.decode("utf-8"))
+    assert blood_out == python_out == _expected_stream(pcap_name)
+    for label in ("blood", "python"):
+        paths = outputs[label]
+        assert _normalize_newlines(paths["prom"].read_text(encoding="utf-8")) == (
+            _expected_stream_prom(pcap_name)
+        )
+        assert _normalize_stream_dashboard(
+            paths["html"].read_text(encoding="utf-8")
+        ) == _expected_stream_dashboard(pcap_name)
+        assert _normalize_stream_otlp(
+            paths["otlp"].read_text(encoding="utf-8")
+        ) == _expected_stream_otlp(pcap_name)
+    assert outputs["blood"]["alerts"].read_bytes() == (
+        outputs["python"]["alerts"].read_bytes()
+    )
+
+
+def test_blood_cli_stream_scan_exports_with_alerts_and_json_match_python(
+    tmp_path, blood_exe
+):
+    pcap_name = "stream-sample.pcap"
+    outputs = {}
+    for label in ("blood", "python"):
+        outputs[label] = {
+            "alerts": tmp_path / f"{label}.alerts.jsonl",
+            "html": tmp_path / f"{label}.html",
+            "otlp": tmp_path / f"{label}.otlp.json",
+        }
+
+    def export_args(label):
+        paths = outputs[label]
+        return _stream_export_args(
+            pcap_name,
+            paths["html"],
+            paths["otlp"],
+            alerts_path=paths["alerts"],
+            json_output=True,
+        )
+
+    blood_result = subprocess.run(
+        [str(blood_exe)] + export_args("blood"), cwd=ROOT, capture_output=True
+    )
+    python_result = subprocess.run(
+        [sys.executable, "-m", "firebreak"] + export_args("python"),
+        cwd=ROOT,
+        capture_output=True,
+    )
+    assert blood_result.returncode == 0, blood_result.stderr.decode(
+        "utf-8", errors="replace"
+    )
+    assert python_result.returncode == 0
+    assert _normalize_newlines(blood_result.stdout.decode("utf-8")) == (
+        _normalize_newlines(python_result.stdout.decode("utf-8"))
+    )
+    for label in ("blood", "python"):
+        paths = outputs[label]
+        assert _normalize_stream_dashboard(
+            paths["html"].read_text(encoding="utf-8")
+        ) == _expected_stream_dashboard(pcap_name)
+        assert _normalize_stream_otlp(
+            paths["otlp"].read_text(encoding="utf-8")
+        ) == _expected_stream_otlp(pcap_name)
+    assert outputs["blood"]["alerts"].read_bytes() == (
+        outputs["python"]["alerts"].read_bytes()
+    )
+
+
+def test_blood_cli_stream_scan_export_errors_match_python(tmp_path, blood_exe):
+    signatures = "blood/fixtures/signatures.yaml"
+    pcap = "blood/fixtures/stream-sample.pcap"
+    missing = str(tmp_path / "missing")
+    cases = [
+        (
+            [
+                "stream-scan",
+                "--signatures",
+                signatures,
+                "--dashboard",
+                f"{missing}/dash.html",
+                pcap,
+            ],
+            1,
+            "cannot write dashboard file",
+        ),
+        (
+            [
+                "stream-scan",
+                "--signatures",
+                signatures,
+                "--otlp-file",
+                f"{missing}/otlp.json",
+                pcap,
+            ],
+            1,
+            "cannot write OTLP file",
+        ),
+        (["stream-scan", "--signatures", signatures, "--dashboard"], 2, "usage:"),
+        (
+            [
+                "stream-scan",
+                "--signatures",
+                signatures,
+                "--dashboard",
+                "--json",
+                pcap,
+            ],
+            2,
+            "usage:",
+        ),
+        (["stream-scan", "--signatures", signatures, "--otlp-file"], 2, "usage:"),
+        (
+            [
+                "stream-scan",
+                "--signatures",
+                signatures,
+                "--otlp-file",
+                "-x",
+                pcap,
+            ],
+            2,
+            "usage:",
+        ),
+    ]
+    for args, expected_code, fragment in cases:
+        blood_result = subprocess.run(
+            [str(blood_exe)] + args, cwd=ROOT, capture_output=True
+        )
+        assert blood_result.returncode == expected_code, args
+        assert blood_result.stdout == b"", args
+        assert fragment in blood_result.stderr.decode("utf-8", errors="replace"), (
+            args,
+            blood_result.stderr,
+        )
+        reference = subprocess.run(
+            [sys.executable, "-m", "firebreak"] + args, cwd=ROOT, capture_output=True
+        )
+        assert reference.returncode == expected_code, args
+        assert reference.stdout == b"", args
+
+
+def test_blood_cli_stream_scan_exports_stop_in_python_order(tmp_path, blood_exe):
+    signatures = "blood/fixtures/signatures.yaml"
+    pcap = "blood/fixtures/stream-sample.pcap"
+    missing = str(tmp_path / "missing")
+
+    def run(args, expected_fragment):
+        for cmd in ([str(blood_exe)], [sys.executable, "-m", "firebreak"]):
+            result = subprocess.run(cmd + args, cwd=ROOT, capture_output=True)
+            assert result.returncode == 1, args
+            assert result.stdout == b"", args
+            assert expected_fragment in result.stderr.decode("utf-8", errors="replace")
+
+    prom = tmp_path / "prom.txt"
+    dash = tmp_path / "dash.html"
+    otlp = tmp_path / "otlp.json"
+    run(
+        [
+            "stream-scan",
+            "--signatures",
+            signatures,
+            "--alerts",
+            f"{missing}/alerts.jsonl",
+            "--prometheus",
+            str(prom),
+            "--dashboard",
+            str(dash),
+            "--otlp-file",
+            str(otlp),
+            pcap,
+        ],
+        "cannot write alerts file",
+    )
+    assert not prom.exists()
+    assert not dash.exists()
+    assert not otlp.exists()
+
+    run(
+        [
+            "stream-scan",
+            "--signatures",
+            signatures,
+            "--prometheus",
+            str(prom),
+            "--dashboard",
+            f"{missing}/dash.html",
+            "--otlp-file",
+            str(otlp),
+            pcap,
+        ],
+        "cannot write dashboard file",
+    )
+    assert prom.exists()
+    assert not dash.exists()
+    assert not otlp.exists()
+
+    run(
+        [
+            "stream-scan",
+            "--signatures",
+            signatures,
+            "--prometheus",
+            f"{missing}/prom.txt",
+            "--dashboard",
+            str(dash),
+            "--otlp-file",
+            str(otlp),
+            pcap,
+        ],
+        "cannot write metrics file",
+    )
+    assert not dash.exists()
+    assert not otlp.exists()
+
+
+def test_blood_cli_stream_scan_empty_export_paths_are_skipped(
+    tmp_path, blood_exe
+):
+    args = [
+        "stream-scan",
+        "--signatures",
+        "blood/fixtures/signatures.yaml",
+        "--prometheus",
+        "",
+        "--dashboard",
+        "",
+        "--otlp-file",
+        "",
+        "blood/fixtures/stream-sample.pcap",
+    ]
+    blood_result = subprocess.run(
+        [str(blood_exe)] + args, cwd=ROOT, capture_output=True
+    )
+    python_result = subprocess.run(
+        [sys.executable, "-m", "firebreak"] + args,
+        cwd=ROOT,
+        capture_output=True,
+    )
+    assert blood_result.returncode == 0, blood_result.stderr.decode(
+        "utf-8", errors="replace"
+    )
+    assert python_result.returncode == 0
+    blood_out = _normalize_newlines(blood_result.stdout.decode("utf-8"))
+    python_out = _normalize_newlines(python_result.stdout.decode("utf-8"))
+    assert blood_out == python_out == _expected_stream("stream-sample.pcap")
