@@ -21,11 +21,13 @@ adapter loop runs offline on any host, including the Windows RTX 3090 host.
 3. polls the socket fd through `XdpRingPump.poll` for `poll_timeout_ms`,
    raising `XdpAdapterError` if `poll()` reports `POLLERR`, `POLLHUP`, or
    `POLLNVAL`,
-4. consumes up to `max_frames` RX descriptors and returns them as `RawFrame`
-   records with sequential indexes (AF_XDP descriptors carry no pcap
-   timestamp, so the fixed `ts_sec`/`ts_resolution` pair is used; `orig_len`
-   is the descriptor length),
-5. records each frame's UMEM chunk `(addr, length)` as in flight for the sink.
+4. consumes up to `max_frames` RX frames (grouping multi-buffer
+   `XDP_PKT_CONTD` chains) and returns them as `RawFrame` records with
+   sequential indexes (AF_XDP descriptors carry no pcap timestamp, so the
+   fixed `ts_sec`/`ts_resolution` pair is used; `orig_len` is the total
+   frame length),
+5. records each frame's UMEM chunk segment list `((addr, length), ...)` as
+   in flight for the sink.
 
 A closed session reads as `exhausted` and `receive` returns `[]` without
 touching the socket. `idle_polls=N` marks the source exhausted after `N`
@@ -33,20 +35,23 @@ consecutive receives that returned no frames, which gives a finite simulated
 kernel an end-of-stream condition; the default `idle_polls=None` keeps the
 live-socket behavior (only closing the session exhausts the source), so
 `max_polls` on the loop bounds a run. `take_in_flight(index)` removes one
-chunk entry and `stats()` reports receives, frames received, empty receives,
-idle streak, poll readiness, FILL posts, recycled completions, in-flight
-frames, and exhaustion/closed flags.
+segment-list entry and `stats()` reports receives, frames received,
+segments received, segmented frames, empty receives, idle streak, poll
+readiness, FILL posts, recycled completions, in-flight frames, and
+exhaustion/closed flags.
 
 ## `XdpPumpSink`
 
 `XdpPumpSink(source, verdict_path=None)` implements `VerdictSink` over
 the same pump:
 
-- `pass` transmits the received chunk on the TX ring. When the ring is full
-  the sink recycles completions and retries once; if it is still full the
-  frame cannot be enforced, so the sink fails closed: the chunk is released
-  and counted in `tx_full_drops`.
-- `drop` releases the chunk back to the free pool.
+- `pass` transmits the received frame on the TX ring: one descriptor for a
+  single-buffer frame, or one `XDP_PKT_CONTD` chain for a multi-buffer
+  frame. When the ring lacks room for the whole chain the sink recycles
+  completions and retries once; if it is still full the frame cannot be
+  enforced, so the sink fails closed: every chunk is released and the
+  frame is counted in `tx_full_drops`.
+- `drop` releases every chunk of the frame back to the free pool.
 - A decision whose frame index is not in flight is counted in
   `unmatched_decisions` and ignored, so a stray or duplicate decision never
   transmits or frees memory the pump does not own.
@@ -65,7 +70,9 @@ the same pump:
   generation, so decisions from a later generation fail closed as stale; see
   [xdp-program-path.md](xdp-program-path.md).
 - `log`/`mark` side flags and transmitted/dropped/freed counts are exposed by
-  `metrics()` as `adapter_*` counters, plus the `adapter_verdict_*`
+  `metrics()` as `adapter_*` counters (including
+  `adapter_segmented_frames` for matched multi-buffer frames), plus the
+  `adapter_verdict_*`
   map/shim counters (`verdict_shim_metrics("adapter", ...)`), which are
   zero when the path is disabled.
 
@@ -95,8 +102,9 @@ stops raises `ValueError` after the remaining decisions are drained.
 
 ## Simulated AF_XDP kernel
 
-`firebreak.xdpsim.SimulatedXdpKernel(plan, frames=(), *, offsets=None)` is the
-reusable offline reference model of the Linux AF_XDP kernel boundary:
+`firebreak.xdpsim.SimulatedXdpKernel(plan, frames=(), *, offsets=None,
+segment_bytes=None)` is the reusable offline reference model of the Linux
+AF_XDP kernel boundary:
 
 - It implements the `firebreak.xdpexec` setup boundary (`socket`,
   `setsockopt`, `getsockopt`, `mmap`, `munmap`, `bind`, `close`) and the
@@ -108,10 +116,18 @@ reusable offline reference model of the Linux AF_XDP kernel boundary:
   turned into RX descriptors carrying pending frames. `auto_service=False`
   stops automatic servicing until `service()` is called.
 - The constructor validates the plan and rejects non-bytes frames or a frame
-  larger than the plan's UMEM chunk (`ValueError`). `stats()` reports queued,
-  pending, delivered, TX-consumed, completion, kick, and poll counters plus
-  the fd, closed flag, UMEM range, and call count; `to_dict()` adds the call
-  names for JSON reports.
+  larger than the plan's UMEM chunk (`ValueError`). With
+  `segment_bytes=N` (1..chunk_size, requires `XDP_USE_SG`) each frame is
+  delivered across consecutive chunks of at most `N` bytes with
+  `XDP_PKT_CONTD` on all but the last descriptor, only when enough FILL
+  addresses and RX slots fit the whole chain; TX reassembles chains into
+  one captured payload and posts one completion per descriptor, raising
+  `ValueError` on incomplete chains or continuation without `XDP_USE_SG`.
+  `stats()` reports queued, pending, `segment_bytes`, delivered,
+  `rx_segments_delivered`, `segmented_frames`, TX-consumed,
+  `tx_segmented_frames`, completion, kick, and poll counters plus the fd,
+  closed flag, UMEM range, and call count; `to_dict()` adds the call names
+  for JSON reports.
 
 The pump/adapter tests import this class as `FakeRingKernel`, and the
 `firebreak xdp-adapter` CLI builds it directly.
@@ -124,7 +140,7 @@ firebreak xdp-adapter --rules FILE [--engine cpu|gpu] [--batch-size N]
   [--reload INDEX=FILE]... [--quarantine-after N] [--verdict-map-slots N]
   [--verdict-program]
   [--chunk-size N] [--chunks N] [--rx-ring-size N] [--tx-ring-size N]
-  [--threads N] [--json] [--prometheus FILE] [--dashboard FILE]
+  [--segment-bytes N] [--threads N] [--json] [--prometheus FILE] [--dashboard FILE]
   [--otlp-file FILE] [--serve [HOST:]PORT [--serve-seconds N]] PCAP
 ```
 
@@ -134,7 +150,10 @@ The CLI loads the YAML rules and classic pcap, plans one AF_XDP socket
 `XdpRingPump` / `XdpPumpSource` / `XdpPumpSink` (with `VerdictShimPath` when
 `--verdict-map-slots` is set), and runs `run_xdp_adapter` through a `LivePath`
 using the CPU reference or `GpuBatchClassifier` (`--engine gpu`). It closes
-the session after the run to exercise teardown.
+the session after the run to exercise teardown. `--segment-bytes N` sets
+`XDP_USE_SG` in the plan and splits each RX frame into UMEM chunks of at
+most `N` bytes (see [xdp-multibuffer.md](xdp-multibuffer.md)); without it
+the plan stays single-buffer.
 
 With `--verdict-program`, the `LivePath` is built first and its initial
 `policy_generation` is loaded into a verdict program through
@@ -161,6 +180,8 @@ suffix when `--reload` is set), the live-path metrics
   receives, and in-flight frames;
 - `Pump: ...` — RX consumed, TX submitted, completions recycled, chunks freed,
   and free/owned chunks;
+- `Segments: ...` when `--segment-bytes` is enabled or segmented frames were
+  seen — segment size, RX/TX frame counts, and segmented frame counts;
 - `Simulated kernel: ...` — delivered, TX consumed, completions posted, kicks,
   polls, and closed flag;
 - `Verdict shim: ...` when `--verdict-map-slots` is enabled;
@@ -169,8 +190,9 @@ suffix when `--reload` is set), the live-path metrics
   plus reload/load-failure counts when nonzero).
 
 `--json` emits one document with `engine`, `gpu`, `pcap`, `rules`,
-`batch_size`, `max_polls`, `idle_polls`, `closed`, nested `source` /
-`sink` / `pump` / `kernel` counters, the flattened live-path metrics, and
+`batch_size`, `max_polls`, `idle_polls`, `segment_bytes`, `closed`, nested
+`source` / `sink` / `pump` / `kernel` counters, the flattened live-path
+metrics, and
 `decisions`. With `--reload`, the flattened live-path metrics include
 `policy_generation`, `policy_reloads`, and the `reloads` event list, and every
 decision carries its `generation`. With `--verdict-program` the document also

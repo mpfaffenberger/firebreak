@@ -32,6 +32,7 @@ from firebreak.xdpadapter import (
     XdpPumpSource,
     run_xdp_adapter,
 )
+from firebreak.xdpabi import XDP_COPY, XDP_USE_SG
 from firebreak.xdpexec import XdpExecError, execute_xdp_socket
 from firebreak.xdpio import POLLERR
 from firebreak.xdppump import XdpRingPump
@@ -65,6 +66,7 @@ def make_adapter(
     idle_polls=1,
     poll_timeout_ms=0,
     verdict_path=None,
+    segment_bytes=None,
     **plan_overrides,
 ):
     options = {
@@ -74,8 +76,12 @@ def make_adapter(
         "tx_ring_size": 4,
     }
     options.update(plan_overrides)
+    if segment_bytes is not None:
+        options.setdefault("bind_flags", XDP_COPY | XDP_USE_SG)
     plan = make_plan(**options)
-    kernel = FakeRingKernel(plan, payloads)
+    kernel = FakeRingKernel(
+        plan, payloads, segment_bytes=segment_bytes
+    )
     kernel.auto_service = auto_service
     session = execute_xdp_socket(plan, syscall=kernel)
     pump = XdpRingPump(session)
@@ -147,6 +153,7 @@ def test_adapter_loop_matches_xdp_model_reference():
         "adapter_dropped_freed": 2,
         "adapter_tx_full_drops": 0,
         "adapter_unmatched_decisions": 0,
+        "adapter_segmented_frames": 0,
         "adapter_logged": 2,
         "adapter_marked": 1,
         "adapter_verdict_map_slots": 0,
@@ -871,3 +878,173 @@ def test_run_xdp_adapter_reload_requires_reloadable_classifier():
             batch_size=2,
             reloads=[(0, ruleset, None)],
         )
+
+
+def test_adapter_loop_multibuffer_matches_model_reference():
+    payloads = sample_payloads()
+    ruleset = parse_rules_text(RULES)
+    model_decisions, model_tx = run_model(payloads, ruleset)
+    source, sink, pump, kernel, _session = make_adapter(
+        payloads, idle_polls=1, segment_bytes=16
+    )
+    path = LivePath(CpuBatchClassifier(ruleset), max_inflight_batches=2)
+    decisions = run_xdp_adapter(
+        source, sink, path, batch_size=4, max_polls=50
+    )
+    assert [d.to_dict() for d in decisions] == [
+        d.to_dict() for d in model_decisions
+    ]
+    assert [d.action for d in decisions] == [
+        "pass",
+        "drop",
+        "pass",
+        "pass",
+        "drop",
+    ]
+    assert kernel.captured_tx == model_tx == [
+        payloads[0],
+        payloads[2],
+        payloads[3],
+    ]
+    segments = [(len(payload) + 15) // 16 for payload in payloads]
+    total_rx = sum(segments)
+    tx_segments = sum(segments[index] for index in (0, 2, 3))
+    assert pump.use_sg is True
+    assert pump.rx_consumed == total_rx
+    assert pump.rx_frames == 5
+    assert pump.rx_segmented_frames == 5
+    assert pump.tx_submitted == tx_segments
+    assert pump.tx_descriptors == tx_segments
+    assert pump.tx_frames == 3
+    assert pump.tx_segmented_frames == 3
+    assert pump.completions_recycled == tx_segments
+    assert pump.chunks_freed == sum(segments[index] for index in (1, 4))
+    assert pump.free_chunks + pump.owned_chunks == 8
+    assert kernel.segmented_frames == 5
+    assert kernel.rx_segments_delivered == total_rx
+    assert kernel.tx_consumed == tx_segments
+    assert kernel.completions_posted == tx_segments
+    assert kernel.tx_segmented_frames == 3
+    assert kernel.stats()["captured_tx_bytes"] == sum(
+        len(payloads[index]) for index in (0, 2, 3)
+    )
+    stats = source.stats()
+    assert stats["frames_received"] == 5
+    assert stats["segments_received"] == total_rx
+    assert stats["segmented_frames"] == 5
+    assert stats["in_flight"] == 0
+    assert stats["exhausted"] is True
+    assert sink.segmented_frames == 5
+    assert sink.metrics()["adapter_segmented_frames"] == 5
+
+
+def test_adapter_multibuffer_drop_releases_all_chunks():
+    payloads = sample_payloads()[:2]
+    source, sink, pump, kernel, _session = make_adapter(
+        payloads, idle_polls=1, segment_bytes=16
+    )
+    first = source.receive(4)
+    assert [frame.index for frame in first] == [0]
+    sink.emit(LiveDecision(index=0, action="drop"))
+    assert sink.dropped_freed == 1
+    assert pump.chunks_freed == 4
+    assert pump.free_chunks == 8
+    assert pump.owned_chunks == 0
+    assert kernel.captured_tx == []
+    second = source.receive(4)
+    assert [frame.index for frame in second] == [1]
+    sink.emit(LiveDecision(index=1, action="drop"))
+    assert sink.dropped_freed == 2
+    assert pump.chunks_freed == 8
+    assert pump.free_chunks + pump.owned_chunks == 8
+    assert source.in_flight == 0
+
+
+def test_adapter_multibuffer_tx_full_fails_closed_and_releases():
+    payloads = [sample_payloads()[0]]
+    source, sink, pump, kernel, _session = make_adapter(
+        payloads, idle_polls=1, segment_bytes=16, tx_ring_size=2
+    )
+    frames = source.receive(4)
+    assert [frame.index for frame in frames] == [0]
+    sink.emit(LiveDecision(index=0, action="pass"))
+    assert sink.transmitted == 0
+    assert sink.tx_full_drops == 1
+    assert sink.dropped_freed == 0
+    assert pump.tx_submitted == 0
+    assert pump.chunks_freed == 4
+    assert pump.free_chunks == 8
+    assert pump.owned_chunks == 0
+    assert source.in_flight == 0
+    assert kernel.captured_tx == []
+
+
+def test_adapter_multibuffer_sink_retries_after_tx_full():
+    payload = sample_payloads()[0]
+    plan = make_plan(
+        chunk_size=2048,
+        chunk_count=8,
+        rx_ring_size=4,
+        tx_ring_size=4,
+        bind_flags=XDP_COPY | XDP_USE_SG,
+    )
+    kernel = FakeRingKernel(plan, [payload], segment_bytes=16)
+    session = execute_xdp_socket(plan, syscall=kernel)
+
+    class FlakyMultiTxPump(XdpRingPump):
+        def __init__(self, sock_session):
+            super().__init__(sock_session)
+            self.refuse = 0
+
+        def transmit_chunks(self, chunks):
+            if self.refuse > 0:
+                self.refuse -= 1
+                return False
+            return super().transmit_chunks(chunks)
+
+    pump = FlakyMultiTxPump(session)
+    source = XdpPumpSource(pump, idle_polls=1, poll_timeout_ms=0)
+    sink = XdpPumpSink(source)
+    frames = source.receive(4)
+    assert [frame.index for frame in frames] == [0]
+    pump.refuse = 1
+    sink.emit(LiveDecision(index=0, action="pass"))
+    assert sink.transmitted == 1
+    assert sink.tx_full_drops == 0
+    assert pump.tx_segmented_frames == 1
+    assert kernel.captured_tx == [payload]
+    assert pump.recycle_completions() == 4
+    assert pump.free_chunks == 8
+    assert source.in_flight == 0
+
+
+def test_adapter_multibuffer_verdict_shim():
+    payloads = sample_payloads()
+    verdict_path = VerdictShimPath(slots=64)
+    source, sink, pump, kernel, _session = make_adapter(
+        payloads,
+        idle_polls=1,
+        segment_bytes=16,
+        verdict_path=verdict_path,
+    )
+    path = LivePath(
+        CpuBatchClassifier(parse_rules_text(RULES)),
+        max_inflight_batches=2,
+    )
+    decisions = run_xdp_adapter(
+        source, sink, path, batch_size=4, max_polls=50
+    )
+    assert [d.action for d in decisions] == [
+        "pass",
+        "drop",
+        "pass",
+        "pass",
+        "drop",
+    ]
+    assert sink.transmitted == 3
+    assert sink.dropped_freed == 2
+    assert kernel.captured_tx == [payloads[0], payloads[2], payloads[3]]
+    assert sink.metrics()["adapter_verdict_fail_closed_drops"] == 0
+    assert sink.metrics()["adapter_segmented_frames"] == 5
+    assert source.in_flight == 0
+    assert pump.free_chunks + pump.owned_chunks == 8

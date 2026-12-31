@@ -462,6 +462,8 @@ using `--prometheus`, `--dashboard`, `--otlp-file`, and `--serve`.
 | `pump.owned_chunks` | `firebreak_xdp_adapter_umem_owned_chunks` | gauge |
 | `source.receives` | `firebreak_xdp_adapter_source_receives_total` | counter |
 | `source.frames_received` | `firebreak_xdp_adapter_frames_received_total` | counter |
+| `source.segments_received` | `firebreak_xdp_adapter_source_segments_received_total` | counter |
+| `source.segmented_frames` | `firebreak_xdp_adapter_source_segmented_frames_total` | counter |
 | `source.empty_receives` | `firebreak_xdp_adapter_source_empty_receives_total` | counter |
 | `source.poll_ready` | `firebreak_xdp_adapter_source_poll_ready_total` | counter |
 | `source.fill_posted` | `firebreak_xdp_adapter_source_fill_posted_total` | counter |
@@ -473,6 +475,7 @@ using `--prometheus`, `--dashboard`, `--otlp-file`, and `--serve`.
 | `sink.adapter_dropped_freed` | `firebreak_xdp_adapter_dropped_freed_total` | counter |
 | `sink.adapter_tx_full_drops` | `firebreak_xdp_adapter_tx_full_drops_total` | counter |
 | `sink.adapter_unmatched_decisions` | `firebreak_xdp_adapter_unmatched_decisions_total` | counter |
+| `sink.adapter_segmented_frames` | `firebreak_xdp_adapter_segmented_frames_total` | counter |
 | `sink.adapter_logged` | `firebreak_xdp_adapter_logged_total` | counter |
 | `sink.adapter_marked` | `firebreak_xdp_adapter_marked_total` | counter |
 | `sink.adapter_verdict_map_slots` | `firebreak_xdp_adapter_verdict_map_slots` | gauge |
@@ -486,8 +489,12 @@ using `--prometheus`, `--dashboard`, `--otlp-file`, and `--serve`.
 | `sink.adapter_verdict_invalid_actions` | `firebreak_xdp_adapter_verdict_invalid_actions_total` | counter |
 | `pump.fill_posted` | `firebreak_xdp_adapter_pump_fill_posted_total` | counter |
 | `pump.rx_consumed` | `firebreak_xdp_adapter_pump_rx_consumed_total` | counter |
+| `pump.rx_frames` | `firebreak_xdp_adapter_pump_rx_frames_total` | counter |
+| `pump.rx_segmented_frames` | `firebreak_xdp_adapter_pump_rx_segmented_frames_total` | counter |
 | `pump.rx_bytes` | `firebreak_xdp_adapter_pump_rx_bytes_total` | counter |
 | `pump.tx_submitted` | `firebreak_xdp_adapter_pump_tx_submitted_total` | counter |
+| `pump.tx_frames` | `firebreak_xdp_adapter_pump_tx_frames_total` | counter |
+| `pump.tx_segmented_frames` | `firebreak_xdp_adapter_pump_tx_segmented_frames_total` | counter |
 | `pump.tx_bytes` | `firebreak_xdp_adapter_pump_tx_bytes_total` | counter |
 | `pump.completions_recycled` | `firebreak_xdp_adapter_pump_completions_recycled_total` | counter |
 | `pump.chunks_freed` | `firebreak_xdp_adapter_pump_chunks_freed_total` | counter |
@@ -499,7 +506,10 @@ using `--prometheus`, `--dashboard`, `--otlp-file`, and `--serve`.
 | `kernel.frames_queued` | `firebreak_xdp_adapter_kernel_frames_queued_total` | counter |
 | `kernel.frames_pending` | `firebreak_xdp_adapter_kernel_frames_pending` | gauge |
 | `kernel.delivered` | `firebreak_xdp_adapter_kernel_delivered_total` | counter |
+| `kernel.rx_segments_delivered` | `firebreak_xdp_adapter_kernel_rx_segments_delivered_total` | counter |
+| `kernel.segmented_frames` | `firebreak_xdp_adapter_kernel_segmented_frames_total` | counter |
 | `kernel.tx_consumed` | `firebreak_xdp_adapter_kernel_tx_consumed_total` | counter |
+| `kernel.tx_segmented_frames` | `firebreak_xdp_adapter_kernel_tx_segmented_frames_total` | counter |
 | `kernel.completions_posted` | `firebreak_xdp_adapter_kernel_completions_posted_total` | counter |
 | `kernel.captured_tx_frames` | `firebreak_xdp_adapter_kernel_captured_tx_frames` | gauge |
 | `kernel.captured_tx_bytes` | `firebreak_xdp_adapter_kernel_captured_tx_bytes` | gauge |

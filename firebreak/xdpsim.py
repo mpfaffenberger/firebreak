@@ -24,6 +24,8 @@ from typing import Any, Iterable
 from .xdpabi import (
     AF_XDP,
     SOL_XDP,
+    XDP_PKT_CONTD,
+    XDP_USE_SG,
     XDP_MMAP_OFFSETS,
     XDP_UMEM_REG,
     XdpDescriptor,
@@ -53,12 +55,29 @@ class SimulatedXdpKernel:
         frames: Iterable[bytes] = (),
         *,
         offsets: XdpMmapOffsets | None = None,
+        segment_bytes: int | None = None,
     ) -> None:
         if not isinstance(plan, XdpSocketPlan):
             raise ValueError(
                 f"expected XdpSocketPlan, got {type(plan).__name__}"
             )
+        if segment_bytes is not None:
+            if (
+                isinstance(segment_bytes, bool)
+                or not isinstance(segment_bytes, int)
+                or segment_bytes < 1
+                or segment_bytes > plan.chunk_size
+            ):
+                raise ValueError(
+                    "segment_bytes must be an integer from 1 to "
+                    f"{plan.chunk_size}, got {segment_bytes!r}"
+                )
+            if not (plan.bind_flags & XDP_USE_SG):
+                raise ValueError(
+                    "segment_bytes requires XDP_USE_SG in bind_flags"
+                )
         self.plan = plan
+        self.segment_bytes = segment_bytes
         self.offsets = (
             offsets if offsets is not None else reference_mmap_offsets(2)
         )
@@ -75,11 +94,29 @@ class SimulatedXdpKernel:
                     f"{type(frame).__name__}"
                 )
             data = bytes(frame)
-            if len(data) > plan.chunk_size:
-                raise ValueError(
-                    f"frame of {len(data)} bytes is larger than the "
-                    f"{plan.chunk_size}-byte UMEM chunk"
+            if segment_bytes is None:
+                if len(data) > plan.chunk_size:
+                    raise ValueError(
+                        f"frame of {len(data)} bytes is larger than the "
+                        f"{plan.chunk_size}-byte UMEM chunk"
+                    )
+            else:
+                needed = max(
+                    1,
+                    (len(data) + segment_bytes - 1) // segment_bytes,
                 )
+                if needed > plan.chunk_count:
+                    raise ValueError(
+                        f"frame of {len(data)} bytes needs {needed} UMEM "
+                        f"chunks at {segment_bytes} bytes per chunk, but "
+                        f"the plan has only {plan.chunk_count}"
+                    )
+                if needed > plan.rx_ring_size:
+                    raise ValueError(
+                        f"frame of {len(data)} bytes needs {needed} RX "
+                        f"descriptors, but rx_ring_size is "
+                        f"{plan.rx_ring_size}"
+                    )
             payloads.append(data)
         self.frames_queued = len(payloads)
         self.fd: int | None = None
@@ -94,7 +131,10 @@ class SimulatedXdpKernel:
         self.captured_tx: list[bytes] = []
         self.tx_descriptors: list[XdpDescriptor] = []
         self.delivered = 0
+        self.rx_segments_delivered = 0
+        self.segmented_frames = 0
         self.tx_consumed = 0
+        self.tx_segmented_frames = 0
         self.completions_posted = 0
         self.kicks = 0
         self.polls = 0
@@ -244,14 +284,35 @@ class SimulatedXdpKernel:
             return
         descriptors = ring.read_descs(start, count)
         ring.release(count)
+        current_parts: list[bytes] = []
+        current_descriptors = 0
         for descriptor in descriptors:
+            if (
+                descriptor.options & XDP_PKT_CONTD
+                and not (self.plan.bind_flags & XDP_USE_SG)
+            ):
+                raise ValueError(
+                    "TX descriptor sets XDP_PKT_CONTD but bind_flags does "
+                    "not include XDP_USE_SG"
+                )
             payload = ctypes.string_at(
                 self.umem_addr + descriptor.addr, descriptor.length
             )
             self.tx_descriptors.append(descriptor)
-            self.captured_tx.append(payload)
             self.tx_consumed += 1
             self._pending_completions.append(descriptor.addr)
+            current_parts.append(payload)
+            current_descriptors += 1
+            if not (descriptor.options & XDP_PKT_CONTD):
+                self.captured_tx.append(b"".join(current_parts))
+                if current_descriptors > 1:
+                    self.tx_segmented_frames += 1
+                current_parts = []
+                current_descriptors = 0
+        if current_parts:
+            raise ValueError(
+                "incomplete multi-buffer TX chain in simulated kernel"
+            )
         self._flush_completions()
 
     def _flush_completions(self) -> None:
@@ -264,34 +325,67 @@ class SimulatedXdpKernel:
             ring.submit(1)
             self.completions_posted += 1
 
+    def _split_frame(self, data: bytes) -> list[bytes]:
+        if self.segment_bytes is None:
+            return [data]
+        if not data:
+            return [b""]
+        return [
+            data[offset : offset + self.segment_bytes]
+            for offset in range(0, len(data), self.segment_bytes)
+        ]
+
     def _deliver(self) -> None:
         fill = self.kernel_rings["fill"]
         rx = self.kernel_rings["rx"]
         while self.pending and rx.free > 0:
-            start, count = fill.peek(1)
-            if count == 0:
+            segments = self._split_frame(self.pending[0])
+            need = len(segments)
+            if rx.free < need:
                 break
-            addresses = fill.read_addrs(start, count)
-            fill.release(count)
-            addr = addresses[0]
-            data = self.pending.popleft()
-            rx_start = rx.reserve(1)
+            start, count = fill.peek(need)
+            if count < need:
+                break
+            addresses = fill.read_addrs(start, need)
+            fill.release(need)
+            rx_start = rx.reserve(need)
             if rx_start is None:
                 raise AssertionError("RX ring unexpectedly full")
-            ctypes.memmove(self.umem_addr + addr, data, len(data))
-            rx.write_descs(
-                rx_start,
-                [XdpDescriptor(addr=addr, length=len(data), options=0)],
-            )
-            rx.submit(1)
+            descriptors: list[XdpDescriptor] = []
+            for index, (addr, segment) in enumerate(
+                zip(addresses, segments)
+            ):
+                if segment:
+                    ctypes.memmove(
+                        self.umem_addr + addr, segment, len(segment)
+                    )
+                descriptors.append(
+                    XdpDescriptor(
+                        addr=addr,
+                        length=len(segment),
+                        options=(
+                            XDP_PKT_CONTD if index < need - 1 else 0
+                        ),
+                    )
+                )
+            rx.write_descs(rx_start, descriptors)
+            rx.submit(need)
+            self.pending.popleft()
             self.delivered += 1
+            self.rx_segments_delivered += need
+            if need > 1:
+                self.segmented_frames += 1
 
     def stats(self) -> dict[str, Any]:
         return {
             "frames_queued": self.frames_queued,
             "frames_pending": len(self.pending),
+            "segment_bytes": self.segment_bytes,
             "delivered": self.delivered,
+            "rx_segments_delivered": self.rx_segments_delivered,
+            "segmented_frames": self.segmented_frames,
             "tx_consumed": self.tx_consumed,
+            "tx_segmented_frames": self.tx_segmented_frames,
             "completions_posted": self.completions_posted,
             "captured_tx_frames": len(self.captured_tx),
             "captured_tx_bytes": sum(len(p) for p in self.captured_tx),

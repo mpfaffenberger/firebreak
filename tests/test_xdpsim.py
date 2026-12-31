@@ -9,7 +9,13 @@ import pytest
 
 from firebreak.cli import main
 from firebreak.pcap import RawFrame
-from firebreak.xdpabi import XdpSocketPlan
+from firebreak.xdpabi import (
+    XDP_COPY,
+    XDP_PKT_CONTD,
+    XDP_USE_SG,
+    XdpDescriptor,
+    XdpSocketPlan,
+)
 from firebreak.xdpexec import execute_xdp_socket
 from firebreak.xdppump import XdpRingPump
 from firebreak.xdpsim import SimulatedXdpKernel
@@ -585,3 +591,259 @@ def test_xdp_adapter_cli_reload_errors(tmp_path, capsys):
 
     with pytest.raises(SystemExit):
         main([*common, "--reload", "2", str(pcap_path)])
+
+
+def _sg_plan(**overrides) -> XdpSocketPlan:
+    options = {
+        "chunk_size": 2048,
+        "chunk_count": 8,
+        "rx_ring_size": 4,
+        "tx_ring_size": 4,
+        "bind_flags": XDP_COPY | XDP_USE_SG,
+    }
+    options.update(overrides)
+    return XdpSocketPlan(**options)
+
+
+def test_simulated_kernel_segment_bytes_validation():
+    plain = _plan()
+    for bad in (0, -1, 2049, True, "16", 1.5):
+        with pytest.raises(ValueError, match="segment_bytes"):
+            SimulatedXdpKernel(plain, [b"x" * 10], segment_bytes=bad)
+    with pytest.raises(ValueError, match="XDP_USE_SG"):
+        SimulatedXdpKernel(plain, [b"x" * 10], segment_bytes=16)
+    sg = _sg_plan()
+    kernel = SimulatedXdpKernel(sg, [b"x" * 10], segment_bytes=16)
+    assert kernel.stats()["segment_bytes"] == 16
+    with pytest.raises(ValueError, match="only 8"):
+        SimulatedXdpKernel(sg, [b"x" * (16 * 9)], segment_bytes=16)
+    with pytest.raises(ValueError, match="rx_ring_size"):
+        SimulatedXdpKernel(sg, [b"x" * (16 * 5)], segment_bytes=16)
+
+
+def test_simulated_kernel_multibuffer_delivery_and_tx_reassembly():
+    payload = b"A" * 3000
+    plan = _sg_plan()
+    kernel = SimulatedXdpKernel(plan, [payload], segment_bytes=2048)
+    session = execute_xdp_socket(plan, syscall=kernel)
+    pump = XdpRingPump(session)
+    assert pump.provide_fill(4) == 4
+    frames = pump.consume_rx(1)
+    assert [frame.data for frame in frames] == [payload]
+    assert frames[0].segment_count == 2
+    assert [segment.length for segment in frames[0].segments] == [
+        2048,
+        952,
+    ]
+    assert pump.transmit_frame(frames[0]) is True
+    assert kernel.captured_tx == [payload]
+    assert kernel.tx_consumed == 2
+    assert kernel.completions_posted == 2
+    assert pump.recycle_completions() == 2
+    document = kernel.to_dict()
+    assert document["segment_bytes"] == 2048
+    assert document["delivered"] == 1
+    assert document["rx_segments_delivered"] == 2
+    assert document["segmented_frames"] == 1
+    assert document["tx_segmented_frames"] == 1
+    assert document["captured_tx_frames"] == 1
+    assert document["captured_tx_bytes"] == len(payload)
+    session.close()
+
+
+def test_simulated_kernel_rejects_bad_tx_chains():
+    plan = _sg_plan()
+    kernel = SimulatedXdpKernel(plan)
+    session = execute_xdp_socket(plan, syscall=kernel)
+    pump = XdpRingPump(session)
+    addr = pump.alloc_chunk()
+    pump.write_chunk(addr, b"x")
+    start = pump.tx.reserve(1)
+    assert start is not None
+    pump.tx.write_descs(
+        start,
+        [XdpDescriptor(addr=addr, length=1, options=XDP_PKT_CONTD)],
+    )
+    pump.tx.submit(1)
+    with pytest.raises(ValueError, match="incomplete multi-buffer TX chain"):
+        pump.kick()
+
+    plain_plan = _plan()
+    plain_kernel = SimulatedXdpKernel(plain_plan)
+    plain_session = execute_xdp_socket(plain_plan, syscall=plain_kernel)
+    plain_pump = XdpRingPump(plain_session)
+    bad_addr = plain_pump.alloc_chunk()
+    plain_pump.write_chunk(bad_addr, b"y")
+    plain_start = plain_pump.tx.reserve(1)
+    assert plain_start is not None
+    plain_pump.tx.write_descs(
+        plain_start,
+        [
+            XdpDescriptor(
+                addr=bad_addr, length=1, options=XDP_PKT_CONTD
+            )
+        ],
+    )
+    plain_pump.tx.submit(1)
+    with pytest.raises(ValueError, match="XDP_USE_SG"):
+        plain_pump.kick()
+    plain_session.close()
+    session.close()
+
+
+def test_xdp_adapter_cli_segment_bytes_matches_default(tmp_path, capsys):
+    rules_path, pcap_path = _write_cli_fixtures(tmp_path)
+    common = [
+        "--rules",
+        str(rules_path),
+        "--batch-size",
+        "2",
+        "--chunk-size",
+        "2048",
+        "--chunks",
+        "8",
+        "--rx-ring-size",
+        "4",
+        "--tx-ring-size",
+        "4",
+        "--json",
+    ]
+    rc = main(["xdp-adapter", *common, str(pcap_path)])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.err == ""
+    default_document = json.loads(captured.out)
+
+    prom = tmp_path / "segments.prom"
+    rc = main(
+        [
+            "xdp-adapter",
+            *common,
+            "--segment-bytes",
+            "16",
+            "--prometheus",
+            str(prom),
+            str(pcap_path),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.err == ""
+    document = json.loads(captured.out)
+    assert document["decisions"] == default_document["decisions"]
+    assert document["segment_bytes"] == 16
+
+    segments = [(len(data) + 15) // 16 for data in _payloads()]
+    total_rx = sum(segments)
+    tx_segments = sum(segments[index] for index in (0, 2, 3))
+    assert document["source"]["frames_received"] == 5
+    assert document["source"]["segments_received"] == total_rx
+    assert document["source"]["segmented_frames"] == 5
+    assert document["source"]["in_flight"] == 0
+    assert document["sink"]["adapter_transmitted"] == 3
+    assert document["sink"]["adapter_dropped_freed"] == 2
+    assert document["sink"]["adapter_segmented_frames"] == 5
+    assert document["pump"]["use_sg"] is True
+    assert document["pump"]["rx_consumed"] == total_rx
+    assert document["pump"]["rx_frames"] == 5
+    assert document["pump"]["rx_segmented_frames"] == 5
+    assert document["pump"]["tx_submitted"] == tx_segments
+    assert document["pump"]["tx_descriptors"] == tx_segments
+    assert document["pump"]["tx_frames"] == 3
+    assert document["pump"]["tx_segmented_frames"] == 3
+    assert document["pump"]["completions_recycled"] == tx_segments
+    assert document["pump"]["free_chunks"] + document["pump"]["owned_chunks"] == 8
+    assert document["kernel"]["segment_bytes"] == 16
+    assert document["kernel"]["delivered"] == 5
+    assert document["kernel"]["rx_segments_delivered"] == total_rx
+    assert document["kernel"]["segmented_frames"] == 5
+    assert document["kernel"]["tx_consumed"] == tx_segments
+    assert document["kernel"]["tx_segmented_frames"] == 3
+    assert document["kernel"]["captured_tx_frames"] == 3
+    assert document["kernel"]["completions_posted"] == tx_segments
+
+    text = prom.read_text(encoding="utf-8")
+    assert (
+        'firebreak_xdp_adapter_pump_rx_segmented_frames_total'
+        '{engine="cpu-live"} 5'
+    ) in text
+    assert (
+        'firebreak_xdp_adapter_kernel_tx_segmented_frames_total'
+        '{engine="cpu-live"} 3'
+    ) in text
+    assert (
+        'firebreak_xdp_adapter_source_segments_received_total'
+        f'{{engine="cpu-live"}} {total_rx}'
+    ) in text
+    assert (
+        'firebreak_xdp_adapter_segmented_frames_total'
+        '{engine="cpu-live"} 5'
+    ) in text
+
+    rc = main(
+        [
+            "xdp-adapter",
+            "--rules",
+            str(rules_path),
+            "--batch-size",
+            "2",
+            "--chunk-size",
+            "2048",
+            "--chunks",
+            "8",
+            "--rx-ring-size",
+            "4",
+            "--tx-ring-size",
+            "4",
+            "--segment-bytes",
+            "16",
+            str(pcap_path),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.err == ""
+    assert (
+        "Segments: 16 bytes/chunk, 5 RX frames (5 segmented), "
+        "3 TX frames (3 segmented)"
+    ) in captured.out.splitlines()
+
+
+def test_xdp_adapter_cli_segment_bytes_errors(tmp_path, capsys):
+    rules_path, pcap_path = _write_cli_fixtures(tmp_path)
+    rc = main(
+        [
+            "xdp-adapter",
+            "--rules",
+            str(rules_path),
+            "--segment-bytes",
+            "4096",
+            str(pcap_path),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert captured.out == ""
+    assert "segment_bytes must be an integer from 1 to 2048" in captured.err
+    rc = main(
+        [
+            "xdp-adapter",
+            "--rules",
+            str(rules_path),
+            "--chunk-size",
+            "2048",
+            "--chunks",
+            "2",
+            "--rx-ring-size",
+            "4",
+            "--tx-ring-size",
+            "4",
+            "--segment-bytes",
+            "16",
+            str(pcap_path),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert captured.out == ""
+    assert "only 2" in captured.err

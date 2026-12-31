@@ -260,6 +260,7 @@ def test_adapter_program_path_matches_direct_path():
         "adapter_dropped_freed": 2,
         "adapter_tx_full_drops": 0,
         "adapter_unmatched_decisions": 0,
+        "adapter_segmented_frames": 0,
         "adapter_logged": 2,
         "adapter_marked": 1,
         "adapter_verdict_map_slots": 64,

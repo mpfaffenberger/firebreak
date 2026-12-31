@@ -12,6 +12,8 @@ from firebreak.rules import parse_rules_text
 from firebreak.xdp import XdpPeer, XdpSocket
 from firebreak.xdpabi import (
     XDP_COPY,
+    XDP_PKT_CONTD,
+    XDP_USE_SG,
     XdpDescriptor,
     XdpSocketPlan,
 )
@@ -221,6 +223,14 @@ def test_pump_provide_fill_and_consume_rx():
         "length": len(payloads[0]),
         "options": 0,
         "data_length": len(payloads[0]),
+        "segment_count": 1,
+        "segments": [
+            {
+                "addr": 0,
+                "length": len(payloads[0]),
+                "options": 0,
+            }
+        ],
     }
     assert pump.rx_consumed == 2
     assert pump.rx_bytes == sum(len(p) for p in payloads)
@@ -242,7 +252,7 @@ def test_pump_release_transmit_and_recycle():
     assert pump.free_chunks == 5
     assert pump.chunks_freed == 1
     assert pump.write_chunk(frames[0].addr, payloads[0]) == len(payloads[0])
-    assert pump.transmit(frames[0].addr, frames[0].length, options=7) is True
+    assert pump.transmit(frames[0].addr, frames[0].length, options=4) is True
     assert pump.transmit(frames[2].addr, frames[2].length) is True
     assert pump.kicks == 3
     assert kernel.kicks == 3
@@ -250,7 +260,7 @@ def test_pump_release_transmit_and_recycle():
     assert kernel.tx_consumed == 2
     assert kernel.completions_posted == 2
     assert [d.addr for d in kernel.tx_descriptors] == [0, 4096]
-    assert [d.options for d in kernel.tx_descriptors] == [7, 0]
+    assert [d.options for d in kernel.tx_descriptors] == [4, 0]
     assert kernel.captured_tx == [payloads[0], payloads[2]]
     assert pump.tx_submitted == 2
     assert pump.tx_bytes == len(payloads[0]) + len(payloads[2])
@@ -764,3 +774,243 @@ def test_pump_driver_fails_closed_on_classifier_fault():
     assert path.metrics()["fault_packets"] == 3
     assert path.metrics()["passed"] == 0
     assert path.metrics()["dropped"] == 3
+
+
+def make_sg_pump(frames=(), *, segment_bytes=16, **plan_overrides):
+    options = {
+        "chunk_size": 2048,
+        "chunk_count": 8,
+        "rx_ring_size": 4,
+        "tx_ring_size": 4,
+    }
+    options.update(plan_overrides)
+    options["bind_flags"] = XDP_COPY | XDP_USE_SG
+    plan = make_plan(**options)
+    kernel = FakeRingKernel(plan, frames, segment_bytes=segment_bytes)
+    session = execute_xdp_socket(plan, syscall=kernel)
+    return XdpRingPump(session), kernel, session
+
+
+def test_pump_multi_buffer_rx_and_tx_round_trip():
+    payloads = sample_payloads()[:2]
+    pump, kernel, session = make_sg_pump(payloads, segment_bytes=16)
+    assert pump.use_sg is True
+    assert pump.provide_fill(4) == 4
+    frames = pump.consume_rx(1)
+    assert len(frames) == 1
+    frame = frames[0]
+    parts = [
+        payloads[0][offset : offset + 16]
+        for offset in range(0, len(payloads[0]), 16)
+    ]
+    assert frame.segment_count == len(parts)
+    assert frame.data == payloads[0]
+    assert frame.length == len(payloads[0])
+    assert frame.addr == 0
+    assert frame.options == XDP_PKT_CONTD
+    assert frame.chunk_addrs() == (0, 2048, 4096, 6144)
+    assert [segment.length for segment in frame.segments] == [
+        len(part) for part in parts
+    ]
+    assert [segment.options for segment in frame.segments] == [
+        XDP_PKT_CONTD
+    ] * (len(parts) - 1) + [0]
+    document = frame.to_dict()
+    assert document["segment_count"] == len(parts)
+    assert document["segments"][0] == {
+        "addr": 0,
+        "length": len(parts[0]),
+        "options": XDP_PKT_CONTD,
+    }
+    assert document["segments"][-1]["options"] == 0
+    assert pump.rx_consumed == len(parts)
+    assert pump.rx_frames == 1
+    assert pump.rx_segmented_frames == 1
+    assert pump.rx_bytes == len(payloads[0])
+    stats = pump.stats()
+    assert stats["use_sg"] is True
+    assert stats["rx_frames"] == 1
+    assert stats["rx_segmented_frames"] == 1
+
+    assert pump.transmit_frame(frame) is True
+    assert kernel.captured_tx == [payloads[0]]
+    assert [d.options for d in kernel.tx_descriptors] == [
+        XDP_PKT_CONTD
+    ] * (len(parts) - 1) + [0]
+    assert [d.length for d in kernel.tx_descriptors] == [
+        len(part) for part in parts
+    ]
+    assert pump.tx_submitted == len(parts)
+    assert pump.tx_descriptors == len(parts)
+    assert pump.tx_frames == 1
+    assert pump.tx_segmented_frames == 1
+    assert pump.tx_bytes == len(payloads[0])
+    assert kernel.tx_consumed == len(parts)
+    assert kernel.tx_segmented_frames == 1
+    assert pump.recycle_completions() == len(parts)
+    assert pump.free_chunks == 8
+    assert pump.owned_chunks == 0
+
+    assert pump.provide_fill(4) == 4
+    frames = pump.consume_rx(1)
+    assert len(frames) == 1
+    assert frames[0].data == payloads[1]
+    pump.release_chunks(frames[0].chunk_addrs())
+    assert pump.free_chunks == 8
+    assert pump.owned_chunks == 0
+    assert pump.chunks_freed == len(parts)
+    session.close()
+
+
+def test_pump_multi_buffer_tx_ring_full_is_atomic():
+    payload = sample_payloads()[0]
+    pump, kernel, session = make_sg_pump(
+        [payload], segment_bytes=16, tx_ring_size=2
+    )
+    pump.provide_fill(4)
+    frame = pump.consume_rx(1)[0]
+    assert frame.segment_count == 4
+    assert pump.transmit_frame(frame) is False
+    assert pump.tx.available == 0
+    assert kernel.captured_tx == []
+    assert pump.tx_submitted == 0
+    assert pump.tx_frames == 0
+    assert pump.tx.reserve_failures == 1
+    assert pump.free_chunks == 4
+    pump.release_chunks(frame.chunk_addrs())
+    assert pump.free_chunks == 8
+    assert pump.owned_chunks == 0
+
+
+def test_pump_multi_buffer_consume_keeps_extra_chains():
+    pump, kernel, session = make_sg_pump()
+    pump.provide_fill(4)
+    rx = kernel.kernel_rings["rx"]
+
+    def push(descriptors):
+        start = rx.reserve(len(descriptors))
+        assert start is not None
+        rx.write_descs(start, descriptors)
+        rx.submit(len(descriptors))
+
+    push(
+        [
+            XdpDescriptor(addr=0, length=5, options=XDP_PKT_CONTD),
+            XdpDescriptor(addr=2048, length=5, options=0),
+            XdpDescriptor(addr=4096, length=5, options=XDP_PKT_CONTD),
+            XdpDescriptor(addr=6144, length=5, options=0),
+        ]
+    )
+    first = pump.consume_rx(1)
+    assert len(first) == 1
+    assert first[0].chunk_addrs() == (0, 2048)
+    assert first[0].data == b"\x00" * 10
+    assert pump.rx.available == 2
+    second = pump.consume_rx(1)
+    assert len(second) == 1
+    assert second[0].chunk_addrs() == (4096, 6144)
+    assert pump.rx_frames == 2
+    assert pump.rx_segmented_frames == 2
+    pump.release_chunks(first[0].chunk_addrs() + second[0].chunk_addrs())
+    assert pump.free_chunks == 8
+    assert pump.owned_chunks == 0
+
+
+def test_pump_multi_buffer_rejects_bad_rx_options_and_chains():
+    pump, kernel, session = make_sg_pump()
+    pump.provide_fill(4)
+    rx = kernel.kernel_rings["rx"]
+
+    def push(descriptors):
+        start = rx.reserve(len(descriptors))
+        assert start is not None
+        rx.write_descs(start, descriptors)
+        rx.submit(len(descriptors))
+
+    push([XdpDescriptor(addr=0, length=5, options=0x2)])
+    with pytest.raises(ValueError, match="unsupported options"):
+        pump.consume_rx(1)
+    assert pump.rx.available == 0
+    push([XdpDescriptor(addr=0, length=5, options=XDP_PKT_CONTD)])
+    with pytest.raises(ValueError, match="incomplete multi-buffer RX chain"):
+        pump.consume_rx(1)
+    assert pump.rx.available == 0
+    push(
+        [
+            XdpDescriptor(addr=0, length=5, options=XDP_PKT_CONTD),
+            XdpDescriptor(addr=0, length=5, options=0),
+        ]
+    )
+    with pytest.raises(ValueError, match="duplicate RX descriptor"):
+        pump.consume_rx(1)
+    assert pump.rx.available == 0
+    assert pump.free_chunks == 4
+    assert pump.owned_chunks == 4
+
+
+def test_pump_rejects_sg_options_without_use_sg_bind_flag():
+    pump, kernel, session = make_pump()
+    assert pump.use_sg is False
+    pump.provide_fill(2)
+    rx = kernel.kernel_rings["rx"]
+    start = rx.reserve(1)
+    assert start is not None
+    rx.write_descs(
+        start,
+        [XdpDescriptor(addr=0, length=5, options=XDP_PKT_CONTD)],
+    )
+    rx.submit(1)
+    with pytest.raises(ValueError, match="XDP_USE_SG"):
+        pump.consume_rx(1)
+    assert pump.rx.available == 0
+
+
+def test_pump_multi_buffer_tx_and_release_validation():
+    pump, kernel, session = make_sg_pump()
+    plain, plain_kernel, plain_session = make_pump()
+    first = pump.alloc_chunk()
+    second = pump.alloc_chunk()
+    pump.write_chunk(first, b"hello")
+    pump.write_chunk(second, b"world")
+    with pytest.raises(ValueError, match="expected XdpRxFrame"):
+        pump.transmit_frame("nope")
+    with pytest.raises(ValueError, match="at least one UMEM chunk"):
+        pump.transmit_chunks([])
+    with pytest.raises(ValueError, match="addr, length"):
+        pump.transmit_chunks("bad")
+    with pytest.raises(ValueError, match="duplicate UMEM chunk"):
+        pump.transmit_chunks([(first, 5), (first, 5)])
+    with pytest.raises(ValueError, match="outside the 2048-byte UMEM chunk"):
+        pump.transmit_chunks([(first, 2049)])
+    with pytest.raises(ValueError, match="not owned by userspace"):
+        pump.transmit_chunks([(7 * 2048, 5)])
+    with pytest.raises(ValueError, match="not owned by userspace"):
+        pump.release_chunks([first, 7 * 2048])
+    assert pump.free_chunks == 6
+    with pytest.raises(ValueError, match="at least one UMEM chunk"):
+        pump.release_chunks([])
+    with pytest.raises(ValueError, match="duplicate UMEM chunk"):
+        pump.release_chunks([first, first])
+    assert pump.transmit_chunks([(first, 5), (second, 5)]) is True
+    assert kernel.captured_tx == [b"helloworld"]
+    assert pump.recycle_completions() == 2
+    assert pump.free_chunks == 8
+
+    third = pump.alloc_chunk()
+    pump.write_chunk(third, b"one")
+    assert pump.transmit_chunks([(third, 3)]) is True
+    assert kernel.captured_tx[-1] == b"one"
+    assert pump.recycle_completions() == 1
+
+    p0 = plain.alloc_chunk()
+    p1 = plain.alloc_chunk()
+    plain.write_chunk(p0, b"a")
+    plain.write_chunk(p1, b"b")
+    with pytest.raises(ValueError, match="XDP_USE_SG"):
+        plain.transmit_chunks([(p0, 1), (p1, 1)])
+    assert plain.tx_submitted == 0
+    assert plain.free_chunks == 6
+    assert plain.transmit_chunks([(p0, 1)]) is True
+    assert plain_kernel.captured_tx == [b"a"]
+    plain_session.close()
+    session.close()

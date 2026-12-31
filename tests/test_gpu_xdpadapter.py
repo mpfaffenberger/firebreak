@@ -82,6 +82,7 @@ def test_gpu_pump_adapter_matches_cpu_reference():
         "adapter_dropped_freed": 2,
         "adapter_tx_full_drops": 0,
         "adapter_unmatched_decisions": 0,
+        "adapter_segmented_frames": 0,
         "adapter_logged": 2,
         "adapter_marked": 1,
         "adapter_verdict_map_slots": 0,
@@ -410,6 +411,184 @@ def test_gpu_xdp_adapter_cli_reload_matches_cpu_reference(tmp_path, capsys):
         "captured_tx_frames",
         "captured_tx_bytes",
         "closed",
+    ):
+        assert gpu_doc["kernel"][key] == cpu_doc["kernel"][key], key
+    assert gpu_doc["closed"] is True
+
+
+@requires_gpu
+def test_gpu_pump_adapter_multibuffer_matches_cpu_reference():
+    device = gpu_device_name()
+    assert device
+    assert "RTX 3090" in device
+    payloads = sample_payloads()
+    ruleset = parse_rules_text(RULES)
+
+    def run_multibuffer(classifier):
+        source, sink, pump, kernel, _session = make_adapter(
+            payloads, idle_polls=1, segment_bytes=16
+        )
+        path = LivePath(classifier, max_inflight_batches=2)
+        decisions = run_xdp_adapter(
+            source, sink, path, batch_size=4, max_polls=50
+        )
+        return decisions, sink, pump, kernel, path, source
+
+    cpu = run_multibuffer(CpuBatchClassifier(ruleset))
+    gpu = run_multibuffer(GpuBatchClassifier(ruleset))
+    cpu_decisions, cpu_sink, cpu_pump, cpu_kernel, cpu_path, _ = cpu
+    (
+        gpu_decisions,
+        gpu_sink,
+        gpu_pump,
+        gpu_kernel,
+        gpu_path,
+        gpu_source,
+    ) = gpu
+    assert [d.to_dict() for d in gpu_decisions] == [
+        d.to_dict() for d in cpu_decisions
+    ]
+    assert [d.action for d in gpu_decisions] == [
+        "pass",
+        "drop",
+        "pass",
+        "pass",
+        "drop",
+    ]
+    assert gpu_kernel.captured_tx == cpu_kernel.captured_tx == [
+        payloads[0],
+        payloads[2],
+        payloads[3],
+    ]
+    assert gpu_sink.metrics() == cpu_sink.metrics()
+    assert gpu_sink.metrics()["adapter_transmitted"] == 3
+    assert gpu_sink.metrics()["adapter_dropped_freed"] == 2
+    assert gpu_sink.metrics()["adapter_segmented_frames"] == 5
+    segments = [(len(payload) + 15) // 16 for payload in payloads]
+    total_rx = sum(segments)
+    tx_segments = sum(segments[index] for index in (0, 2, 3))
+    assert gpu_pump.use_sg is True and cpu_pump.use_sg is True
+    assert gpu_pump.rx_consumed == cpu_pump.rx_consumed == total_rx
+    assert gpu_pump.rx_frames == cpu_pump.rx_frames == 5
+    assert (
+        gpu_pump.rx_segmented_frames
+        == cpu_pump.rx_segmented_frames
+        == 5
+    )
+    assert gpu_pump.tx_submitted == cpu_pump.tx_submitted == tx_segments
+    assert gpu_pump.tx_frames == cpu_pump.tx_frames == 3
+    assert (
+        gpu_pump.tx_segmented_frames
+        == cpu_pump.tx_segmented_frames
+        == 3
+    )
+    assert (
+        gpu_pump.completions_recycled
+        == cpu_pump.completions_recycled
+        == tx_segments
+    )
+    assert gpu_pump.free_chunks == cpu_pump.free_chunks == 4
+    assert gpu_pump.owned_chunks == cpu_pump.owned_chunks == 4
+    assert gpu_kernel.segmented_frames == cpu_kernel.segmented_frames == 5
+    assert gpu_kernel.rx_segments_delivered == total_rx
+    assert gpu_kernel.tx_consumed == tx_segments
+    assert gpu_kernel.tx_segmented_frames == 3
+    assert gpu_kernel.completions_posted == tx_segments
+    assert gpu_source.exhausted is True
+    assert gpu_source.in_flight == 0
+    assert gpu_source.stats()["segments_received"] == total_rx
+    assert gpu_source.stats()["segmented_frames"] == 5
+    for key in (
+        "packets",
+        "passed",
+        "dropped",
+        "logged",
+        "marked",
+        "unparsed_frames",
+        "fault_batches",
+    ):
+        assert gpu_path.metrics()[key] == cpu_path.metrics()[key], key
+    assert gpu_path.metrics()["passed"] == 3
+    assert gpu_path.metrics()["dropped"] == 2
+
+
+@requires_gpu
+def test_gpu_xdp_adapter_cli_multibuffer_matches_cpu_reference(
+    tmp_path, capsys
+):
+    device = gpu_device_name()
+    assert device
+    assert "RTX 3090" in device
+    rules_path = tmp_path / "rules.yaml"
+    rules_path.write_text(RULES, encoding="utf-8")
+    payloads = sample_payloads()
+    pcap_path = tmp_path / "sample.pcap"
+    pcap_path.write_bytes(
+        pcapgen.pcap(
+            [
+                (1700000000, index + 1, payload)
+                for index, payload in enumerate(payloads)
+            ]
+        )
+    )
+    common = [
+        "--rules",
+        str(rules_path),
+        "--batch-size",
+        "4",
+        "--chunk-size",
+        "2048",
+        "--chunks",
+        "8",
+        "--rx-ring-size",
+        "4",
+        "--tx-ring-size",
+        "4",
+        "--segment-bytes",
+        "16",
+        "--json",
+        str(pcap_path),
+    ]
+    rc = main(["xdp-adapter", "--engine", "cpu", *common])
+    cpu_captured = capsys.readouterr()
+    assert rc == 0
+    assert cpu_captured.err == ""
+    cpu_doc = json.loads(cpu_captured.out)
+    rc = main(["xdp-adapter", "--engine", "gpu", *common])
+    gpu_captured = capsys.readouterr()
+    assert rc == 0
+    assert gpu_captured.err == ""
+    gpu_doc = json.loads(gpu_captured.out)
+    assert gpu_doc["engine"] == "gpu-live"
+    assert gpu_doc["gpu"] == device
+    assert gpu_doc["decisions"] == cpu_doc["decisions"]
+    assert gpu_doc["segment_bytes"] == 16
+    assert gpu_doc["source"] == cpu_doc["source"]
+    assert gpu_doc["sink"] == cpu_doc["sink"]
+    segments = [(len(payload) + 15) // 16 for payload in payloads]
+    total_rx = sum(segments)
+    tx_segments = sum(segments[index] for index in (0, 2, 3))
+    assert gpu_doc["pump"]["rx_consumed"] == total_rx
+    assert gpu_doc["pump"]["rx_frames"] == 5
+    assert gpu_doc["pump"]["rx_segmented_frames"] == 5
+    assert gpu_doc["pump"]["tx_submitted"] == tx_segments
+    assert gpu_doc["pump"]["tx_frames"] == 3
+    assert gpu_doc["pump"]["tx_segmented_frames"] == 3
+    assert gpu_doc["kernel"]["segmented_frames"] == 5
+    assert gpu_doc["kernel"]["tx_segmented_frames"] == 3
+    assert gpu_doc["kernel"]["rx_segments_delivered"] == total_rx
+    assert gpu_doc["kernel"]["tx_consumed"] == tx_segments
+    assert gpu_doc["sink"]["adapter_segmented_frames"] == 5
+    for key in ("pump", "source", "sink"):
+        for field, value in cpu_doc[key].items():
+            assert gpu_doc[key][field] == value, f"{key}.{field}"
+    for key in (
+        "delivered",
+        "rx_segments_delivered",
+        "segmented_frames",
+        "tx_consumed",
+        "tx_segmented_frames",
+        "completions_posted",
     ):
         assert gpu_doc["kernel"][key] == cpu_doc["kernel"][key], key
     assert gpu_doc["closed"] is True
