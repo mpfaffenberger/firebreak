@@ -1,0 +1,64 @@
+{
+  "ifindex": 5,
+  "map": {
+    "name": "fb_verdict",
+    "type": 2,
+    "type_name": "BPF_MAP_TYPE_ARRAY",
+    "slots": 64,
+    "slot_mask": 63,
+    "key_size": 4,
+    "value_size": 8,
+    "max_entries": 64,
+    "flags": 1032,
+    "flag_names": [
+      "rdonly",
+      "mmapable"
+    ],
+    "attr_size": 72
+  },
+  "program": {
+    "name": "fb_xdp",
+    "type": 6,
+    "type_name": "BPF_PROG_TYPE_XDP",
+    "insn_count": 4,
+    "program_size": 32,
+    "insns_addr": 4096,
+    "license": "Dual BSD/GPL",
+    "license_addr": 8192,
+    "expected_attach_type": 37,
+    "attach_type_name": "BPF_XDP",
+    "flags": 16,
+    "flag_names": [
+      "sleepable"
+    ],
+    "attr_size": 72
+  },
+  "link": {
+    "prog_fd": 0,
+    "target_ifindex": 5,
+    "attach_type": 37,
+    "attach_type_name": "BPF_XDP",
+    "flags": 0,
+    "attr_size": 16
+  },
+  "syscalls": [
+    {
+      "command": 0,
+      "name": "BPF_MAP_CREATE",
+      "length": 72,
+      "payload_hex": "0200000004000000080000004000000008040000000000000000000066625f7665726469637400000000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "command": 5,
+      "name": "BPF_PROG_LOAD",
+      "length": 72,
+      "payload_hex": "06000000040000000010000000000000002000000000000000000000000000000000000000000000000000001000000066625f786470000000000000000000000000000025000000"
+    },
+    {
+      "command": 28,
+      "name": "BPF_LINK_CREATE",
+      "length": 16,
+      "payload_hex": "00000000050000002500000000000000"
+    }
+  ]
+}

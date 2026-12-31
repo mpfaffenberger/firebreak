@@ -341,6 +341,12 @@ follow-ups.
       pack/unpack, deterministic and OS-random keys, plan validation,
       text/`--json` output) with Python differential fixtures and in-memory
       Blood tests.
+- [x] `firebreak bpf-plan` Linux `bpf()` syscall ABI codecs and XDP load
+      plan in `blood/bpfabi.blood` (union `bpf_attr` pack/unpack for
+      `BPF_MAP_CREATE`, map element commands, `BPF_PROG_LOAD` and
+      `BPF_LINK_CREATE`, flag parse/render helpers, `BpfXdpLoadPlan` text
+      and `--json` output) with Python differential fixtures and in-memory
+      Blood tests.
 - [ ] Live-path telemetry exports (`--prometheus`/`--dashboard`/`--otlp-file`/
       `--serve`), `ingest` ingress ring, executor models and the GPU batch path.
 

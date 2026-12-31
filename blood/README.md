@@ -24,6 +24,7 @@ This directory is the Blood workspace for the Firebreak rewrite. The Python pack
 | `firebreak.cli` (`live-apply` CPU engine, text + `--json`) | `main.blood` | `live-apply --rules RULES.yaml [--engine cpu] [--batch-size N] [--max-inflight N] [--quarantine-after N] [--reload INDEX=FILE]... [--json] PCAPFILE` text output (decision lines, optional generation suffix, packets/batches/faults/quarantine/fail-closed/policy counters) and JSON live-path document |
 | `firebreak.cli` (`rulepack list` / `show` / `validate`, text + `--json`) | `main.blood` | `rulepack list [--packs DIR] [--json]`, `rulepack show NAME [--packs DIR] [--json]` and `rulepack validate [--packs DIR] [--json]` text output and JSON documents (`packs_dir`, `count` / `valid` / `validated`, `packs` with `rule_pack_to_dict` fields) |
 | `firebreak.cli` (`pcap --reload`, text + `--json`) | `main.blood` | `--reload INDEX=FILE` (repeatable) sorted by index, staged/activated at packet boundaries, ` generation=N` verdict suffix and per-generation summary block in text mode; reload JSON document (`generation`, `generations`, `reloads`, per-verdict `generation`) with `--json` |
+| `firebreak.bpfabi` | `bpfabi.blood` | Linux `bpf()` syscall ABI codecs (`union bpf_attr` payloads for `BPF_MAP_CREATE`, map element commands, `BPF_PROG_LOAD` and `BPF_LINK_CREATE`, object-name/license validation, trailing-zero decode rules), flag parse/format helpers, `BpfXdpLoadPlan` validation and ordered `BPF_MAP_CREATE` -> `BPF_PROG_LOAD` -> `BPF_LINK_CREATE` syscall plan, and `firebreak bpf-plan` text/`--json` output |
 | `firebreak.benchsuite` | `benchsuite.blood` | `bench-suite --suite FILE [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE]`: YAML suite manifest validation (version, defaults, per-check thresholds, unknown/duplicate keys, `batch_size`), `cpu-reference` and `gpu-classifier` report parsing with sweep selection, engine/batch/counter checks, throughput and latency regression limits, `min_packets_per_second` floor, text summary and `--json` document, Prometheus/dashboard/OTLP telemetry exports, Python parity |
 | `firebreak.dpdkrss` | `dpdkrss.blood` | DPDK RSS hash update planner: RSS hash flag parse/format, 24-byte `rte_eth_rss_conf` pack/unpack, SHA-256 derived and OS-random keys, `DpdkRssHashPlan` validation, steps, text/`--json` report; verified against Python by unit and CLI differential tests |
 | `firebreak.cli` (`dpdk-rss`, text + `--json`) | `main.blood` | `dpdk-rss [--port N] [--rss-key HEX | --key-seed TEXT | --random-key] [--rss-hash FLAGS] [--rss-caps FLAGS] [--json]` text report and JSON document with Python key order and `indent=2` layout |
@@ -65,6 +66,8 @@ firebreak.exe nat --nat fixtures/nat-snat.yaml --prometheus nat.prom --dashboard
 firebreak.exe rulepack list --packs ../examples/rulepacks
 firebreak.exe rulepack show dns-guard --packs ../examples/rulepacks --json
 firebreak.exe rulepack validate --packs ../examples/rulepacks
+firebreak.exe bpf-plan --ifindex 2 --map-slots 256
+firebreak.exe bpf-plan --json --program fixtures/bpf-program.bpf
 firebreak.exe live-apply --rules fixtures/rules.yaml fixtures/sample-us.pcap
 firebreak.exe live-apply --rules fixtures/rules.yaml --json --batch-size 4 --max-inflight 1 --reload 9=fixtures/reload-rules-b.yaml fixtures/sample-us.pcap
 firebreak.exe dpdk-rss --port 2 --key-seed rotate-2026 --json
@@ -115,6 +118,8 @@ The `yaml` dependency is pinned to Blood `v0.0.28` in `package.lock`. On non-Win
 - `fixtures/bench-suite.text.expected.txt` / `fixtures/bench-suite.json.expected.json` — exact Python `firebreak bench-suite` text and `--json` output (LF-normalized)
 - `fixtures/bench-suite.expected.prom` / `fixtures/bench-suite.expected.html` / `fixtures/bench-suite.expected.otlp.json` — exact Python `firebreak bench-suite --prometheus` / `--dashboard` / `--otlp-file` telemetry exports (LF-normalized, wall-clock stamp replaced by `at __GENERATED_AT__`, timestamps by `__TIME_UNIX_NANO__`)
 - `fixtures/dpdk-rss.{default,seed,caps,key}.{text.expected.txt,json.expected.json}` — exact Python `firebreak dpdk-rss` text and `--json` output (LF-normalized)
+- `fixtures/bpf-program.bpf` — three raw eBPF `exit` instructions (24 bytes) for `bpf-plan --program`
+- `fixtures/bpf-plan*.expected.txt` / `fixtures/bpf-plan*.expected.json` — exact Python `firebreak bpf-plan` default, custom and `--program` text and `--json` output (LF-normalized)
 
 With Blood installed, `python -m pytest tests/test_blood_port.py -q` runs `blood check`/`test`/`lint`, builds the binary, and compares its output against the Python oracle. Set `BLOOD_BIN` if `blood` is not on `PATH`.
 
@@ -137,6 +142,7 @@ The NAT fixtures and expected outputs are generated from the Python reference (`
 `fixtures/*.live*.expected.txt` / `fixtures/*.live*.expected.json` are generated from the Python reference CLI by `blood/parity/make_livepath_fixtures.py`; regenerate with `python blood/parity/make_livepath_fixtures.py` from the repo root.
 
 `fixtures/bench-suite.*.expected.*` (text, `--json`, Prometheus, dashboard and OTLP exports) are generated from the Python reference (`firebreak bench-suite`) by `blood/parity/make_bench_suite_fixtures.py`; regenerate with `python blood/parity/make_bench_suite_fixtures.py` from the repo root.
+`fixtures/bpf-program.bpf` and `fixtures/bpf-plan*.expected.*` are generated from the Python reference ('firebreak bpf-plan') by `blood/parity/make_bpf_plan_fixtures.py`; regenerate with `python blood/parity/make_bpf_plan_fixtures.py` from the repo root.
 
 `fixtures/dpdk-rss.*.expected.*` are generated from the Python reference (`firebreak dpdk-rss`) by `blood/parity/make_dpdk_rss_fixtures.py`; regenerate with `python blood/parity/make_dpdk_rss_fixtures.py` from the repo root.
 

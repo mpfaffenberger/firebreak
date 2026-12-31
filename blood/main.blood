@@ -256,7 +256,7 @@ fn sort_reload_specs(mut specs: Vec<ReloadSpec>) {
 
 fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(
-        "usage: firebreak pcap --rules RULES.yaml [--json] [--reload INDEX=FILE]... PCAPFILE\n       firebreak flows [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak nat --nat NAT.yaml [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak stream-scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak rulepack list|show|validate [--packs DIR] [--json] [NAME]\n       firebreak bench-suite --suite SUITE.yaml [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE]\n       firebreak bench --rules RULES.yaml [--repeat N] [--warmup N] [--json] PCAPFILE\n       firebreak live-apply --rules RULES.yaml [--engine cpu] [--batch-size N] [--max-inflight N] [--quarantine-after N] [--reload INDEX=FILE]... [--json] PCAPFILE\n       firebreak dpdk-rss [--port N] [--rss-key HEX | --key-seed TEXT | --random-key] [--rss-hash FLAGS] [--rss-caps FLAGS] [--json]"
+        "usage: firebreak pcap --rules RULES.yaml [--json] [--reload INDEX=FILE]... PCAPFILE\n       firebreak flows [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak nat --nat NAT.yaml [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak stream-scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak rulepack list|show|validate [--packs DIR] [--json] [NAME]\n       firebreak bench-suite --suite SUITE.yaml [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE]\n       firebreak bench --rules RULES.yaml [--repeat N] [--warmup N] [--json] PCAPFILE\n       firebreak live-apply --rules RULES.yaml [--engine cpu] [--batch-size N] [--max-inflight N] [--quarantine-after N] [--reload INDEX=FILE]... [--json] PCAPFILE\n       firebreak dpdk-rss [--port N] [--rss-key HEX | --key-seed TEXT | --random-key] [--rss-hash FLAGS] [--rss-caps FLAGS] [--json]\n       firebreak bpf-plan [--ifindex N] [--map-slots N] [--value-size N] [--map-flags FLAGS] [--map-name NAME] [--program FILE] [--insn-count N] [--license TEXT] [--prog-name NAME] [--prog-flags FLAGS] [--insns-addr ADDR] [--license-addr ADDR] [--json]"
     )
 }
 
@@ -2437,6 +2437,171 @@ pub fn run_dpdk_rss(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Random 
     0u8
 }
 
+fn bpf_cli_uint(text: str, flag: str, positive: bool) -> u64 fails { CliError } {
+    let parsed: Option<u64> = parse_bench_uint(text, positive)
+    if parsed is .Some(value) {
+        return value
+    }
+    let kind: str = if positive { "positive" } else { "non-negative" }
+    fail CliError {
+        msg: "argument ${flag}: expected a ${kind} integer, got '${text}'",
+        code: 2u8,
+    }
+}
+
+fn run_bpf_plan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let ifindex: u64 = 1u64
+    let map_slots: u64 = 256u64
+    let value_size: u64 = 16u64
+    let map_flags: u64 = 0u64
+    let map_name: str = "firebreak_vmap"
+    let program_path: Option<str> = .None
+    let insn_count: Option<u64> = .None
+    let license: str = "GPL"
+    let prog_name: str = "firebreak_xdp"
+    let prog_flags: u64 = 0u64
+    let insns_addr: u64 = 0u64
+    let license_addr: u64 = 0u64
+    let want_json: bool = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--json" {
+            want_json = true
+            i += 1u64
+        } else if arg == "--ifindex" {
+            if i + 1u64 >= args.len() {
+                fail CliError { msg: "argument --ifindex: expected one argument", code: 2u8 }
+            }
+            ifindex = bpf_cli_uint(args[i + 1u64], "--ifindex", true)?
+            i += 2u64
+        } else if arg == "--map-slots" {
+            if i + 1u64 >= args.len() {
+                fail CliError { msg: "argument --map-slots: expected one argument", code: 2u8 }
+            }
+            map_slots = bpf_cli_uint(args[i + 1u64], "--map-slots", true)?
+            i += 2u64
+        } else if arg == "--value-size" {
+            if i + 1u64 >= args.len() {
+                fail CliError { msg: "argument --value-size: expected one argument", code: 2u8 }
+            }
+            value_size = bpf_cli_uint(args[i + 1u64], "--value-size", true)?
+            i += 2u64
+        } else if arg == "--map-flags" {
+            if i + 1u64 >= args.len() {
+                fail CliError { msg: "argument --map-flags: expected one argument", code: 2u8 }
+            }
+            map_flags = bpf_parse_map_flags(args[i + 1u64]) catch {
+                BpfAbiError { msg } => fail CliError {
+                    msg: "argument --map-flags: ${msg}",
+                    code: 2u8,
+                },
+            }
+            i += 2u64
+        } else if arg == "--map-name" {
+            if i + 1u64 >= args.len() {
+                fail CliError { msg: "argument --map-name: expected one argument", code: 2u8 }
+            }
+            map_name = args[i + 1u64].clone()
+            i += 2u64
+        } else if arg == "--program" {
+            if i + 1u64 >= args.len() {
+                fail CliError { msg: "argument --program: expected one argument", code: 2u8 }
+            }
+            program_path = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if arg == "--insn-count" {
+            if i + 1u64 >= args.len() {
+                fail CliError { msg: "argument --insn-count: expected one argument", code: 2u8 }
+            }
+            insn_count = .Some(bpf_cli_uint(args[i + 1u64], "--insn-count", true)?)
+            i += 2u64
+        } else if arg == "--license" {
+            if i + 1u64 >= args.len() {
+                fail CliError { msg: "argument --license: expected one argument", code: 2u8 }
+            }
+            license = args[i + 1u64].clone()
+            i += 2u64
+        } else if arg == "--prog-name" {
+            if i + 1u64 >= args.len() {
+                fail CliError { msg: "argument --prog-name: expected one argument", code: 2u8 }
+            }
+            prog_name = args[i + 1u64].clone()
+            i += 2u64
+        } else if arg == "--prog-flags" {
+            if i + 1u64 >= args.len() {
+                fail CliError { msg: "argument --prog-flags: expected one argument", code: 2u8 }
+            }
+            prog_flags = bpf_parse_prog_flags(args[i + 1u64]) catch {
+                BpfAbiError { msg } => fail CliError {
+                    msg: "argument --prog-flags: ${msg}",
+                    code: 2u8,
+                },
+            }
+            i += 2u64
+        } else if arg == "--insns-addr" {
+            if i + 1u64 >= args.len() {
+                fail CliError { msg: "argument --insns-addr: expected one argument", code: 2u8 }
+            }
+            insns_addr = bpf_cli_uint(args[i + 1u64], "--insns-addr", false)?
+            i += 2u64
+        } else if arg == "--license-addr" {
+            if i + 1u64 >= args.len() {
+                fail CliError { msg: "argument --license-addr: expected one argument", code: 2u8 }
+            }
+            license_addr = bpf_cli_uint(args[i + 1u64], "--license-addr", false)?
+            i += 2u64
+        } else {
+            fail CliError {
+                msg: "unrecognized arguments: ${arg}",
+                code: 2u8,
+            }
+        }
+    }
+
+    let has_program: bool = false
+    let program_data: Vec<u8> = []
+    if program_path is .Some(path) {
+        let data: Vec<u8> = std.sys.Fs.read(path) catch {
+            std.sys.IoError { .. } => fail CliError {
+                msg: "cannot read program file: ${path}",
+                code: 1u8,
+            },
+        }
+        has_program = true
+        program_data = data
+    }
+
+    let plan: BpfXdpLoadPlan = bpf_xdp_load_plan(
+        map_slots,
+        value_size,
+        map_flags,
+        map_name,
+        has_program,
+        program_data.view_of(),
+        insn_count,
+        license,
+        prog_name,
+        prog_flags,
+        insns_addr,
+        license_addr,
+        ifindex,
+    ) catch {
+        BpfAbiError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    let text: str = if want_json {
+        bpf_render_plan_json(plan) catch {
+            BpfAbiError { msg } => fail CliError { msg: msg, code: 2u8 },
+        }
+    } else {
+        bpf_format_plan_text(plan) catch {
+            BpfAbiError { msg } => fail CliError { msg: msg, code: 2u8 },
+        }
+    }
+    write_stdout(text)?
+    0u8
+}
+
 fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } fails { CliError } {
     if args.len() < 1u64 {
         usage()
@@ -2465,6 +2630,9 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, s
     }
     if args[0] == "rulepack" {
         return run_rulepack(args)?
+    }
+    if args[0] == "bpf-plan" {
+        return run_bpf_plan(args)?
     }
     if args[0] == "live-apply" {
         return run_live_apply(args)?
