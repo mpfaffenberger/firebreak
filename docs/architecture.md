@@ -103,6 +103,11 @@ Firebreak is an experimental GPU-accelerated packet classifier and intrusion-det
   fails closed (log, never mark) on missing, mismatched, stale, or
   non-pass/drop entries; `run_xdp_actions`/`firebreak xdp-apply` replay a
   pcap through it; see [xdp-actions.md](xdp-actions.md).
+- Phase 4 AF_XDP I/O reference: `firebreak.xdpio` adds the `poll()`
+  readiness and `sendto()` wakeup syscall layer on top of
+  `XdpSocketSession` (`XdpSocketIo`, `LinuxXdpIoSyscall`), attaches
+  `XdpRingBuffer` views to the mapped rings, and decodes poll results with
+  `XDP_RING_NEED_WAKEUP`-aware kicks; see [xdp-io.md](xdp-io.md).
 - Real AF_XDP/DPDK socket ingestion and real eBPF/XDP program integration
   remain open.
 
@@ -836,3 +841,20 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     `tests/test_xdpexec.py` with the simulated kernel on the RTX 3090 host;
     no GPU code changed. See [xdp-abi.md](xdp-abi.md) and
     [xdp-exec.md](xdp-exec.md).
+
+41. **Phase 4 AF_XDP `poll()`/`sendto()` wakeup I/O layer
+    (`firebreak.xdpio`).** Adds the I/O syscall pair a real AF_XDP pump needs
+    on top of `XdpSocketSession`: `pack_pollfd`/`unpack_pollfd` encode 8-byte
+    `struct pollfd`, `XdpPollResult` decodes
+    `POLLIN`/`POLLOUT`/`POLLERR`/`POLLHUP`/`POLLNVAL`, and `XdpSocketIo`
+    issues the AF_XDP wakeup `sendto(fd, NULL, 0, MSG_DONTWAIT, NULL, 0)`
+    (`kick`), calls `poll()` with decoded results and counters, attaches
+    `XdpRingBuffer` views over the session's mapped `rx`/`tx`/`fill`/
+    `completion` rings (`ring`), and kicks only when
+    `XDP_RING_NEED_WAKEUP` is set (`kick_if_needed`). `LinuxXdpIoSyscall`
+    extends `LinuxXdpSocketSyscall` with libc `poll()`/`sendto()` wrappers
+    and errno translation; the injectable boundary lets tests exercise real
+    allocated ring buffers and a simulated kernel on the Windows RTX 3090
+    host. Closed sessions reject I/O operations. Tested in
+    `tests/test_xdpio.py` (18 tests); no GPU code changed, and the RTX 3090
+    smoke test was run separately. See [xdp-io.md](xdp-io.md).

@@ -126,8 +126,13 @@ bring-up planner is
 implemented in `firebreak.dpdkinit` / `firebreak dpdk-plan` (see
 [dpdk-init.md](dpdk-init.md)): validated `rte_eal_init` argv, mempool sizing,
 port offload/RSS/queue configuration, and the ordered ethdev setup steps up to
-`rte_eth_dev_start`. Pumping packets on `poll()`/`sendto()`, the real DPDK
-adapter loop, and the eBPF instruction model/interpreter (#80) remain open.
+`rte_eth_dev_start`. The AF_XDP `poll()`/`sendto()` wakeup and readiness I/O
+layer is implemented in `firebreak.xdpio` (see [xdp-io.md](xdp-io.md)):
+`XdpSocketIo` wraps an open socket session with `kick()` (`sendto` wakeup),
+`poll()` readiness decoding, `ring(name)` views over the kernel-mapped ring
+memory, and `kick_if_needed()` for `XDP_RING_NEED_WAKEUP`. The full AF_XDP
+packet pump loop, the real DPDK adapter loop, and the eBPF instruction
+model/interpreter (#80) remain open.
 
 ## Phase 5 — Ecosystem
 
