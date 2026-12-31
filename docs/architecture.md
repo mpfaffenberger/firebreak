@@ -1079,3 +1079,26 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     and `tests/test_gpu_xdpadapter.py` (RTX 3090 `GpuBatchClassifier`
     differential with the shim enabled); full suite green. See
     [xdp-adapter.md](xdp-adapter.md).
+
+50. **Phase 4 simulated AF_XDP kernel and `firebreak xdp-adapter` CLI
+    (`firebreak.xdpsim`).** Promotes the simulated AF_XDP kernel boundary to a
+    reusable production reference model and exposes the pump adapter as a
+    replay CLI. `SimulatedXdpKernel(plan, frames=(), *, offsets=None)`
+    implements the `xdpexec` setup syscalls and the `xdpio` `poll`/`sendto`
+    boundary over real allocated `ctypes` UMEM and ring buffers, validates
+    frame sizes against the UMEM chunk, services TX/completions/RX/FILL on
+    each kick, and exposes `stats()`/`to_dict()`. `firebreak xdp-adapter`
+    accepts `--rules`, `--engine cpu|gpu`, `--batch-size`, `--max-polls`,
+    `--idle-polls`, `--max-inflight`, `--quarantine-after`,
+    `--verdict-map-slots`, `--chunk-size`, `--chunks`, `--rx-ring-size`,
+    `--tx-ring-size`, `--threads`, `--json`, and a pcap path; it plans and
+    executes one AF_XDP socket against the simulated kernel, runs
+    `run_xdp_adapter` through `LivePath`, closes the session, and reports
+    decisions plus live, source, sink, pump, and kernel counters in text or
+    JSON (exit `2` for invalid rules/config/frames, `1` for read/runtime/
+    teardown failures). The pump tests now use the production simulator as
+    `FakeRingKernel`. Tested in `tests/test_xdpsim.py` (8 CPU tests: kernel
+    validation/service/close, CLI text/JSON, `xdp-replay` parity, verdict
+    shim, empty pcap, error exits) and `tests/test_gpu_xdpadapter.py` (new
+    real RTX 3090 CLI test comparing GPU and CPU documents); full suite
+    green. See [xdp-adapter.md](xdp-adapter.md).

@@ -1,0 +1,401 @@
+"""Tests for the simulated AF_XDP kernel and the xdp-adapter CLI (CPU)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from firebreak.cli import main
+from firebreak.pcap import RawFrame
+from firebreak.xdpabi import XdpSocketPlan
+from firebreak.xdpexec import execute_xdp_socket
+from firebreak.xdppump import XdpRingPump
+from firebreak.xdpsim import SimulatedXdpKernel
+from tests import pcapgen
+
+RULES = """
+version: 1
+default_action: drop
+rules:
+  - name: allow-web
+    action: accept
+    protocol: tcp
+    dst_port: 80
+  - name: dns-mark
+    action: mark
+    protocol: udp
+    dst_port: 53
+  - name: log-icmp
+    action: log
+    protocol: icmp
+"""
+
+
+def _raw_frame(data: bytes, index: int) -> RawFrame:
+    return RawFrame(
+        index=index,
+        ts_sec=1700000000,
+        ts_frac=index + 1,
+        ts_resolution=1_000_000,
+        orig_len=len(data),
+        data=data,
+    )
+
+
+def _payloads() -> list[bytes]:
+    return [
+        pcapgen.ethernet(
+            pcapgen.ipv4("10.0.0.1", "10.0.0.2", 6, pcapgen.tcp(40000, 80))
+        ),
+        pcapgen.ethernet(
+            pcapgen.ipv4("10.0.0.1", "10.0.0.2", 6, pcapgen.tcp(40000, 23))
+        ),
+        pcapgen.ethernet(
+            pcapgen.ipv4("10.0.0.1", "10.0.0.2", 17, pcapgen.udp(5353, 53))
+        ),
+        pcapgen.ethernet(
+            pcapgen.ipv4("10.0.0.1", "10.0.0.2", 1, pcapgen.icmp())
+        ),
+        pcapgen.ethernet(b"\x00" * 28, ethertype=0x0806),
+    ]
+
+
+def _frames() -> list[RawFrame]:
+    return [
+        _raw_frame(data, index)
+        for index, data in enumerate(_payloads())
+    ]
+
+
+def _write_pcap(tmp_path: Path, frames: list[RawFrame]) -> Path:
+    pcap_path = tmp_path / "sample.pcap"
+    pcap_path.write_bytes(
+        pcapgen.pcap([(f.ts_sec, f.ts_frac, f.data) for f in frames])
+    )
+    return pcap_path
+
+
+def _write_cli_fixtures(tmp_path: Path):
+    rules_path = tmp_path / "rules.yaml"
+    rules_path.write_text(RULES, encoding="utf-8")
+    pcap_path = _write_pcap(tmp_path, _frames())
+    return rules_path, pcap_path
+
+
+def _plan(**overrides) -> XdpSocketPlan:
+    options = {
+        "chunk_size": 2048,
+        "chunk_count": 4,
+        "rx_ring_size": 2,
+        "tx_ring_size": 2,
+    }
+    options.update(overrides)
+    return XdpSocketPlan(**options)
+
+
+def test_simulated_kernel_validates_plan_and_frames():
+    with pytest.raises(ValueError, match="expected XdpSocketPlan"):
+        SimulatedXdpKernel(object())
+    plan = _plan()
+    with pytest.raises(ValueError, match="must be bytes"):
+        SimulatedXdpKernel(plan, ["not-bytes"])
+    with pytest.raises(ValueError, match="UMEM chunk"):
+        SimulatedXdpKernel(plan, [b"x" * 2049])
+
+
+def test_simulated_kernel_services_rings_and_closes():
+    payload = b"hello-af-xdp"
+    plan = _plan()
+    kernel = SimulatedXdpKernel(plan, [payload])
+    session = execute_xdp_socket(plan, syscall=kernel)
+    pump = XdpRingPump(session)
+
+    assert pump.provide_fill(1) == 1
+    frames = pump.consume_rx(1)
+    assert [frame.data for frame in frames] == [payload]
+    addr = frames[0].addr
+    assert pump.transmit(addr, len(payload)) is True
+    assert kernel.captured_tx == [payload]
+    assert pump.recycle_completions() == 1
+
+    document = kernel.to_dict()
+    assert document["frames_queued"] == 1
+    assert document["frames_pending"] == 0
+    assert document["delivered"] == 1
+    assert document["tx_consumed"] == 1
+    assert document["completions_posted"] == 1
+    assert document["captured_tx_frames"] == 1
+    assert document["captured_tx_bytes"] == len(payload)
+    assert document["closed"] is False
+    assert document["fd"] == 31
+    assert document["call_names"][0] == "socket"
+    assert "mmap" in document["call_names"]
+    assert "bind" in document["call_names"]
+
+    session.close()
+    assert kernel.closed is True
+    assert kernel.to_dict()["closed"] is True
+    assert "munmap" in kernel.to_dict()["call_names"]
+    assert kernel.to_dict()["call_names"][-1] == "close"
+
+
+def test_simulated_kernel_rejects_bad_boundary_calls():
+    plan = _plan()
+    kernel = SimulatedXdpKernel(plan)
+    with pytest.raises(ValueError, match="AF_XDP"):
+        kernel.socket(2, 1, 6)
+    with pytest.raises(ValueError, match="unexpected bind"):
+        kernel.bind(99, b"")
+
+
+def test_xdp_adapter_cli_text(tmp_path, capsys):
+    rules_path, pcap_path = _write_cli_fixtures(tmp_path)
+    rc = main(
+        [
+            "xdp-adapter",
+            "--rules",
+            str(rules_path),
+            "--batch-size",
+            "2",
+            "--chunk-size",
+            "2048",
+            "--chunks",
+            "8",
+            "--rx-ring-size",
+            "4",
+            "--tx-ring-size",
+            "4",
+            str(pcap_path),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.err == ""
+    lines = captured.out.splitlines()
+    assert lines[0] == "0 pass accept allow-web"
+    assert "4 drop drop - log reason=unparsed-frame" in lines
+    assert any(
+        line.startswith("Packets: 5 (3 passed, 2 dropped") for line in lines
+    )
+    assert any(
+        line.startswith(
+            "Adapter: 5 frames received, 3 transmitted, 2 dropped/freed, "
+            "0 tx-full drops"
+        )
+        for line in lines
+    )
+    assert any(
+        line.startswith(
+            "Pump: 5 RX consumed, 3 TX submitted, 3 completions recycled, "
+            "2 chunks freed"
+        )
+        for line in lines
+    )
+    kernel_line = next(
+        line for line in lines if line.startswith("Simulated kernel:")
+    )
+    assert kernel_line.startswith(
+        "Simulated kernel: 5 delivered, 3 TX consumed, "
+        "3 completions posted"
+    )
+    assert kernel_line.endswith("closed yes")
+    assert not any(line.startswith("Verdict shim:") for line in lines)
+
+
+def test_xdp_adapter_cli_json_matches_xdp_replay(tmp_path, capsys):
+    rules_path, pcap_path = _write_cli_fixtures(tmp_path)
+    common = [
+        "--rules",
+        str(rules_path),
+        "--batch-size",
+        "2",
+        "--chunk-size",
+        "2048",
+        "--chunks",
+        "8",
+        "--rx-ring-size",
+        "4",
+        "--tx-ring-size",
+        "4",
+        "--json",
+    ]
+    rc = main(["xdp-adapter", *common, str(pcap_path)])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.err == ""
+    document = json.loads(captured.out)
+    assert document["engine"] == "cpu-live"
+    assert document["gpu"] is None
+    assert document["batch_size"] == 2
+    assert document["max_polls"] == 1000
+    assert document["idle_polls"] == 1
+    assert document["closed"] is True
+    assert document["packets"] == 5
+    assert document["passed"] == 3
+    assert document["dropped"] == 2
+    assert document["source"]["frames_received"] == 5
+    assert document["source"]["in_flight"] == 0
+    assert document["source"]["exhausted"] is True
+    assert document["source"]["closed"] is True
+    assert document["sink"]["adapter_transmitted"] == 3
+    assert document["sink"]["adapter_dropped_freed"] == 2
+    assert document["sink"]["adapter_tx_full_drops"] == 0
+    assert document["sink"]["adapter_unmatched_decisions"] == 0
+    assert document["sink"]["adapter_verdict_map_slots"] == 0
+    assert document["pump"]["rx_consumed"] == 5
+    assert document["pump"]["tx_submitted"] == 3
+    assert document["pump"]["completions_recycled"] == 3
+    assert document["pump"]["chunks_freed"] == 2
+    assert document["kernel"]["delivered"] == 5
+    assert document["kernel"]["tx_consumed"] == 3
+    assert document["kernel"]["completions_posted"] == 3
+    assert document["kernel"]["frames_pending"] == 0
+    assert document["kernel"]["closed"] is True
+    assert document["kernel"]["call_names"][-1] == "close"
+    assert [d["action"] for d in document["decisions"]] == [
+        "pass",
+        "drop",
+        "pass",
+        "pass",
+        "drop",
+    ]
+
+    rc = main(["xdp-replay", *common, str(pcap_path)])
+    replay_doc = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert document["decisions"] == replay_doc["decisions"]
+
+
+def test_xdp_adapter_cli_verdict_shim(tmp_path, capsys):
+    rules_path, pcap_path = _write_cli_fixtures(tmp_path)
+    common = [
+        "--rules",
+        str(rules_path),
+        "--verdict-map-slots",
+        "64",
+        "--batch-size",
+        "2",
+        "--chunk-size",
+        "2048",
+        "--chunks",
+        "8",
+        "--rx-ring-size",
+        "4",
+        "--tx-ring-size",
+        "4",
+    ]
+    rc = main(["xdp-adapter", *common, "--json", str(pcap_path)])
+    captured = capsys.readouterr()
+    assert rc == 0
+    document = json.loads(captured.out)
+    assert document["sink"]["adapter_verdict_map_slots"] == 64
+    assert document["sink"]["adapter_verdict_published"] == 5
+    assert document["sink"]["adapter_verdict_fail_closed_drops"] == 0
+    assert document["sink"]["adapter_transmitted"] == 3
+    assert document["sink"]["adapter_dropped_freed"] == 2
+
+    rc = main(["xdp-adapter", *common, str(pcap_path)])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert any(
+        line.startswith("Verdict shim: 64 slots, 5 published")
+        for line in captured.out.splitlines()
+    )
+
+
+def test_xdp_adapter_cli_empty_pcap(tmp_path, capsys):
+    rules_path = tmp_path / "rules.yaml"
+    rules_path.write_text(RULES, encoding="utf-8")
+    pcap_path = _write_pcap(tmp_path, [])
+    rc = main(
+        ["xdp-adapter", "--rules", str(rules_path), "--json", str(pcap_path)]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    document = json.loads(captured.out)
+    assert document["packets"] == 0
+    assert document["decisions"] == []
+    assert document["source"]["frames_received"] == 0
+    assert document["kernel"]["delivered"] == 0
+    assert document["closed"] is True
+
+    rc = main(["xdp-adapter", "--rules", str(rules_path), str(pcap_path)])
+    captured = capsys.readouterr()
+    assert rc == 0
+    lines = captured.out.splitlines()
+    assert any(line.startswith("Adapter: 0 frames received") for line in lines)
+    assert any(line.startswith("Simulated kernel: 0 delivered") for line in lines)
+
+
+def test_xdp_adapter_cli_errors(tmp_path, capsys):
+    rules_path, pcap_path = _write_cli_fixtures(tmp_path)
+    bad_rules = tmp_path / "bad.yaml"
+    bad_rules.write_text("version: 1\n", encoding="utf-8")
+    rc = main(["xdp-adapter", "--rules", str(bad_rules), str(pcap_path)])
+    assert rc == 2
+    assert "error:" in capsys.readouterr().err
+
+    rc = main(
+        [
+            "xdp-adapter",
+            "--rules",
+            str(rules_path),
+            str(tmp_path / "nope.pcap"),
+        ]
+    )
+    assert rc == 1
+    assert "error:" in capsys.readouterr().err
+
+    bad_pcap = tmp_path / "bad.pcap"
+    bad_pcap.write_bytes(b"not a pcap")
+    rc = main(["xdp-adapter", "--rules", str(rules_path), str(bad_pcap)])
+    assert rc == 2
+    assert "error:" in capsys.readouterr().err
+
+    rc = main(
+        [
+            "xdp-adapter",
+            "--rules",
+            str(rules_path),
+            "--rx-ring-size",
+            "3",
+            str(pcap_path),
+        ]
+    )
+    assert rc == 2
+    assert "power of two" in capsys.readouterr().err
+
+    rc = main(
+        [
+            "xdp-adapter",
+            "--rules",
+            str(rules_path),
+            "--chunk-size",
+            "16",
+            str(pcap_path),
+        ]
+    )
+    assert rc == 2
+    assert "error:" in capsys.readouterr().err
+
+    big_pcap = tmp_path / "big.pcap"
+    big_pcap.write_bytes(
+        pcapgen.pcap([(1700000000, 1, b"x" * 2049)])
+    )
+    rc = main(["xdp-adapter", "--rules", str(rules_path), str(big_pcap)])
+    assert rc == 2
+    assert "UMEM chunk" in capsys.readouterr().err
+
+    with pytest.raises(SystemExit):
+        main(
+            [
+                "xdp-adapter",
+                "--rules",
+                str(rules_path),
+                "--chunks",
+                "0",
+                str(pcap_path),
+            ]
+        )

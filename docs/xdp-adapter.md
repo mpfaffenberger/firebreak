@@ -6,6 +6,10 @@ into the ingestion contract (`firebreak.ingest`: `FrameSource` -> `IngestRing`
 rings and the fail-closed live path, and the syscall-facing counterpart of
 the `firebreak.xdp` adapter pair (`XdpSource`/`XdpVerdictSink`).
 
+The adapter also ships with a reusable simulated AF_XDP kernel
+(`firebreak.xdpsim`) and a `firebreak xdp-adapter` replay CLI, so the whole
+adapter loop runs offline on any host, including the Windows RTX 3090 host.
+
 ## `XdpPumpSource`
 
 `XdpPumpSource(pump, *, poll_timeout_ms=0, poll_events=POLLIN, idle_polls=None,
@@ -39,9 +43,9 @@ frames, and exhaustion/closed flags.
 the same pump:
 
 - `pass` transmits the received chunk on the TX ring. When the ring is full
-the sink recycles completions and retries once; if it is still full the
-frame cannot be enforced, so the sink fails closed: the chunk is released
-and counted in `tx_full_drops`.
+  the sink recycles completions and retries once; if it is still full the
+  frame cannot be enforced, so the sink fails closed: the chunk is released
+  and counted in `tx_full_drops`.
 - `drop` releases the chunk back to the free pool.
 - A decision whose frame index is not in flight is counted in
   `unmatched_decisions` and ignored, so a stray or duplicate decision never
@@ -73,12 +77,74 @@ when the source is exhausted or `max_polls` receives have run (`None` means
 no bound); a final drain collects queued decisions, and every decision is
 returned in order. `sink` must wrap the same `source`.
 
+## Simulated AF_XDP kernel
+
+`firebreak.xdpsim.SimulatedXdpKernel(plan, frames=(), *, offsets=None)` is the
+reusable offline reference model of the Linux AF_XDP kernel boundary:
+
+- It implements the `firebreak.xdpexec` setup boundary (`socket`,
+  `setsockopt`, `getsockopt`, `mmap`, `munmap`, `bind`, `close`) and the
+  `firebreak.xdpio` packet I/O boundary (`poll`, `sendto`). Setup runs into
+  real allocated `ctypes` UMEM and four ring buffers at the kernel-reported
+  offsets; `poll` reports RX/completion readiness.
+- Each `sendto` kick services the rings the way libxdp does: TX descriptors
+  are consumed into captured payloads and completions, and FILL addresses are
+  turned into RX descriptors carrying pending frames. `auto_service=False`
+  stops automatic servicing until `service()` is called.
+- The constructor validates the plan and rejects non-bytes frames or a frame
+  larger than the plan's UMEM chunk (`ValueError`). `stats()` reports queued,
+  pending, delivered, TX-consumed, completion, kick, and poll counters plus
+  the fd, closed flag, UMEM range, and call count; `to_dict()` adds the call
+  names for JSON reports.
+
+The pump/adapter tests import this class as `FakeRingKernel`, and the
+`firebreak xdp-adapter` CLI builds it directly.
+
+## `firebreak xdp-adapter` CLI
+
+```
+firebreak xdp-adapter --rules FILE [--engine cpu|gpu] [--batch-size N]
+  [--max-polls N] [--idle-polls N] [--max-inflight N]
+  [--quarantine-after N] [--verdict-map-slots N] [--chunk-size N]
+  [--chunks N] [--rx-ring-size N] [--tx-ring-size N] [--threads N]
+  [--json] PCAP
+```
+
+The CLI loads the YAML rules and classic pcap, plans one AF_XDP socket
+(`XdpSocketPlan`), executes it with
+`execute_xdp_socket(plan, syscall=SimulatedXdpKernel(...))`, builds an
+`XdpRingPump` / `XdpPumpSource` / `XdpPumpSink` (with `VerdictShimPath` when
+`--verdict-map-slots` is set), and runs `run_xdp_adapter` through a `LivePath`
+using the CPU reference or `GpuBatchClassifier` (`--engine gpu`). It closes
+the session after the run to exercise teardown.
+
+Text output prints one decision line per frame, the live-path metrics
+(`Packets`, `Batches`, `Faults`, `Quarantine`, `Fail-closed`, `Policy`), then:
+
+- `Adapter: ...` — frames received, transmitted, dropped/freed, tx-full drops,
+  receives, and in-flight frames;
+- `Pump: ...` — RX consumed, TX submitted, completions recycled, chunks freed,
+  and free/owned chunks;
+- `Simulated kernel: ...` — delivered, TX consumed, completions posted, kicks,
+  polls, and closed flag;
+- `Verdict shim: ...` when `--verdict-map-slots` is enabled.
+
+`--json` emits one document with `engine`, `gpu`, `pcap`, `rules`,
+`batch_size`, `max_polls`, `idle_polls`, `closed`, nested `source` /
+`sink` / `pump` / `kernel` counters, the flattened live-path metrics, and
+`decisions`. Invalid rules, socket configuration, or oversized frames exit
+`2` with `error: ...` on stderr; a missing pcap or a runtime/teardown failure
+exits `1`.
+
 ## Testing on the RTX 3090 host
 
 The syscall boundary stays injectable, so the adapter runs offline on Windows
-against a simulated kernel whose UMEM and four ring regions are real
+against the simulated kernel whose UMEM and four ring regions are real
 allocated `ctypes` buffers:
 
+- `tests/test_xdppump.py` drives the ring pump against `SimulatedXdpKernel`
+  (imported there as `FakeRingKernel`), covering FILL/RX/TX/completion ring
+  ownership, partial TX, validation errors, and poll/kick wakeups.
 - `tests/test_xdpadapter.py` runs the whole loop through `LivePath` with
   `CpuBatchClassifier` and compares decisions, captured TX payloads, and
   verdict flags with the `firebreak.xdp` reference model (`XdpSource` /
@@ -92,19 +158,24 @@ allocated `ctypes` buffers:
   harmlessness, every shim fail-closed result, invalid and unmatched
   decisions, per-decision generation stamping, and following a live policy
   reload).
+- `tests/test_xdpsim.py` covers the simulated kernel (validation, ring
+  service, close, `to_dict`, bad boundary calls) and the `firebreak
+  xdp-adapter` CLI: text and JSON output, decision parity with `xdp-replay`,
+  the verdict-shim flag, an empty pcap, and error exit codes.
 - `tests/test_gpu_xdpadapter.py` classifies the adapter-received frames on the
   RTX 3090 with `GpuBatchClassifier` and asserts the same decisions, captured
   TX payloads, sink counters, chunk state, and live-path metrics as the CPU
-  reference, both with and without the kernel verdict shim enabled.
+  reference, both with and without the kernel verdict shim enabled, plus an
+  end-to-end `xdp-adapter --engine gpu` CLI run compared with the CPU CLI.
 
 ```
-python -m pytest tests/test_xdpadapter.py -q
+python -m pytest tests/test_xdpsim.py tests/test_xdpadapter.py -q
 python -m pytest tests/test_gpu_xdpadapter.py -v
 ```
 
 ## Out of scope
 
 Real Linux AF_XDP syscalls against a NIC, multi-queue socket groups with
-`XDP_SHARED_UMEM`, a CLI entry point, the DPDK runtime behind
-`firebreak.dpdkexec`, and a real kernel program load for the emitted
-verdict program.
+`XDP_SHARED_UMEM` (open issue #105), a live blocking adapter loop, the DPDK
+runtime behind `firebreak.dpdkexec`, and a real kernel program load for the
+emitted verdict program.

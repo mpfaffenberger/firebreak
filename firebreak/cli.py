@@ -161,6 +161,12 @@ from .xdpaction import (
     run_xdp_actions,
     xdp_action_metrics,
 )
+from .xdpadapter import (
+    XdpAdapterError,
+    XdpPumpSink,
+    XdpPumpSource,
+    run_xdp_adapter,
+)
 from .xdpexec import (
     XdpExecError,
     describe_xdp_socket,
@@ -173,6 +179,8 @@ from .xdpload import (
 from .xdpprogram import (
     build_verdict_program,
 )
+from .xdppump import XdpRingPump
+from .xdpsim import SimulatedXdpKernel
 
 
 def _positive_int(value: str) -> int:
@@ -1046,6 +1054,120 @@ def build_parser() -> argparse.ArgumentParser:
     _add_stage_export_arguments(xdp_parser)
     _add_serve_arguments(xdp_parser)
     xdp_parser.add_argument(
+        "pcap", metavar="PCAP", help="classic pcap file to replay"
+    )
+
+    xdp_adapter_parser = subparsers.add_parser(
+        "xdp-adapter",
+        help=(
+            "replay a pcap through the AF_XDP pump adapter over a "
+            "simulated kernel"
+        ),
+    )
+    xdp_adapter_parser.add_argument(
+        "--rules", "-r", required=True, metavar="FILE", help="YAML rules file"
+    )
+    xdp_adapter_parser.add_argument(
+        "--engine",
+        choices=("cpu", "gpu"),
+        default="cpu",
+        help="classification engine (default: cpu)",
+    )
+    xdp_adapter_parser.add_argument(
+        "--batch-size",
+        type=_positive_int,
+        default=256,
+        metavar="N",
+        help="frames per adapter receive (default: 256)",
+    )
+    xdp_adapter_parser.add_argument(
+        "--max-polls",
+        type=_positive_int,
+        default=1000,
+        metavar="N",
+        help="maximum adapter receives before stopping (default: 1000)",
+    )
+    xdp_adapter_parser.add_argument(
+        "--idle-polls",
+        type=_positive_int,
+        default=1,
+        metavar="N",
+        help=(
+            "consecutive empty receives that exhaust the source "
+            "(default: 1)"
+        ),
+    )
+    xdp_adapter_parser.add_argument(
+        "--max-inflight",
+        type=_positive_int,
+        default=4,
+        metavar="N",
+        help="maximum queued batches before backpressure (default: 4)",
+    )
+    xdp_adapter_parser.add_argument(
+        "--quarantine-after",
+        type=_positive_int,
+        default=None,
+        metavar="N",
+        help=(
+            "latch fail-closed quarantine after N consecutive classifier "
+            "faults (default: disabled)"
+        ),
+    )
+    xdp_adapter_parser.add_argument(
+        "--verdict-map-slots",
+        type=_positive_int,
+        default=None,
+        metavar="N",
+        help=(
+            "route decisions through the XDP verdict map and action shim "
+            "with N slots (default: disabled)"
+        ),
+    )
+    xdp_adapter_parser.add_argument(
+        "--chunk-size",
+        type=_positive_int,
+        default=2048,
+        metavar="N",
+        help="UMEM chunk size in bytes (default: 2048)",
+    )
+    xdp_adapter_parser.add_argument(
+        "--chunks",
+        type=_positive_int,
+        default=256,
+        metavar="N",
+        help="UMEM chunk count (default: 256)",
+    )
+    xdp_adapter_parser.add_argument(
+        "--rx-ring-size",
+        type=_positive_int,
+        default=64,
+        metavar="N",
+        help="FILL/RX ring size, a power of two (default: 64)",
+    )
+    xdp_adapter_parser.add_argument(
+        "--tx-ring-size",
+        type=_positive_int,
+        default=64,
+        metavar="N",
+        help="TX/COMPLETION ring size, a power of two (default: 64)",
+    )
+    xdp_adapter_parser.add_argument(
+        "--threads",
+        type=_positive_int,
+        default=256,
+        metavar="N",
+        help="CUDA threads per block for --engine gpu (default: 256)",
+    )
+    xdp_adapter_parser.add_argument(
+        "--json",
+        action="store_true",
+        help=(
+            "emit one JSON document with decisions, live, adapter, pump, "
+            "and simulated-kernel metrics"
+        ),
+    )
+    xdp_adapter_parser.add_argument(
         "pcap", metavar="PCAP", help="classic pcap file to replay"
     )
 
@@ -4247,6 +4369,176 @@ def _run_xdp_replay(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_xdp_adapter(args: argparse.Namespace) -> int:
+    try:
+        ruleset = load_rules_file(args.rules)
+    except RuleError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(
+            f"error: cannot read rules file {args.rules}: {exc}",
+            file=sys.stderr,
+        )
+        return 1
+
+    gpu_name: str | None = None
+    if args.engine == "gpu":
+        try:
+            from .gpu import GpuUnavailableError, gpu_device_name
+
+            classifier: Any = GpuBatchClassifier(
+                ruleset, threads_per_block=args.threads
+            )
+        except ImportError as exc:
+            print(
+                f"error: GPU dependencies are not installed: {exc}",
+                file=sys.stderr,
+            )
+            return 2
+        except GpuUnavailableError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        gpu_name = gpu_device_name()
+        engine = "gpu-live"
+    else:
+        classifier = CpuBatchClassifier(ruleset)
+        engine = "cpu-live"
+
+    try:
+        frames = list(iter_pcap_frames_file(args.pcap))
+    except PcapError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(
+            f"error: cannot read pcap file {args.pcap}: {exc}",
+            file=sys.stderr,
+        )
+        return 1
+
+    try:
+        plan = XdpSocketPlan(
+            chunk_size=args.chunk_size,
+            chunk_count=args.chunks,
+            rx_ring_size=args.rx_ring_size,
+            tx_ring_size=args.tx_ring_size,
+        )
+        kernel = SimulatedXdpKernel(plan, [frame.data for frame in frames])
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        session = execute_xdp_socket(plan, syscall=kernel)
+    except (XdpExecError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    runtime_error: Exception | None = None
+    decisions: list[LiveDecision] = []
+    pump: XdpRingPump | None = None
+    source: XdpPumpSource | None = None
+    sink: XdpPumpSink | None = None
+    path: LivePath | None = None
+    try:
+        pump = XdpRingPump(session)
+        source = XdpPumpSource(pump, idle_polls=args.idle_polls)
+        verdict_path = (
+            VerdictShimPath(slots=args.verdict_map_slots)
+            if args.verdict_map_slots is not None
+            else None
+        )
+        sink = XdpPumpSink(source, verdict_path=verdict_path)
+        path = LivePath(
+            classifier,
+            max_inflight_batches=args.max_inflight,
+            max_consecutive_faults=args.quarantine_after,
+        )
+        decisions = run_xdp_adapter(
+            source,
+            sink,
+            path,
+            batch_size=args.batch_size,
+            max_polls=args.max_polls,
+        )
+    except (XdpAdapterError, XdpExecError, ValueError) as exc:
+        runtime_error = exc
+    close_error: XdpExecError | None = None
+    try:
+        session.close()
+    except XdpExecError as exc:
+        close_error = exc
+    if runtime_error is not None:
+        print(f"error: {runtime_error}", file=sys.stderr)
+        return 1
+    if close_error is not None:
+        print(f"error: {close_error}", file=sys.stderr)
+        return 1
+    assert pump is not None and source is not None
+    assert sink is not None and path is not None
+
+    source_stats = source.stats()
+    sink_metrics = sink.metrics()
+    pump_stats = pump.stats()
+    kernel_stats = kernel.to_dict()
+    live_metrics = path.metrics()
+
+    if args.json:
+        document = {
+            "engine": engine,
+            "gpu": gpu_name,
+            "pcap": args.pcap,
+            "rules": args.rules,
+            "batch_size": args.batch_size,
+            "max_polls": args.max_polls,
+            "idle_polls": args.idle_polls,
+            "closed": session.closed,
+            "source": source_stats,
+            "sink": sink_metrics,
+            "pump": pump_stats,
+            "kernel": kernel_stats,
+            **live_metrics,
+            "decisions": [decision.to_dict() for decision in decisions],
+        }
+        json.dump(document, sys.stdout, indent=2)
+        sys.stdout.write("\n")
+    else:
+        for decision in decisions:
+            print(format_live_decision_text(decision))
+        if decisions:
+            print()
+        for line in format_live_metrics_lines(live_metrics, gpu_name):
+            print(line)
+        print(
+            f"Adapter: {source_stats['frames_received']} frames received, "
+            f"{sink_metrics['adapter_transmitted']} transmitted, "
+            f"{sink_metrics['adapter_dropped_freed']} dropped/freed, "
+            f"{sink_metrics['adapter_tx_full_drops']} tx-full drops, "
+            f"{source_stats['receives']} receives, "
+            f"{source_stats['in_flight']} in flight"
+        )
+        print(
+            f"Pump: {pump_stats['rx_consumed']} RX consumed, "
+            f"{pump_stats['tx_submitted']} TX submitted, "
+            f"{pump_stats['completions_recycled']} completions recycled, "
+            f"{pump_stats['chunks_freed']} chunks freed, "
+            f"{pump_stats['free_chunks']} free / "
+            f"{pump_stats['owned_chunks']} owned"
+        )
+        print(
+            f"Simulated kernel: {kernel_stats['delivered']} delivered, "
+            f"{kernel_stats['tx_consumed']} TX consumed, "
+            f"{kernel_stats['completions_posted']} completions posted, "
+            f"{kernel_stats['kicks']} kicks, {kernel_stats['polls']} polls, "
+            f"closed {'yes' if kernel_stats['closed'] else 'no'}"
+        )
+        if sink_metrics["adapter_verdict_map_slots"]:
+            print(format_verdict_shim_line(sink_metrics, "adapter"))
+    sys.stdout.flush()
+    return 0
+
+
 def format_xdp_program_lines(document: dict[str, Any]) -> list[str]:
     lines = [
         f"XDP verdict program: {document['insn_count']} instructions, "
@@ -5567,6 +5859,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_ingest(args)
     if args.command == "xdp-replay":
         return _run_xdp_replay(args)
+    if args.command == "xdp-adapter":
+        return _run_xdp_adapter(args)
     if args.command == "xdp-apply":
         return _run_xdp_apply(args)
     if args.command == "bpf-plan":

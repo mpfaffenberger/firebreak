@@ -107,7 +107,9 @@ the fd and mappings are gone.
 
 The syscall boundary is injectable, so the layer is tested on Windows
 against a simulated kernel whose `mmap` returns real allocated `ctypes`
-buffers: tests write descriptors and UMEM addresses through the
+buffers (`firebreak.xdpsim.SimulatedXdpKernel` is the reusable version for
+the pump adapter and `firebreak xdp-adapter` CLI; see
+[xdp-adapter.md](xdp-adapter.md)): tests write descriptors and UMEM addresses through the
 `XdpRingBuffer` views attached by `ring()`, set `XDP_RING_NEED_WAKEUP` in
 mapped ring memory, record `sendto()`/`poll()` calls, and cover the ctypes
 wrapper with a fake libc, errno translation, argument validation, error
