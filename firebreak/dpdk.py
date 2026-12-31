@@ -826,6 +826,13 @@ class DpdkVerdictSink:
     A ``drop`` decision frees the mbuf immediately (the whole chain for a
     multi-segment frame).
 
+    ``tx_free_thresh`` (0 disables) keeps a headroom margin on the TX ring:
+    when the ring's free descriptor count is at or below the threshold
+    before a passed frame is enqueued, queued TX descriptors are drained
+    through the peer first and the drain is counted in
+    ``tx_headroom_drains``. This mirrors a DPDK TX ring configured with
+    ``tx_free_thresh`` and avoids letting the ring hit zero free slots.
+
     With a ``verdict_path`` (``xdpaction.VerdictShimPath``) each matched
     decision is first published into an XDP verdict map and applied through
     the kernel-side action shim, and enforcement follows the shim's
@@ -840,12 +847,31 @@ class DpdkVerdictSink:
         self,
         source: DpdkSource,
         verdict_path: VerdictShimPath | None = None,
+        *,
+        tx_free_thresh: int = 0,
     ) -> None:
+        if (
+            isinstance(tx_free_thresh, bool)
+            or not isinstance(tx_free_thresh, int)
+            or tx_free_thresh < 0
+        ):
+            raise ValueError(
+                "tx_free_thresh must be a non-negative integer, "
+                f"got {tx_free_thresh!r}"
+            )
+        tx_ring_size = source.port.tx.size
+        if tx_free_thresh >= tx_ring_size:
+            raise ValueError(
+                "tx_free_thresh must be smaller than the TX ring size "
+                f"({tx_ring_size}), got {tx_free_thresh}"
+            )
         self.source = source
         self.verdict_path = verdict_path
+        self.tx_free_thresh = tx_free_thresh
         self.transmitted = 0
         self.dropped_freed = 0
         self.tx_full_drops = 0
+        self.tx_headroom_drains = 0
         self.unmatched_decisions = 0
         self.logged = 0
         self.marked = 0
@@ -866,6 +892,12 @@ class DpdkVerdictSink:
             log = result.log
             mark = result.mark
         if passed:
+            if (
+                self.tx_free_thresh
+                and port.tx.free <= self.tx_free_thresh
+            ):
+                self.source.peer.poll_tx()
+                self.tx_headroom_drains += 1
             descriptor = DpdkDescriptor(mbuf, length)
             accepted = port.tx_burst([descriptor])
             if accepted == 0:
@@ -889,6 +921,7 @@ class DpdkVerdictSink:
             "dpdk_enforced_passed": self.transmitted,
             "dpdk_enforced_dropped": self.dropped_freed,
             "dpdk_tx_full_drops": self.tx_full_drops,
+            "dpdk_tx_headroom_drains": self.tx_headroom_drains,
             "dpdk_unmatched_decisions": self.unmatched_decisions,
             "dpdk_logged": self.logged,
             "dpdk_marked": self.marked,

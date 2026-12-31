@@ -688,7 +688,6 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     segmented (default behavior unchanged). Tested in `tests/test_dpdkqueue.py`
     and differentially on the RTX 3090 in `tests/test_gpu_dpdkqueue.py`. See
     [dpdk-multiqueue.md](dpdk-multiqueue.md).
-
 35. **Phase 4 AF_XDP UAPI ABI layer and socket setup plan
     (`firebreak.xdpabi`, `firebreak xdp-config`).** Implements the
     `include/uapi/linux/if_xdp.h` boundary a real AF_XDP adapter needs without
@@ -714,3 +713,19 @@ The initial target machine is Windows `Aureole` with an NVIDIA GeForce RTX 3090 
     `error: ...` on stderr for invalid configs. Tested in
     `tests/test_xdpabi.py` (51 tests); the full suite and RTX 3090 GPU tests
     also pass. See [xdp-abi.md](xdp-abi.md).
+
+36. **Phase 4 DPDK TX free-threshold headroom draining
+    (`firebreak.dpdk`, `firebreak.dpdkqueue`).** `DpdkVerdictSink` and
+    `DpdkQueueVerdictSink` accept `tx_free_thresh` (default 0, disabled;
+    validated as a non-negative int smaller than the TX ring size). When
+    set, a passed frame that finds at most that many free slots on its TX
+    ring first drains queued TX descriptors through the peer and increments
+    `tx_headroom_drains`, so the ring keeps headroom instead of hitting zero
+    free descriptors and relying on the reactive full-ring retry. New
+    metrics `dpdk_tx_headroom_drains` and `dpdk_mq_tx_headroom_drains`
+    (`firebreak_dpdk_tx_headroom_drains_total`,
+    `firebreak_dpdk_mq_tx_headroom_drains_total`) are exported by
+    `dpdk_model_metrics`/`dpdk_queue_model_metrics`; `dpdk-replay` and
+    `dpdk-mq-replay` add `--tx-free-thresh N` and a `, N tx headroom drains`
+    text suffix when nonzero. Tested in `tests/test_dpdk_headroom.py`.
+    See [dpdk.md](dpdk.md) and [dpdk-multiqueue.md](dpdk-multiqueue.md).
