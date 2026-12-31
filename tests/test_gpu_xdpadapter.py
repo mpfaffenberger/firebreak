@@ -10,11 +10,14 @@ the CPU reference over the same ring memory:
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 np = pytest.importorskip("numpy")
 
 from firebreak.gpu import gpu_device_name  # noqa: E402
+from firebreak.cli import main  # noqa: E402
 from firebreak.livepath import (  # noqa: E402
     CpuBatchClassifier,
     GpuBatchClassifier,
@@ -28,6 +31,7 @@ from tests.test_xdpadapter import (  # noqa: E402
     sample_payloads,
 )
 from tests.test_xdppump import RULES  # noqa: E402
+from tests import pcapgen  # noqa: E402
 
 GPU_REASON = "CUDA GPU or Numba CUDA toolchain unavailable"
 requires_gpu = pytest.mark.skipif(
@@ -165,3 +169,80 @@ def test_gpu_pump_adapter_verdict_shim_matches_cpu_reference():
         assert entry == cpu_shim.verdict_map.get(index)
         assert entry.frame == index
         assert entry.generation == generation
+
+
+@requires_gpu
+def test_gpu_xdp_adapter_cli_matches_cpu_reference(tmp_path, capsys):
+    device = gpu_device_name()
+    assert device
+    assert "RTX 3090" in device
+    rules_path = tmp_path / "rules.yaml"
+    rules_path.write_text(RULES, encoding="utf-8")
+    payloads = sample_payloads()
+    pcap_path = tmp_path / "sample.pcap"
+    pcap_path.write_bytes(
+        pcapgen.pcap(
+            [
+                (1700000000, index + 1, payload)
+                for index, payload in enumerate(payloads)
+            ]
+        )
+    )
+    common = [
+        "--rules",
+        str(rules_path),
+        "--batch-size",
+        "4",
+        "--chunks",
+        "8",
+        "--rx-ring-size",
+        "4",
+        "--tx-ring-size",
+        "4",
+        "--json",
+        str(pcap_path),
+    ]
+    rc = main(["xdp-adapter", "--engine", "cpu", *common])
+    cpu_doc = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    rc = main(["xdp-adapter", "--engine", "gpu", *common])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.err == ""
+    gpu_doc = json.loads(captured.out)
+    assert gpu_doc["engine"] == "gpu-live"
+    assert gpu_doc["gpu"] == device
+    assert gpu_doc["decisions"] == cpu_doc["decisions"]
+    assert [d["action"] for d in gpu_doc["decisions"]] == [
+        "pass",
+        "drop",
+        "pass",
+        "pass",
+        "drop",
+    ]
+    for key in (
+        "packets",
+        "passed",
+        "dropped",
+        "logged",
+        "marked",
+        "unparsed_frames",
+        "fault_batches",
+    ):
+        assert gpu_doc[key] == cpu_doc[key], key
+    assert gpu_doc["sink"] == cpu_doc["sink"]
+    assert gpu_doc["source"] == cpu_doc["source"]
+    for key in (
+        "delivered",
+        "tx_consumed",
+        "completions_posted",
+        "captured_tx_frames",
+        "captured_tx_bytes",
+        "closed",
+    ):
+        assert gpu_doc["kernel"][key] == cpu_doc["kernel"][key], key
+    assert gpu_doc["pump"]["rx_consumed"] == cpu_doc["pump"]["rx_consumed"] == 5
+    assert gpu_doc["pump"]["tx_submitted"] == cpu_doc["pump"]["tx_submitted"] == 3
+    assert gpu_doc["pump"]["completions_recycled"] == 3
+    assert gpu_doc["pump"]["chunks_freed"] == 2
+    assert gpu_doc["closed"] is True

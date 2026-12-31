@@ -156,7 +156,10 @@ transmits with one completion-recycle retry then fails closed, drop
 releases the chunk), and `run_xdp_adapter` drives `LivePath` over
 them; `XdpPumpSink` can also route each decision through the kernel
 verdict map and action shim (`verdict_path=...`, `adapter_verdict_*`
-counters); see [docs/xdp-adapter.md](docs/xdp-adapter.md).
+counters); the adapter can also be replayed from the CLI over a reusable
+simulated kernel (`firebreak.xdpsim.SimulatedXdpKernel`, `firebreak
+xdp-adapter`) with CPU or RTX 3090 GPU classification; see
+[docs/xdp-adapter.md](docs/xdp-adapter.md).
 The DPDK bring-up planner (`firebreak.dpdkinit`, `firebreak dpdk-plan`)
 validates EAL argv, mempool sizing, port offloads/RSS/queues, and renders the
 ordered ethdev bring-up steps; see [docs/dpdk-init.md](docs/dpdk-init.md).
@@ -347,7 +350,8 @@ Optional editable install: `python -m pip install -e .[dev]` (provides the `fire
 - [AF_XDP pump adapter](docs/xdp-adapter.md) — Phase 4 `XdpPumpSource` /
   `XdpPumpSink` / `run_xdp_adapter`: wiring the ring pump to the ingest
   `FrameSource`/`VerdictSink` contract and `LivePath`, with TX fail-closed
-  handling, an optional kernel verdict-shim path, and CPU/RTX 3090 tests.
+  handling, an optional kernel verdict-shim path, CPU/RTX 3090 tests, the
+  simulated kernel, and the `firebreak xdp-adapter` CLI.
 - [DPDK model](docs/dpdk.md) — Phase 4 DPDK mbuf pool, RX/TX burst
   descriptor rings, partial bursts, fail-closed verdict sink, and
   `firebreak dpdk-replay`.

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ctypes
-from collections import deque
 
 import pytest
 
@@ -12,18 +11,11 @@ from firebreak.pcap import RawFrame
 from firebreak.rules import parse_rules_text
 from firebreak.xdp import XdpPeer, XdpSocket
 from firebreak.xdpabi import (
-    AF_XDP,
-    SOL_XDP,
     XDP_COPY,
-    XDP_MMAP_OFFSETS,
-    XDP_UMEM_REG,
     XdpDescriptor,
-    XdpRingBuffer,
     XdpSocketPlan,
-    pack_mmap_offsets,
-    reference_mmap_offsets,
-    unpack_umem_reg,
 )
+from firebreak.xdpsim import SimulatedXdpKernel
 from firebreak.xdpexec import (
     XdpExecError,
     XdpSyscallError,
@@ -65,189 +57,8 @@ def make_plan(**overrides):
     return XdpSocketPlan(**options)
 
 
-class FakeRingKernel:
-    """Simulated Linux AF_XDP kernel with real ring and UMEM memory.
-
-    ``execute_xdp_socket`` performs the setup into real ctypes buffers (the
-    UMEM plus one buffer per ``mmap``ed ring), and the pump then drives those
-    buffers the way libxdp does: each ``sendto`` kick drains the TX ring
-    (posting completions) and takes FILL addresses to deliver pending frames
-    on the RX ring, and ``poll`` reports RX/completion readiness.
-    """
-
-    def __init__(self, plan, frames=(), *, offsets=None):
-        self.plan = plan
-        self.offsets = (
-            offsets if offsets is not None else reference_mmap_offsets(2)
-        )
-        self.getsockopt_payload = pack_mmap_offsets(self.offsets)
-        self.regions = {
-            region.offset: region
-            for region in plan.mmap_regions(self.offsets)
-        }
-        self.fd = None
-        self.next_fd = 31
-        self.umem_addr = 0
-        self.umem_length = plan.umem_length
-        self.buffers = {}
-        self.mappings = {}
-        self.kernel_rings = {}
-        self.calls = []
-        self.pending = deque(bytes(frame) for frame in frames)
-        self.captured_tx = []
-        self.tx_descriptors = []
-        self.delivered = 0
-        self.tx_consumed = 0
-        self.completions_posted = 0
-        self.kicks = 0
-        self.polls = 0
-        self.poll_timeouts = 0
-        self.auto_service = True
-        self._pending_completions = deque()
-        self.closed = False
-
-    # -- setup boundary ----------------------------------------------------
-
-    def socket(self, domain, sock_type, protocol):
-        assert (domain, sock_type, protocol) == (AF_XDP, 3, 0)
-        self.fd = self.next_fd
-        self.calls.append(("socket", self.fd))
-        return self.fd
-
-    def setsockopt(self, fd, level, option, payload):
-        assert fd == self.fd
-        assert level == SOL_XDP
-        if option == XDP_UMEM_REG:
-            self.umem_addr = unpack_umem_reg(bytes(payload)).addr
-        self.calls.append(("setsockopt", option))
-
-    def getsockopt(self, fd, level, option, length):
-        assert fd == self.fd
-        assert level == SOL_XDP
-        assert option == XDP_MMAP_OFFSETS
-        assert length == len(self.getsockopt_payload)
-        return self.getsockopt_payload
-
-    def mmap(self, addr, length, prot, flags, fd, offset):
-        assert addr == 0
-        assert fd == self.fd
-        region = self.regions[offset]
-        name = region.name
-        buffer = (ctypes.c_ubyte * length)()
-        address = ctypes.addressof(buffer)
-        self.buffers[name] = buffer
-        self.mappings[name] = (address, length)
-        entries = (
-            self.plan.rx_ring_size
-            if name in ("rx", "fill")
-            else self.plan.tx_ring_size
-        )
-        kind = "addr" if name in ("fill", "completion") else "desc"
-        self.kernel_rings[name] = XdpRingBuffer(
-            memoryview(buffer),
-            entries,
-            getattr(self.offsets, name),
-            kind=kind,
-            name=f"{name}-kernel",
-        )
-        self.calls.append(("mmap", name, length))
-        return address
-
-    def munmap(self, addr, length):
-        self.calls.append(("munmap", addr, length))
-
-    def bind(self, fd, address):
-        assert fd == self.fd
-        self.calls.append(("bind", len(bytes(address))))
-
-    def close(self, fd):
-        assert fd == self.fd
-        self.calls.append(("close", fd))
-        self.closed = True
-
-    # -- packet I/O boundary -----------------------------------------------
-
-    def poll(self, fd, events, timeout_ms):
-        assert fd == self.fd
-        self.polls += 1
-        self.calls.append(("poll", fd, events, timeout_ms))
-        if self.ready():
-            return events & POLLIN
-        self.poll_timeouts += 1
-        return 0
-
-    def sendto(self, fd, payload, flags, address=None):
-        assert fd == self.fd
-        assert bytes(payload) == b""
-        assert address is None
-        self.calls.append(("sendto", fd, flags))
-        self.kicks += 1
-        if self.auto_service:
-            self.service()
-        return 0
-
-    def ready(self):
-        return (
-            self.kernel_rings["rx"].available > 0
-            or self.kernel_rings["completion"].available > 0
-            or (
-                bool(self.pending)
-                and self.kernel_rings["fill"].available > 0
-            )
-        )
-
-    def service(self):
-        self._drain_tx()
-        self._deliver()
-
-    def _drain_tx(self):
-        ring = self.kernel_rings["tx"]
-        start, count = ring.peek(ring.entries)
-        if count == 0:
-            return
-        descriptors = ring.read_descs(start, count)
-        ring.release(count)
-        for descriptor in descriptors:
-            payload = ctypes.string_at(
-                self.umem_addr + descriptor.addr, descriptor.length
-            )
-            self.tx_descriptors.append(descriptor)
-            self.captured_tx.append(payload)
-            self.tx_consumed += 1
-            self._pending_completions.append(descriptor.addr)
-        self._flush_completions()
-
-    def _flush_completions(self):
-        ring = self.kernel_rings["completion"]
-        while self._pending_completions and ring.free > 0:
-            start = ring.reserve(1)
-            if start is None:
-                break
-            ring.write_addrs(start, [self._pending_completions.popleft()])
-            ring.submit(1)
-            self.completions_posted += 1
-
-    def _deliver(self):
-        fill = self.kernel_rings["fill"]
-        rx = self.kernel_rings["rx"]
-        while self.pending and rx.free > 0:
-            start, count = fill.peek(1)
-            if count == 0:
-                break
-            addresses = fill.read_addrs(start, count)
-            fill.release(count)
-            addr = addresses[0]
-            data = self.pending.popleft()
-            rx_start = rx.reserve(1)
-            if rx_start is None:
-                raise AssertionError("RX ring unexpectedly full")
-            ctypes.memmove(self.umem_addr + addr, data, len(data))
-            rx.write_descs(
-                rx_start,
-                [XdpDescriptor(addr=addr, length=len(data), options=0)],
-            )
-            rx.submit(1)
-            self.delivered += 1
+# Production simulated AF_XDP kernel reference model.
+FakeRingKernel = SimulatedXdpKernel
 
 
 def make_pump(frames=(), *, auto_service=True, **plan_overrides):

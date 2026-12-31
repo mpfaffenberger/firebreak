@@ -127,7 +127,9 @@ Options match `xdp-config`: `--ifindex N`, `--queue N`, `--chunk-size N`,
 ## Testing on the RTX 3090 host
 
 The syscall boundary is injectable, so the executor is tested on Windows with
-a simulated kernel: the tests decode `xdp_umem_reg` from each setsockopt
+a simulated kernel (`firebreak.xdpsim.SimulatedXdpKernel` packages a
+reusable one for the pump adapter and `firebreak xdp-adapter` CLI; see
+[xdp-adapter.md](xdp-adapter.md)): the tests decode `xdp_umem_reg` from each setsockopt
 payload, read the patched UMEM memory through `ctypes`, return a packed
 `xdp_mmap_offsets` payload from `getsockopt`, records mmap offsets and bind bytes, and tracks unmaps/fd
 closes. `tests/test_xdpexec.py` covers the ctypes wrapper (fake libc, errno
