@@ -267,7 +267,8 @@ fn usage() needs { std.sys.Stdio } {
        firebreak xdp-program [--map-fd FD] [--map-slots N] [--generation N] [--output FILE] [--json]
        firebreak xdp-exec --dry-run [--ifindex N] [--queue N] [--chunk-size N] [--chunks N] [--headroom N] [--rx-ring-size N] [--tx-ring-size N] [--umem-addr ADDR] [--page-size N] [--bind-flags FLAGS] [--shared-umem-fd FD] [--umem-flags FLAGS] [--tx-metadata-len N] [--umem-reg-version 1|2] [--query-statistics] [--query-options] [--json]
        firebreak xdp-verify [--program FILE] [--map-fd FD] [--map-slots N] [--generation N] [--expect-map-fd FD] [--value-size N] [--max-insns N] [--allow-return LIST] [--json]
-       firebreak xdp-load [--ifindex N] [--map-slots N] [--generation N] [--map-flags FLAGS] [--map-name NAME] [--license TEXT] [--prog-name NAME] [--prog-flags FLAGS] [--dry-run] [--verify] [--json]"
+       firebreak xdp-load [--ifindex N] [--map-slots N] [--generation N] [--map-flags FLAGS] [--map-name NAME] [--license TEXT] [--prog-name NAME] [--prog-flags FLAGS] [--dry-run] [--verify] [--json]
+       firebreak xdp-apply --rules RULES.yaml [--engine cpu] [--batch-size N] [--map-slots N] [--max-inflight N] [--quarantine-after N] [--threads N] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAP"
     )
 }
 
@@ -2947,6 +2948,9 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, s
     if args[0] == "xdp-load" {
         return run_xdp_load(args)?
     }
+    if args[0] == "xdp-apply" {
+        return run_xdp_apply(args)?
+    }
     if args[0] != "pcap" {
         usage()
         return 2u8
@@ -4125,6 +4129,348 @@ fn run_live_apply(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
         render_live_json(path, pcap_file, rules_file, batch_size, decisions)
     } else {
         render_live_text(path, decisions, spec_count > 0u64)
+    }
+    std.sys.Stdio.write_out(text) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "failed to write output",
+            code: 1u8,
+        },
+    }
+    0u8
+}
+
+/// `firebreak xdp-apply`: replay a pcap through the modelled XDP verdict map
+/// and fail-closed action shim, ported from `firebreak.cli._run_xdp_apply`.
+fn run_xdp_apply(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { CliError } {
+    let rules_path: Option<str> = .None
+    let pcap_path: Option<str> = .None
+    let want_json: bool = false
+    let batch_size: u64 = 256u64
+    let map_slots: u64 = DEFAULT_MAP_SLOTS
+    let max_inflight: u64 = 4u64
+    let quarantine_after: Option<u64> = .None
+    let prometheus_path: Option<str> = .None
+    let dashboard_path: Option<str> = .None
+    let otlp_path: Option<str> = .None
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--rules" || arg == "-r" || arg.starts_with("--rules=") || (arg.starts_with("-r") && arg.len() > 2u64) {
+            let value: str = ""
+            if arg.starts_with("--rules=") {
+                value = arg[8u64..arg.len()].clone()
+            } else if arg == "--rules" || arg == "-r" {
+                if i + 1u64 >= args.len() {
+                    usage()
+                    return 2u8
+                }
+                let next_value: str = args[i + 1u64]
+                if next_value.len() > 1u64 && next_value.byte(0) == '-' {
+                    usage()
+                    return 2u8
+                }
+                i += 1u64
+                value = args[i].clone()
+            } else {
+                value = arg[2u64..arg.len()].clone()
+            }
+            rules_path = .Some(value)
+        } else if arg == "--engine" || arg.starts_with("--engine=") {
+            let value: str = ""
+            if arg.starts_with("--engine=") {
+                value = arg[9u64..arg.len()].clone()
+            } else {
+                if i + 1u64 >= args.len() {
+                    usage()
+                    return 2u8
+                }
+                let next_value: str = args[i + 1u64]
+                if next_value.len() > 1u64 && next_value.byte(0) == '-' {
+                    usage()
+                    return 2u8
+                }
+                i += 1u64
+                value = args[i].clone()
+            }
+            if value == "gpu" {
+                fail CliError {
+                    msg: "GPU engine is not available in the Blood port; use --engine cpu",
+                    code: 2u8,
+                }
+            }
+            if value != "cpu" {
+                fail CliError {
+                    msg: "argument --engine: invalid choice: '${value}' (choose from 'cpu', 'gpu')",
+                    code: 2u8,
+                }
+            }
+        } else if arg == "--batch-size" || arg.starts_with("--batch-size=") {
+            let value: str = ""
+            if arg.starts_with("--batch-size=") {
+                value = arg[13u64..arg.len()].clone()
+            } else {
+                if i + 1u64 >= args.len() {
+                    usage()
+                    return 2u8
+                }
+                let next_value: str = args[i + 1u64]
+                if next_value.len() > 1u64 && next_value.byte(0) == '-' {
+                    usage()
+                    return 2u8
+                }
+                i += 1u64
+                value = args[i].clone()
+            }
+            batch_size = parse_live_positive(value, "--batch-size")?
+        } else if arg == "--map-slots" || arg.starts_with("--map-slots=") {
+            let value: str = ""
+            if arg.starts_with("--map-slots=") {
+                value = arg[12u64..arg.len()].clone()
+            } else {
+                if i + 1u64 >= args.len() {
+                    usage()
+                    return 2u8
+                }
+                let next_value: str = args[i + 1u64]
+                if next_value.len() > 1u64 && next_value.byte(0) == '-' {
+                    usage()
+                    return 2u8
+                }
+                i += 1u64
+                value = args[i].clone()
+            }
+            map_slots = parse_live_positive(value, "--map-slots")?
+        } else if arg == "--max-inflight" || arg.starts_with("--max-inflight=") {
+            let value: str = ""
+            if arg.starts_with("--max-inflight=") {
+                value = arg[15u64..arg.len()].clone()
+            } else {
+                if i + 1u64 >= args.len() {
+                    usage()
+                    return 2u8
+                }
+                let next_value: str = args[i + 1u64]
+                if next_value.len() > 1u64 && next_value.byte(0) == '-' {
+                    usage()
+                    return 2u8
+                }
+                i += 1u64
+                value = args[i].clone()
+            }
+            max_inflight = parse_live_positive(value, "--max-inflight")?
+        } else if arg == "--quarantine-after" || arg.starts_with("--quarantine-after=") {
+            let value: str = ""
+            if arg.starts_with("--quarantine-after=") {
+                value = arg[19u64..arg.len()].clone()
+            } else {
+                if i + 1u64 >= args.len() {
+                    usage()
+                    return 2u8
+                }
+                let next_value: str = args[i + 1u64]
+                if next_value.len() > 1u64 && next_value.byte(0) == '-' {
+                    usage()
+                    return 2u8
+                }
+                i += 1u64
+                value = args[i].clone()
+            }
+            quarantine_after = .Some(parse_live_positive(value, "--quarantine-after")?)
+        } else if arg == "--threads" || arg.starts_with("--threads=") {
+            let value: str = ""
+            if arg.starts_with("--threads=") {
+                value = arg[10u64..arg.len()].clone()
+            } else {
+                if i + 1u64 >= args.len() {
+                    usage()
+                    return 2u8
+                }
+                let next_value: str = args[i + 1u64]
+                if next_value.len() > 1u64 && next_value.byte(0) == '-' {
+                    usage()
+                    return 2u8
+                }
+                i += 1u64
+                value = args[i].clone()
+            }
+            let _threads: u64 = parse_live_positive(value, "--threads")?
+        } else if arg == "--prometheus" || arg.starts_with("--prometheus=") {
+            let value: str = ""
+            if arg.starts_with("--prometheus=") {
+                value = arg[13u64..arg.len()].clone()
+            } else {
+                if i + 1u64 >= args.len() {
+                    usage()
+                    return 2u8
+                }
+                let next_value: str = args[i + 1u64]
+                if next_value.len() > 1u64 && next_value.byte(0) == '-' {
+                    usage()
+                    return 2u8
+                }
+                i += 1u64
+                value = args[i].clone()
+            }
+            prometheus_path = .Some(value)
+        } else if arg == "--dashboard" || arg.starts_with("--dashboard=") {
+            let value: str = ""
+            if arg.starts_with("--dashboard=") {
+                value = arg[12u64..arg.len()].clone()
+            } else {
+                if i + 1u64 >= args.len() {
+                    usage()
+                    return 2u8
+                }
+                let next_value: str = args[i + 1u64]
+                if next_value.len() > 1u64 && next_value.byte(0) == '-' {
+                    usage()
+                    return 2u8
+                }
+                i += 1u64
+                value = args[i].clone()
+            }
+            dashboard_path = .Some(value)
+        } else if arg == "--otlp-file" || arg.starts_with("--otlp-file=") {
+            let value: str = ""
+            if arg.starts_with("--otlp-file=") {
+                value = arg[12u64..arg.len()].clone()
+            } else {
+                if i + 1u64 >= args.len() {
+                    usage()
+                    return 2u8
+                }
+                let next_value: str = args[i + 1u64]
+                if next_value.len() > 1u64 && next_value.byte(0) == '-' {
+                    usage()
+                    return 2u8
+                }
+                i += 1u64
+                value = args[i].clone()
+            }
+            otlp_path = .Some(value)
+        } else if arg == "--json" {
+            want_json = true
+        } else if arg.len() > 1u64 && arg.byte(0) == '-' {
+            usage()
+            return 2u8
+        } else if pcap_path is .None {
+            pcap_path = .Some(arg.clone())
+        } else {
+            usage()
+            return 2u8
+        }
+        i += 1u64
+    }
+
+    let .Some(rules_file) = rules_path else {
+        usage()
+        return 2u8
+    }
+    let .Some(pcap_file) = pcap_path else {
+        usage()
+        return 2u8
+    }
+
+    let rules_text: str = std.sys.Fs.read_text(rules_file) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "cannot read rules file ${rules_file}",
+            code: 1u8,
+        },
+        std.Malformed { .. } => fail CliError {
+            msg: "rules file ${rules_file} is not valid UTF-8",
+            code: 1u8,
+        },
+    }
+    let ruleset: RuleSet = parse_rules_text(rules_text, rules_file) catch {
+        RuleError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+
+    let data: Vec<u8> = std.sys.Fs.read(pcap_file) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "cannot read pcap file ${pcap_file}",
+            code: 1u8,
+        },
+    }
+    let packets: Vec<Packet> = parse_pcap_bytes(data) catch {
+        PcapError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+
+    let map: XdpVerdictMap = XdpVerdictMap.new(map_slots) catch {
+        XdpActionError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    let sink: VerdictMapSink = VerdictMapSink.new(0u64)
+    let shim: XdpActionShim = XdpActionShim.new()
+    let path: LivePath = new_live_path(move ruleset, max_inflight, quarantine_after)
+    let results: Vec<XdpActionResult> = run_xdp_actions(
+        mut path,
+        move packets,
+        batch_size,
+        mut map,
+        mut sink,
+        mut shim,
+    ) catch {
+        XdpActionError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    let metrics: XdpActionMetrics = xdp_action_metrics(map, sink, shim)
+
+    let need_export: bool = prometheus_path is .Some(_)
+        || dashboard_path is .Some(_)
+        || otlp_path is .Some(_)
+    if need_export {
+        let samples: Vec<Metric> = live_path_metrics(path, LIVE_ENGINE, .None)
+        let action_samples: Vec<Metric> = xdp_action_model_metrics(metrics, LIVE_ENGINE)
+        std.Vec.append_move(mut samples, move action_samples)
+        if prometheus_path is .Some(prom_file) {
+            if prom_file.len() > 0u64 {
+                let body: str = render_prometheus(samples)
+                std.sys.write_text(prom_file, body) catch {
+                    std.sys.IoError { .. } => fail CliError {
+                        msg: "cannot write metrics file ${prom_file}",
+                        code: 1u8,
+                    },
+                }
+            }
+        }
+        if dashboard_path is .Some(dash_file) {
+            if dash_file.len() > 0u64 {
+                let now_ns: i64 = std.time.wall_ns()
+                let stamp: std.time.Timestamp = std.time.Timestamp { ns: now_ns }
+                let generated_at: str = std.time.format_civil(
+                    std.time.utc(stamp),
+                    "%Y-%m-%d %H:%M:%S UTC",
+                )
+                let html: str = render_dashboard(
+                    samples,
+                    "Firebreak live path",
+                    .Some(generated_at),
+                )
+                std.sys.write_text(dash_file, html) catch {
+                    std.sys.IoError { .. } => fail CliError {
+                        msg: "cannot write dashboard file ${dash_file}",
+                        code: 1u8,
+                    },
+                }
+            }
+        }
+        if otlp_path is .Some(otlp_out) {
+            if otlp_out.len() > 0u64 {
+                let now_ns: i64 = std.time.wall_ns()
+                let body: str = render_otlp_json(samples, now_ns.to_u64())
+                body.push("\n")
+                std.sys.write_text(otlp_out, body) catch {
+                    std.sys.IoError { .. } => fail CliError {
+                        msg: "cannot write OTLP file ${otlp_out}",
+                        code: 1u8,
+                    },
+                }
+            }
+        }
+    }
+
+    let text: str = if want_json {
+        render_xdp_apply_json(path, pcap_file, rules_file, batch_size, results, metrics)
+    } else {
+        render_xdp_apply_text(path, results, metrics)
     }
     std.sys.Stdio.write_out(text) catch {
         std.sys.IoError { .. } => fail CliError {
