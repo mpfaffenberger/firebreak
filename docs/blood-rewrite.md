@@ -1364,15 +1364,62 @@ wrong `value_size`). Missing program files report the same exit code with
 the same `cannot read program file <path>` prefix (the Python reference
 appends the OSError text). Blood unit tests in `blood/xdpverify_tests.blood`
 cover the action-name/list contract, result summaries and reports, and the
-main rejection reasons. `xdp-load --verify` wiring remains a follow-up
-because `xdp-load` is not ported to Blood yet; `verify_xdp_instructions` is
-exported for that caller.
+main rejection reasons. `xdp-load --verify` wiring landed in Phase 4o below;
+`verify_xdp_instructions` remains exported for that caller.
+
+## Phase 4o - `firebreak xdp-load --dry-run` XDP verdict program load planner (done)
+
+Ported the offline `build_program_load` / `describe_xdp_program_load` planner
+and the `firebreak xdp-load --dry-run` CLI to `blood/xdpload.blood` and
+`blood/xdpload_tests.blood`:
+
+- `build_program_load`: the 23-instruction verdict program template
+  (`build_verdict_program(0, map_slots, generation)`) paired with its
+  `BpfXdpLoadPlan` (`value_size == 16`, program bytes, license, map/prog names,
+  flags, ifindex)
+- `describe_xdp_program_load`: the `describe_bpf_load` document plus the
+  inserted `patch map_fd into BPF_PSEUDO_MAP_FD instruction(s)` fd-flow step,
+  `generation`, `program.map_fd_placeholder`, `program.disassembly`, the
+  `map_fd_patch` record (`ld_map` / `BPF_PSEUDO_MAP_FD ldimm64`), and, with
+  `verify=True`, `verification` from `verify_verdict_program` on the template
+  program expecting placeholder map fd 0
+- `firebreak xdp-load [--ifindex N] [--map-slots N] [--generation N]
+  [--map-flags FLAGS] [--map-name NAME] [--license TEXT] [--prog-name NAME]
+  [--prog-flags FLAGS] [--dry-run] [--verify] [--json]` in `blood/main.blood`:
+  dry-run text report (load header, map/program/link lines, map-fd patch,
+  fd flow, syscall preview, disassembly, optional `Verification: passed` block)
+  and pretty `--json` document with Python key order, `--flag=value` forms,
+  and exit 2 with `error: ...` on validation/verification failures. On
+  non-Linux hosts a non-dry-run invocation reports Python's
+  `bpf() syscalls require Linux ...` error; elsewhere it reports that live
+  loading is not ported yet.
+
+Parity verification:
+
+- `blood/parity/make_xdp_load_fixtures.py` writes `blood/fixtures/xdp-load.*`
+  from the Python oracle; `tests/test_blood_xdpload.py` checks byte-identical
+  (LF-normalized) text and `--json` stdout plus validation error exit codes
+  and messages
+- `blood/xdpload_tests.blood` covers `build_program_load`, the default and
+  `--verify` documents, both renderers and the validation error messages in
+  memory
+- `blood check`, `blood test`, `blood lint` and `blood build firebreak.main`
+  pass
+
+Known scope differences for the xdp-load slice:
+
+- the live `load_xdp_program` / `XdpProgramSession` path (`bpf()` syscalls,
+  runtime map-fd patching, verdict publication and lookup,
+  `ProgramVerdictPath` / `ReloadableProgramVerdictPath`) stays Python-only;
+  the Blood port is the dry-run planner
+- usage/argparse preamble wording differs from Python while exit codes, empty
+  stdout and `error: ...` message bodies match
 
 ## Next Blood slices
 
 1. `scan --engine gpu`, `--serve` / `--otlp-endpoint` exporter modes and the GPU stream path
 2. `live-apply --serve` / `--otlp-endpoint` exporters, `ingest --serve` / `--engine gpu` / threaded pipeline
 3. Executor models and the GPU batch path (`live-apply --engine gpu`, `gpu-parse`, `gpu-classify`, `gpu-bench`, `bench`)
-4. Remaining CPU planner CLIs (`dpdk-exec`, `xdp-load`, ...) and the AF_XDP ring buffer view (`XdpRingBuffer`)
+4. Remaining CPU planner CLIs (`dpdk-exec`, ...) and the AF_XDP ring buffer view (`XdpRingBuffer`)
 
 Until parity is reached the Python tests and benchmarks remain the source of truth for the README.
