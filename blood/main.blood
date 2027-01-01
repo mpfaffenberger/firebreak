@@ -269,6 +269,7 @@ fn usage() needs { std.sys.Stdio } {
        firebreak xdp-verify [--program FILE] [--map-fd FD] [--map-slots N] [--generation N] [--expect-map-fd FD] [--value-size N] [--max-insns N] [--allow-return LIST] [--json]
        firebreak xdp-load [--ifindex N] [--map-slots N] [--generation N] [--map-flags FLAGS] [--map-name NAME] [--license TEXT] [--prog-name NAME] [--prog-flags FLAGS] [--dry-run] [--verify] [--json]
        firebreak xdp-apply --rules RULES.yaml [--engine cpu] [--batch-size N] [--map-slots N] [--max-inflight N] [--quarantine-after N] [--threads N] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAP
+       firebreak xdp-replay --rules RULES.yaml [--engine cpu] [--batch-size N] [--ring-capacity N] [--max-inflight N] [--quarantine-after N] [--verdict-map-slots N] [--chunk-size N] [--chunks N] [--rx-ring-size N] [--tx-ring-size N] [--threads N] [--json] PCAP
        firebreak dpdk-exec [--lcores L] [--channels N] [--socket-mem MB] [--prefix P] [--iova-mode pa|va] [--hugepage-dir DIR] [--allow-device BDF]... [--block-device BDF]... [--vdev DEV]... [--no-huge] [--log-level LVL]
                            [--mempool-name NAME] [--mbufs N] [--mbuf-cache N] [--data-room N] [--mbuf-priv N] [--mempool-socket ID] [--port N] [--mtu N] [--promiscuous]
                            [--rx-queues N] [--tx-queues N] [--rx-desc N] [--tx-desc N] [--rx-offloads FLAGS] [--tx-offloads FLAGS] [--rss] [--rss-hash FLAGS] [--rss-key HEX] [--port-socket ID]
@@ -2961,6 +2962,9 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, s
     }
     if args[0] == "dpdk-replay" {
         return run_dpdk_replay(args)?
+    }
+    if args[0] == "xdp-replay" {
+        return run_xdp_replay(args)?
     }
     if args[0] != "pcap" {
         usage()
@@ -5848,5 +5852,306 @@ pub fn run_bpf_info(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { CliErr
         render_bpf_info_text(doc)
     }
     write_stdout("${text_out}\n")?
+    0u8
+}
+
+struct XrFlagValue {
+    pub value: Option<str>
+    pub next_i: u64
+}
+
+fn xr_long_value(args: Vec<str>, i: u64, arg: str, flag: str) -> XrFlagValue {
+    let prefix: str = "${flag}="
+    if arg.starts_with(prefix) {
+        return XrFlagValue {
+            value: .Some(arg[flag.len() + 1u64..arg.len()].clone()),
+            next_i: i + 1u64,
+        }
+    }
+    if arg == flag {
+        if i + 1u64 >= args.len() {
+            return XrFlagValue { value: .None, next_i: i + 1u64 }
+        }
+        let next_value: str = args[i + 1u64]
+        if next_value.len() > 1u64 && next_value.byte(0) == '-' {
+            return XrFlagValue { value: .None, next_i: i + 1u64 }
+        }
+        return XrFlagValue { value: .Some(next_value.clone()), next_i: i + 2u64 }
+    }
+    XrFlagValue { value: .None, next_i: i }
+}
+
+/// `firebreak xdp-replay`: replay a pcap through the modelled AF_XDP
+/// UMEM/ring path, ported from `firebreak.cli._run_xdp_replay` (CPU engine;
+/// the `--serve`/`--otlp-endpoint` exporter modes are not ported yet).
+fn run_xdp_replay(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let rules_path: Option<str> = .None
+    let pcap_path: Option<str> = .None
+    let want_json: bool = false
+    let batch_size: u64 = 256u64
+    let ring_capacity: u64 = 1024u64
+    let max_inflight: u64 = 4u64
+    let quarantine_after: Option<u64> = .None
+    let verdict_map_slots: Option<u64> = .None
+    let chunk_size: u64 = XDP_DEFAULT_CHUNK_SIZE
+    let chunks: u64 = XDP_DEFAULT_CHUNK_COUNT
+    let rx_ring_size: u64 = XDP_DEFAULT_RX_RING_SIZE
+    let tx_ring_size: u64 = XDP_DEFAULT_TX_RING_SIZE
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--rules" || arg == "-r" || arg.starts_with("--rules=") || (arg.starts_with("-r") && arg.len() > 2u64) {
+            let value: str = ""
+            if arg.starts_with("--rules=") {
+                value = arg[8u64..arg.len()].clone()
+                i += 1u64
+            } else if arg == "--rules" || arg == "-r" {
+                if i + 1u64 >= args.len() {
+                    usage()
+                    return 2u8
+                }
+                let next_value: str = args[i + 1u64]
+                if next_value.len() > 1u64 && next_value.byte(0) == '-' {
+                    usage()
+                    return 2u8
+                }
+                value = args[i + 1u64].clone()
+                i += 2u64
+            } else {
+                value = arg[2u64..arg.len()].clone()
+                i += 1u64
+            }
+            rules_path = .Some(value)
+        } else if arg == "--json" {
+            want_json = true
+            i += 1u64
+        } else if arg == "--engine" || arg.starts_with("--engine=") {
+            let f: XrFlagValue = xr_long_value(args, i, arg, "--engine")
+            let value: str = match f.value {
+                .Some(v) => v,
+                .None => {
+                    usage()
+                    return 2u8
+                },
+            }
+            if value == "gpu" {
+                fail CliError {
+                    msg: "GPU engine is not available in the Blood port; use --engine cpu",
+                    code: 2u8,
+                }
+            }
+            if value != "cpu" {
+                fail CliError {
+                    msg: "argument --engine: invalid choice: '${value}' (choose from 'cpu', 'gpu')",
+                    code: 2u8,
+                }
+            }
+            i = f.next_i
+        } else if arg == "--batch-size" || arg.starts_with("--batch-size=") {
+            let f: XrFlagValue = xr_long_value(args, i, arg, "--batch-size")
+            let value: str = match f.value {
+                .Some(v) => v,
+                .None => {
+                    usage()
+                    return 2u8
+                },
+            }
+            batch_size = parse_live_positive(value, "--batch-size")?
+            i = f.next_i
+        } else if arg == "--ring-capacity" || arg.starts_with("--ring-capacity=") {
+            let f: XrFlagValue = xr_long_value(args, i, arg, "--ring-capacity")
+            let value: str = match f.value {
+                .Some(v) => v,
+                .None => {
+                    usage()
+                    return 2u8
+                },
+            }
+            ring_capacity = parse_live_positive(value, "--ring-capacity")?
+            i = f.next_i
+        } else if arg == "--max-inflight" || arg.starts_with("--max-inflight=") {
+            let f: XrFlagValue = xr_long_value(args, i, arg, "--max-inflight")
+            let value: str = match f.value {
+                .Some(v) => v,
+                .None => {
+                    usage()
+                    return 2u8
+                },
+            }
+            max_inflight = parse_live_positive(value, "--max-inflight")?
+            i = f.next_i
+        } else if arg == "--quarantine-after" || arg.starts_with("--quarantine-after=") {
+            let f: XrFlagValue = xr_long_value(args, i, arg, "--quarantine-after")
+            let value: str = match f.value {
+                .Some(v) => v,
+                .None => {
+                    usage()
+                    return 2u8
+                },
+            }
+            quarantine_after = .Some(parse_live_positive(value, "--quarantine-after")?)
+            i = f.next_i
+        } else if arg == "--verdict-map-slots" || arg.starts_with("--verdict-map-slots=") {
+            let f: XrFlagValue = xr_long_value(args, i, arg, "--verdict-map-slots")
+            let value: str = match f.value {
+                .Some(v) => v,
+                .None => {
+                    usage()
+                    return 2u8
+                },
+            }
+            verdict_map_slots = .Some(parse_live_positive(value, "--verdict-map-slots")?)
+            i = f.next_i
+        } else if arg == "--chunk-size" || arg.starts_with("--chunk-size=") {
+            let f: XrFlagValue = xr_long_value(args, i, arg, "--chunk-size")
+            let value: str = match f.value {
+                .Some(v) => v,
+                .None => {
+                    usage()
+                    return 2u8
+                },
+            }
+            chunk_size = parse_live_positive(value, "--chunk-size")?
+            i = f.next_i
+        } else if arg == "--chunks" || arg.starts_with("--chunks=") {
+            let f: XrFlagValue = xr_long_value(args, i, arg, "--chunks")
+            let value: str = match f.value {
+                .Some(v) => v,
+                .None => {
+                    usage()
+                    return 2u8
+                },
+            }
+            chunks = parse_live_positive(value, "--chunks")?
+            i = f.next_i
+        } else if arg == "--rx-ring-size" || arg.starts_with("--rx-ring-size=") {
+            let f: XrFlagValue = xr_long_value(args, i, arg, "--rx-ring-size")
+            let value: str = match f.value {
+                .Some(v) => v,
+                .None => {
+                    usage()
+                    return 2u8
+                },
+            }
+            rx_ring_size = parse_live_positive(value, "--rx-ring-size")?
+            i = f.next_i
+        } else if arg == "--tx-ring-size" || arg.starts_with("--tx-ring-size=") {
+            let f: XrFlagValue = xr_long_value(args, i, arg, "--tx-ring-size")
+            let value: str = match f.value {
+                .Some(v) => v,
+                .None => {
+                    usage()
+                    return 2u8
+                },
+            }
+            tx_ring_size = parse_live_positive(value, "--tx-ring-size")?
+            i = f.next_i
+        } else if arg == "--threads" || arg.starts_with("--threads=") {
+            let f: XrFlagValue = xr_long_value(args, i, arg, "--threads")
+            let value: str = match f.value {
+                .Some(v) => v,
+                .None => {
+                    usage()
+                    return 2u8
+                },
+            }
+            let _threads: u64 = parse_live_positive(value, "--threads")?
+            i = f.next_i
+        } else if arg.len() > 1u64 && arg.byte(0) == '-' {
+            usage()
+            return 2u8
+        } else if pcap_path is .None {
+            pcap_path = .Some(arg.clone())
+            i += 1u64
+        } else {
+            usage()
+            return 2u8
+        }
+    }
+
+    let .Some(rules_file) = rules_path else {
+        usage()
+        return 2u8
+    }
+    let .Some(pcap_file) = pcap_path else {
+        usage()
+        return 2u8
+    }
+
+    let rules_text: str = std.sys.Fs.read_text(rules_file) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "cannot read rules file ${rules_file}",
+            code: 1u8,
+        },
+        std.Malformed { .. } => fail CliError {
+            msg: "rules file ${rules_file} is not valid UTF-8",
+            code: 1u8,
+        },
+    }
+    let ruleset: RuleSet = parse_rules_text(rules_text, rules_file) catch {
+        RuleError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+
+    let socket: XdpSocket = XdpSocket.new(chunk_size, chunks, rx_ring_size, tx_ring_size) catch {
+        XdpError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+
+    let data: Vec<u8> = std.sys.Fs.read(pcap_file) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "cannot read pcap file ${pcap_file}",
+            code: 1u8,
+        },
+    }
+    let frames: Vec<RawFrame> = parse_pcap_frames(data) catch {
+        PcapError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    let peer: XdpPeer = XdpPeer.new(chunks, false)
+    for _ in 0..frames.len() {
+        let next: Option<RawFrame> = std.Vec.try_remove(mut frames, 0u64)
+        if next is .Some(frame) {
+            let _offered: u64 = peer.offer(chunk_size, move frame) catch {
+                XdpError { msg } => fail CliError { msg: msg, code: 2u8 },
+            }
+        }
+    }
+
+    let show_verdict: bool = verdict_map_slots is .Some(_)
+    let sink: XdpVerdictSink = if verdict_map_slots is .Some(slots) {
+        let verdict_path: VerdictShimPath = VerdictShimPath.new(slots) catch {
+            XdpActionError { msg } => fail CliError { msg: msg, code: 2u8 },
+        }
+        new_xdp_verdict_sink_with_path(move verdict_path)
+    } else {
+        new_xdp_verdict_sink()
+    }
+    let source: XdpSource = new_xdp_source(move socket, move peer)
+    let path: LivePath = new_live_path(move ruleset, max_inflight, quarantine_after)
+    let pump: XdpLoop = new_xdp_loop(move source, move path, move sink, ring_capacity, batch_size) catch {
+        XdpError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    let run: XdpPumpRun = pump_xdp(move pump) catch {
+        XdpError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    let counters: IngestCounters = xdp_loop_counters(run.pump)
+    let metrics: XdpMetrics = xdp_metrics(run.pump)
+    let text: str = if want_json {
+        render_xdp_replay_json(
+            run.pump,
+            counters,
+            pcap_file,
+            rules_file,
+            batch_size,
+            run.decisions,
+            metrics,
+        )
+    } else {
+        render_xdp_replay_text(run.pump, counters, run.decisions, metrics, show_verdict)
+    }
+    std.sys.Stdio.write_out(text) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "failed to write output",
+            code: 1u8,
+        },
+    }
     0u8
 }

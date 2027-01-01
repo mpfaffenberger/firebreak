@@ -1,0 +1,629 @@
+namespace firebreak
+
+// Blood port tests for firebreak.xdp (AF_XDP UMEM/ring/socket/peer/source/
+// sink model and the xdp-replay pump). Ported from tests/test_xdp.py and the
+// xdp-replay cases of tests/test_cli.py; Python reference: firebreak/xdp.py.
+
+fn xt_bytes(hex_text: str) -> Vec<u8> {
+    std.enc.hex_decode_vec(hex_text) catch { std.Malformed { .. } => [] }
+}
+
+fn xt_rules_allow_web() -> RuleSet fails { RuleError } {
+    parse_rules_text(std.text.join([
+        "default_action: drop",
+        "rules:",
+        "  - name: allow-web",
+        "    action: accept",
+        "    protocol: tcp",
+        "    dst_port: 80",
+    ], "\n"), "rules.yaml")?
+}
+
+fn xt_frame(index: u64, dst_port: u16) -> RawFrame {
+    let data: Vec<u8> = xt_bytes("00112233445566778899aabb0800450000283c4b0000400600000a0000010a0000029c40005000000000000000005002100000000000")
+    let hi: u64 = (dst_port >> 8u16).to_u64()
+    let lo: u64 = (dst_port & 255u16).to_u64()
+    data[37u64] = lo.to_u8()
+    data[36u64] = hi.to_u8()
+    RawFrame {
+        index: index,
+        ts_sec: index + 1u64,
+        ts_frac: 0u64,
+        ts_resolution: TS_RES_MICROS,
+        orig_len: 54u64,
+        data: data,
+    }
+}
+
+fn xt_pcap_bytes(dst_ports: Vec<u16>) -> Vec<u8> {
+    let out: Vec<u8> = xt_bytes("d4c3b2a1020004000000000000000000ffff000001000000")
+    let frame_hex: str = "00112233445566778899aabb0800450000283c4b0000400600000a0000010a0000029c40005000000000000000005002100000000000"
+    let base: Vec<u8> = xt_bytes(frame_hex)
+    for i in 0..dst_ports.len() {
+        let sec: Vec<u8> = xt_bytes("01000000")
+        let frac: Vec<u8> = xt_bytes("00000000")
+        let incl: Vec<u8> = xt_bytes("36000000")
+        let orig: Vec<u8> = xt_bytes("36000000")
+        for k in 0..sec.len() {
+            out.push(sec[k])
+        }
+        for k in 0..frac.len() {
+            out.push(frac[k])
+        }
+        for k in 0..incl.len() {
+            out.push(incl[k])
+        }
+        for k in 0..orig.len() {
+            out.push(orig[k])
+        }
+        let hi: u64 = (dst_ports[i] >> 8u16).to_u64()
+        let lo: u64 = (dst_ports[i] & 255u16).to_u64()
+        for k in 0..base.len() {
+            if k == 36u64 {
+                out.push(hi.to_u8())
+            } else if k == 37u64 {
+                out.push(lo.to_u8())
+            } else {
+                out.push(base[k])
+            }
+        }
+    }
+    out
+}
+
+fn xt_ring_err(size: u64) -> str {
+    try {
+        let _ring: XdpRing = XdpRing.new(size, "fill")?
+    } catch {
+        XdpError { msg } => return msg,
+    }
+    ""
+}
+
+fn xt_umem_err(chunk_size: u64, chunk_count: u64) -> str {
+    try {
+        let _umem: XdpUmem = XdpUmem.new(chunk_size, chunk_count)?
+    } catch {
+        XdpError { msg } => return msg,
+    }
+    ""
+}
+
+fn xt_socket_err(chunk_size: u64, chunk_count: u64, rx_size: u64, tx_size: u64) -> str {
+    try {
+        let _s: XdpSocket = XdpSocket.new(chunk_size, chunk_count, rx_size, tx_size)?
+    } catch {
+        XdpError { msg } => return msg,
+    }
+    ""
+}
+
+fn xt_offer_err() -> str fails { XdpError } {
+    let socket: XdpSocket = XdpSocket.new(8u64, 2u64, 2u64, 2u64)?
+    let peer: XdpPeer = XdpPeer.new(2u64, false)
+    let frame: RawFrame = xt_frame(0u64, 80u16)
+    try {
+        let _offered: u64 = peer.offer(socket.umem.chunk_size, move frame)?
+    } catch {
+        XdpError { msg } => return msg,
+    }
+    ""
+}
+
+fn xt_desc_list(addrs: Vec<u64>) -> Vec<XdpDescriptor> {
+    let out: Vec<XdpDescriptor> = []
+    for i in 0..addrs.len() {
+        out.push(XdpDescriptor { addr: addrs[i], length: 0u64, options: 0u64 })
+    }
+    out
+}
+
+test "xdp ring validates power-of-two size" {
+    assert xt_ring_err(0u64) == "fill size must be at least 1, got 0"
+    assert xt_ring_err(3u64) == "fill size must be a power of two, got 3"
+    let ring: XdpRing = XdpRing.new(4u64, "rx")?
+    assert ring.size == 4u64
+    assert ring.free_count() == 4u64
+    assert ring.available() == 0u64
+    assert ring.entries_produced == 0u64
+    assert ring.entries_consumed == 0u64
+}
+
+test "xdp ring reserve write submit peek read release" {
+    let ring: XdpRing = XdpRing.new(4u64, "tx")?
+    let start: Option<u64> = ring.reserve(2u64)?
+    match start {
+        .Some(s) => assert s == 0u64,
+        .None => fail XdpError { msg: "expected reservation" },
+    }
+    assert ring.free_count() == 2u64
+    assert ring.available() == 0u64
+    let written: u64 = ring.write(0u64, move xt_desc_list([10u64, 11u64]))?
+    assert written == 2u64
+    let submitted: u64 = ring.submit(2u64)?
+    assert submitted == 2u64
+    assert ring.available() == 2u64
+    assert ring.entries_produced == 2u64
+
+    let peeked: XdpModelRingPeek = ring.peek(10u64)?
+    assert peeked.start == 0u64
+    assert peeked.count == 2u64
+    let entries: Vec<XdpDescriptor> = ring.read(peeked.start, peeked.count)?
+    assert entries.len() == 2u64
+    assert entries[0].addr == 10u64
+    assert entries[1].addr == 11u64
+    let released: u64 = ring.release(2u64)?
+    assert released == 2u64
+    assert ring.entries_consumed == 2u64
+    assert ring.free_count() == 4u64
+    assert ring.available() == 0u64
+}
+
+test "xdp ring rejects invalid operations and tracks full events" {
+    let ring: XdpRing = XdpRing.new(2u64, "tx")?
+    assert ring.push(move xt_desc_list([1u64, 2u64]))?
+    assert !ring.push(move xt_desc_list([3u64]))?
+    assert ring.reserve_failures == 1u64
+
+    let empty: XdpRing = XdpRing.new(2u64, "tx")?
+    let none: Option<u64> = empty.reserve(0u64) catch {
+        XdpError { msg } => {
+            assert msg == "count must be at least 1, got 0"
+            .None
+        },
+    }
+    assert none is .None
+
+    let write_err: str = try {
+        let r2: XdpRing = XdpRing.new(2u64, "tx")?
+        let _s: Option<u64> = r2.reserve(1u64)?
+        let _w: u64 = r2.write(1u64, move xt_desc_list([1u64]))?
+        ""
+    } catch {
+        XdpError { msg } => msg,
+    }
+    assert write_err == "tx: write must start at the outstanding reservation 0, got 1"
+
+    let submit_err: str = try {
+        let r3: XdpRing = XdpRing.new(2u64, "tx")?
+        let _s: Option<u64> = r3.reserve(1u64)?
+        let _sub: u64 = r3.submit(2u64)?
+        ""
+    } catch {
+        XdpError { msg } => msg,
+    }
+    assert submit_err == "tx: submit must publish the 1 reserved entries, got 2"
+}
+
+test "xdp ring push_addrs and pop_addrs preserve order" {
+    let ring: XdpRing = XdpRing.new(4u64, "fill")?
+    assert ring.push_addrs(move [0u64, 256u64, 512u64])?
+    let addrs: Vec<u64> = ring.pop_addrs(2u64)?
+    assert addrs.len() == 2u64
+    assert addrs[0] == 0u64
+    assert addrs[1] == 256u64
+    let rest: Vec<u64> = ring.pop_addrs(4u64)?
+    assert rest.len() == 1u64
+    assert rest[0] == 512u64
+}
+
+test "xdp umem allocates writes reads and frees chunks" {
+    let umem: XdpUmem = XdpUmem.new(8u64, 2u64)?
+    assert umem.free_chunk_count() == 2u64
+    assert umem.total_bytes() == 16u64
+    let a0: Option<u64> = umem.alloc()
+    let a1: Option<u64> = umem.alloc()
+    let a2: Option<u64> = umem.alloc()
+    assert a0 is .Some(_)
+    let v0: u64 = match a0 {
+        .Some(x) => x,
+        .None => 0u64,
+    }
+    assert v0 == 0u64
+    assert a1 is .Some(_)
+    let v1: u64 = match a1 {
+        .Some(x) => x,
+        .None => 0u64,
+    }
+    assert v1 == 8u64
+    assert a2 is .None
+    assert umem.alloc_failures == 1u64
+    assert umem.in_use == 2u64
+    assert umem.allocated == 2u64
+    assert umem.free_chunk_count() == 0u64
+
+    let payload: Vec<u8> = xt_bytes("0102030405")
+    let n: u64 = umem.write(0u64, payload.view_of())?
+    assert n == 5u64
+    let back: Vec<u8> = umem.read(0u64, 5u64)?
+    assert back.len() == 5u64
+    assert back[0] == 1u8
+    assert back[4] == 5u8
+    assert umem.addr(1u64)? == 8u64
+    let _freed: u64 = umem.free_chunk(0u64)?
+    assert umem.in_use == 1u64
+    assert umem.freed == 1u64
+    assert umem.free_chunk_count() == 1u64
+
+    let bad_alloc: str = try {
+        let m2: XdpUmem = XdpUmem.new(8u64, 1u64)?
+        let _a: Option<u64> = m2.alloc()
+        let _f: u64 = m2.free_chunk(0u64)?
+        let _g: u64 = m2.free_chunk(0u64)?
+        ""
+    } catch {
+        XdpError { msg } => msg,
+    }
+    assert bad_alloc == "UMEM chunk at 0 is not allocated"
+    let boundary: str = try {
+        let m3: XdpUmem = XdpUmem.new(8u64, 2u64)?
+        let _f: u64 = m3.free_chunk(3u64)?
+        ""
+    } catch {
+        XdpError { msg } => msg,
+    }
+    assert boundary == "address 3 is not a UMEM chunk boundary"
+}
+
+test "xdp umem validates sizes" {
+    assert xt_umem_err(0u64, 4u64) == "chunk_size must be at least 1, got 0"
+    assert xt_umem_err(64u64, 0u64) == "chunk_count must be at least 1, got 0"
+}
+
+test "xdp socket provides fill posts rx and transmits" {
+    let socket: XdpSocket = XdpSocket.new(64u64, 4u64, 2u64, 2u64)?
+    let posted: u64 = socket.provide_fill(4u64)?
+    assert posted == 2u64
+    assert socket.fill_posted == 2u64
+    assert socket.umem.in_use == 2u64
+    let addrs: Vec<u64> = socket.kernel_take_fill(2u64)?
+    assert addrs.len() == 2u64
+    assert addrs[0] == 0u64
+    assert addrs[1] == 64u64
+    assert socket.kernel_push_rx(addrs[0], 54u64, 0u64)?
+    let descriptors: Vec<XdpDescriptor> = socket.consume_rx(4u64)?
+    assert descriptors.len() == 1u64
+    assert descriptors[0].addr == 0u64
+    assert descriptors[0].length == 54u64
+    assert socket.rx_consumed == 1u64
+
+    let transmitted: bool = socket.transmit(addrs[1], 60u64, 0u64)?
+    assert transmitted
+    assert socket.tx_submitted == 1u64
+    assert socket.transmit(addrs[1], 60u64, 0u64)?
+    assert socket.tx_submitted == 2u64
+    assert !socket.transmit(addrs[1], 60u64, 0u64)?
+    assert socket.tx_submitted == 2u64
+    assert socket.kernel_push_completion(addrs[1])?
+    let recycled: u64 = socket.recycle_completions()?
+    assert recycled == 1u64
+    assert socket.completions_recycled == 1u64
+    assert socket.umem.in_use == 1u64
+}
+
+test "xdp socket validates configuration and tx length" {
+    assert xt_socket_err(64u64, 4u64, 3u64, 2u64) == "fill size must be a power of two, got 3"
+    assert xt_socket_err(64u64, 4u64, 2u64, 3u64) == "tx size must be a power of two, got 3"
+    let socket: XdpSocket = XdpSocket.new(64u64, 2u64, 2u64, 2u64)?
+    let addr: Option<u64> = socket.umem.alloc()
+    assert addr is .Some(_)
+    let v: u64 = match addr {
+        .Some(x) => x,
+        .None => 0u64,
+    }
+    let bad: str = try {
+        let _ok: bool = socket.transmit(v, 65u64, 0u64)?
+        ""
+    } catch {
+        XdpError { msg } => msg,
+    }
+    assert bad == "TX length 65 outside chunk size 64"
+}
+
+test "xdp peer offers delivers and captures transmit payloads" {
+    let socket: XdpSocket = XdpSocket.new(64u64, 4u64, 4u64, 4u64)?
+    let peer: XdpPeer = XdpPeer.new(4u64, true)
+    let _o0: u64 = peer.offer(64u64, move xt_frame(0u64, 80u16))?
+    let _o1: u64 = peer.offer(64u64, move xt_frame(1u64, 22u16))?
+    assert peer.offered == 2u64
+    assert peer.frames_pending() == 2u64
+    let _pf: u64 = socket.provide_fill(4u64)?
+    let delivered: u64 = peer.deliver(mut socket, .Some(1u64))?
+    assert delivered == 1u64
+    assert peer.delivered == 1u64
+    assert peer.frames_pending() == 1u64
+    let more: u64 = peer.deliver(mut socket, .None)?
+    assert more == 1u64
+    assert peer.frames_pending() == 0u64
+    let descs: Vec<XdpDescriptor> = socket.consume_rx(4u64)?
+    assert descs.len() == 2u64
+    assert descs[0].length == 54u64
+    let meta0: Option<XdpFrameMeta> = peer.take_rx_metadata(64u64, descs[0].addr)
+    assert meta0 is .Some(_)
+    let m0: XdpFrameMeta = match meta0 {
+        .Some(x) => x,
+        .None => XdpFrameMeta { index: 99u64, ts_sec: 0u64, ts_frac: 0u64, ts_resolution: 0u64, orig_len: 0u64 },
+    }
+    assert m0.index == 0u64
+    assert m0.ts_sec == 1u64
+    assert m0.orig_len == 54u64
+    let meta1: Option<XdpFrameMeta> = peer.take_rx_metadata(64u64, descs[1].addr)
+    assert meta1 is .Some(_)
+    let m1: XdpFrameMeta = match meta1 {
+        .Some(x) => x,
+        .None => XdpFrameMeta { index: 99u64, ts_sec: 0u64, ts_frac: 0u64, ts_resolution: 0u64, orig_len: 0u64 },
+    }
+    assert m1.index == 1u64
+    assert peer.take_rx_metadata(64u64, descs[0].addr) is .None
+
+    let _t0: bool = socket.transmit(descs[0].addr, descs[0].length, 0u64)?
+    let _t1: bool = socket.transmit(descs[1].addr, descs[1].length, 0u64)?
+    let consumed: u64 = peer.poll_tx(mut socket, .None)?
+    assert consumed == 2u64
+    assert peer.tx_consumed == 2u64
+    assert peer.transmitted_bytes == 108u64
+    assert peer.captured_tx.len() == 2u64
+    assert peer.captured_tx[0].len() == 54u64
+    assert peer.captured_tx[0][12u64] == 8u8
+    assert peer.completed == 2u64
+    assert peer.pending_completions() == 0u64
+    let _rx: u64 = socket.recycle_completions()?
+    assert socket.umem.in_use == 2u64
+    assert socket.umem.free_chunk_count() == 2u64
+}
+
+test "xdp peer rejects oversized frames" {
+    assert xt_offer_err()? == "frame 0 is 54 bytes, larger than the 8-byte UMEM chunk"
+}
+
+test "xdp source receives frames and enforces unique in-flight ids" {
+    let socket: XdpSocket = XdpSocket.new(64u64, 4u64, 4u64, 4u64)?
+    let peer: XdpPeer = XdpPeer.new(4u64, false)
+    let _o0: u64 = peer.offer(64u64, move xt_frame(0u64, 80u16))?
+    let source: XdpSource = new_xdp_source(move socket, move peer)
+    assert !source.exhausted()
+    let frames: Vec<RawFrame> = source.receive(2u64)?
+    assert frames.len() == 1u64
+    assert frames[0].index == 0u64
+    assert frames[0].data.len() == 54u64
+    assert source.frames_received == 1u64
+    assert source.in_flight() == 1u64
+    assert source.synthetic_metadata == 0u64
+    assert source.exhausted()
+    let taken: Option<XdpOwnership> = source.take_in_flight(0u64)
+    assert taken is .Some(_)
+    let own: XdpOwnership = match taken {
+        .Some(x) => x,
+        .None => XdpOwnership { addr: 0u64, length: 0u64 },
+    }
+    assert own.length == 54u64
+    assert source.in_flight() == 0u64
+    assert source.take_in_flight(0u64) is .None
+}
+
+test "xdp source synthesizes metadata when rx metadata is missing" {
+    let socket: XdpSocket = XdpSocket.new(64u64, 2u64, 2u64, 2u64)?
+    let peer: XdpPeer = XdpPeer.new(2u64, false)
+    let _pf: u64 = socket.provide_fill(2u64)?
+    let addrs: Vec<u64> = socket.kernel_take_fill(1u64)?
+    let _w: u64 = socket.umem.write(addrs[0], xt_bytes("aabbcc").view_of())?
+    assert socket.kernel_push_rx(addrs[0], 3u64, 0u64)?
+    let source: XdpSource = new_xdp_source(move socket, move peer)
+    let frames: Vec<RawFrame> = source.receive(2u64)?
+    assert frames.len() == 1u64
+    assert frames[0].index == 0u64
+    assert frames[0].ts_resolution == TS_RES_MICROS
+    assert frames[0].orig_len == 3u64
+    assert source.synthetic_metadata == 1u64
+}
+
+test "xdp verdict sink enforces pass drop tx-full and unmatched decisions" {
+    let socket: XdpSocket = XdpSocket.new(64u64, 2u64, 2u64, 2u64)?
+    let peer: XdpPeer = XdpPeer.new(2u64, false)
+    let _o0: u64 = peer.offer(64u64, move xt_frame(0u64, 80u16))?
+    let source: XdpSource = new_xdp_source(move socket, move peer)
+    let _frames: Vec<RawFrame> = source.receive(2u64)?
+    let sink: XdpVerdictSink = new_xdp_verdict_sink()
+
+    let pass: LiveDecision = LiveDecision {
+        index: 0u64,
+        action: LIVE_PASS,
+        verdict_action: .Some(LIVE_PASS),
+        rule: .Some("allow-web"),
+        generation: .Some(0u64),
+        log: true,
+        mark: false,
+        reason: REASON_RULE,
+    }
+    let _e0: u64 = sink.emit(mut source, pass)?
+    assert sink.transmitted == 1u64
+    assert sink.logged == 1u64
+    assert sink.tx_full_drops == 0u64
+
+    let unmatched: LiveDecision = LiveDecision {
+        index: 99u64,
+        action: LIVE_DROP,
+        verdict_action: .Some(LIVE_DROP),
+        rule: .None,
+        generation: .None,
+        log: false,
+        mark: false,
+        reason: REASON_DEFAULT,
+    }
+    let _e1: u64 = sink.emit(mut source, unmatched)?
+    assert sink.unmatched_decisions == 1u64
+
+    let _o1: u64 = source.peer.offer(64u64, move xt_frame(1u64, 22u16))?
+    let _frames2: Vec<RawFrame> = source.receive(2u64)?
+    let drop: LiveDecision = LiveDecision {
+        index: 1u64,
+        action: LIVE_DROP,
+        verdict_action: .Some(LIVE_DROP),
+        rule: .None,
+        generation: .Some(0u64),
+        log: false,
+        mark: true,
+        reason: REASON_DEFAULT,
+    }
+    let _e2: u64 = sink.emit(mut source, drop)?
+    assert sink.dropped_freed == 1u64
+    assert sink.marked == 1u64
+}
+
+test "xdp verdict shim path publishes and applies decisions" {
+    let path: VerdictShimPath = VerdictShimPath.new(4u64)?
+    let decision: LiveDecision = LiveDecision {
+        index: 7u64,
+        action: LIVE_PASS,
+        verdict_action: .Some(LIVE_PASS),
+        rule: .Some("allow-web"),
+        generation: .Some(0u64),
+        log: true,
+        mark: false,
+        reason: REASON_RULE,
+    }
+    let result: XdpActionResult = path.apply(decision)?
+    assert result.passed()
+    assert result.log()
+    let stats: VerdictShimStats = path.stats()
+    assert stats.map_slots == 4u64
+    assert stats.published == 1u64
+    assert stats.map_overwrites == 0u64
+    assert stats.invalid_decisions == 0u64
+    assert stats.fail_closed_drops == 0u64
+    assert stats.missing_verdicts == 0u64
+    assert stats.stale_verdicts == 0u64
+    assert stats.mismatched_verdicts == 0u64
+    assert stats.invalid_actions == 0u64
+
+    let again: LiveDecision = LiveDecision {
+        index: 7u64,
+        action: LIVE_PASS,
+        verdict_action: .Some(LIVE_PASS),
+        rule: .Some("allow-web"),
+        generation: .Some(0u64),
+        log: false,
+        mark: false,
+        reason: REASON_RULE,
+    }
+    let result2: XdpActionResult = path.apply(again)?
+    assert result2.passed()
+    let stats2: VerdictShimStats = path.stats()
+    assert stats2.published == 2u64
+    assert stats2.map_overwrites == 1u64
+    assert stats2.stale_verdicts == 0u64
+    assert stats2.fail_closed_drops == 0u64
+}
+
+test "xdp pump replays pcap through ring live path and verdict sink" {
+    let data: Vec<u8> = xt_pcap_bytes([80u16, 22u16])
+    let frames: Vec<RawFrame> = parse_pcap_frames(data.view_of())?
+    assert frames.len() == 2u64
+    assert frames[0].index == 0u64
+    assert frames[0].data.len() == 54u64
+    assert frames[1].index == 1u64
+    let text: str = raw_frame_timestamp_text(frames[0])
+    assert text == "1.000000"
+
+    let socket: XdpSocket = XdpSocket.new(256u64, 16u64, 8u64, 8u64)?
+    let peer: XdpPeer = XdpPeer.new(16u64, false)
+    for _ in 0..frames.len() {
+        let next: Option<RawFrame> = std.Vec.try_remove(mut frames, 0u64)
+        if next is .Some(frame) {
+            let _off: u64 = peer.offer(256u64, move frame)?
+        }
+    }
+    let path: VerdictShimPath = VerdictShimPath.new(4u64)?
+    let sink: XdpVerdictSink = new_xdp_verdict_sink_with_path(move path)
+    let source: XdpSource = new_xdp_source(move socket, move peer)
+    let ruleset: RuleSet = xt_rules_allow_web()?
+    let live_path: LivePath = new_live_path(move ruleset, 2u64, .None)
+    let pump: XdpLoop = new_xdp_loop(move source, move live_path, move sink, 4u64, 2u64)?
+    let run: XdpPumpRun = pump_xdp(move pump)?
+    assert run.decisions.len() == 2u64
+    assert run.decisions[0].index == 0u64
+    assert run.decisions[0].action == LIVE_PASS
+    assert run.decisions[1].index == 1u64
+    assert run.decisions[1].action == LIVE_DROP
+    let counters: IngestCounters = xdp_loop_counters(run.pump)
+    assert counters.source_frames == 2u64
+    assert counters.frames_submitted == 2u64
+    let metrics: XdpMetrics = xdp_metrics(run.pump)
+    assert metrics.frames_received == 2u64
+    assert metrics.enforced_passed == 1u64
+    assert metrics.enforced_dropped == 1u64
+    assert metrics.umem_chunks_in_use == 6u64
+    assert metrics.verdict_map_slots == 4u64
+    assert metrics.verdict_published == 2u64
+    assert metrics.verdict_fail_closed_drops == 0u64
+    assert metrics.peer_tx_consumed == 1u64
+    assert metrics.peer_tx_bytes == 54u64
+    assert metrics.completions_recycled == 1u64
+
+    let rendered: str = render_xdp_replay_text(run.pump, counters, run.decisions, metrics, true)
+    assert std.text.contains(rendered, "XDP: 2 received, 1 transmitted, 1 dropped, 0 tx-full drops, 1 completions recycled, 6 of 16 x 256-byte chunks in use")
+    assert std.text.contains(rendered, "Verdict shim: 4 slots, 2 published, 0 overwrites, 0 invalid decisions, 0 fail-closed drops (0 missing, 0 stale, 0 mismatched, 0 invalid actions)")
+    assert std.text.contains(rendered, "Ring: capacity 4, 2 enqueued, 2 dequeued, peak occupancy 2, full events 0, live backpressure retries 0")
+
+    let json: str = render_xdp_replay_json(
+        run.pump,
+        counters,
+        "in.pcap",
+        "rules.yaml",
+        2u64,
+        run.decisions,
+        metrics,
+    )
+    assert std.text.contains(json, "\"engine\": \"cpu-live\"")
+    assert std.text.contains(json, "\"xdp_chunk_size\": 256")
+    assert std.text.contains(json, "\"xdp_enforced_passed\": 1")
+    assert std.text.contains(json, "\"xdp_verdict_published\": 2")
+    assert std.text.contains(json, "\"ring_capacity\": 4")
+    assert std.text.contains(json, "\"decisions\": [\n")
+    let last: u64 = json.len() - 1u64
+    assert std.text.byte(json, last) == 10u8
+    assert std.text.byte(json, last - 1u64) == 125u8
+}
+
+test "xdp loop validates batch size before ring capacity" {
+    let socket: XdpSocket = XdpSocket.new(64u64, 2u64, 2u64, 2u64)?
+    let peer: XdpPeer = XdpPeer.new(2u64, false)
+    let source: XdpSource = new_xdp_source(move socket, move peer)
+    let ruleset: RuleSet = xt_rules_allow_web()?
+    let live_path: LivePath = new_live_path(move ruleset, 2u64, .None)
+    let sink: XdpVerdictSink = new_xdp_verdict_sink()
+    let msg: str = try {
+        let _loop: XdpLoop = new_xdp_loop(move source, move live_path, move sink, 0u64, 0u64)?
+        ""
+    } catch {
+        XdpError { msg } => msg,
+    }
+    assert msg == "batch_size must be at least 1, got 0"
+}
+
+test "xdp raw frame parser rejects truncated and non-pcap inputs" {
+    let short: Vec<u8> = xt_bytes("d4c3b2a10200")
+    let m1: str = try {
+        let _f: Vec<RawFrame> = parse_pcap_frames(short.view_of())?
+        ""
+    } catch {
+        PcapError { msg } => msg,
+    }
+    assert m1 == "truncated pcap global header"
+    let bad: Vec<u8> = xt_bytes("0a0d0d0a0000000000000000000000000000000000000000")
+    let m2: str = try {
+        let _f: Vec<RawFrame> = parse_pcap_frames(bad.view_of())?
+        ""
+    } catch {
+        PcapError { msg } => msg,
+    }
+    assert m2 == "not a classic pcap file (magic 0a0d0d0a); pcapng is not supported"
+    let truncated: Vec<u8> = xt_bytes("d4c3b2a1020004000000000000000000ffff00000100000001000000000000003600000036000000aabb")
+    let m3: str = try {
+        let _f: Vec<RawFrame> = parse_pcap_frames(truncated.view_of())?
+        ""
+    } catch {
+        PcapError { msg } => msg,
+    }
+    assert m3 == "truncated pcap packet data at packet 0: expected 54 bytes, got 2"
+}
