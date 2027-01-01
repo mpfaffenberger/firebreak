@@ -1912,6 +1912,55 @@ Known scope differences for the serve slice:
 - `--otlp-endpoint` / `--otlp-header`, `--serve` on the not-yet-ported CLIs
   and `--serve` with the GPU engine stay Python-only
 
+## Phase 4y - simulated bpf() kernel and program verdict path (done)
+
+Ported the offline program-execution path from `firebreak.bpfsim`,
+`firebreak.xdpprogram` and `firebreak.xdpload` to Blood:
+
+- `blood/bpfsim.blood`: `SimBpfKernel` over the `bpfabi` payload codecs with
+  a modelled userspace pointer address space for attr buffers
+  (`sim_alloc_region` / `sim_read_memory` / `sim_write_memory` /
+  `sim_read_cstr`), `sim_bpf_syscall` / `sim_bpf_close_fd`,
+  `sim_bpf_map_values`, `sim_bpf_kernel_stats` and
+  `render_sim_bpf_kernel_json`; map element update/lookup/delete, fd
+  allocation, `fail_on` injection and JSON parity with
+  `SimulatedBpfKernel.to_dict`
+- `blood/xdpprogram.blood`: verdict map value and `xdp_md` codecs,
+  `bpf_interpreter_run` (all ALU32/ALU64 ops, jumps, ldimm64 + pseudo map
+  fds, stack/context memory with bounds checks, map-lookup helper with
+  scripted `XpMapLookup` replies, step limit and error texts) and the
+  `BpfInterpError` kinds matching `BpfProgramError` / `BpfMemoryError` /
+  `BpfHelperError` / `ValueError`
+- `blood/xdpload.blood`: `load_xdp_program` (template + patched
+  `BPF_MAP_CREATE` -> `BPF_PROG_LOAD` -> `BPF_LINK_CREATE` with verifier
+  hook and rollback on failure), `XdpProgramSession` (fds, call log,
+  `xdp_session_publish` / `lookup` / `clear` / `evaluate` /
+  `update_slot` / `lookup_slot` / `delete_slot`, `xdp_session_close`)
+  and `ProgramVerdictPath` (`new_program_verdict_path`, `pvp_apply`,
+  `pvp_stats`, `pvp_close`, fail-closed counters and reasons)
+- `blood/parity/check_program_path_parity.py` generates
+  `blood/program_path_parity_tests.blood` from the Python oracle: kernel
+  JSON/call/failure logs, verdict program and raw instruction interpreter
+  results and errors, session slot/evaluate/close transcripts, load
+  rollback logs and the full `ProgramVerdictPath` decision sequence
+- `blood/bpfsim_tests.blood` adds in-memory kernel tests;
+  `blood check`, `blood test`, `blood lint` and
+  `blood build firebreak.main -o exe` pass
+
+Known scope differences for the program-path slice:
+
+- the `bpf()` boundary is the simulated kernel only; real Linux
+  `bpf()`/`close()` syscalls for `load_xdp_program` and real fd-backed
+  map helpers stay Python-only
+- the interpreter's map-lookup boundary is a scripted `XpMapLookup`
+  reply table (no capturing callbacks); the kernel owns the modelled
+  pointer address space, so buffer addresses differ from Python's
+  `ctypes` addresses even though fds, call logs, slot contents and JSON
+  match
+- `ReloadableProgramVerdictPath` and `program_session_loader` remain
+  follow-ups
+
+
 ## Next Blood slices
 
 1. `scan --engine gpu`, `--otlp-endpoint` / `--otlp-header` exporter modes and the GPU stream path

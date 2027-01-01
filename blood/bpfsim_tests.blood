@@ -1,0 +1,321 @@
+namespace firebreak
+
+// In-memory tests for the simulated bpf() kernel (bpfsim.blood), mirroring
+// the scenarios in tests/test_bpfsim.py. Exact JSON/stats parity against the
+// Python oracle is checked by program_path_parity_tests.blood.
+
+fn sim_test_map_attr(max_entries: u64) -> BpfMapCreateAttr {
+    BpfMapCreateAttr {
+        map_type: BPF_MAP_TYPE_ARRAY,
+        key_size: 4u64,
+        value_size: 16u64,
+        max_entries: max_entries,
+        map_flags: 0u64,
+        inner_map_fd: 0u64,
+        numa_node: 0u64,
+        map_name: "fb_test",
+        map_ifindex: 0u64,
+        btf_fd: 0u64,
+        btf_key_type_id: 0u64,
+        btf_value_type_id: 0u64,
+        btf_vmlinux_value_type_id: 0u64,
+        map_extra: 0u64,
+    }
+}
+
+fn sim_test_map_create(
+    mut kernel: SimBpfKernel,
+    max_entries: u64,
+) -> u64 fails { BpfSimError, BpfAbiError } {
+    let payload: Vec<u8> = bpf_pack_map_create(sim_test_map_attr(max_entries))?
+    sim_bpf_syscall(mut kernel, BPF_MAP_CREATE, payload.view_of())?
+}
+
+fn sim_test_prog_attr(insns_addr: u64, license_addr: u64) -> BpfProgLoadAttr {
+    BpfProgLoadAttr {
+        prog_type: BPF_PROG_TYPE_XDP,
+        insn_cnt: 2u64,
+        insns: insns_addr,
+        license: license_addr,
+        log_level: 0u64,
+        log_size: 0u64,
+        log_buf: 0u64,
+        kern_version: 0u64,
+        prog_flags: 0u64,
+        prog_name: "fb_xdp",
+        prog_ifindex: 0u64,
+        expected_attach_type: 0u64,
+    }
+}
+
+fn sim_test_prog_load(mut kernel: SimBpfKernel) -> u64 fails { BpfSimError, BpfAbiError } {
+    let insns: Vec<u8> = []
+    for i in 0..16u64 {
+        insns.push((i + 1u64).to_u8())
+    }
+    let insns_addr: u64 = sim_alloc_region(mut kernel, insns)
+    let license: Vec<u8> = [71u8, 80u8, 76u8, 0u8]
+    let license_addr: u64 = sim_alloc_region(mut kernel, license)
+    let payload: Vec<u8> = bpf_pack_prog_load(
+        sim_test_prog_attr(insns_addr, license_addr),
+    )?
+    sim_bpf_syscall(mut kernel, BPF_PROG_LOAD, payload.view_of())?
+}
+
+fn sim_test_link_create(
+    mut kernel: SimBpfKernel,
+    prog_fd: u64,
+    ifindex: u64,
+) -> u64 fails { BpfSimError, BpfAbiError } {
+    let attr = BpfLinkCreateAttr {
+        prog_fd: prog_fd,
+        target_ifindex: ifindex,
+        attach_type: BPF_XDP,
+        flags: 0u64,
+    }
+    let payload: Vec<u8> = bpf_pack_link_create(attr)?
+    sim_bpf_syscall(mut kernel, BPF_LINK_CREATE, payload.view_of())?
+}
+
+fn sim_test_map_update(
+    mut kernel: SimBpfKernel,
+    map_fd: u64,
+    key: u64,
+    value: [u8],
+) -> u64 fails { BpfSimError, BpfAbiError } {
+    let key_buf: Vec<u8> = []
+    key_buf.push((key & 255u64).to_u8())
+    key_buf.push(((key >> 8u64) & 255u64).to_u8())
+    key_buf.push(((key >> 16u64) & 255u64).to_u8())
+    key_buf.push(((key >> 24u64) & 255u64).to_u8())
+    let key_addr: u64 = sim_alloc_region(mut kernel, key_buf)
+    let value_buf: Vec<u8> = value.to_vec()
+    let value_addr: u64 = sim_alloc_region(mut kernel, value_buf)
+    let attr = BpfMapElemAttr {
+        map_fd: map_fd,
+        key: key_addr,
+        value: value_addr,
+        flags: 0u64,
+    }
+    let payload: Vec<u8> = bpf_pack_map_elem(attr)?
+    sim_bpf_syscall(mut kernel, BPF_MAP_UPDATE_ELEM, payload.view_of())?
+}
+
+fn sim_test_map_call(
+    mut kernel: SimBpfKernel,
+    command: u64,
+    map_fd: u64,
+    key: u64,
+) -> Vec<u8> fails { BpfSimError, BpfAbiError } {
+    let key_buf: Vec<u8> = []
+    key_buf.push((key & 255u64).to_u8())
+    key_buf.push(((key >> 8u64) & 255u64).to_u8())
+    key_buf.push(((key >> 16u64) & 255u64).to_u8())
+    key_buf.push(((key >> 24u64) & 255u64).to_u8())
+    let key_addr: u64 = sim_alloc_region(mut kernel, key_buf)
+    let value_addr: u64 = sim_alloc_zeros(mut kernel, 16u64)
+    let attr = BpfMapElemAttr {
+        map_fd: map_fd,
+        key: key_addr,
+        value: value_addr,
+        flags: 0u64,
+    }
+    let payload: Vec<u8> = bpf_pack_map_elem(attr)?
+    let rc: u64 = sim_bpf_syscall(mut kernel, command, payload.view_of())?
+    assert rc == 0u64
+    let out_opt: Option<Vec<u8>> = sim_read_memory(kernel, value_addr, 16u64)
+    let out: Vec<u8> = out_opt ?? []
+    out
+}
+
+test "sim kernel load sequence, map slots and close" {
+    let k = new_sim_bpf_kernel([], false, 100u64)
+    let map_fd: u64 = sim_test_map_create(mut k, 64u64)?
+    assert map_fd == 100u64
+    let prog_fd: u64 = sim_test_prog_load(mut k)?
+    assert prog_fd == 101u64
+    let link_fd: u64 = sim_test_link_create(mut k, prog_fd, 2u64)?
+    assert link_fd == 102u64
+    assert k.calls.len() == 3u64
+    assert k.programs[0].insns.len() == 16u64
+    assert k.programs[0].insns[0] == 1u8
+    assert k.programs[0].insns[15] == 16u8
+    assert sim_bytes_eq(k.programs[0].license.view_of(), b"GPL")
+    assert k.links[0].prog_fd == 101u64
+    assert k.links[0].target_ifindex == 2u64
+    let value: Vec<u8> = Vec.filled(16u64, 7u8)
+    let rc: u64 = sim_test_map_update(mut k, map_fd, 3u64, value.view_of())?
+    assert rc == 0u64
+    let found: Vec<u8> = sim_test_map_call(
+        mut k, BPF_MAP_LOOKUP_ELEM, map_fd, 3u64,
+    )?
+    assert found[0] == 7u8
+    assert found[15] == 7u8
+    let missing: Vec<u8> = sim_test_map_call(
+        mut k, BPF_MAP_LOOKUP_ELEM, map_fd, 4u64,
+    )?
+    assert missing[0] == 0u8
+    let del_rc: Vec<u8> = sim_test_map_call(
+        mut k, BPF_MAP_DELETE_ELEM, map_fd, 3u64,
+    )?
+    assert del_rc[0] == 0u8
+    let entries: Vec<SimBpfMapEntry> = sim_bpf_map_values(k, map_fd)?
+    assert entries.len() == 0u64
+    let stats: SimBpfKernelStats = sim_bpf_kernel_stats(k)
+    assert stats.calls == 7u64
+    assert stats.failed_calls == 0u64
+    assert stats.maps == 1u64
+    assert stats.programs == 1u64
+    assert stats.links == 1u64
+    assert stats.open_fds == 3u64
+    sim_bpf_close_fd(mut k, link_fd)?
+    sim_bpf_close_fd(mut k, prog_fd)?
+    sim_bpf_close_fd(mut k, map_fd)?
+    assert k.closed.len() == 3u64
+    let after: SimBpfKernelStats = sim_bpf_kernel_stats(k)
+    assert after.closed_fds == 3u64
+    assert after.open_fds == 0u64
+}
+
+fn sim_test_syscall_text(
+    mut kernel: SimBpfKernel,
+    command: u64,
+    payload: [u8],
+) -> str {
+    let rc: u64 = sim_bpf_syscall(mut kernel, command, payload) catch {
+        BpfSimError { kind, errno, msg, .. } => return "err:${kind}:${errno}:${msg}",
+    }
+    "ok:${rc}"
+}
+
+fn sim_test_link_text(
+    mut kernel: SimBpfKernel,
+    prog_fd: u64,
+    ifindex: u64,
+) -> str {
+    let fd: u64 = sim_test_link_create(mut kernel, prog_fd, ifindex) catch {
+        BpfSimError { kind, errno, msg, .. } => return "err:${kind}:${errno}:${msg}",
+        BpfAbiError { msg } => return "abi:${msg}",
+    }
+    "ok:${fd}"
+}
+
+fn sim_test_map_values_text(kernel: SimBpfKernel, map_fd: u64) -> str {
+    let entries: Vec<SimBpfMapEntry> = sim_bpf_map_values(kernel, map_fd) catch {
+        BpfSimError { kind, msg, .. } => return "key:${kind}:${msg}",
+    }
+    "ok:${entries.len()}"
+}
+
+fn sim_test_close_text(mut kernel: SimBpfKernel, fd: u64) -> str {
+    sim_bpf_close_fd(mut kernel, fd) catch {
+        BpfSimError { kind, errno, msg, .. } => return "err:${kind}:${errno}:${msg}",
+    }
+    "ok"
+}
+
+test "sim kernel fail_on injects errno and records the failure" {
+    let k = new_sim_bpf_kernel(
+        [SimBpfFailure { command: BPF_LINK_CREATE, errno: BPF_SIM_EPERM }],
+        false,
+        100u64,
+    )
+    let map_fd: u64 = sim_test_map_create(mut k, 64u64)?
+    let prog_fd: u64 = sim_test_prog_load(mut k)?
+    let link_text: str = sim_test_link_text(mut k, prog_fd, 2u64)
+    assert link_text == "err:1:1:BPF_LINK_CREATE failed: Operation not permitted (errno 1, EPERM)"
+    assert k.calls.len() == 3u64
+    assert k.failed.len() == 1u64
+    assert k.failed[0].command == BPF_LINK_CREATE
+    assert k.failed[0].errno == BPF_SIM_EPERM
+    assert k.links.len() == 0u64
+    let stats: SimBpfKernelStats = sim_bpf_kernel_stats(k)
+    assert stats.failed_calls == 1u64
+    assert stats.open_fds == 2u64
+    assert sim_test_close_text(mut k, prog_fd) == "ok"
+    assert sim_test_close_text(mut k, map_fd) == "ok"
+    assert sim_test_close_text(mut k, prog_fd) == "err:4:9:bad fd 101"
+    assert sim_test_close_text(mut k, 999u64) == "err:4:9:bad fd 999"
+    assert k.closed.len() == 2u64
+}
+
+test "sim kernel missing_error turns absent slots into ENOENT" {
+    let k = new_sim_bpf_kernel([], true, 100u64)
+    let map_fd: u64 = sim_test_map_create(mut k, 64u64)?
+    let key_buf: Vec<u8> = [1u8, 0u8, 0u8, 0u8]
+    let key_addr: u64 = sim_alloc_region(mut k, key_buf)
+    let value_addr: u64 = sim_alloc_zeros(mut k, 16u64)
+    let attr = BpfMapElemAttr {
+        map_fd: map_fd,
+        key: key_addr,
+        value: value_addr,
+        flags: 0u64,
+    }
+    let lookup_payload: Vec<u8> = bpf_pack_map_elem(attr)?
+    let lookup_text: str = sim_test_syscall_text(
+        mut k, BPF_MAP_LOOKUP_ELEM, lookup_payload.view_of(),
+    )
+    assert lookup_text == "err:1:2:BPF_MAP_LOOKUP_ELEM failed: No such file or directory (errno 2, ENOENT)"
+    let delete_text: str = sim_test_syscall_text(
+        mut k, BPF_MAP_DELETE_ELEM, lookup_payload.view_of(),
+    )
+    assert delete_text == "err:1:2:BPF_MAP_DELETE_ELEM failed: No such file or directory (errno 2, ENOENT)"
+    let stats: SimBpfKernelStats = sim_bpf_kernel_stats(k)
+    assert stats.calls == 3u64
+    assert stats.failed_calls == 0u64
+}
+
+test "sim kernel rejects unknown fds and commands" {
+    let k = new_sim_bpf_kernel([], false, 100u64)
+    let key_addr: u64 = sim_alloc_zeros(mut k, 4u64)
+    let value_addr: u64 = sim_alloc_zeros(mut k, 16u64)
+    let attr = BpfMapElemAttr {
+        map_fd: 555u64,
+        key: key_addr,
+        value: value_addr,
+        flags: 0u64,
+    }
+    let elem_payload: Vec<u8> = bpf_pack_map_elem(attr)?
+    let unknown_map: str = sim_test_syscall_text(
+        mut k, BPF_MAP_LOOKUP_ELEM, elem_payload.view_of(),
+    )
+    assert unknown_map == "err:1:9:BPF_MAP_LOOKUP_ELEM failed: Bad file descriptor (errno 9, EBADF)"
+    let link_attr = BpfLinkCreateAttr {
+        prog_fd: 777u64,
+        target_ifindex: 2u64,
+        attach_type: BPF_XDP,
+        flags: 0u64,
+    }
+    let link_payload: Vec<u8> = bpf_pack_link_create(link_attr)?
+    let unknown_prog: str = sim_test_syscall_text(
+        mut k, BPF_LINK_CREATE, link_payload.view_of(),
+    )
+    assert unknown_prog == "err:1:9:BPF_LINK_CREATE failed: Bad file descriptor (errno 9, EBADF)"
+    let zeros: Vec<u8> = Vec.filled(8u64, 0u8)
+    let invalid: str = sim_test_syscall_text(mut k, 99u64, zeros.view_of())
+    assert invalid == "err:1:22:bpf command 99 failed: Invalid argument (errno 22, EINVAL)"
+    assert sim_command_name(BPF_MAP_CREATE) == "BPF_MAP_CREATE"
+    assert sim_command_name(99u64) == "bpf command 99"
+    assert sim_errno_name(1234u64) == "1234"
+    let missing_map: str = sim_test_map_values_text(k, 555u64)
+    assert missing_map == "key:5:unknown map fd 555"
+}
+
+test "sim kernel memory regions round-trip" {
+    let k = new_sim_bpf_kernel([], false, 100u64)
+    let first: u64 = sim_alloc_region(mut k, [1u8, 2u8, 3u8])
+    let second: u64 = sim_alloc_zeros(mut k, 8u64)
+    assert first == SIM_BPF_MEM_BASE
+    assert second == SIM_BPF_MEM_BASE + 8u64
+    assert sim_write_memory(mut k, first + 1u64, [9u8, 8u8]) == true
+    let read: Vec<u8> = sim_read_memory(k, first, 3u64) ?? []
+    assert read.len() == 3u64
+    assert read[0] == 1u8
+    assert read[1] == 9u8
+    assert read[2] == 8u8
+    assert sim_read_memory(k, first + 6u64, 4u64) is .None
+    assert sim_write_memory(mut k, first + 2u64, [1u8, 2u8, 3u8]) == false
+    let cstr: u64 = sim_alloc_region(mut k, [65u8, 66u8, 0u8, 67u8])
+    let text: Vec<u8> = sim_read_cstr(k, cstr) ?? []
+    assert sim_bytes_eq(text.view_of(), b"AB")
+}

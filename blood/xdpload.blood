@@ -594,3 +594,861 @@ pub fn run_xdp_load(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env } f
     }
     0u8
 }
+
+// ---------------------------------------------------------------------------
+// Executed load session, live program session and ProgramVerdictPath
+// ---------------------------------------------------------------------------
+
+pub const XDP_SESSION_SYSCALL_ERROR: u64 = 1u64
+pub const XDP_SESSION_EXEC_ERROR: u64 = 2u64
+pub const XDP_SESSION_VALUE_ERROR: u64 = 3u64
+pub const XDP_SESSION_ABI_ERROR: u64 = 4u64
+pub const XDP_SESSION_PROGRAM_ERROR: u64 = 5u64
+
+/// `XdpActionResult.reason` code of Python `REASON_PROGRAM_ERROR`.
+pub const XDP_REASON_PROGRAM_ERROR: u8 = 6u8
+
+/// Raised by the executed load/session/path boundary: `kind` selects the
+/// Python exception class (`BpfSyscallError`, `BpfExecError`, `ValueError`,
+/// `BpfAbiError`, `BpfProgramError`).
+pub struct XdpSessionError {
+    pub kind: u64
+    pub command: u64
+    pub errno: u64
+    pub msg: str
+}
+
+pub fn xdp_session_syscall_error(command: u64, errno: u64) -> XdpSessionError {
+    XdpSessionError {
+        kind: XDP_SESSION_SYSCALL_ERROR,
+        command: command,
+        errno: errno,
+        msg: sim_syscall_error_text(command, errno),
+    }
+}
+
+fn xdp_session_make_error(kind: u64, msg: str) -> XdpSessionError {
+    XdpSessionError { kind: kind, command: 0u64, errno: 0u64, msg: msg.clone() }
+}
+
+fn xdp_session_value_error(msg: str) -> XdpSessionError {
+    xdp_session_make_error(XDP_SESSION_VALUE_ERROR, msg)
+}
+
+fn xdp_session_exec_error(msg: str) -> XdpSessionError {
+    xdp_session_make_error(XDP_SESSION_EXEC_ERROR, msg)
+}
+
+fn xdp_session_program_error(msg: str) -> XdpSessionError {
+    xdp_session_make_error(XDP_SESSION_PROGRAM_ERROR, msg)
+}
+
+fn xdp_session_from_sim(kind: u64, command: u64, errno: u64, msg: str) -> XdpSessionError {
+    if kind == BPF_SIM_SYSCALL_ERROR {
+        return xdp_session_syscall_error(command, errno)
+    }
+    if kind == BPF_SIM_ABI_ERROR {
+        return xdp_session_make_error(XDP_SESSION_ABI_ERROR, msg)
+    }
+    xdp_session_make_error(XDP_SESSION_VALUE_ERROR, msg)
+}
+
+/// Python exception class name of an `XdpSessionError.kind`.
+pub fn xdp_session_error_class(kind: u64) -> str {
+    if kind == XDP_SESSION_SYSCALL_ERROR {
+        return "BpfSyscallError"
+    }
+    if kind == XDP_SESSION_EXEC_ERROR {
+        return "BpfExecError"
+    }
+    if kind == XDP_SESSION_VALUE_ERROR {
+        return "ValueError"
+    }
+    if kind == XDP_SESSION_ABI_ERROR {
+        return "BpfAbiError"
+    }
+    "BpfProgramError"
+}
+
+pub fn clone_bpf_xdp_load_plan(plan: BpfXdpLoadPlan) -> BpfXdpLoadPlan {
+    BpfXdpLoadPlan {
+        map_slots: plan.map_slots,
+        value_size: plan.value_size,
+        map_flags: plan.map_flags,
+        map_name: plan.map_name.clone(),
+        insn_count: plan.insn_count,
+        program_size: plan.program_size,
+        license: plan.license.clone(),
+        prog_name: plan.prog_name.clone(),
+        prog_flags: plan.prog_flags,
+        insns_addr: plan.insns_addr,
+        license_addr: plan.license_addr,
+        ifindex: plan.ifindex,
+    }
+}
+
+/// One loaded XDP verdict program: open fds, patched program bytes, modelled
+/// userspace buffer addresses and the recorded `bpf()` calls.
+pub struct XdpProgramSession {
+    pub plan: BpfXdpLoadPlan
+    pub program: XdpVerdictProgram
+    pub program_bytes: Vec<u8>
+    pub map_fd: u64
+    pub prog_fd: u64
+    pub link_fd: u64
+    pub insns_addr: u64
+    pub license_addr: u64
+    pub insns_size: u64
+    pub license_size: u64
+    pub calls: Vec<BpfSyscallCall>
+    pub closed: bool
+    pub closed_fds: Vec<u64>
+}
+
+pub fn xdp_session_fds(session: XdpProgramSession) -> Vec<u64> {
+    let fds: Vec<u64> = [session.map_fd, session.prog_fd, session.link_fd]
+    fds
+}
+
+pub fn xdp_session_slot_for(session: XdpProgramSession, frame: u64) -> u64 {
+    frame & (session.plan.map_slots - 1u64)
+}
+
+fn xdp_session_slot_key(session: XdpProgramSession, slot: u64) -> Vec<u8> fails { XdpSessionError } {
+    let slots: u64 = session.plan.map_slots
+    if slot >= slots {
+        fail xdp_session_value_error(
+            "slot ${slot} is outside the ${slots}-slot verdict map",
+        )
+    }
+    let key: Vec<u8> = []
+    for i in 0..4u64 {
+        key.push(((slot >> (8u64 * i)) & 255u64).to_u8())
+    }
+    key
+}
+
+fn xdp_session_require_open(session: XdpProgramSession) -> () fails { XdpSessionError } {
+    if session.closed {
+        fail xdp_session_exec_error("bpf load session is closed")
+    }
+}
+
+fn xdp_session_syscall_check(
+    mut kernel: SimBpfKernel,
+    call: BpfSyscallCall,
+) -> () fails { XdpSessionError } {
+    let rc: u64 = sim_bpf_syscall(mut kernel, call.command, call.payload.view_of()) catch {
+        BpfSimError { kind, command, errno, msg } => fail xdp_session_from_sim(
+            kind,
+            command,
+            errno,
+            msg,
+        ),
+    }
+    if rc != 0u64 {
+        fail xdp_session_exec_error(
+            "${call.name} returned ${rc}, expected 0",
+        )
+    }
+}
+
+fn xdp_session_elem_call(
+    session: XdpProgramSession,
+    command: u64,
+    key_addr: u64,
+    value_addr: u64,
+    flags: u64,
+) -> BpfSyscallCall fails { XdpSessionError } {
+    let attr = BpfMapElemAttr {
+        map_fd: session.map_fd,
+        key: key_addr,
+        value: value_addr,
+        flags: flags,
+    }
+    let payload: Vec<u8> = bpf_pack_map_elem(attr) catch {
+        BpfAbiError { msg } => fail xdp_session_make_error(XDP_SESSION_ABI_ERROR, msg),
+    }
+    bpf_syscall_call(command, payload.view_of()) catch {
+        BpfAbiError { msg } => fail xdp_session_make_error(XDP_SESSION_ABI_ERROR, msg),
+    }
+}
+
+fn xdp_session_copy_call(call: BpfSyscallCall) -> BpfSyscallCall {
+    BpfSyscallCall {
+        command: call.command,
+        name: call.name.clone(),
+        payload: call.payload.clone(),
+    }
+}
+
+/// Write one verdict value to `slot` (`BPF_MAP_UPDATE_ELEM`).
+pub fn xdp_session_update_slot(
+    mut session: XdpProgramSession,
+    mut kernel: SimBpfKernel,
+    slot: u64,
+    value: Vec<u8>,
+    flags: u64,
+) -> BpfSyscallCall fails { XdpSessionError } {
+    xdp_session_require_open(session)?
+    let size: u64 = session.plan.value_size
+    if value.len() != size {
+        fail xdp_session_value_error(
+            "value must be exactly ${size} bytes, got ${value.len()}",
+        )
+    }
+    let key: Vec<u8> = xdp_session_slot_key(session, slot)?
+    let key_addr: u64 = sim_alloc_region(mut kernel, key)
+    let value_addr: u64 = sim_alloc_region(mut kernel, value.clone())
+    let call: BpfSyscallCall = xdp_session_elem_call(
+        session,
+        BPF_MAP_UPDATE_ELEM,
+        key_addr,
+        value_addr,
+        flags,
+    )?
+    xdp_session_syscall_check(mut kernel, call)?
+    let record: BpfSyscallCall = xdp_session_copy_call(call)
+    session.calls.push(call)
+    record
+}
+
+/// Read one verdict value from `slot` (`BPF_MAP_LOOKUP_ELEM`); absent slots
+/// read back as `value_size` zero bytes.
+pub fn xdp_session_lookup_slot(
+    mut session: XdpProgramSession,
+    mut kernel: SimBpfKernel,
+    slot: u64,
+) -> Vec<u8> fails { XdpSessionError } {
+    xdp_session_require_open(session)?
+    let size: u64 = session.plan.value_size
+    let key: Vec<u8> = xdp_session_slot_key(session, slot)?
+    let key_addr: u64 = sim_alloc_region(mut kernel, key)
+    let value_addr: u64 = sim_alloc_zeros(mut kernel, size)
+    let call: BpfSyscallCall = xdp_session_elem_call(
+        session,
+        BPF_MAP_LOOKUP_ELEM,
+        key_addr,
+        value_addr,
+        BPF_ANY,
+    )?
+    xdp_session_syscall_check(mut kernel, call)?
+    session.calls.push(call)
+    let raw: Option<Vec<u8>> = sim_read_memory(kernel, value_addr, size)
+    raw ?? []
+}
+
+/// Delete one verdict slot (`BPF_MAP_DELETE_ELEM`).
+pub fn xdp_session_delete_slot(
+    mut session: XdpProgramSession,
+    mut kernel: SimBpfKernel,
+    slot: u64,
+) -> BpfSyscallCall fails { XdpSessionError } {
+    xdp_session_require_open(session)?
+    let key: Vec<u8> = xdp_session_slot_key(session, slot)?
+    let key_addr: u64 = sim_alloc_region(mut kernel, key)
+    let call: BpfSyscallCall = xdp_session_elem_call(
+        session,
+        BPF_MAP_DELETE_ELEM,
+        key_addr,
+        0u64,
+        BPF_ANY,
+    )?
+    xdp_session_syscall_check(mut kernel, call)?
+    let record: BpfSyscallCall = xdp_session_copy_call(call)
+    session.calls.push(call)
+    record
+}
+
+fn xdp_try_close(mut kernel: SimBpfKernel, label: str, fd: u64) -> str {
+    sim_bpf_close_fd(mut kernel, fd) catch {
+        BpfSimError { errno, msg, .. } => return "${label} fd ${fd} (errno ${errno}): ${msg}",
+    }
+    ""
+}
+
+/// Close the link, program and map fds in that order; idempotent, attempts
+/// every close and fails with `BpfExecError` listing any that failed.
+pub fn xdp_session_close(
+    mut session: XdpProgramSession,
+    mut kernel: SimBpfKernel,
+) -> Vec<u64> fails { XdpSessionError } {
+    if session.closed {
+        return []
+    }
+    let closed_now: Vec<u64> = []
+    let errors: Vec<str> = []
+    let labels: Vec<str> = ["link", "program", "map"]
+    let fds: Vec<u64> = [session.link_fd, session.prog_fd, session.map_fd]
+    for i in 0..3u64 {
+        let err: str = xdp_try_close(mut kernel, labels[i], fds[i])
+        if err.len() > 0u64 {
+            errors.push(err)
+        } else {
+            closed_now.push(fds[i])
+            session.closed_fds.push(fds[i])
+        }
+    }
+    session.closed = true
+    if errors.len() > 0u64 {
+        let text = "failed to close bpf fd(s): "
+        for i in 0..errors.len() {
+            if i > 0u64 {
+                text.push("; ")
+            }
+            text.push(errors[i])
+        }
+        fail xdp_session_exec_error(text)
+    }
+    closed_now
+}
+
+fn xdp_rollback(mut kernel: SimBpfKernel, opened: Vec<u64>) {
+    let i: u64 = opened.len()
+    let going: bool = true
+    while going && i > 0u64 {
+        i -= 1u64
+        let _ignored: str = xdp_try_close(mut kernel, "rollback", opened[i])
+    }
+}
+
+fn xdp_fail_rolled_back(
+    mut kernel: SimBpfKernel,
+    opened: Vec<u64>,
+    kind: u64,
+    command: u64,
+    errno: u64,
+    msg: str,
+) -> XdpSessionError {
+    xdp_rollback(mut kernel, opened)
+    xdp_session_from_sim(kind, command, errno, msg)
+}
+
+fn xdp_fail_rollback_value(
+    mut kernel: SimBpfKernel,
+    opened: Vec<u64>,
+    msg: str,
+) -> XdpSessionError {
+    xdp_rollback(mut kernel, opened)
+    xdp_session_value_error(msg)
+}
+
+fn xdp_license_cstr(license: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..license.len() {
+        out.push(license.byte(i))
+    }
+    out.push(0u8)
+    out
+}
+
+fn xdp_verify_text(data: [u8], map_fd: u64) -> str {
+    verify_verdict_program(data, XP_VERDICT_VALUE_SIZE, 4096u64, .Some(map_fd)) catch {
+        XdpVerifyError { msg, .. } => return msg,
+    }
+    ""
+}
+
+/// Load the verdict program template (placeholder fd 0) and its plan, then
+/// run `BPF_MAP_CREATE` -> patched `BPF_PROG_LOAD` -> `BPF_LINK_CREATE`
+/// against the simulated kernel, rolling back every opened fd on failure.
+pub fn load_xdp_program(
+    mut kernel: SimBpfKernel,
+    ifindex: u64,
+    map_slots: u64,
+    generation: u64,
+    map_flags: u64,
+    map_name: str,
+    license: str,
+    prog_name: str,
+    prog_flags: u64,
+    verify: bool,
+) -> XdpProgramSession fails { XdpSessionError } {
+    let load: XdpProgramLoad = build_program_load(
+        ifindex,
+        map_slots,
+        generation,
+        map_flags,
+        map_name,
+        license,
+        prog_name,
+        prog_flags,
+    ) catch {
+        XdpLoadError { msg } => fail xdp_session_value_error(msg),
+    }
+    let template: XdpVerdictProgram = build_verdict_program(
+        load.program.map_fd,
+        load.program.map_slots,
+        load.program.generation,
+    ) catch {
+        XdpProgramError { msg } => fail xdp_session_value_error(msg),
+    }
+    let plan: BpfXdpLoadPlan = clone_bpf_xdp_load_plan(load.plan)
+    let template_bytes: Vec<u8> = xp_program_bytes(template) catch {
+        XdpProgramError { msg } => fail xdp_session_value_error(msg),
+    }
+    if verify {
+        let template_err: str = xdp_verify_text(template_bytes.view_of(), template.map_fd)
+        if template_err.len() > 0u64 {
+            fail xdp_session_value_error(template_err)
+        }
+    }
+    let insns_size: u64 = template_bytes.len()
+    let insns_addr: u64 = sim_alloc_region(mut kernel, template_bytes)
+    let license_raw: Vec<u8> = xdp_license_cstr(plan.license)
+    let license_size: u64 = license_raw.len()
+    let license_addr: u64 = sim_alloc_region(mut kernel, license_raw)
+    let opened: Vec<u64> = []
+    let calls: Vec<BpfSyscallCall> = []
+
+    let map_attr: BpfMapCreateAttr = bpf_plan_map_create_attr(plan)
+    let map_payload: Vec<u8> = bpf_pack_map_create(map_attr) catch {
+        BpfAbiError { msg } => fail xdp_session_value_error(msg),
+    }
+    let map_call: BpfSyscallCall = bpf_syscall_call(BPF_MAP_CREATE, map_payload.view_of()) catch {
+        BpfAbiError { msg } => fail xdp_session_value_error(msg),
+    }
+    let map_fd: u64 = sim_bpf_syscall(mut kernel, BPF_MAP_CREATE, map_payload.view_of()) catch {
+        BpfSimError { kind, command, errno, msg } => {
+            fail xdp_fail_rolled_back(mut kernel, opened, kind, command, errno, msg)
+        }
+    }
+    calls.push(map_call)
+    opened.push(map_fd)
+
+    let patched: XdpVerdictProgram = build_verdict_program(
+        map_fd,
+        template.map_slots,
+        template.generation,
+    ) catch {
+        XdpProgramError { msg } => fail xdp_fail_rollback_value(mut kernel, opened, msg),
+    }
+    let patched_bytes: Vec<u8> = xp_program_bytes(patched) catch {
+        XdpProgramError { msg } => fail xdp_fail_rollback_value(mut kernel, opened, msg),
+    }
+    if verify {
+        let patched_err: str = xdp_verify_text(patched_bytes.view_of(), map_fd)
+        if patched_err.len() > 0u64 {
+            xdp_rollback(mut kernel, opened)
+            fail xdp_session_value_error(patched_err)
+        }
+    }
+    let prog_attr: BpfProgLoadAttr = bpf_plan_prog_load_attr(plan)
+    prog_attr.insns = insns_addr
+    prog_attr.license = license_addr
+    let prog_payload: Vec<u8> = bpf_pack_prog_load(prog_attr) catch {
+        BpfAbiError { msg } => fail xdp_fail_rollback_value(mut kernel, opened, msg),
+    }
+    let prog_call: BpfSyscallCall = bpf_syscall_call(BPF_PROG_LOAD, prog_payload.view_of()) catch {
+        BpfAbiError { msg } => fail xdp_fail_rollback_value(mut kernel, opened, msg),
+    }
+    let prog_fd: u64 = sim_bpf_syscall(mut kernel, BPF_PROG_LOAD, prog_payload.view_of()) catch {
+        BpfSimError { kind, command, errno, msg } => {
+            fail xdp_fail_rolled_back(mut kernel, opened, kind, command, errno, msg)
+        }
+    }
+    calls.push(prog_call)
+    opened.push(prog_fd)
+
+    let link_attr: BpfLinkCreateAttr = bpf_plan_link_create_attr(plan, prog_fd) catch {
+        BpfAbiError { msg } => fail xdp_fail_rollback_value(mut kernel, opened, msg),
+    }
+    let link_payload: Vec<u8> = bpf_pack_link_create(link_attr) catch {
+        BpfAbiError { msg } => fail xdp_fail_rollback_value(mut kernel, opened, msg),
+    }
+    let link_call: BpfSyscallCall = bpf_syscall_call(BPF_LINK_CREATE, link_payload.view_of()) catch {
+        BpfAbiError { msg } => fail xdp_fail_rollback_value(mut kernel, opened, msg),
+    }
+    let link_fd: u64 = sim_bpf_syscall(mut kernel, BPF_LINK_CREATE, link_payload.view_of()) catch {
+        BpfSimError { kind, command, errno, msg } => {
+            fail xdp_fail_rolled_back(mut kernel, opened, kind, command, errno, msg)
+        }
+    }
+    calls.push(link_call)
+    opened.push(link_fd)
+
+    XdpProgramSession {
+        plan: plan,
+        program: patched,
+        program_bytes: patched_bytes,
+        map_fd: map_fd,
+        prog_fd: prog_fd,
+        link_fd: link_fd,
+        insns_addr: insns_addr,
+        license_addr: license_addr,
+        insns_size: insns_size,
+        license_size: license_size,
+        calls: calls,
+        closed: false,
+        closed_fds: [],
+    }
+}
+
+fn xdp_check_uint32(name: str, value: u64) -> () fails { XdpSessionError } {
+    if value > 4294967295u64 {
+        fail xdp_session_value_error(
+            "${name} must be an unsigned 32-bit integer, got ${value}",
+        )
+    }
+}
+
+fn xdp_session_interp_error(kind: u64, msg: str) -> XdpSessionError {
+    if kind == XP_INTERP_VALUE_ERROR {
+        return xdp_session_value_error(msg)
+    }
+    xdp_session_program_error(msg)
+}
+
+/// Write `frame`'s verdict entry into its masked map slot.
+pub fn xdp_session_publish(
+    mut session: XdpProgramSession,
+    mut kernel: SimBpfKernel,
+    frame: u64,
+    action: u64,
+    generation: Option<u64>,
+    flags: u64,
+) -> BpfSyscallCall fails { XdpSessionError } {
+    xdp_check_uint32("frame", frame)?
+    if action > 4294967295u64 {
+        fail xdp_session_value_error(
+            "action must be an XDP action code, got ${action}",
+        )
+    }
+    let entry_generation: u64 = session.program.generation
+    if generation is .Some(value) {
+        entry_generation = value
+    }
+    xdp_check_uint32("generation", entry_generation)?
+    xdp_check_uint32("flags", flags)?
+    let entry = XdpVerdictEntry {
+        action: action.to_i64(),
+        frame: frame,
+        generation: entry_generation,
+        flags: flags,
+    }
+    let value: Vec<u8> = pack_verdict_value(entry) catch {
+        XdpProgramError { msg } => fail xdp_session_program_error(msg),
+    }
+    let slot: u64 = xdp_session_slot_for(session, frame)
+    xdp_session_update_slot(mut session, mut kernel, slot, value, BPF_ANY)?
+}
+
+/// Read `frame`'s verdict entry, or `.None` if absent, zero-filled or held by
+/// a different frame.
+pub fn xdp_session_lookup(
+    mut session: XdpProgramSession,
+    mut kernel: SimBpfKernel,
+    frame: u64,
+) -> Option<XdpVerdictEntry> fails { XdpSessionError } {
+    xdp_check_uint32("frame", frame)?
+    let slot: u64 = xdp_session_slot_for(session, frame)
+    let raw: Vec<u8> = xdp_session_lookup_slot(mut session, mut kernel, slot) catch {
+        XdpSessionError { kind, command, errno, msg } => {
+            if kind == XDP_SESSION_SYSCALL_ERROR && errno == BPF_SIM_ENOENT {
+                return .None
+            }
+            fail XdpSessionError {
+                kind: kind,
+                command: command,
+                errno: errno,
+                msg: msg.clone(),
+            }
+        }
+    }
+    let size: u64 = session.plan.value_size
+    if raw.len() != size {
+        fail xdp_session_program_error(
+            "verdict map value is ${raw.len()} bytes, expected ${size}",
+        )
+    }
+    let all_zero: bool = true
+    for i in 0..raw.len() {
+        if raw[i] != 0u8 {
+            all_zero = false
+        }
+    }
+    if all_zero {
+        return .None
+    }
+    let entry: XdpVerdictEntry = unpack_verdict_value(raw.view_of()) catch {
+        XdpProgramError { msg } => fail xdp_session_program_error(msg),
+    }
+    if entry.frame != frame {
+        return .None
+    }
+    .Some(entry)
+}
+
+/// Overwrite `frame`'s slot with a zeroed fail-closed value.
+pub fn xdp_session_clear(
+    mut session: XdpProgramSession,
+    mut kernel: SimBpfKernel,
+    frame: u64,
+) -> BpfSyscallCall fails { XdpSessionError } {
+    xdp_check_uint32("frame", frame)?
+    let slot: u64 = xdp_session_slot_for(session, frame)
+    let size: u64 = session.plan.value_size
+    let zeros: Vec<u8> = Vec.filled(size, 0u8)
+    xdp_session_update_slot(mut session, mut kernel, slot, zeros, BPF_ANY)?
+}
+
+/// Run the loaded instruction bytes over the live map for a frame.
+pub fn xdp_session_evaluate(
+    mut session: XdpProgramSession,
+    mut kernel: SimBpfKernel,
+    frame_index: u64,
+) -> i64 fails { XdpSessionError } {
+    xdp_check_uint32("frame_index", frame_index)?
+    let md = XdpMd {
+        data: 0u64,
+        data_end: 0u64,
+        data_meta: frame_index,
+        ingress_ifindex: 0u64,
+        rx_queue_index: 0u64,
+        egress_ifindex: 0u64,
+    }
+    let ctx: Vec<u8> = pack_xdp_md(md)
+    let slot: u64 = xdp_session_slot_for(session, frame_index)
+    let value: Vec<u8> = xdp_session_lookup_slot(mut session, mut kernel, slot)?
+    let replies: Vec<XpLookupReply> = [
+        xp_lookup_value(session.map_fd, slot, value),
+    ]
+    let lookup: XpMapLookup = xp_map_lookup_script(replies)
+    let instructions: Vec<BpfInstruction> = session.program.instructions.clone()
+    let run: BpfInterpResult = bpf_interpreter_run(
+        instructions,
+        lookup,
+        XP_MAX_STEPS_DEFAULT,
+        .Some(ctx),
+    ) catch {
+        BpfInterpError { kind, msg } => fail xdp_session_interp_error(kind, msg),
+    }
+    if run.value == XDP_ACTION_PASS.to_u64() {
+        return XDP_ACTION_PASS
+    }
+    if run.value == XDP_ACTION_DROP.to_u64() {
+        return XDP_ACTION_DROP
+    }
+    fail xdp_session_program_error(
+        "verdict program returned unexpected XDP action ${run.value}",
+    )
+}
+
+/// Program-backed verdict path: publishes the live classifier's verdict into
+/// the loaded verdict map, runs the loaded XDP program over it, and fails
+/// closed on missing, stale, mismatched or invalid verdicts.
+pub struct ProgramVerdictPath {
+    pub session: XdpProgramSession
+    pub generation: u64
+    pub applied: u64
+    pub passed: u64
+    pub dropped: u64
+    pub verdict_drops: u64
+    pub fail_closed_drops: u64
+    pub missing_verdicts: u64
+    pub stale_verdicts: u64
+    pub mismatched_verdicts: u64
+    pub invalid_actions: u64
+    pub invalid_decisions: u64
+    pub logged: u64
+    pub marked: u64
+    pub mark_ignored: u64
+    pub published: u64
+    pub map_overwrites: u64
+    pub slot_occupied: Vec<u8>
+}
+
+@derive(Copy)
+pub struct ProgramVerdictStats {
+    pub map_slots: u64
+    pub map_overwrites: u64
+    pub published: u64
+    pub invalid_decisions: u64
+    pub fail_closed_drops: u64
+    pub missing_verdicts: u64
+    pub stale_verdicts: u64
+    pub mismatched_verdicts: u64
+    pub invalid_actions: u64
+}
+
+fn xdp_is_fail_closed(kind: u64) -> bool {
+    kind == XDP_SESSION_EXEC_ERROR || kind == XDP_SESSION_PROGRAM_ERROR
+}
+
+pub fn new_program_verdict_path(
+    move session: XdpProgramSession,
+    generation: Option<u64>,
+) -> ProgramVerdictPath fails { XdpSessionError } {
+    let active: u64 = session.program.generation
+    if generation is .Some(value) {
+        active = value
+    }
+    xdp_check_uint32("generation", active)?
+    let occupancy: Vec<u8> = Vec.filled(session.plan.map_slots, 0u8)
+    ProgramVerdictPath {
+        session: session,
+        generation: active,
+        applied: 0u64,
+        passed: 0u64,
+        dropped: 0u64,
+        verdict_drops: 0u64,
+        fail_closed_drops: 0u64,
+        missing_verdicts: 0u64,
+        stale_verdicts: 0u64,
+        mismatched_verdicts: 0u64,
+        invalid_actions: 0u64,
+        invalid_decisions: 0u64,
+        logged: 0u64,
+        marked: 0u64,
+        mark_ignored: 0u64,
+        published: 0u64,
+        map_overwrites: 0u64,
+        slot_occupied: occupancy,
+    }
+}
+
+fn pvp_fail_closed(
+    mut path: ProgramVerdictPath,
+    frame_index: u64,
+    reason: u8,
+) -> XdpActionResult {
+    path.fail_closed_drops += 1u64
+    path.dropped += 1u64
+    path.logged += 1u64
+    XdpActionResult {
+        index: frame_index,
+        action: XDP_ACTION_DROP,
+        flags: VERDICT_FLAG_LOG,
+        reason: reason,
+    }
+}
+
+pub fn pvp_stats(path: ProgramVerdictPath) -> ProgramVerdictStats {
+    ProgramVerdictStats {
+        map_slots: path.session.plan.map_slots,
+        map_overwrites: path.map_overwrites,
+        published: path.published,
+        invalid_decisions: path.invalid_decisions,
+        fail_closed_drops: path.fail_closed_drops,
+        missing_verdicts: path.missing_verdicts,
+        stale_verdicts: path.stale_verdicts,
+        mismatched_verdicts: path.mismatched_verdicts,
+        invalid_actions: path.invalid_actions,
+    }
+}
+
+pub fn pvp_close(
+    mut path: ProgramVerdictPath,
+    mut kernel: SimBpfKernel,
+) -> Vec<u64> fails { XdpSessionError } {
+    xdp_session_close(mut path.session, mut kernel)?
+}
+
+pub fn pvp_closed(path: ProgramVerdictPath) -> bool {
+    path.session.closed
+}
+
+/// Apply one live classifier decision through the loaded program.
+pub fn pvp_apply(
+    mut path: ProgramVerdictPath,
+    mut kernel: SimBpfKernel,
+    decision: LiveDecision,
+    generation: Option<u64>,
+) -> XdpActionResult fails { XdpSessionError } {
+    let active: u64 = path.generation
+    if generation is .Some(value) {
+        active = value
+    }
+    xdp_check_uint32("generation", active)?
+    let entry: XdpVerdictEntry = entry_from_decision(decision, active)
+    let slot: u64 = xdp_session_slot_for(path.session, entry.frame)
+    path.applied += 1u64
+    if decision.action != LIVE_PASS && decision.action != LIVE_DROP {
+        path.invalid_decisions += 1u64
+    }
+    let _published_call: BpfSyscallCall = xdp_session_publish(
+        mut path.session,
+        mut kernel,
+        entry.frame,
+        entry.action.to_u64(),
+        .Some(entry.generation),
+        entry.flags,
+    ) catch {
+        XdpSessionError { kind, command, errno, msg } => {
+            if xdp_is_fail_closed(kind) {
+                return pvp_fail_closed(mut path, decision.index, XDP_REASON_PROGRAM_ERROR)
+            }
+            fail XdpSessionError {
+                kind: kind,
+                command: command,
+                errno: errno,
+                msg: msg.clone(),
+            }
+        }
+    }
+    path.published += 1u64
+    if path.slot_occupied[slot] == 1u8 {
+        path.map_overwrites += 1u64
+    }
+    path.slot_occupied[slot] = 1u8
+    let action: i64 = xdp_session_evaluate(
+        mut path.session,
+        mut kernel,
+        entry.frame,
+    ) catch {
+        XdpSessionError { kind, command, errno, msg } => {
+            if xdp_is_fail_closed(kind) {
+                return pvp_fail_closed(mut path, decision.index, XDP_REASON_PROGRAM_ERROR)
+            }
+            fail XdpSessionError {
+                kind: kind,
+                command: command,
+                errno: errno,
+                msg: msg.clone(),
+            }
+        }
+    }
+    if action == XDP_ACTION_PASS {
+        path.passed += 1u64
+        let result = XdpActionResult {
+            index: decision.index,
+            action: XDP_ACTION_PASS,
+            flags: entry.flags & VERDICT_FLAGS,
+            reason: XDP_REASON_PASS,
+        }
+        if (result.flags & VERDICT_FLAG_LOG) != 0u64 {
+            path.logged += 1u64
+        }
+        if (result.flags & VERDICT_FLAG_MARK) != 0u64 {
+            path.marked += 1u64
+        }
+        return result
+    }
+    if active != path.session.program.generation {
+        path.stale_verdicts += 1u64
+        return pvp_fail_closed(mut path, decision.index, XDP_REASON_STALE_VERDICT)
+    }
+    if entry.action != XDP_ACTION_PASS && entry.action != XDP_ACTION_DROP {
+        path.invalid_actions += 1u64
+        return pvp_fail_closed(mut path, decision.index, XDP_REASON_INVALID_ACTION)
+    }
+    if entry.action == XDP_ACTION_DROP {
+        if (entry.flags & VERDICT_FLAG_MARK) != 0u64 {
+            path.mark_ignored += 1u64
+        }
+        let result = XdpActionResult {
+            index: decision.index,
+            action: XDP_ACTION_DROP,
+            flags: entry.flags & VERDICT_FLAG_LOG,
+            reason: XDP_REASON_DROP,
+        }
+        path.verdict_drops += 1u64
+        path.dropped += 1u64
+        if (result.flags & VERDICT_FLAG_LOG) != 0u64 {
+            path.logged += 1u64
+        }
+        return result
+    }
+    path.mismatched_verdicts += 1u64
+    pvp_fail_closed(mut path, decision.index, XDP_REASON_MISMATCHED_VERDICT)
+}
