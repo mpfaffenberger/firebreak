@@ -449,13 +449,24 @@ follow-ups.
       `blood/dpdkqueue_json.blood` and `blood/dpdkqueue_cli.blood`, plus
       `ShardedVerdictMap` / `ShardedActionShim` in `blood/xdpsharded.blood`
       with Python-oracle text/`--json`/`--verdict-map-slots` parity fixtures
-      and in-memory Blood tests; telemetry exports and `--serve` stay
-      follow-ups.
+      and in-memory Blood tests; telemetry exports and `--serve` for
+      `dpdk-mq-replay` stay follow-ups.
 - [ ] Live-path telemetry exports (`--prometheus`/`--dashboard`/`--otlp-file`/
       `--serve`), `ingest --serve` / `--engine gpu` / threaded pipeline,
       executor models and the GPU batch path.
 - [ ] `live-apply --serve` / `--otlp-endpoint` exporters, executor models and
       the GPU batch path.
+- [x] `--serve` HTTP metrics endpoint for the nine ported stage CLIs in
+      `blood/serve.blood` and `blood/main.blood` (`flows`, `nat`, `scan`,
+      `stream-scan`, `live-apply`, `ingest`, `xdp-apply`, `dpdk-replay`,
+      `xdp-replay`: `--serve [HOST:]PORT` / `--serve-seconds N` in both flag
+      forms, `/healthz`, `/metrics`, `/`/`/dashboard`, 404/405/HEAD framing,
+      `metrics scrape endpoint:` stderr line) with Python differential
+      CLI/HTTP tests and in-memory Blood tests; `--otlp-endpoint` and the
+      not-yet-ported CLIs stay Python-only.
+- [ ] Live-path telemetry exports (`--prometheus`/`--dashboard`/`--otlp-file`),
+      `ingest --engine gpu`, executor models and the GPU batch path.
+- [ ] `--otlp-endpoint` exporters, executor models and the GPU batch path.
 
 ## First three tasks
 
