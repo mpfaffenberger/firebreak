@@ -2269,3 +2269,198 @@ pub fn xdp_model_metrics(metrics: XdpMetrics, engine: str) -> Vec<Metric> {
     }
     samples
 }
+
+/// Metric specs for the 54 `firebreak_dpdk_mq_*` series, in
+/// `firebreak.telemetry.DPDK_QUEUE_METRIC_SPECS` order.
+fn dpdk_queue_model_metric_specs() -> Vec<MetricSpec> {
+    let specs: Vec<MetricSpec> = []
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_mbuf_size", kind: .Gauge, help_text: "Mbuf data size in bytes." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_mbuf_segments", kind: .Gauge, help_text: "Maximum mbuf segments chained per frame." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_pool_size", kind: .Gauge, help_text: "Shared mbuf pool size." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_rx_queues", kind: .Gauge, help_text: "RX queues on the multi-queue port." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_tx_queues", kind: .Gauge, help_text: "TX queues on the multi-queue port." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_rx_desc_size", kind: .Gauge, help_text: "RX descriptor ring size per queue." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_tx_desc_size", kind: .Gauge, help_text: "TX descriptor ring size per queue." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_reta_size", kind: .Gauge, help_text: "RSS redirection table (RETA) entries." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_rss_steered_total", kind: .Counter, help_text: "Frames steered to an RX queue by RSS." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_rss_fallbacks_total", kind: .Counter, help_text: "Non-IPv4 or unparsed frames falling back to RX queue 0." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_peer_offered_total", kind: .Counter, help_text: "Frames offered to the simulated multi-queue peer." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_peer_delivered_total", kind: .Counter, help_text: "Frames delivered into per-queue RX rings." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_segmented_frames_total", kind: .Counter, help_text: "Frames delivered as multi-segment mbuf chains." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_peer_pending", kind: .Gauge, help_text: "Frames the peer still holds." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_peer_tx_consumed_total", kind: .Counter, help_text: "TX descriptors consumed by the peer." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_peer_tx_bytes_total", kind: .Counter, help_text: "Bytes transmitted through the multi-queue TX port." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_peer_rx_missed_total", kind: .Counter, help_text: "RX delivery stalls caused by full RX rings." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_peer_rx_nombuf_total", kind: .Counter, help_text: "RX delivery stalls caused by an empty shared mbuf pool." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_frames_received_total", kind: .Counter, help_text: "Frames received from the multi-queue RX bursts." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_frames_in_flight", kind: .Gauge, help_text: "Frames classified but not yet enforced." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_synthetic_metadata_total", kind: .Counter, help_text: "Frames given synthetic metadata because no RX metadata matched." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_mbufs_in_use", kind: .Gauge, help_text: "Mbufs currently in use." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_mbufs_free", kind: .Gauge, help_text: "Mbufs currently free." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_mbufs_allocated_total", kind: .Counter, help_text: "Mbufs allocated from the shared pool." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_mbufs_freed_total", kind: .Counter, help_text: "Mbufs freed back to the shared pool." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_mbuf_alloc_failures_total", kind: .Counter, help_text: "Mbuf allocation failures." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_rx_refilled_total", kind: .Counter, help_text: "RX descriptors refilled from the shared mbuf pool." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_rx_consumed_total", kind: .Counter, help_text: "RX descriptors consumed from the burst port." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_tx_enqueued_total", kind: .Counter, help_text: "TX descriptors enqueued across all TX queues." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_tx_dequeued_total", kind: .Counter, help_text: "TX descriptors dequeued across all TX queues." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_tx_short_bursts_total", kind: .Counter, help_text: "Partial TX bursts accepted by TX rings." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_tx_full_events_total", kind: .Counter, help_text: "TX enqueue attempts that found the mapped ring full." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_refill_shortfalls_total", kind: .Counter, help_text: "RX refills limited by free mbufs." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_rx_burst_packets_total", kind: .Counter, help_text: "Packets returned by RX bursts." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_tx_burst_packets_total", kind: .Counter, help_text: "Packets accepted by TX bursts." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_enforced_passed_total", kind: .Counter, help_text: "Passed frames queued on their queue-affine TX queue." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_enforced_dropped_total", kind: .Counter, help_text: "Dropped frames whose mbuf was freed." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_tx_full_drops_total", kind: .Counter, help_text: "Fail-closed drops caused by a full queue-affine TX ring." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_tx_headroom_drains_total", kind: .Counter, help_text: "Passed frames that drained TX headroom before enqueueing." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_unmatched_decisions_total", kind: .Counter, help_text: "Decisions with no in-flight frame to enforce." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_logged_total", kind: .Counter, help_text: "Enforced decisions with the log flag set." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_marked_total", kind: .Counter, help_text: "Enforced decisions with the mark flag set." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_verdict_shards", kind: .Gauge, help_text: "RX-queue shards in the sharded verdict map (0 when disabled)." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_verdict_slots_per_shard", kind: .Gauge, help_text: "Verdict map slots per RX-queue shard (0 when disabled)." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_verdict_map_slots", kind: .Gauge, help_text: "Total sharded verdict map slots across RX queues." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_verdict_published_total", kind: .Counter, help_text: "Decisions published into their RX queue's verdict map shard." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_verdict_map_overwrites_total", kind: .Counter, help_text: "Shard verdict map writes that replaced an occupied slot." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_verdict_invalid_decisions_total", kind: .Counter, help_text: "Decisions mapped fail-closed by the sharded verdict publisher." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_verdict_fail_closed_drops_total", kind: .Counter, help_text: "Frames the sharded verdict shim dropped fail-closed." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_verdict_missing_verdicts_total", kind: .Counter, help_text: "Fail-closed drops for frames with no entry in their shard." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_verdict_stale_verdicts_total", kind: .Counter, help_text: "Fail-closed drops for shard entries from another generation." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_verdict_mismatched_verdicts_total", kind: .Counter, help_text: "Fail-closed drops for shard entries made for another frame." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_verdict_invalid_actions_total", kind: .Counter, help_text: "Fail-closed drops for shard entries whose action is not XDP_PASS/XDP_DROP." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_mq_verdict_missing_shards_total", kind: .Counter, help_text: "Fail-closed drops for an invalid or out-of-range RX queue shard." })
+    specs
+}
+
+/// Exporter samples for the modelled multi-queue DPDK counters
+/// (`firebreak_dpdk_mq_*` family, `engine` label), matching
+/// `firebreak.telemetry.dpdk_queue_model_metrics` with
+/// `include_build_info=False` (the caller adds build info once).
+pub fn dpdk_queue_model_metrics(counters: DpdkQueueModelCounters, engine: str) -> Vec<Metric> {
+    let specs: Vec<MetricSpec> = dpdk_queue_model_metric_specs()
+    let values: Vec<u64> = [
+        counters.mbuf_size,
+        counters.mbuf_segments,
+        counters.pool_size,
+        counters.rx_queues,
+        counters.tx_queues,
+        counters.rx_desc_size,
+        counters.tx_desc_size,
+        counters.reta_size,
+        counters.rss_steered,
+        counters.rss_fallbacks,
+        counters.peer_offered,
+        counters.peer_delivered,
+        counters.segmented_frames,
+        counters.peer_pending,
+        counters.peer_tx_consumed,
+        counters.peer_tx_bytes,
+        counters.peer_rx_missed,
+        counters.peer_rx_nombuf,
+        counters.frames_received,
+        counters.frames_in_flight,
+        counters.synthetic_metadata,
+        counters.mbufs_in_use,
+        counters.mbufs_free,
+        counters.mbufs_allocated,
+        counters.mbufs_freed,
+        counters.mbuf_alloc_failures,
+        counters.rx_refilled,
+        counters.rx_consumed,
+        counters.tx_enqueued,
+        counters.tx_dequeued,
+        counters.tx_short_bursts,
+        counters.tx_full_events,
+        counters.refill_shortfalls,
+        counters.rx_burst_packets,
+        counters.tx_burst_packets,
+        counters.enforced_passed,
+        counters.enforced_dropped,
+        counters.tx_full_drops,
+        counters.tx_headroom_drains,
+        counters.unmatched_decisions,
+        counters.logged,
+        counters.marked,
+        counters.verdict_shards,
+        counters.verdict_slots_per_shard,
+        counters.verdict_map_slots,
+        counters.verdict_published,
+        counters.verdict_map_overwrites,
+        counters.verdict_invalid_decisions,
+        counters.verdict_fail_closed_drops,
+        counters.verdict_missing_verdicts,
+        counters.verdict_stale_verdicts,
+        counters.verdict_mismatched_verdicts,
+        counters.verdict_invalid_actions,
+        counters.verdict_missing_shards,
+    ]
+    let samples: Vec<Metric> = []
+    for i in 0..specs.len() {
+        samples.push(Metric {
+            name: specs[i].name.clone(),
+            kind: specs[i].kind,
+            help_text: specs[i].help_text.clone(),
+            labels: engine_label(engine),
+            value: values[i],
+            float_value: .None,
+        })
+    }
+    samples
+}
+
+/// Metric specs for the 13 `firebreak_dpdk_adapter_*` series, in
+/// `firebreak.telemetry.DPDK_ADAPTER_METRIC_SPECS` order.
+fn dpdk_adapter_metric_specs() -> Vec<MetricSpec> {
+    let specs: Vec<MetricSpec> = []
+    specs.push(MetricSpec { name: "firebreak_dpdk_adapter_batch_size", kind: .Gauge, help_text: "Frames per DPDK adapter receive." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_adapter_receives_total", kind: .Counter, help_text: "Adapter receives from the DPDK queue source." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_adapter_frames_received_total", kind: .Counter, help_text: "Frames received by the DPDK adapter." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_adapter_empty_receives_total", kind: .Counter, help_text: "Adapter receives that returned no frames." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_adapter_batches_total", kind: .Counter, help_text: "Batches submitted to the live path by the adapter." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_adapter_submit_retries_total", kind: .Counter, help_text: "Live-path submits that drained and retried under backpressure." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_adapter_reloads_applied_total", kind: .Counter, help_text: "Staged rule reloads activated at adapter batch boundaries." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_adapter_decisions_total", kind: .Counter, help_text: "Decisions drained to the DPDK verdict sink." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_adapter_tx_drained_total", kind: .Counter, help_text: "TX descriptors drained through the simulated peer at shutdown." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_adapter_frames_in_flight", kind: .Gauge, help_text: "Frames received but not yet enforced when the adapter stopped." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_adapter_mbufs_in_use", kind: .Gauge, help_text: "Mbufs still in use when the adapter stopped." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_adapter_exhausted", kind: .Gauge, help_text: "Whether the source was exhausted (0 or 1)." })
+    specs.push(MetricSpec { name: "firebreak_dpdk_adapter_stalled", kind: .Gauge, help_text: "Whether the adapter stopped on a stalled receive (0 or 1)." })
+    specs
+}
+
+/// Exporter samples for the DPDK pump adapter counters
+/// (`firebreak_dpdk_adapter_*` family, `engine` label), matching
+/// `firebreak.telemetry.dpdk_adapter_metrics` with
+/// `include_build_info=False` (the caller adds build info once).
+/// Boolean exhausted/stalled flags are exported as 0/1 gauges.
+pub fn dpdk_adapter_metrics(counters: DpdkAdapterCounters, engine: str) -> Vec<Metric> {
+    let specs: Vec<MetricSpec> = dpdk_adapter_metric_specs()
+    let exhausted_value: u64 = if counters.exhausted { 1u64 } else { 0u64 }
+    let stalled_value: u64 = if counters.stalled { 1u64 } else { 0u64 }
+    let values: Vec<u64> = [
+        counters.batch_size,
+        counters.receives,
+        counters.frames_received,
+        counters.empty_receives,
+        counters.batches,
+        counters.submit_retries,
+        counters.reloads_applied,
+        counters.decisions,
+        counters.tx_drained,
+        counters.frames_in_flight,
+        counters.mbufs_in_use,
+        exhausted_value,
+        stalled_value,
+    ]
+    let samples: Vec<Metric> = []
+    for i in 0..specs.len() {
+        samples.push(Metric {
+            name: specs[i].name.clone(),
+            kind: specs[i].kind,
+            help_text: specs[i].help_text.clone(),
+            labels: engine_label(engine),
+            value: values[i],
+            float_value: .None,
+        })
+    }
+    samples
+}

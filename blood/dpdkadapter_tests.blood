@@ -1,0 +1,255 @@
+namespace firebreak
+
+priv fn dpa_u16be(mut out: Vec<u8>, value: u64) {
+    out.push(((value >> 8u64) & 0xffu64).to_u8())
+    out.push((value & 0xffu64).to_u8())
+}
+
+priv fn dpa_u32be(mut out: Vec<u8>, value: u64) {
+    out.push(((value >> 24u64) & 0xffu64).to_u8())
+    out.push(((value >> 16u64) & 0xffu64).to_u8())
+    out.push(((value >> 8u64) & 0xffu64).to_u8())
+    out.push((value & 0xffu64).to_u8())
+}
+
+/// Minimal Ethernet/IPv4/TCP frame to @dport@.
+priv fn dpa_frame(index: u64, dst_port: u64) -> RawFrame {
+    let data: Vec<u8> = []
+    for _k in 0..12u64 {
+        data.push(0u8)
+    }
+    dpa_u16be(mut data, 0x0800u64)
+    let total: u64 = 20u64 + 20u64
+    data.push(0x45u8)
+    data.push(0u8)
+    dpa_u16be(mut data, total)
+    dpa_u16be(mut data, 0u64)
+    dpa_u16be(mut data, 0u64)
+    data.push(64u8)
+    data.push(6u8)
+    dpa_u16be(mut data, 0u64)
+    dpa_u32be(mut data, 0x0a000001u64)
+    dpa_u32be(mut data, 0x0a000002u64)
+    dpa_u16be(mut data, 40000u64)
+    dpa_u16be(mut data, dst_port)
+    for _k in 0..8u64 {
+        data.push(0u8)
+    }
+    data.push(0x50u8)
+    for _k in 0..7u64 {
+        data.push(0u8)
+    }
+    RawFrame {
+        index: index,
+        ts_sec: 1_700_000_000u64 + index,
+        ts_frac: index,
+        ts_resolution: 1_000_000u64,
+        orig_len: data.len(),
+        data: data,
+    }
+}
+
+priv fn dpa_rules_allow_web() -> RuleSet fails { RuleError } {
+    parse_rules_text(std.text.join([
+        "default_action: drop",
+        "rules:",
+        "  - name: allow-web",
+        "    action: accept",
+        "    protocol: tcp",
+        "    dst_port: 80",
+    ], "\n"), "rules.yaml")?
+}
+
+priv fn dpa_rules_deny_web() -> RuleSet fails { RuleError } {
+    parse_rules_text(std.text.join([
+        "default_action: accept",
+        "rules:",
+        "  - name: deny-web",
+        "    action: drop",
+        "    protocol: tcp",
+        "    dst_port: 80",
+    ], "\n"), "reload.yaml")?
+}
+
+/// Build a two-RX-queue, one-TX-queue port with @frame_count@ TCP/80 frames
+/// and an adapter around a fresh live path.
+priv fn dpa_adapter(
+    frame_count: u64,
+    batch_size: u64,
+    max_polls: Option<u64>,
+    verdict_slots: Option<u64>,
+    move reloads: Vec<LiveReload>,
+) -> DpdkPumpAdapter fails { DpdkError, XdpActionError, RuleError } {
+    let port: DpdkQueuePort = new_dpdk_queue_port(256u64, 16u64, 2u64, 4u64, 1u64, 4u64, 1u64)?
+    let rss: DpdkRss = dpdk_mq_new_rss(2u64)?
+    let frames: Vec<RawFrame> = []
+    for i in 0..frame_count {
+        frames.push(dpa_frame(i, 80u64))
+    }
+    let peer: DpdkQueuePeer = new_dpdk_queue_peer(port, move frames, move rss, false)?
+    let source: DpdkQueueSource = new_dpdk_queue_source(port)
+    let enabled: bool = false
+    let slots: u64 = 16u64
+    if verdict_slots is .Some(given) {
+        enabled = true
+        slots = given
+    }
+    let sink: DpdkQueueSink = new_dpdk_queue_sink(port, 0u64, 0u64, enabled, slots)?
+    let path: LivePath = new_live_path(dpa_rules_allow_web()?, 4u64, .None)
+    new_dpdk_pump_adapter(
+        move port,
+        move peer,
+        move source,
+        move sink,
+        move path,
+        batch_size,
+        max_polls,
+        move reloads,
+    )?
+}
+
+priv fn dpa_reload(index: u64) -> LiveReload fails { RuleError } {
+    LiveReload {
+        index: index,
+        source: .Some("reload.yaml"),
+        ruleset: dpa_rules_deny_web()?,
+    }
+}
+
+priv fn dpa_error_text(
+    move adapter: DpdkPumpAdapter,
+) -> str {
+    try {
+        let _ran: DpdkPumpAdapter = run_dpdk_pump_adapter(move adapter)?
+        ""
+    } catch {
+        DpdkError { msg } => msg,
+        XdpActionError { msg } => msg,
+    }
+}
+
+test "dpdkadapter pumps batches, applies reloads at batch boundaries and drains tx" {
+    let reloads: Vec<LiveReload> = [dpa_reload(2u64)?]
+    let adapter: DpdkPumpAdapter = dpa_adapter(4u64, 2u64, .None, .None, move reloads)?
+    let ran: DpdkPumpAdapter = run_dpdk_pump_adapter(move adapter)?
+    let stats: DpdkAdapterCounters = dpdk_adapter_counters(ran)
+    assert stats.batch_size == 2u64
+    assert stats.frames_received == 4u64
+    assert stats.receives == 2u64
+    assert stats.batches == 2u64
+    assert stats.empty_receives == 0u64
+    assert stats.submit_retries == 0u64
+    assert stats.reloads_applied == 1u64
+    assert stats.decisions == 4u64
+    assert stats.frames_in_flight == 0u64
+    assert stats.mbufs_in_use == 0u64
+    assert stats.exhausted
+    assert !stats.stalled
+    assert ran.stopped_by == "exhausted"
+    assert ran.applied_reload_indexes.len() == 1u64
+    assert ran.applied_reload_indexes[0] == 2u64
+    assert ran.decisions.len() == 4u64
+    let passes: u64 = 0u64
+    let drops: u64 = 0u64
+    let gen1: u64 = 0u64
+    let gen2: u64 = 0u64
+    let gennone: u64 = 0u64
+    for i in 0..4u64 {
+        if ran.decisions[i].action == LIVE_PASS {
+            passes += 1u64
+        } else {
+            drops += 1u64
+        }
+        if ran.decisions[i].generation is .Some(g) {
+            if g == 1u64 {
+                gen1 += 1u64
+            } else if g == 2u64 {
+                gen2 += 1u64
+            }
+        } else {
+            gennone += 1u64
+        }
+    }
+    assert gen1 == 2u64
+    assert gen2 == 2u64
+    assert gennone == 0u64
+    assert passes == 2u64
+    assert drops == 2u64
+    assert ran.port.tx_burst_packets[0u64] == 2u64
+    assert ran.peer.tx_consumed == 2u64
+    assert ran.tx_drained == 0u64
+    assert ran.port.tx_ring_free(0u64)? == 4u64
+    assert ran.drained_decisions == 4u64
+}
+
+test "dpdkadapter stops on max_polls without exhausting the source" {
+    let adapter: DpdkPumpAdapter = dpa_adapter(4u64, 2u64, .Some(1u64), .None, [])?
+    let ran: DpdkPumpAdapter = run_dpdk_pump_adapter(move adapter)?
+    let stats: DpdkAdapterCounters = dpdk_adapter_counters(ran)
+    assert stats.receives == 1u64
+    assert stats.frames_received == 2u64
+    assert stats.batches == 1u64
+    assert stats.decisions == 2u64
+    assert !stats.exhausted
+    assert !stats.stalled
+    assert ran.stopped_by == "max_polls"
+    assert stats.reloads_applied == 0u64
+}
+
+test "dpdkadapter publishes sharded verdicts and recycles mbufs" {
+    let reloads: Vec<LiveReload> = []
+    let adapter: DpdkPumpAdapter = dpa_adapter(4u64, 2u64, .None, .Some(4u64), move reloads)?
+    let ran: DpdkPumpAdapter = run_dpdk_pump_adapter(move adapter)?
+    assert ran.sink.verdict_enabled
+    let verdict: ShardedVerdictCounters = sharded_verdict_metrics(
+        true,
+        ran.sink.verdict_map,
+        ran.sink.shim,
+        ran.sink.invalid_decisions,
+    )
+    assert verdict.published == 4u64
+    assert verdict.invalid_decisions == 0u64
+    assert verdict.stale_verdicts == 0u64
+    let stats: DpdkAdapterCounters = dpdk_adapter_counters(ran)
+    assert stats.mbufs_in_use == 0u64
+    assert stats.frames_in_flight == 0u64
+}
+
+test "dpdkadapter validates batch_size and max_polls" {
+    let batch_msg: str = try {
+        let _adapter: DpdkPumpAdapter = dpa_adapter(2u64, 0u64, .None, .None, [])?
+        ""
+    } catch {
+        DpdkError { msg } => msg,
+        XdpActionError { msg } => msg,
+        RuleError { msg } => msg,
+    }
+    assert batch_msg == "batch_size must be at least 1, got 0"
+    let polls_msg: str = try {
+        let _adapter: DpdkPumpAdapter = dpa_adapter(2u64, 1u64, .Some(0u64), .None, [])?
+        ""
+    } catch {
+        DpdkError { msg } => msg,
+        XdpActionError { msg } => msg,
+        RuleError { msg } => msg,
+    }
+    assert polls_msg == "max_polls must be at least 1, got 0"
+}
+
+test "dpdkadapter rejects out-of-range reloads and repeated runs" {
+    let reloads: Vec<LiveReload> = [dpa_reload(3u64)?]
+    let adapter: DpdkPumpAdapter = dpa_adapter(4u64, 2u64, .Some(1u64), .None, move reloads)?
+    let stopped: str = dpa_error_text(move adapter)
+    assert stopped == "reload index 3 is out of range for 2 received frames"
+    let rerun_msg: str = try {
+        let adapter2: DpdkPumpAdapter = dpa_adapter(2u64, 2u64, .None, .None, [])?
+        let ran: DpdkPumpAdapter = run_dpdk_pump_adapter(move adapter2)?
+        let _again: DpdkPumpAdapter = run_dpdk_pump_adapter(move ran)?
+        ""
+    } catch {
+        DpdkError { msg } => msg,
+        XdpActionError { msg } => msg,
+        RuleError { msg } => msg,
+    }
+    assert rerun_msg == "DpdkPumpAdapter.run() can only be called once"
+}

@@ -102,9 +102,14 @@ priv fn push_mq_json_fields(mut out: std.bytes.Bytes, c: DpdkQueueModelCounters)
     mq_push_u64(mut out, "dpdk_mq_verdict_missing_shards", c.verdict_missing_shards)
 }
 
-priv fn push_mq_queues_json(mut out: std.bytes.Bytes, pump: DpdkQueueLoop) {
+pub fn push_mq_queue_tables_json(
+    mut out: std.bytes.Bytes,
+    port: DpdkQueuePort,
+    peer: DpdkQueuePeer,
+    source: DpdkQueueSource,
+) {
     out.push_str(",\n  \"queues\": {\n    \"rx\": [")
-    let rx_count: u64 = pump.port.rx_queues
+    let rx_count: u64 = port.rx_queues
     for q in 0..rx_count {
         if q > 0u64 {
             out.push_str(",")
@@ -112,27 +117,27 @@ priv fn push_mq_queues_json(mut out: std.bytes.Bytes, pump: DpdkQueueLoop) {
         out.push_str("\n      {\n        \"queue\": ")
         out.push_u64(q)
         out.push_str(",\n        \"delivered\": ")
-        out.push_u64(pump.peer.delivered_by_queue[q])
+        out.push_u64(peer.delivered_by_queue[q])
         out.push_str(",\n        \"segmented\": ")
-        out.push_u64(pump.peer.segmented_frames_by_queue[q])
+        out.push_u64(peer.segmented_frames_by_queue[q])
         out.push_str(",\n        \"missed\": ")
-        out.push_u64(pump.peer.rx_missed[q])
+        out.push_u64(peer.rx_missed[q])
         out.push_str(",\n        \"nombuf\": ")
-        out.push_u64(pump.peer.rx_nombuf[q])
+        out.push_u64(peer.rx_nombuf[q])
         out.push_str(",\n        \"refilled\": ")
-        out.push_u64(pump.port.rx_refilled[q])
+        out.push_u64(port.rx_refilled[q])
         out.push_str(",\n        \"consumed\": ")
-        out.push_u64(pump.port.rx_consumed[q])
+        out.push_u64(port.rx_consumed[q])
         out.push_str(",\n        \"burst_packets\": ")
-        out.push_u64(pump.port.rx_burst_packets[q])
+        out.push_u64(port.rx_burst_packets[q])
         out.push_str(",\n        \"frames_received\": ")
-        out.push_u64(pump.source.frames_by_queue[q])
+        out.push_u64(source.frames_by_queue[q])
         out.push_str(",\n        \"refill_shortfalls\": ")
-        out.push_u64(pump.port.refill_shortfalls[q])
+        out.push_u64(port.refill_shortfalls[q])
         out.push_str("\n      }")
     }
     out.push_str("\n    ],\n    \"tx\": [")
-    let tx_count: u64 = pump.port.tx_queues
+    let tx_count: u64 = port.tx_queues
     for q in 0..tx_count {
         if q > 0u64 {
             out.push_str(",")
@@ -140,20 +145,24 @@ priv fn push_mq_queues_json(mut out: std.bytes.Bytes, pump: DpdkQueueLoop) {
         out.push_str("\n      {\n        \"queue\": ")
         out.push_u64(q)
         out.push_str(",\n        \"enqueued\": ")
-        out.push_u64(pump.port.tx_enqueued[q])
+        out.push_u64(port.tx_enqueued[q])
         out.push_str(",\n        \"dequeued\": ")
-        out.push_u64(pump.port.tx_dequeued[q])
+        out.push_u64(port.tx_dequeued[q])
         out.push_str(",\n        \"short_bursts\": ")
-        out.push_u64(pump.port.tx_short_bursts[q])
+        out.push_u64(port.tx_short_bursts[q])
         out.push_str(",\n        \"full_events\": ")
-        out.push_u64(pump.port.tx_full_events[q])
+        out.push_u64(port.tx_full_events[q])
         out.push_str(",\n        \"burst_packets\": ")
-        out.push_u64(pump.port.tx_burst_packets[q])
+        out.push_u64(port.tx_burst_packets[q])
         out.push_str(",\n        \"peer_consumed\": ")
-        out.push_u64(pump.peer.tx_consumed_by_queue[q])
+        out.push_u64(peer.tx_consumed_by_queue[q])
         out.push_str(",\n        \"peer_bytes\": ")
-        out.push_u64(pump.peer.tx_bytes_by_queue[q])
+        out.push_u64(peer.tx_bytes_by_queue[q])
         out.push_str("\n      }")
     }
     out.push_str("\n    ]\n  }")
+}
+
+priv fn push_mq_queues_json(mut out: std.bytes.Bytes, pump: DpdkQueueLoop) {
+    push_mq_queue_tables_json(mut out, pump.port, pump.peer, pump.source)
 }

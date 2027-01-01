@@ -43,82 +43,92 @@ pub fn render_dpdk_mq_replay_json(
     out.push_u64(counters.frames_submitted)
     out.push_str(",\n  \"live_backpressure_retries\": ")
     out.push_u64(counters.live_backpressure_retries)
+    push_live_json_fields(mut out, pump.path)
+    push_mq_queues_json(mut out, pump)
+    push_live_decisions_json(mut out, pump.decisions)
+    out.push_str("\n}\n")
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}
+
+/// Push the `LivePath` metric fields in Python key order (no leading
+/// comma); shared by the dpdk-replay and dpdk-adapter JSON documents.
+pub fn push_live_json_fields(mut out: std.bytes.Bytes, path: LivePath) {
     out.push_str(",\n  \"batches\": ")
-    out.push_u64(pump.path.batches)
+    out.push_u64(path.batches)
     out.push_str(",\n  \"packets\": ")
-    out.push_u64(pump.path.packets)
+    out.push_u64(path.packets)
     out.push_str(",\n  \"passed\": ")
-    out.push_u64(pump.path.passed)
+    out.push_u64(path.passed)
     out.push_str(",\n  \"dropped\": ")
-    out.push_u64(pump.path.dropped)
+    out.push_u64(path.dropped)
     out.push_str(",\n  \"logged\": ")
-    out.push_u64(pump.path.logged)
+    out.push_u64(path.logged)
     out.push_str(",\n  \"marked\": ")
-    out.push_u64(pump.path.marked)
+    out.push_u64(path.marked)
     out.push_str(",\n  \"fault_batches\": ")
-    out.push_u64(pump.path.fault_batches)
+    out.push_u64(path.fault_batches)
     out.push_str(",\n  \"fault_packets\": ")
-    out.push_u64(pump.path.fault_packets)
+    out.push_u64(path.fault_packets)
     out.push_str(",\n  \"recovered_batches\": ")
-    out.push_u64(pump.path.recovered_batches)
+    out.push_u64(path.recovered_batches)
     out.push_str(",\n  \"consecutive_faults\": ")
-    out.push_u64(pump.path.consecutive_faults)
+    out.push_u64(path.consecutive_faults)
     out.push_str(",\n  \"max_consecutive_faults\": ")
-    if pump.path.max_consecutive_faults is .Some(limit) {
+    if path.max_consecutive_faults is .Some(limit) {
         out.push_u64(limit)
     } else {
         out.push_str("0")
     }
     out.push_str(",\n  \"quarantined\": ")
-    if pump.path.quarantined {
+    if path.quarantined {
         out.push_str("1")
     } else {
         out.push_str("0")
     }
     out.push_str(",\n  \"quarantine_events\": ")
-    out.push_u64(pump.path.quarantine_events)
+    out.push_u64(path.quarantine_events)
     out.push_str(",\n  \"quarantine_batches\": ")
-    out.push_u64(pump.path.quarantine_batches)
+    out.push_u64(path.quarantine_batches)
     out.push_str(",\n  \"quarantine_packets\": ")
-    out.push_u64(pump.path.quarantine_packets)
+    out.push_u64(path.quarantine_packets)
     out.push_str(",\n  \"quarantine_resets\": ")
-    out.push_u64(pump.path.quarantine_resets)
+    out.push_u64(path.quarantine_resets)
     out.push_str(",\n  \"invalid_action_packets\": ")
-    out.push_u64(pump.path.invalid_action_packets)
+    out.push_u64(path.invalid_action_packets)
     out.push_str(",\n  \"unparsed_frames\": ")
-    out.push_u64(pump.path.unparsed_frames)
+    out.push_u64(path.unparsed_frames)
     out.push_str(",\n  \"missing_verdict_packets\": ")
-    out.push_u64(pump.path.missing_verdict_packets)
+    out.push_u64(path.missing_verdict_packets)
     out.push_str(",\n  \"mismatched_verdict_packets\": ")
-    out.push_u64(pump.path.mismatched_verdict_packets)
+    out.push_u64(path.mismatched_verdict_packets)
     out.push_str(",\n  \"extra_verdicts\": ")
-    out.push_u64(pump.path.extra_verdicts)
+    out.push_u64(path.extra_verdicts)
     out.push_str(",\n  \"backpressure_events\": ")
-    out.push_u64(pump.path.backpressure_events)
+    out.push_u64(path.backpressure_events)
     out.push_str(",\n  \"pending_batches\": ")
-    out.push_u64(pump.path.queue.len())
+    out.push_u64(path.queue.len())
     out.push_str(",\n  \"max_inflight_batches\": ")
-    out.push_u64(pump.path.max_inflight_batches)
+    out.push_u64(path.max_inflight_batches)
     out.push_str(",\n  \"policy_generation\": ")
-    out.push_u64(policy_generation(pump.path.engine.policy))
+    out.push_u64(policy_generation(path.engine.policy))
     out.push_str(",\n  \"policy_reloads\": ")
-    out.push_u64(pump.path.policy_reloads)
+    out.push_u64(path.policy_reloads)
     out.push_str(",\n  \"policy_rollbacks\": ")
-    out.push_u64(pump.path.policy_rollbacks)
+    out.push_u64(path.policy_rollbacks)
     out.push_str(",\n  \"staged_policy\": ")
-    if pump.path.engine.policy.staged is .Some(_) {
+    if path.engine.policy.staged is .Some(_) {
         out.push_str("1")
     } else {
         out.push_str("0")
     }
     out.push_str(",\n  \"faults\": ")
-    let fault_count: u64 = pump.path.faults.len()
+    let fault_count: u64 = path.faults.len()
     if fault_count == 0u64 {
         out.push_str("[]")
     } else {
         out.push_str("[\n")
         for i in 0..fault_count {
-            push_json_live_fault(mut out, pump.path.faults[i])
+            push_json_live_fault(mut out, path.faults[i])
             if i + 1u64 < fault_count {
                 out.push_str(",")
             }
@@ -127,16 +137,19 @@ pub fn render_dpdk_mq_replay_json(
         out.push_str("  ]")
     }
     out.push_str(",\n  \"reloads\": ")
-    push_json_reloads(mut out, pump.path.engine.policy.reloads)
-    push_mq_queues_json(mut out, pump)
+    push_json_reloads(mut out, path.engine.policy.reloads)
+}
+
+/// Push a JSON array of live decisions in Python `to_dict()` key order.
+pub fn push_live_decisions_json(mut out: std.bytes.Bytes, decisions: Vec<LiveDecision>) {
     out.push_str(",\n  \"decisions\": ")
-    let count: u64 = pump.decisions.len()
+    let count: u64 = decisions.len()
     if count == 0u64 {
         out.push_str("[]")
     } else {
         out.push_str("[\n")
         for i in 0..count {
-            push_json_live_decision(mut out, pump.decisions[i])
+            push_json_live_decision(mut out, decisions[i])
             if i + 1u64 < count {
                 out.push_str(",")
             }
@@ -144,6 +157,4 @@ pub fn render_dpdk_mq_replay_json(
         }
         out.push_str("  ]")
     }
-    out.push_str("\n}\n")
-    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
 }

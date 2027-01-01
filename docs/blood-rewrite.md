@@ -2000,11 +2000,58 @@ Known scope differences for the xdpio slice:
 - syscall error text keeps the portable `<op> failed: errno <n> (<NAME>)`
   form and omits the host libc `strerror` suffix
 
+## Phase 4aa - `firebreak dpdk-adapter` DPDK multi-queue pump adapter (done)
+
+Closed the `dpdk-adapter` item from the Phase 4v follow-up list:
+
+- `blood/dpdkadapter.blood` ports `firebreak.dpdkadapter`: `DpdkPumpAdapter`
+  pumps a `DpdkQueueSource` through a `LivePath` in `--batch-size` rounds,
+  stable-sorts staged `LiveReload`s by index, drains decisions and activates
+  due reloads at the first batch whose highest received frame index reaches
+  the reload index (bumping the path generation), retries `live_submit` under
+  backpressure after draining, drains decisions to the `DpdkQueueVerdictSink`
+  after every batch / reload / retry and at the end, reports stop reasons
+  `exhausted` / `max_polls` / `stalled`, drains TX rings at the end, fails
+  with `reload index N is out of range for K received frame(s)` when a reload
+  is never reached, and rejects a second `run()` call
+- `blood/dpdkadapter_render.blood` reproduces the Python text output
+  (decision lines with `generation=N` when `--reload` is used, live metrics,
+  `Adapter:` summary line, `format_dpdk_mq_line`, optional
+  `Sharded verdict map:` line) and the `--json` document (`adapter` object in
+  `stats()` key order, nested `queues`, `decisions`)
+- `blood/telemetry.blood` gains `dpdk_adapter_metrics` (13
+  `firebreak_dpdk_adapter_*` series, `exhausted`/`stalled` as 0/1 gauges) and
+  `dpdk_queue_model_metrics` (54 `firebreak_dpdk_mq_*` series) generated from
+  the Python specs; `--prometheus`, `--dashboard` and `--otlp-file` write
+  `live_path_metrics` + adapter + mq samples in Python order
+- `blood/dpdkadapter_cli.blood` adds `firebreak dpdk-adapter` with `--rules`,
+  `--engine cpu`, `--batch-size`, `--max-polls`, `--max-inflight`,
+  `--quarantine-after`, `--reload INDEX=FILE` (repeatable, sorted by index),
+  `--verdict-map-slots`, `--mbuf-size`, `--mbuf-segments`, `--pool-size`,
+  `--rx-queues`, `--tx-queues`, `--rx-desc-size`, `--tx-desc-size`,
+  `--tx-free-thresh`, `--threads`, `--json` and the three export flags;
+  `--engine gpu` reports the standard Blood out-of-scope error
+- `blood/dpdkqueue_json.blood` / `blood/dpdkqueue_render.blood` factor the
+  live-path JSON fields, the decision array and the queue tables into shared
+  helpers reused by the mq-replay and adapter documents (mq-replay goldens
+  stay byte-identical)
+- `blood/parity/make_dpdk_adapter_fixtures.py` generates Python-oracle text
+  and JSON goldens for default, multi-queue, reload (two staged reloads),
+  max-polls, jumbo, long, `--flag=value` and TX-pressure runs;
+  `tests/test_blood_dpdk_adapter.py` checks all 16 goldens, 8 extra variant
+  runs, Prometheus byte parity, timestamp-normalized dashboard/OTLP parity,
+  the GPU rejection and 28 error paths (exit code, empty stdout, message
+  parity where argparse wording is shared)
+- `blood/dpdkadapter_tests.blood` covers batch-boundary reload generations,
+  max-polls stop, sharded verdict publishing with mbuf recycling, option
+  validation, out-of-range reload and repeated-run failures
+- `blood check`, `blood test` (475 tests), `blood lint` and
+  `blood build firebreak.main` pass
+
 ## Next Blood slices
 
 1. `scan --engine gpu`, `--otlp-endpoint` / `--otlp-header` exporter modes and the GPU stream path
 2. `--otlp-endpoint` exporters and `ingest --engine gpu`
 3. Executor models and the GPU batch path (`live-apply --engine gpu`, `gpu-parse`, `gpu-classify`, `gpu-bench`, `bench`)
-4. Remaining pump/executor/replay CLIs (`dpdk-burst`, `dpdk-adapter`,
-   `xdp-adapter`)
+4. Remaining pump/executor/replay CLIs (`dpdk-burst`, `xdp-adapter`)
 Until parity is reached the Python tests and benchmarks remain the source of truth for the README.

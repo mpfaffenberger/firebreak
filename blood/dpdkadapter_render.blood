@@ -1,0 +1,146 @@
+namespace firebreak
+
+// Text and JSON rendering for `firebreak dpdk-adapter`, matching the Python
+// CLI line layout and JSON key order.
+
+pub fn render_dpdk_adapter_text(adapter: DpdkPumpAdapter, show_generation: bool) -> str {
+    let out = ""
+    let count: u64 = adapter.decisions.len()
+    for i in 0..count {
+        out.push(live_format_decision_text(adapter.decisions[i], show_generation))
+        out.push("\n")
+    }
+    if count > 0u64 {
+        out.push("\n")
+    }
+    out.push(live_format_metrics_text(adapter.path))
+    let stats: DpdkAdapterCounters = dpdk_adapter_counters(adapter)
+    out.push("Adapter: ")
+    out.push_u64(stats.frames_received)
+    out.push(" frames received, ")
+    out.push_u64(stats.receives)
+    out.push(" receives, ")
+    out.push_u64(stats.batches)
+    out.push(" batches, ")
+    out.push_u64(stats.submit_retries)
+    out.push(" backpressure retries, ")
+    out.push_u64(stats.reloads_applied)
+    out.push(" reloads applied, ")
+    out.push_u64(stats.frames_in_flight)
+    out.push(" in flight, stopped ")
+    out.push(adapter.stopped_by)
+    out.push("\n")
+    let mq: DpdkQueueModelCounters = dpdk_queue_model_counters(
+        adapter.port,
+        adapter.peer,
+        adapter.source,
+        adapter.sink,
+    )
+    out.push(format_dpdk_mq_line(mq))
+    out.push("\n")
+    if adapter.sink.verdict_enabled {
+        let verdict: ShardedVerdictCounters = sharded_verdict_metrics(
+            true,
+            adapter.sink.verdict_map,
+            adapter.sink.shim,
+            adapter.sink.invalid_decisions,
+        )
+        out.push(format_sharded_verdict_line(verdict))
+        out.push("\n")
+    }
+    out
+}
+
+/// JSON output of `firebreak dpdk-adapter --json`: same key order and layout
+/// as `firebreak.cli._run_dpdk_adapter`.
+pub fn render_dpdk_adapter_json(
+    adapter: DpdkPumpAdapter,
+    pcap_path: str,
+    rules_path: str,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    let stats: DpdkAdapterCounters = dpdk_adapter_counters(adapter)
+    let mq: DpdkQueueModelCounters = dpdk_queue_model_counters(
+        adapter.port,
+        adapter.peer,
+        adapter.source,
+        adapter.sink,
+    )
+    out.push_str("{\n  \"engine\": \"cpu-live\",\n  \"gpu\": null,\n  \"pcap\": ")
+    push_json_string(mut out, pcap_path)
+    out.push_str(",\n  \"rules\": ")
+    push_json_string(mut out, rules_path)
+    out.push_str(",\n  \"batch_size\": ")
+    out.push_u64(adapter.batch_size)
+    out.push_str(",\n  \"max_polls\": ")
+    if adapter.max_polls is .Some(limit) {
+        out.push_u64(limit)
+    } else {
+        out.push_str("null")
+    }
+    push_mq_json_fields(mut out, mq)
+    push_live_json_fields(mut out, adapter.path)
+    out.push_str(",\n  \"adapter\": {\n    \"dpdk_adapter_batch_size\": ")
+    out.push_u64(stats.batch_size)
+    out.push_str(",\n    \"dpdk_adapter_receives\": ")
+    out.push_u64(stats.receives)
+    out.push_str(",\n    \"dpdk_adapter_frames_received\": ")
+    out.push_u64(stats.frames_received)
+    out.push_str(",\n    \"dpdk_adapter_empty_receives\": ")
+    out.push_u64(stats.empty_receives)
+    out.push_str(",\n    \"dpdk_adapter_batches\": ")
+    out.push_u64(stats.batches)
+    out.push_str(",\n    \"dpdk_adapter_submit_retries\": ")
+    out.push_u64(stats.submit_retries)
+    out.push_str(",\n    \"dpdk_adapter_reloads_applied\": ")
+    out.push_u64(stats.reloads_applied)
+    out.push_str(",\n    \"dpdk_adapter_decisions\": ")
+    out.push_u64(stats.decisions)
+    out.push_str(",\n    \"dpdk_adapter_tx_drained\": ")
+    out.push_u64(stats.tx_drained)
+    out.push_str(",\n    \"dpdk_adapter_frames_in_flight\": ")
+    out.push_u64(stats.frames_in_flight)
+    out.push_str(",\n    \"dpdk_adapter_mbufs_in_use\": ")
+    out.push_u64(stats.mbufs_in_use)
+    out.push_str(",\n    \"dpdk_adapter_exhausted\": ")
+    if stats.exhausted {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+    out.push_str(",\n    \"dpdk_adapter_stalled\": ")
+    if stats.stalled {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+    out.push_str(",\n    \"dpdk_adapter_max_polls\": ")
+    if adapter.max_polls is .Some(limit) {
+        out.push_u64(limit)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\n    \"dpdk_adapter_stopped_by\": ")
+    push_json_string(mut out, adapter.stopped_by)
+    out.push_str(",\n    \"dpdk_adapter_applied_reload_indexes\": ")
+    let reload_count: u64 = adapter.applied_reload_indexes.len()
+    if reload_count == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..reload_count {
+            out.push_str("      ")
+            out.push_u64(adapter.applied_reload_indexes[i])
+            if i + 1u64 < reload_count {
+                out.push_str(",")
+            }
+            out.push_byte(10u8)
+        }
+        out.push_str("    ]")
+    }
+    out.push_str("\n  }")
+    push_mq_queue_tables_json(mut out, adapter.port, adapter.peer, adapter.source)
+    push_live_decisions_json(mut out, adapter.decisions)
+    out.push_str("\n}\n")
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}
