@@ -1,0 +1,572 @@
+namespace firebreak
+
+fn bi_test_map() -> BpfMapInfo {
+    let info: BpfMapInfo = zero_bpf_map_info()
+    info.map_type = 2u64
+    info.id = 12u64
+    info.key_size = 4u64
+    info.value_size = 16u64
+    info.max_entries = 256u64
+    info.map_flags = 0u64
+    info.name = "firebreak_vmap"
+    info.ifindex = 0u64
+    info.netns_dev = 8u64
+    info.netns_ino = 4026531840u64
+    info
+}
+
+fn bi_test_prog() -> BpfProgInfo {
+    let info: BpfProgInfo = zero_bpf_prog_info()
+    info.prog_type = 6u64
+    info.id = 21u64
+    let tag: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+    info.tag = tag
+    info.jited_prog_len = 304u64
+    info.xlated_prog_len = 184u64
+    info.load_time = 123456789u64
+    info.created_by_uid = 1000u64
+    info.nr_map_ids = 1u64
+    info.name = "firebreak_xdp"
+    info.ifindex = 0u64
+    info.gpl_compatible = true
+    info.verified_insns = 23u64
+    info
+}
+
+fn bi_test_plan() -> BpfXdpLoadPlan fails { BpfInfoError } {
+    bpf_info_plan(256u64, 16u64, "firebreak_vmap", "firebreak_xdp", .Some(23u64), 2u64)?
+}
+
+fn bi_test_map_error(info: BpfMapInfo) -> str {
+    try {
+        let _: BpfMapInfo = validate_bpf_map_info(info)?
+        ""
+    } catch {
+        BpfInfoError { msg } => msg,
+    }
+}
+
+fn bi_test_prog_error(info: BpfProgInfo) -> str {
+    try {
+        let _: BpfProgInfo = validate_bpf_prog_info(info)?
+        ""
+    } catch {
+        BpfInfoError { msg } => msg,
+    }
+}
+
+fn bi_test_parse_map_error(text: str) -> str {
+    try {
+        let _: BpfMapInfo = parse_map_info_hex(text)?
+        ""
+    } catch {
+        BpfInfoError { msg } => msg,
+    }
+}
+
+fn bi_test_parse_prog_error(text: str) -> str {
+    try {
+        let _: BpfProgInfo = parse_prog_info_hex(text)?
+        ""
+    } catch {
+        BpfInfoError { msg } => msg,
+    }
+}
+
+fn bi_test_path_error(path: str) -> str {
+    try {
+        let _: str = validate_bpf_pin_path(path)?
+        ""
+    } catch {
+        BpfInfoError { msg } => msg,
+    }
+}
+
+fn bi_test_plan_error(
+    map_slots: u64,
+    value_size: u64,
+    map_name: str,
+    prog_name: str,
+    insn_count: Option<u64>,
+    ifindex: u64,
+) -> str {
+    try {
+        let _: BpfXdpLoadPlan = bpf_info_plan(
+            map_slots, value_size, map_name, prog_name, insn_count, ifindex,
+        )?
+        ""
+    } catch {
+        BpfInfoError { msg } => msg,
+    }
+}
+
+test "bpfinfo: obj attr pack layout and roundtrip" {
+    let attr: BpfObjInfoAttr = new_bpf_obj_info_attr(
+        5u64, 88u64, 0x1122334455667788u64,
+    )?
+    let data: Vec<u8> = pack_obj_info_attr(attr)?
+    assert data.len() == 16u64
+    assert std.enc.hex_str(data) == "05000000580000008877665544332211"
+    let decoded: BpfObjInfoAttr = unpack_obj_info_attr(data.view_of())?
+    assert decoded.bpf_fd == 5u64
+    assert decoded.info_len == 88u64
+    assert decoded.info == 0x1122334455667788u64
+
+    let pin: BpfObjPinAttr = new_bpf_obj_pin_attr(
+        0x1122334455667788u64, 3u64, 0u64,
+    )?
+    let pin_data: Vec<u8> = pack_obj_pin_attr(pin)?
+    assert pin_data.len() == 16u64
+    assert std.enc.hex_str(pin_data) == "88776655443322110300000000000000"
+    let pin_decoded: BpfObjPinAttr = unpack_obj_pin_attr(pin_data.view_of())?
+    assert pin_decoded.pathname == 0x1122334455667788u64
+    assert pin_decoded.bpf_fd == 3u64
+    assert pin_decoded.file_flags == 0u64
+}
+
+test "bpfinfo: obj attr validation and unpack errors" {
+    let info_err: str = try {
+        let _: BpfObjInfoAttr = new_bpf_obj_info_attr(5u64, 3u64, 0u64)?
+        ""
+    } catch {
+        BpfInfoError { msg } => msg,
+    }
+    assert info_err.contains("must be at least 4")
+    let fd_err: str = try {
+        let _: BpfObjInfoAttr = new_bpf_obj_info_attr(4294967296u64, 88u64, 0u64)?
+        ""
+    } catch {
+        BpfInfoError { msg } => msg,
+    }
+    assert fd_err.contains("obj_info.bpf_fd must fit in 32 bits, got 4294967296")
+    let flags_err: str = try {
+        let _: BpfObjPinAttr = new_bpf_obj_pin_attr(0u64, 0u64, 1u64)?
+        ""
+    } catch {
+        BpfInfoError { msg } => msg,
+    }
+    assert flags_err.contains("file_flags must be 0 for pathname-based pinning, got 1")
+
+    let data: Vec<u8> = pack_obj_info_attr(
+        new_bpf_obj_info_attr(5u64, 88u64, 0u64)?,
+    )?
+    let with_tail: Vec<u8> = []
+    for i in 0..data.len() {
+        with_tail.push(data[i])
+    }
+    with_tail.push(1u8)
+    let tail_err: str = try {
+        let _: BpfObjInfoAttr = unpack_obj_info_attr(with_tail.view_of())?
+        ""
+    } catch {
+        BpfInfoError { msg } => msg,
+    }
+    assert tail_err.contains("1 trailing byte(s) beyond the 16-byte layout must be zero")
+    let short: Vec<u8> = []
+    for i in 0..15u64 {
+        short.push(data[i])
+    }
+    let short_err: str = try {
+        let _: BpfObjPinAttr = unpack_obj_pin_attr(short.view_of())?
+        ""
+    } catch {
+        BpfInfoError { msg } => msg,
+    }
+    assert short_err.contains("needs at least 16 bytes, got 15")
+}
+
+test "bpfinfo: map info pack layout and roundtrip" {
+    let info: BpfMapInfo = bi_test_map()
+    let data: Vec<u8> = pack_map_info(info)?
+    assert data.len() == 88u64
+    assert bpf_read_u32(data.view_of(), 0u64) == 2u64
+    assert bpf_read_u32(data.view_of(), 4u64) == 12u64
+    assert bpf_read_u32(data.view_of(), 8u64) == 4u64
+    assert bpf_read_u32(data.view_of(), 12u64) == 16u64
+    assert bpf_read_u32(data.view_of(), 16u64) == 256u64
+    assert data[24u64] == 102u8
+    assert data[38u64] == 0u8
+    assert bpf_read_u32(data.view_of(), 40u64) == 0u64
+    assert bpf_read_u64(data.view_of(), 48u64) == 8u64
+    assert bpf_read_u64(data.view_of(), 56u64) == 4026531840u64
+    assert data[76u64] == 0u8
+    assert data[77u64] == 0u8
+    assert bpf_read_u64(data.view_of(), 80u64) == 0u64
+    let decoded: BpfMapInfo = unpack_map_info(data.view_of())?
+    assert decoded.map_type == 2u64
+    assert decoded.id == 12u64
+    assert decoded.key_size == 4u64
+    assert decoded.value_size == 16u64
+    assert decoded.max_entries == 256u64
+    assert decoded.map_flags == 0u64
+    assert decoded.name == "firebreak_vmap"
+    assert decoded.netns_dev == 8u64
+    assert decoded.netns_ino == 4026531840u64
+    assert bpf_map_type_name(decoded.map_type) == "BPF_MAP_TYPE_ARRAY"
+    assert bpf_map_info_unknown_flags(decoded.map_flags) == 0u64
+
+    let pad: Vec<u8> = []
+    for i in 0..data.len() {
+        pad.push(data[i])
+    }
+    pad[76u64] = 1u8
+    let pad_err: str = try {
+        let _: BpfMapInfo = unpack_map_info(pad.view_of())?
+        ""
+    } catch {
+        BpfInfoError { msg } => msg,
+    }
+    assert pad_err.contains("alignment pad must be zero, got 0x1")
+    let with_tail: Vec<u8> = []
+    for i in 0..data.len() {
+        with_tail.push(data[i])
+    }
+    with_tail.push(2u8)
+    let tail_err: str = try {
+        let _: BpfMapInfo = unpack_map_info(with_tail.view_of())?
+        ""
+    } catch {
+        BpfInfoError { msg } => msg,
+    }
+    assert tail_err.contains("1 trailing byte(s) beyond the 88-byte layout must be zero")
+}
+
+test "bpfinfo: map info validation and flag helpers" {
+    let bad: BpfMapInfo = bi_test_map()
+    bad.map_type = 4294967296u64
+    assert bi_test_map_error(bad).contains("map_info.type must fit in 32 bits")
+    let bad_name: BpfMapInfo = bi_test_map()
+    bad_name.name = "bad name"
+    assert bi_test_map_error(bad_name).contains("map_info.name must contain only letters, digits")
+    let too_long: BpfMapInfo = bi_test_map()
+    too_long.name = "sixteen_chars_xx"
+    assert bi_test_map_error(too_long).contains("map_info.name must be at most 15 characters, got 16")
+    assert bi_map_flags_label(0u64) == "0x0 (none)"
+    assert bi_map_flags_label(1025u64) == "0x401 (no-prealloc, mmapable)"
+    assert bi_map_flags_label(2u64) == "0x2 (none + unknown 0x2)"
+    assert bi_map_type_label(99u64) == "UNKNOWN(99) (99)"
+    assert bi_prog_type_label(6u64) == "BPF_PROG_TYPE_XDP (6)"
+}
+
+test "bpfinfo: prog info pack layout and roundtrip" {
+    let info: BpfProgInfo = bi_test_prog()
+    let data: Vec<u8> = pack_prog_info(info)?
+    assert data.len() == 232u64
+    assert bpf_read_u32(data.view_of(), 0u64) == 6u64
+    assert bpf_read_u32(data.view_of(), 4u64) == 21u64
+    assert data[8u64] == 1u8
+    assert data[15u64] == 8u8
+    assert bpf_read_u32(data.view_of(), 16u64) == 304u64
+    assert bpf_read_u32(data.view_of(), 20u64) == 184u64
+    assert bpf_read_u64(data.view_of(), 40u64) == 123456789u64
+    assert bpf_read_u32(data.view_of(), 48u64) == 1000u64
+    assert bpf_read_u32(data.view_of(), 52u64) == 1u64
+    assert data[64u64] == 102u8
+    assert bpf_read_u32(data.view_of(), 80u64) == 0u64
+    assert bpf_read_u32(data.view_of(), 84u64) == 1u64
+    assert bpf_read_u32(data.view_of(), 216u64) == 23u64
+    let decoded: BpfProgInfo = unpack_prog_info(data.view_of())?
+    assert decoded.prog_type == 6u64
+    assert decoded.id == 21u64
+    assert std.enc.hex_str(decoded.tag) == "0102030405060708"
+    assert decoded.jited_prog_len == 304u64
+    assert decoded.xlated_prog_len == 184u64
+    assert decoded.load_time == 123456789u64
+    assert decoded.created_by_uid == 1000u64
+    assert decoded.nr_map_ids == 1u64
+    assert decoded.name == "firebreak_xdp"
+    assert decoded.gpl_compatible == true
+    assert decoded.verified_insns == 23u64
+    assert bpf_prog_info_tag_hex(decoded) == "0102030405060708"
+    assert bpf_prog_type_name(decoded.prog_type) == "BPF_PROG_TYPE_XDP"
+
+    let bad_gpl: Vec<u8> = []
+    for i in 0..data.len() {
+        bad_gpl.push(data[i])
+    }
+    bad_gpl[84u64] = 2u8
+    let gpl_err: str = try {
+        let _: BpfProgInfo = unpack_prog_info(bad_gpl.view_of())?
+        ""
+    } catch {
+        BpfInfoError { msg } => msg,
+    }
+    assert gpl_err.contains("gpl_compatible bitfield has unexpected bits 0x2")
+    let short: Vec<u8> = []
+    for i in 0..231u64 {
+        short.push(data[i])
+    }
+    let short_err: str = try {
+        let _: BpfProgInfo = unpack_prog_info(short.view_of())?
+        ""
+    } catch {
+        BpfInfoError { msg } => msg,
+    }
+    assert short_err.contains("needs at least 232 bytes, got 231")
+}
+
+test "bpfinfo: prog info validation" {
+    let bad_tag: BpfProgInfo = bi_test_prog()
+    let short_tag: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8]
+    bad_tag.tag = short_tag
+    assert bi_test_prog_error(bad_tag).contains("prog_info.tag must be 8 bytes, got 7")
+    let bad_field: BpfProgInfo = bi_test_prog()
+    bad_field.verified_insns = 4294967296u64
+    assert bi_test_prog_error(bad_field).contains("prog_info.verified_insns must fit in 32 bits, got 4294967296")
+    let bad_name: BpfProgInfo = bi_test_prog()
+    bad_name.name = "bad name"
+    assert bi_test_prog_error(bad_name).contains("prog_info.name must contain only letters, digits")
+    let empty_name: BpfProgInfo = bi_test_prog()
+    empty_name.name = ""
+    assert bi_test_prog_error(empty_name) == ""
+}
+
+fn bi_test_hex_with_sep(data: Vec<u8>, sep: str) -> str {
+    let hex: str = std.enc.hex_str(data)
+    let out: str = ""
+    let n: u64 = data.len()
+    for i in 0..n {
+        if i > 0u64 && sep.len() > 0u64 {
+            out.push(sep)
+        }
+        out.push(hex[i * 2u64..i * 2u64 + 2u64].clone())
+    }
+    out
+}
+
+test "bpfinfo: hex parsers accept separators and reject bad input" {
+    let map_data: Vec<u8> = pack_map_info(bi_test_map())?
+    let map_plain: str = std.enc.hex_str(map_data)
+    let map_parsed: BpfMapInfo = parse_map_info_hex(map_plain)?
+    assert map_parsed.id == 12u64
+    let map_colons: str = bi_test_hex_with_sep(map_data, ":")
+    let map_spaces: str = bi_test_hex_with_sep(map_data, " ")
+    let map_prefixed: str = "  0x${map_plain}  "
+    assert parse_map_info_hex(map_colons)?.max_entries == 256u64
+    assert parse_map_info_hex(map_spaces)?.name == "firebreak_vmap"
+    assert parse_map_info_hex(map_prefixed)?.key_size == 4u64
+    assert bi_test_parse_map_error("zz").contains("map info hex is not valid hex")
+    assert bi_test_parse_map_error("0x123").contains("map info hex is not valid hex")
+    assert bi_test_parse_map_error("00").contains("map info hex must be 88 bytes (176 hex characters), got 1")
+    assert bi_test_parse_map_error("0x").contains("map info hex must be 88 bytes (176 hex characters), got 0")
+
+    let prog_data: Vec<u8> = pack_prog_info(bi_test_prog())?
+    let prog_plain: str = std.enc.hex_str(prog_data)
+    assert parse_prog_info_hex(prog_plain)?.id == 21u64
+    assert parse_prog_info_hex(bi_test_hex_with_sep(prog_data, ":"))?.name == "firebreak_xdp"
+    assert bi_test_parse_prog_error("xy").contains("program info hex is not valid hex")
+    assert bi_test_parse_prog_error("00").contains("program info hex must be 232 bytes (464 hex characters), got 1")
+}
+
+test "bpfinfo: pin path validation" {
+    assert validate_bpf_pin_path("/sys/fs/bpf/fb/map")? == "/sys/fs/bpf/fb/map"
+    assert bi_test_path_error("").contains("pin path must not be empty")
+    assert bi_test_path_error("rel/path").contains("pin path must be absolute")
+    assert bi_test_path_error("/sys/").contains("pin path must not end with '/'")
+    assert bi_test_path_error("/").contains("pin path must name an object under a bpffs mount, got '/'")
+    assert bi_test_path_error("/sys//bpf").contains("pin path must not contain empty components")
+    assert bi_test_path_error("/sys/./bpf").contains("pin path must not contain '.' or '..' components")
+    assert bi_test_path_error("/sys/../bpf").contains("pin path must not contain '.' or '..' components")
+    assert bi_test_path_error("/sys/bad\nx").contains("pin path must not contain control characters")
+    let long_path: str = "/"
+    for _ in 0..4095u64 {
+        long_path.push("a")
+    }
+    assert bi_test_path_error(long_path).contains("pin path must be at most 4095 bytes, got 4096")
+    let raw: Vec<u8> = pin_path_bytes("/sys/fs/bpf/fb/map")?
+    assert raw.len() == 19u64
+    assert raw[18u64] == 0u8
+}
+
+test "bpfinfo: identity checks match and mismatch" {
+    let plan: BpfXdpLoadPlan = bi_test_plan()?
+    let map_info: BpfMapInfo = bi_test_map()
+    let prog_info: BpfProgInfo = bi_test_prog()
+    let id: VerdictIdentity = check_verdict_identity(
+        plan, true, map_info, true, prog_info,
+    )?
+    assert id.ok
+    assert id.checks.len() == 9u64
+    assert id.mismatches.len() == 0u64
+    assert id.checks[0u64].object == "map"
+    assert id.checks[0u64].field == "type"
+    assert id.checks[0u64].expected == "BPF_MAP_TYPE_ARRAY (2)"
+    assert id.checks[0u64].actual == "BPF_MAP_TYPE_ARRAY (2)"
+    assert id.checks[0u64].ok
+    assert id.checks[4u64].field == "map_flags"
+    assert id.checks[8u64].object == "program"
+    assert id.checks[8u64].field == "xlated_prog_len"
+    let req: VerdictIdentity = require_verdict_identity(
+        plan, true, map_info, true, prog_info,
+    )?
+    assert req.ok
+
+    let bad: BpfMapInfo = bi_test_map()
+    bad.map_type = 1u64
+    bad.key_size = 8u64
+    bad.value_size = 4u64
+    bad.max_entries = 128u64
+    bad.map_flags = 2u64
+    bad.name = "other"
+    let bad_p: BpfProgInfo = bi_test_prog()
+    bad_p.prog_type = 3u64
+    bad_p.name = "bad"
+    bad_p.xlated_prog_len = 999u64
+    let id2: VerdictIdentity = check_verdict_identity(
+        plan, true, bad, true, bad_p,
+    )?
+    assert !id2.ok
+    assert id2.mismatches.len() == 9u64
+    assert id2.checks.len() == 9u64
+    assert id2.mismatches[0u64] == "map.type: expected BPF_MAP_TYPE_ARRAY (2), got BPF_MAP_TYPE_HASH (1)"
+    assert id2.mismatches[1u64] == "map.key_size: expected 4, got 8"
+    assert id2.mismatches[2u64] == "map.value_size: expected 16, got 4"
+    assert id2.mismatches[3u64] == "map.max_entries: expected 256, got 128"
+    assert id2.mismatches[4u64] == "map.map_flags: expected 0x0 (none), got 0x2 (none + unknown 0x2)"
+    assert id2.mismatches[5u64] == "map.name: expected 'firebreak_vmap', got 'other'"
+    assert id2.mismatches[6u64] == "program.type: expected BPF_PROG_TYPE_XDP (6), got UNKNOWN(3) (3)"
+    assert id2.mismatches[7u64] == "program.name: expected 'firebreak_xdp', got 'bad'"
+    assert id2.mismatches[8u64] == "program.xlated_prog_len: expected 184, got 999"
+    let err: str = try {
+        let _: VerdictIdentity = require_verdict_identity(
+            plan, true, bad, true, bad_p,
+        )?
+        ""
+    } catch {
+        BpfInfoError { msg } => msg,
+    }
+    assert err.starts_with("kernel BPF object identity does not match the verdict plan: map.type: expected BPF_MAP_TYPE_ARRAY (2), got BPF_MAP_TYPE_HASH (1); ")
+    assert err.contains("; program.xlated_prog_len: expected 184, got 999")
+
+    let prog_only: VerdictIdentity = check_verdict_identity(
+        plan, false, zero_bpf_map_info(), true, bi_test_prog(),
+    )?
+    assert prog_only.ok
+    assert prog_only.checks.len() == 3u64
+    assert prog_only.checks[0u64].object == "program"
+    let map_only: VerdictIdentity = check_verdict_identity(
+        plan, true, bi_test_map(), false, zero_bpf_prog_info(),
+    )?
+    assert map_only.ok
+    assert map_only.checks.len() == 6u64
+    let none_err: str = try {
+        let _: VerdictIdentity = check_verdict_identity(
+            plan, false, zero_bpf_map_info(), false, zero_bpf_prog_info(),
+        )?
+        ""
+    } catch {
+        BpfInfoError { msg } => msg,
+    }
+    assert none_err == "check_verdict_identity requires map_info, prog_info, or both"
+}
+
+test "bpfinfo: plan builder defaults and errors" {
+    let plan: BpfXdpLoadPlan = bpf_info_plan(
+        256u64, 16u64, "firebreak_vmap", "firebreak_xdp", .None, 1u64,
+    )?
+    assert plan.insn_count == 1u64
+    assert plan.program_size == 8u64
+    assert plan.map_flags == 0u64
+    assert plan.ifindex == 1u64
+    assert plan.license == "GPL"
+    assert bi_test_plan_error(3u64, 16u64, "firebreak_vmap", "firebreak_xdp", .None, 1u64).contains("power of two")
+    assert bi_test_plan_error(256u64, 16u64, "xxxxxxxxxxxxxxxx", "firebreak_xdp", .None, 1u64).contains("at most 15")
+    assert bi_test_plan_error(256u64, 16u64, "firebreak_vmap", "firebreak_xdp", .Some(0u64), 1u64).contains("must be 1..")
+    assert bi_test_plan_error(256u64, 16u64, "firebreak_vmap", "firebreak_xdp", .None, 0u64).contains("ifindex must be at least 1")
+}
+
+test "bpfinfo: describe and render text" {
+    let plan: BpfXdpLoadPlan = bi_test_plan()?
+    let doc: BpfInfoDocument = describe_bpf_info(
+        plan, true, bi_test_map(), true, bi_test_prog(),
+        .Some("/sys/fs/bpf/fb/map"), .Some("/sys/fs/bpf/fb/prog"),
+        .Some("/sys/fs/bpf/fb/old"),
+    )?
+    assert doc.has_map
+    assert doc.has_prog
+    assert doc.has_identity
+    assert doc.identity_ok
+    assert doc.calls.len() == 3u64
+    assert doc.calls[0u64].action == "pin-map"
+    assert doc.calls[0u64].command == BPF_OBJ_PIN
+    assert doc.calls[0u64].name == "BPF_OBJ_PIN"
+    assert doc.calls[0u64].payload.len() == 16u64
+    assert doc.calls[0u64].path == "/sys/fs/bpf/fb/map"
+    assert doc.calls[0u64].path_bytes.len() == 19u64
+    assert doc.calls[0u64].fd_source is .Some("map_fd")
+    assert doc.calls[0u64].result == "0"
+    assert doc.calls[1u64].fd_source is .Some("prog_fd")
+    assert doc.calls[2u64].action == "get"
+    assert doc.calls[2u64].command == BPF_OBJ_GET
+    assert doc.calls[2u64].name == "BPF_OBJ_GET"
+    assert doc.calls[2u64].fd_source is .None
+    assert doc.calls[2u64].result == "fd"
+    let text: str = render_bpf_info_text(doc)
+    assert text == "BPF info plan: map firebreak_vmap (slots 256, slot mask 0xff, key size 4, value size 16), program firebreak_xdp (23 instructions, 184 bytes)\nMap info (88 bytes): id 12, name firebreak_vmap, type BPF_MAP_TYPE_ARRAY (2), key size 4, value size 16, max entries 256, flags none, ifindex 0\nProgram info (232 bytes): id 21, name firebreak_xdp, type BPF_PROG_TYPE_XDP (6), tag 0102030405060708, xlated 184 bytes, jited 304 bytes, verified insns 23, gpl compatible yes, ifindex 0\nIdentity: matches the verdict plan (9 checks)\nPlanned calls:\n  1. BPF_OBJ_PIN (6): 16 bytes, path /sys/fs/bpf/fb/map (19 bytes NUL-terminated), fd from map_fd -> 0\n  2. BPF_OBJ_PIN (6): 16 bytes, path /sys/fs/bpf/fb/prog (20 bytes NUL-terminated), fd from prog_fd -> 0\n  3. BPF_OBJ_GET (7): 16 bytes, path /sys/fs/bpf/fb/old (19 bytes NUL-terminated) -> fd"
+}
+
+test "bpfinfo: describe and render json" {
+    let plan: BpfXdpLoadPlan = bi_test_plan()?
+    let doc: BpfInfoDocument = describe_bpf_info(
+        plan, true, bi_test_map(), true, bi_test_prog(),
+        .Some("/sys/fs/bpf/fb/map"), .Some("/sys/fs/bpf/fb/prog"),
+        .Some("/sys/fs/bpf/fb/old"),
+    )?
+    let json: str = render_bpf_info_json(doc)
+    assert json.starts_with("{\n  \"plan\": {\n    \"ifindex\": 2,\n    \"map\": {\n      \"name\": \"firebreak_vmap\",")
+    assert json.contains("\n  \"map_info\": {\n    \"type\": 2,\n    \"type_name\": \"BPF_MAP_TYPE_ARRAY\",")
+    assert json.contains("\n  \"program_info\": {\n    \"type\": 6,\n    \"type_name\": \"BPF_PROG_TYPE_XDP\",")
+    assert json.contains("\n  \"identity\": {\n    \"ok\": true,\n    \"mismatches\": [],")
+    assert json.contains("\"payload_hex\": \"00000000000000000000000000000000\"")
+    assert json.contains("\"action\": \"pin-map\",\n      \"command\": 6,")
+    assert json.contains("\"fd_source\": \"map_fd\",")
+    assert json.contains("\"fd_source\": null,")
+    assert json.ends_with("\n}")
+}
+
+test "bpfinfo: describe null sections and errors" {
+    let plan: BpfXdpLoadPlan = bi_test_plan()?
+    let pin_doc: BpfInfoDocument = describe_bpf_info(
+        plan, false, zero_bpf_map_info(), false, zero_bpf_prog_info(),
+        .Some("/sys/fs/bpf/fb/map"), .None, .None,
+    )?
+    assert !pin_doc.has_identity
+    assert pin_doc.calls.len() == 1u64
+    let pin_json: str = render_bpf_info_json(pin_doc)
+    assert pin_json.contains("\n  \"map_info\": null,\n  \"program_info\": null,\n  \"identity\": null,")
+    assert pin_json.contains("\"calls\": [\n    {\n      \"action\": \"pin-map\",")
+
+    let map_doc: BpfInfoDocument = describe_bpf_info(
+        plan, true, bi_test_map(), false, zero_bpf_prog_info(),
+        .None, .None, .None,
+    )?
+    assert map_doc.has_identity
+    assert map_doc.calls.len() == 0u64
+    let map_json: str = render_bpf_info_json(map_doc)
+    assert map_json.contains("\"calls\": []")
+    assert map_json.contains("\"program\": null")
+    let map_text: str = render_bpf_info_text(map_doc)
+    assert !map_text.contains("Planned calls:")
+
+    let none_err: str = try {
+        let _: BpfInfoDocument = describe_bpf_info(
+            plan, false, zero_bpf_map_info(), false, zero_bpf_prog_info(),
+            .None, .None, .None,
+        )?
+        ""
+    } catch {
+        BpfInfoError { msg } => msg,
+    }
+    assert none_err == "describe_bpf_info requires at least one of map_info, prog_info, pin_map, pin_prog, or get_path"
+
+    let bad_path_err: str = try {
+        let _: BpfInfoDocument = describe_bpf_info(
+            plan, true, bi_test_map(), true, bi_test_prog(),
+            .Some("relative"), .None, .None,
+        )?
+        ""
+    } catch {
+        BpfInfoError { msg } => msg,
+    }
+    assert bad_path_err.contains("pin path must be absolute")
+}

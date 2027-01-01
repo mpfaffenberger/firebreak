@@ -1250,6 +1250,60 @@ Known scope differences for the ingest slice:
   `cannot read pcap file <path>` without Python's `OSError` detail (same exit
   code 1)
 
+## Phase 4m - `firebreak bpf-info` BPF object identity and pinning planner (done)
+
+Ported the `firebreak.bpfinfo` object-info/pinning model and the
+`firebreak bpf-info` dry-run CLI to `blood/bpfinfo.blood` and
+`blood/bpfinfo_tests.blood`:
+
+- `BpfObjInfoAttr` / `BpfObjPinAttr` 16-byte little-endian `union bpf_attr`
+  codecs (`pack_obj_info_attr` / `unpack_obj_info_attr`,
+  `pack_obj_pin_attr` / `unpack_obj_pin_attr`) with range, minimum `info_len`,
+  zero `file_flags` and trailing-zero decode rules matching Python
+- `BpfMapInfo` (88-byte `struct bpf_map_info`) and `BpfProgInfo` (232-byte
+  `struct bpf_prog_info`) models, validation, pack/unpack, `parse_*_info_hex`
+  (colon/space/`0x` separators) and JSON field order, plus map flag/type and
+  program type/tag helpers
+- `check_verdict_identity` / `require_verdict_identity` against a
+  `BpfXdpLoadPlan` (map type/key/value/max-entries/flags/name and program
+  type/name/xlated-length checks, label formatting including unknown map
+  flags, mismatch list), `validate_bpf_pin_path` / `pin_path_bytes`, and
+  `describe_bpf_info` with plan, info, identity and ordered `pin-map` /
+  `pin-prog` / `get` call documents
+- `firebreak bpf-info [--map-info-hex HEX] [--prog-info-hex HEX]
+  [--pin-map PATH] [--pin-prog PATH] [--get-path PATH] [--ifindex N]
+  [--map-slots N] [--value-size N] [--map-name NAME] [--prog-name NAME]
+  [--insn-count N] [--json]` text report and two-space pretty `--json`
+  output, `--flag=value` forms, exit 2 with `error: ...` on validation errors
+  and identity mismatches
+
+Parity verification:
+
+- `blood/fixtures/bpf-map-info*.hex`, `bpf-prog-info*.hex` and
+  `blood/fixtures/bpf-info-*.{text.expected.txt,json.expected.json}` generated
+  by `blood/parity/make_bpf_info_fixtures.py` produce byte-identical
+  (LF-normalized) stdout from the Blood binary and `python -m firebreak
+  bpf-info` for combined, custom, map-only and pin/get-only cases, checked in
+  `tests/test_blood_bpfinfo.py` together with exact identity-mismatch stderr
+  parity, unicode pin-path JSON escaping (`\uXXXX` / surrogate pairs) and error
+  exit codes
+- `blood/bpfinfo_tests.blood` covers attr/map/prog codec layouts and round
+  trips, validation and hex-parser errors, pin path rules, identity
+  checks/mismatches and both renderers in memory
+- `blood check`, `blood test`, `blood lint` and `blood build firebreak.main`
+  pass
+
+Known scope differences for the bpf-info slice:
+
+- the live `BpfObjectQuery` syscall boundary (`LinuxBpfSyscall` / `ctypes`
+  buffers, real `BPF_OBJ_GET_INFO_BY_FD` / `BPF_OBJ_PIN` / `BPF_OBJ_GET`
+  calls) remains Python-only; the Blood port is the dry-run planner, so it
+  runs on the Windows test host
+- usage/argparse preamble wording differs from Python while exit codes, empty
+  stdout, validation messages and identity-mismatch stderr text match; a
+  missing flag value prints the Blood usage text instead of argparse's
+  `expected one argument`
+
 ## Next Blood slices
 
 1. `scan --engine gpu`, `--serve` / `--otlp-endpoint` exporter modes and the GPU stream path

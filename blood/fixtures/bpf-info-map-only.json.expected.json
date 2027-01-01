@@ -1,0 +1,119 @@
+{
+  "plan": {
+    "ifindex": 1,
+    "map": {
+      "name": "firebreak_vmap",
+      "type": 2,
+      "type_name": "BPF_MAP_TYPE_ARRAY",
+      "slots": 256,
+      "slot_mask": 255,
+      "key_size": 4,
+      "value_size": 16,
+      "max_entries": 256,
+      "flags": 0,
+      "flag_names": [],
+      "info_size": 88
+    },
+    "program": {
+      "name": "firebreak_xdp",
+      "type": 6,
+      "type_name": "BPF_PROG_TYPE_XDP",
+      "insn_count": 1,
+      "program_size": 8,
+      "info_size": 232
+    }
+  },
+  "map_info": {
+    "type": 2,
+    "type_name": "BPF_MAP_TYPE_ARRAY",
+    "id": 12,
+    "key_size": 4,
+    "value_size": 16,
+    "max_entries": 256,
+    "map_flags": 0,
+    "flag_names": [],
+    "unknown_flags": 0,
+    "name": "firebreak_vmap",
+    "ifindex": 0,
+    "btf_vmlinux_value_type_id": 0,
+    "netns_dev": 8,
+    "netns_ino": 4026531840,
+    "btf_id": 0,
+    "btf_key_type_id": 0,
+    "btf_value_type_id": 0,
+    "map_extra": 0,
+    "size": 88
+  },
+  "program_info": null,
+  "identity": {
+    "ok": true,
+    "mismatches": [],
+    "checks": [
+      {
+        "object": "map",
+        "field": "type",
+        "expected": "BPF_MAP_TYPE_ARRAY (2)",
+        "actual": "BPF_MAP_TYPE_ARRAY (2)",
+        "ok": true
+      },
+      {
+        "object": "map",
+        "field": "key_size",
+        "expected": "4",
+        "actual": "4",
+        "ok": true
+      },
+      {
+        "object": "map",
+        "field": "value_size",
+        "expected": "16",
+        "actual": "16",
+        "ok": true
+      },
+      {
+        "object": "map",
+        "field": "max_entries",
+        "expected": "256",
+        "actual": "256",
+        "ok": true
+      },
+      {
+        "object": "map",
+        "field": "map_flags",
+        "expected": "0x0 (none)",
+        "actual": "0x0 (none)",
+        "ok": true
+      },
+      {
+        "object": "map",
+        "field": "name",
+        "expected": "'firebreak_vmap'",
+        "actual": "'firebreak_vmap'",
+        "ok": true
+      }
+    ],
+    "map": {
+      "type": 2,
+      "type_name": "BPF_MAP_TYPE_ARRAY",
+      "id": 12,
+      "key_size": 4,
+      "value_size": 16,
+      "max_entries": 256,
+      "map_flags": 0,
+      "flag_names": [],
+      "unknown_flags": 0,
+      "name": "firebreak_vmap",
+      "ifindex": 0,
+      "btf_vmlinux_value_type_id": 0,
+      "netns_dev": 8,
+      "netns_ino": 4026531840,
+      "btf_id": 0,
+      "btf_key_type_id": 0,
+      "btf_value_type_id": 0,
+      "map_extra": 0,
+      "size": 88
+    },
+    "program": null
+  },
+  "calls": []
+}

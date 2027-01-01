@@ -1,0 +1,8 @@
+BPF info plan: map firebreak_vmap (slots 256, slot mask 0xff, key size 4, value size 16), program firebreak_xdp (23 instructions, 184 bytes)
+Map info (88 bytes): id 12, name firebreak_vmap, type BPF_MAP_TYPE_ARRAY (2), key size 4, value size 16, max entries 256, flags none, ifindex 0
+Program info (232 bytes): id 21, name firebreak_xdp, type BPF_PROG_TYPE_XDP (6), tag 0102030405060708, xlated 184 bytes, jited 304 bytes, verified insns 23, gpl compatible yes, ifindex 0
+Identity: matches the verdict plan (9 checks)
+Planned calls:
+  1. BPF_OBJ_PIN (6): 16 bytes, path /sys/fs/bpf/fb/map (19 bytes NUL-terminated), fd from map_fd -> 0
+  2. BPF_OBJ_PIN (6): 16 bytes, path /sys/fs/bpf/fb/prog (20 bytes NUL-terminated), fd from prog_fd -> 0
+  3. BPF_OBJ_GET (7): 16 bytes, path /sys/fs/bpf/fb/old (19 bytes NUL-terminated) -> fd

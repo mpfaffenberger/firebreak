@@ -383,6 +383,11 @@ follow-ups.
       batching/backpressure retries, ring counters, `ingest` text/`--json`
       output and Prometheus/dashboard/OTLP exports) with Python-oracle
       parity fixtures and in-memory Blood tests.
+- [x] `firebreak bpf-info` BPF object identity and bpffs pinning dry-run
+      planner in `blood/bpfinfo.blood` (`bpf_map_info`/`bpf_prog_info`
+      codecs, hex parsers, fail-closed verdict identity checks, pin path
+      validation, ordered pin/get call plan, text/`--json` output) with
+      Python differential fixtures and in-memory Blood tests.
 - [ ] Live-path telemetry exports (`--prometheus`/`--dashboard`/`--otlp-file`/
       `--serve`), `ingest --serve` / `--engine gpu` / threaded pipeline,
       executor models and the GPU batch path.
