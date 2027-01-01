@@ -1,0 +1,349 @@
+{
+  "eal": {
+    "lcores": "0-1",
+    "channels": 2,
+    "memory_mb": 256,
+    "prefix": "fb0",
+    "iova_mode": "pa",
+    "hugepage_dir": "/huge",
+    "allow_devices": [
+      "0000:01:00.0"
+    ],
+    "block_devices": [
+      "0000:02:00.0"
+    ],
+    "vdevs": [
+      "net_ring0"
+    ],
+    "no_huge": false,
+    "log_level": "lib.eal:8",
+    "argc": 21,
+    "argv": [
+      "firebreak",
+      "-l",
+      "0-1",
+      "-n",
+      "2",
+      "--socket-mem",
+      "256",
+      "--file-prefix",
+      "fb0",
+      "--iova-mode",
+      "pa",
+      "--huge-dir",
+      "/huge",
+      "-a",
+      "0000:01:00.0",
+      "-b",
+      "0000:02:00.0",
+      "--vdev",
+      "net_ring0",
+      "--log-level",
+      "lib.eal:8"
+    ]
+  },
+  "mempools": [
+    {
+      "name": "pool0",
+      "num_mbufs": 1023,
+      "cache_size": 128,
+      "data_room_size": 2400,
+      "priv_size": 8,
+      "socket_id": 1,
+      "elt_size": 2560,
+      "estimated_bytes": 2618880
+    }
+  ],
+  "ports": [
+    {
+      "port_id": 2,
+      "mtu": 9000,
+      "promiscuous": true,
+      "rx_offloads": 8194,
+      "rx_offload_names": [
+        "ipv4-csum",
+        "rss-hash"
+      ],
+      "tx_offloads": 8194,
+      "tx_offload_names": [
+        "ipv4-csum",
+        "multi-segs"
+      ],
+      "rss": true,
+      "rss_hash_flags": 48,
+      "rss_hash_names": [
+        "tcp-ipv4",
+        "udp-ipv4"
+      ],
+      "rss_key_hex": "6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a",
+      "rx_queues": 2,
+      "tx_queues": 2,
+      "rx_desc": 128,
+      "tx_desc": 256,
+      "mempool": "pool0",
+      "socket_id": 3
+    }
+  ],
+  "steps": [
+    {
+      "function": "rte_eal_init",
+      "arguments": {
+        "argc": 21,
+        "argv": [
+          "firebreak",
+          "-l",
+          "0-1",
+          "-n",
+          "2",
+          "--socket-mem",
+          "256",
+          "--file-prefix",
+          "fb0",
+          "--iova-mode",
+          "pa",
+          "--huge-dir",
+          "/huge",
+          "-a",
+          "0000:01:00.0",
+          "-b",
+          "0000:02:00.0",
+          "--vdev",
+          "net_ring0",
+          "--log-level",
+          "lib.eal:8"
+        ]
+      },
+      "description": "initialize EAL (21 args) on lcores 0-1"
+    },
+    {
+      "function": "rte_eth_dev_count_avail",
+      "arguments": {
+        "expected_ports": [
+          2
+        ]
+      },
+      "description": "verify the requested ports are probed"
+    },
+    {
+      "function": "rte_pktmbuf_pool_create",
+      "arguments": {
+        "name": "pool0",
+        "n": 1023,
+        "cache_size": 128,
+        "priv_size": 8,
+        "data_room_size": 2400,
+        "socket_id": 1
+      },
+      "description": "create mempool pool0 (~2618880 bytes)"
+    },
+    {
+      "function": "rte_eth_dev_configure",
+      "arguments": {
+        "port_id": 2,
+        "nb_rx_queue": 2,
+        "nb_tx_queue": 2,
+        "port_conf": {
+          "rxmode": {
+            "offloads": 8194,
+            "offload_names": [
+              "ipv4-csum",
+              "rss-hash"
+            ]
+          },
+          "txmode": {
+            "offloads": 8194,
+            "offload_names": [
+              "ipv4-csum",
+              "multi-segs"
+            ]
+          },
+          "rx_adv_conf": {
+            "rss_conf": {
+              "rss_key_hex": "6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a",
+              "rss_key_len": 40,
+              "rss_hf": 48,
+              "rss_hash_names": [
+                "tcp-ipv4",
+                "udp-ipv4"
+              ]
+            }
+          }
+        }
+      },
+      "description": "configure port 2 with 2 RX and 2 TX queues"
+    },
+    {
+      "function": "rte_eth_dev_set_mtu",
+      "arguments": {
+        "port_id": 2,
+        "mtu": 9000
+      },
+      "description": "set port 2 MTU to 9000"
+    },
+    {
+      "function": "rte_eth_rx_queue_setup",
+      "arguments": {
+        "port_id": 2,
+        "queue_id": 0,
+        "nb_rx_desc": 128,
+        "socket_id": 3,
+        "mbuf_pool": "pool0"
+      },
+      "description": "set up RX queue 0 on port 2"
+    },
+    {
+      "function": "rte_eth_rx_queue_setup",
+      "arguments": {
+        "port_id": 2,
+        "queue_id": 1,
+        "nb_rx_desc": 128,
+        "socket_id": 3,
+        "mbuf_pool": "pool0"
+      },
+      "description": "set up RX queue 1 on port 2"
+    },
+    {
+      "function": "rte_eth_tx_queue_setup",
+      "arguments": {
+        "port_id": 2,
+        "queue_id": 0,
+        "nb_tx_desc": 256,
+        "socket_id": 3,
+        "tx_conf": {
+          "offloads": 0
+        }
+      },
+      "description": "set up TX queue 0 on port 2"
+    },
+    {
+      "function": "rte_eth_tx_queue_setup",
+      "arguments": {
+        "port_id": 2,
+        "queue_id": 1,
+        "nb_tx_desc": 256,
+        "socket_id": 3,
+        "tx_conf": {
+          "offloads": 0
+        }
+      },
+      "description": "set up TX queue 1 on port 2"
+    },
+    {
+      "function": "rte_eth_dev_start",
+      "arguments": {
+        "port_id": 2
+      },
+      "description": "start port 2"
+    },
+    {
+      "function": "rte_eth_promiscuous_enable",
+      "arguments": {
+        "port_id": 2
+      },
+      "description": "enable promiscuous mode on port 2"
+    }
+  ],
+  "summary": {
+    "mempools": 1,
+    "ports": 1,
+    "steps": 11,
+    "eal_argc": 21
+  },
+  "execution": {
+    "calls": [
+      {
+        "step": 1,
+        "call": "rte_eal_init",
+        "result": "eal_initialized"
+      },
+      {
+        "step": 2,
+        "call": "rte_eth_dev_count_avail",
+        "result": "nb_ports=3"
+      },
+      {
+        "step": 3,
+        "call": "rte_pktmbuf_pool_create",
+        "result": "pool:pool0"
+      },
+      {
+        "step": 4,
+        "call": "rte_eth_dev_configure",
+        "result": "ok"
+      },
+      {
+        "step": 5,
+        "call": "rte_eth_dev_set_mtu",
+        "result": "ok"
+      },
+      {
+        "step": 6,
+        "call": "rte_eth_rx_queue_setup",
+        "result": "rxq:2:0"
+      },
+      {
+        "step": 7,
+        "call": "rte_eth_rx_queue_setup",
+        "result": "rxq:2:1"
+      },
+      {
+        "step": 8,
+        "call": "rte_eth_tx_queue_setup",
+        "result": "txq:2:0"
+      },
+      {
+        "step": 9,
+        "call": "rte_eth_tx_queue_setup",
+        "result": "txq:2:1"
+      },
+      {
+        "step": 10,
+        "call": "rte_eth_dev_start",
+        "result": "ok"
+      },
+      {
+        "step": 11,
+        "call": "rte_eth_promiscuous_enable",
+        "result": "ok"
+      }
+    ],
+    "pools": [
+      "pool0"
+    ],
+    "configured_ports": [
+      2
+    ],
+    "started_ports": [
+      2
+    ],
+    "rx_queues": {
+      "2": [
+        0,
+        1
+      ]
+    },
+    "tx_queues": {
+      "2": [
+        0,
+        1
+      ]
+    },
+    "promiscuous_ports": [
+      2
+    ],
+    "rss_ports": [
+      2
+    ],
+    "closed": true,
+    "stopped_ports": [
+      2
+    ],
+    "closed_ports": [
+      2
+    ],
+    "freed_pools": [
+      "pool0"
+    ],
+    "rollback_errors": []
+  }
+}

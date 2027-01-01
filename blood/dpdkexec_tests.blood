@@ -1,0 +1,707 @@
+namespace firebreak
+
+priv fn dxt_key() -> Vec<u8> {
+    let raw: [u8; 40] = default_rss_key_bytes()
+    let key: Vec<u8> = Vec.with_capacity<u8>(40u64)
+    for i in 0..40u64 {
+        key.push(raw[i])
+    }
+    key
+}
+
+priv fn dxt_plan(
+    ports_list: Vec<u64>,
+    rxq: u64,
+    txq: u64,
+    rx_offloads: u64,
+    tx_offloads: u64,
+    rss: bool,
+    rss_hash: u64,
+    promisc: bool,
+) -> DpdkInitPlan fails { DpdkInitError } {
+    let allow: Vec<str> = []
+    let block: Vec<str> = []
+    let vdevs: Vec<str> = []
+    let eal: DpdkEalConfig = new_dpdk_eal_config(
+        "0", 4u64, 512u64, "firebreak", "va", .None,
+        allow, block, vdevs, false, .None,
+    )?
+    let pool: DpdkMempoolConfig = new_dpdk_mempool_config(
+        "firebreak_mbufs", 4095u64, 256u64, 2304u64, 0u64, 0i64
+    )?
+    let pools: Vec<DpdkMempoolConfig> = [pool]
+    let ports: Vec<DpdkPortConfig> = []
+    for i in 0..ports_list.len() {
+        let toggles = DpdkPortToggles { promiscuous: promisc, rss: rss }
+        let cfg: DpdkPortConfig = new_dpdk_port_config(
+            ports_list[i], 1500u64, toggles, rx_offloads, tx_offloads,
+            rss_hash, dxt_key(), rxq, txq, 64u64, 64u64,
+            "firebreak_mbufs", 0i64,
+        )?
+        ports.push(cfg)
+    }
+    new_dpdk_init_plan(.Some(eal), .Some(pools), .Some(ports))?
+}
+
+priv fn dxt_default_plan() -> DpdkInitPlan fails { DpdkInitError } {
+    let ports: Vec<u64> = [0u64]
+    dxt_plan(ports, 1u64, 1u64, 0u64, 0u64, false, 0u64, false)?
+}
+
+priv fn dxt_runtime(nb_ports: u64) -> SimulatedDpdkRuntime {
+    let faults: Map<str, i64> = Map.new()
+    simulated_dpdk_runtime_caps(
+        nb_ports, .None, .None, .None, move faults
+    )
+}
+
+priv fn dxt_runtime_fault(
+    nb_ports: u64,
+    operation: str,
+    code: i64,
+) -> SimulatedDpdkRuntime {
+    let faults: Map<str, i64> = Map.new()
+    faults.insert(operation.clone(), code)
+    simulated_dpdk_runtime_caps(
+        nb_ports, .None, .None, .None, move faults
+    )
+}
+
+priv fn dxt_runtime_two_faults(
+    nb_ports: u64,
+    op1: str,
+    code1: i64,
+    op2: str,
+    code2: i64,
+) -> SimulatedDpdkRuntime {
+    let faults: Map<str, i64> = Map.new()
+    faults.insert(op1.clone(), code1)
+    faults.insert(op2.clone(), code2)
+    simulated_dpdk_runtime_caps(
+        nb_ports, .None, .None, .None, move faults
+    )
+}
+
+priv fn dxt_runtime_capped(
+    nb_ports: u64,
+    rx_caps: u64,
+    tx_caps: u64,
+    rss_caps: u64,
+) -> SimulatedDpdkRuntime {
+    let faults: Map<str, i64> = Map.new()
+    simulated_dpdk_runtime_caps(
+        nb_ports, .Some(rx_caps), .Some(tx_caps), .Some(rss_caps),
+        move faults,
+    )
+}
+
+priv fn dxt_vec_has(values: Vec<str>, needle: str) -> bool {
+    for i in 0..values.len() {
+        if values[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+test "dpdk-exec: runtime error names and messages" {
+    assert dpx_errno_name(5u64) == "EIO"
+    assert dpx_errno_name(19u64) == "ENODEV"
+    assert dpx_errno_name(95u64) == "EOPNOTSUPP"
+    assert dpx_errno_name(999u64) == "ERRNO_999"
+    let err: DpdkExecError = new_dpdk_runtime_error(
+        "rte_eth_dev_start", -19i64, .Some("no port")
+    )
+    assert err.msg == "rte_eth_dev_start failed: ENODEV (-19): no port"
+    assert err.operation == "rte_eth_dev_start"
+    assert err.code == -19i64
+    assert err.errno_value == 19u64
+    assert err.errno_name == "ENODEV"
+    assert err.is_runtime
+    let plain: DpdkExecError = new_dpdk_runtime_error(
+        "rte_eth_dev_stop", -5i64, .None
+    )
+    assert plain.msg == "rte_eth_dev_stop failed: EIO (-5)"
+}
+
+test "dpdk-exec: default plan executes and closes idempotently" {
+    let plan: DpdkInitPlan = dxt_default_plan()?
+    let runtime: SimulatedDpdkRuntime = dxt_runtime(1u64)
+    let session: DpdkInitSession = new_dpdk_init_session()
+    execute_dpdk_plan(plan, mut runtime, mut session)?
+    assert session.calls.len() == 8u64
+    assert session.calls[0u64].step == 1u64
+    assert session.calls[0u64].call == "rte_eal_init"
+    assert session.calls[0u64].result == "eal_initialized"
+    assert session.calls[1u64].call == "rte_eth_dev_count_avail"
+    assert session.calls[1u64].result == "nb_ports=1"
+    assert session.calls[2u64].result == "pool:firebreak_mbufs"
+    assert session.calls[5u64].result == "rxq:0:0"
+    assert session.calls[6u64].result == "txq:0:0"
+    assert session.pools.len() == 1u64
+    assert session.pools[0u64] == "firebreak_mbufs"
+    assert session.configured_ports.len() == 1u64
+    assert session.configured_ports[0u64] == 0u64
+    assert session.started_ports.len() == 1u64
+    assert session.started_ports[0u64] == 0u64
+    let rx: Vec<u64> = dpx_session_rx_queues_for(session, 0u64)
+    let tx: Vec<u64> = dpx_session_tx_queues_for(session, 0u64)
+    assert rx.len() == 1u64 && rx[0u64] == 0u64
+    assert tx.len() == 1u64 && tx[0u64] == 0u64
+    assert !session.closed
+    assert runtime.eal_initialized
+    assert runtime.pools.len() == 1u64
+    assert runtime.pools[0u64].elt_size == 128u64 + 2304u64
+    assert runtime.pools[0u64].estimated_bytes == 4095u64 * (128u64 + 2304u64)
+    assert runtime.ports[0u64].configured
+    assert runtime.ports[0u64].started
+    assert runtime.ports[0u64].mtu == 1500u64
+    assert runtime.events.len() == 8u64
+    assert runtime.events[0u64] == "rte_eal_init(firebreak -l 0 -n 4 --socket-mem 512 --file-prefix firebreak --iova-mode va)"
+    assert runtime.events[3u64] == "rte_eth_dev_configure(0, 1, 1)"
+    assert runtime.events[5u64] == "rte_eth_rx_queue_setup(0, 0, 64, 0, firebreak_mbufs)"
+    let cleaned: Vec<str> = dpx_session_close(mut session, mut runtime)?
+    assert cleaned.len() == 3u64
+    assert cleaned[0u64] == "port 0 stop"
+    assert cleaned[1u64] == "port 0 close"
+    assert cleaned[2u64] == "mempool firebreak_mbufs free"
+    assert session.closed
+    assert session.stopped_ports.len() == 1u64 && session.stopped_ports[0u64] == 0u64
+    assert session.closed_ports.len() == 1u64 && session.closed_ports[0u64] == 0u64
+    assert session.freed_pools.len() == 1u64
+    assert session.rollback_errors.len() == 0u64
+    assert !runtime.ports[0u64].configured
+    assert !runtime.ports[0u64].started
+    assert runtime.pools.len() == 0u64
+    assert runtime.freed_pools.len() == 1u64
+    let lines: str = format_dpdk_exec_lines(plan, session)
+    assert std.text.contains(
+        lines,
+        "DPDK bring-up executed: 8 calls, 1 mempool(s), 1 configured port(s), 1 started port(s)",
+    )
+    assert std.text.contains(
+        lines, "Port 0: rx queues [0], tx queues [0]"
+    )
+    assert std.text.contains(
+        lines,
+        "Teardown: port 0 stop, port 0 close, mempool firebreak_mbufs free",
+    )
+    assert std.text.contains(lines, "Closed: yes")
+    let doc: str = render_dpdk_exec_json(plan, session)
+    assert std.text.contains(doc, "\"execution\": {")
+    assert std.text.contains(doc, "\"closed\": true")
+    let cleaned2: Vec<str> = dpx_session_close(mut session, mut runtime)?
+    assert cleaned2.len() == 0u64
+    assert runtime.events.len() == 11u64
+}
+
+test "dpdk-exec: multi-port rss and promiscuous plan" {
+    let ports_list: Vec<u64> = [0u64, 2u64]
+    let rss_hash: u64 = parse_dpdk_offload_flags(
+        "tcp-ipv4", DPINIT_FLAG_SET_RSS
+    )?
+    let plan: DpdkInitPlan = dxt_plan(
+        ports_list, 2u64, 2u64, 0u64, 0u64, true, rss_hash, true
+    )?
+    let runtime: SimulatedDpdkRuntime = dxt_runtime(3u64)
+    let session: DpdkInitSession = new_dpdk_init_session()
+    execute_dpdk_plan(plan, mut runtime, mut session)?
+    assert session.configured_ports.len() == 2u64
+    assert session.configured_ports[0u64] == 0u64
+    assert session.configured_ports[1u64] == 2u64
+    assert session.started_ports.len() == 2u64
+    assert session.rss_ports.len() == 2u64 && session.rss_ports[1u64] == 2u64
+    assert session.promiscuous_ports.len() == 2u64
+    let rx2: Vec<u64> = dpx_session_rx_queues_for(session, 2u64)
+    assert rx2.len() == 2u64 && rx2[0u64] == 0u64 && rx2[1u64] == 1u64
+    assert runtime.ports[0u64].configured && runtime.ports[1u64].configured == false
+    assert runtime.ports[2u64].rss
+    assert runtime.ports[2u64].rss_hash_flags == rss_hash
+    assert runtime.ports[2u64].promiscuous
+    assert runtime.ports[2u64].rx_queues.len() == 2u64
+    assert runtime.ports[2u64].rx_queues[1u64].nb_desc == 64u64
+    let key_opt: Option<Vec<u8>> = runtime.ports[2u64].rss_key
+    if key_opt is .Some(key) {
+        assert key.len() == 40u64
+    } else {
+        assert false
+    }
+    assert session.calls.len() == 19u64
+    let lines: str = format_dpdk_exec_lines(plan, session)
+    assert std.text.contains(
+        lines, "Port 2: rx queues [0, 1], tx queues [0, 1] (rss, promiscuous)"
+    )
+}
+
+test "dpdk-exec: failure rolls back started port, pool and port" {
+    let plan: DpdkInitPlan = dxt_plan(
+        [0u64], 1u64, 1u64, 0u64, 0u64, false, 0u64, true
+    )?
+    let runtime: SimulatedDpdkRuntime = dxt_runtime_fault(
+        1u64, "rte_eth_promiscuous_enable", -5i64
+    )
+    let session: DpdkInitSession = new_dpdk_init_session()
+    let err: str = try {
+        execute_dpdk_plan(plan, mut runtime, mut session)?
+        "<no error>"
+    } catch {
+        DpdkExecError { msg, .. } => msg.clone(),
+    }
+    assert err == "rte_eth_promiscuous_enable failed: EIO (-5): injected failure"
+    assert session.calls.len() == 8u64
+    assert session.started_ports.len() == 1u64
+    assert session.configured_ports.len() == 1u64
+    assert session.closed
+    assert session.stopped_ports.len() == 1u64 && session.stopped_ports[0u64] == 0u64
+    assert session.closed_ports.len() == 1u64 && session.closed_ports[0u64] == 0u64
+    assert session.freed_pools.len() == 1u64
+    assert session.rollback_errors.len() == 0u64
+    assert !runtime.ports[0u64].configured
+    assert !runtime.ports[0u64].started
+    assert runtime.pools.len() == 0u64
+    assert runtime.freed_pools.len() == 1u64
+    let lines: str = format_dpdk_exec_lines(plan, session)
+    assert std.text.contains(lines, "Closed: yes")
+    assert std.text.contains(
+        lines, "Teardown: port 0 stop, port 0 close, mempool firebreak_mbufs free"
+    )
+}
+
+test "dpdk-exec: start fault closes configured port and frees pool" {
+    let plan: DpdkInitPlan = dxt_default_plan()?
+    let runtime: SimulatedDpdkRuntime = dxt_runtime_fault(
+        1u64, "rte_eth_dev_start", -19i64
+    )
+    let session: DpdkInitSession = new_dpdk_init_session()
+    let err: str = try {
+        execute_dpdk_plan(plan, mut runtime, mut session)?
+        "<no error>"
+    } catch {
+        DpdkExecError { msg, .. } => msg.clone(),
+    }
+    assert err == "rte_eth_dev_start failed: ENODEV (-19): injected failure"
+    assert session.started_ports.len() == 0u64
+    assert session.stopped_ports.len() == 0u64
+    assert session.closed_ports.len() == 1u64 && session.closed_ports[0u64] == 0u64
+    assert session.freed_pools.len() == 1u64
+    assert session.rollback_errors.len() == 0u64
+    assert !runtime.ports[0u64].configured
+}
+
+test "dpdk-exec: pool failure needs no cleanup" {
+    let plan: DpdkInitPlan = dxt_default_plan()?
+    let runtime: SimulatedDpdkRuntime = dxt_runtime_fault(
+        1u64, "rte_pktmbuf_pool_create", -12i64
+    )
+    let session: DpdkInitSession = new_dpdk_init_session()
+    let err: str = try {
+        execute_dpdk_plan(plan, mut runtime, mut session)?
+        "<no error>"
+    } catch {
+        DpdkExecError { msg, .. } => msg.clone(),
+    }
+    assert err == "rte_pktmbuf_pool_create failed: ENOMEM (-12): injected failure"
+    assert session.calls.len() == 2u64
+    assert session.closed
+    assert session.pools.len() == 0u64
+    assert session.closed_ports.len() == 0u64
+    assert session.freed_pools.len() == 0u64
+    assert session.rollback_errors.len() == 0u64
+}
+
+test "dpdk-exec: count failure reports needed ports" {
+    let plan: DpdkInitPlan = dxt_default_plan()?
+    let runtime: SimulatedDpdkRuntime = dxt_runtime(0u64)
+    let session: DpdkInitSession = new_dpdk_init_session()
+    let err: str = try {
+        execute_dpdk_plan(plan, mut runtime, mut session)?
+        "<no error>"
+    } catch {
+        DpdkExecError { msg, .. } => msg.clone(),
+    }
+    assert err == "rte_eth_dev_count_avail failed: ENODEV (-19): reported 0 port(s), plan needs 1"
+    assert session.closed
+    assert session.calls.len() == 1u64
+}
+
+test "dpdk-exec: rollback records cleanup failures" {
+    let plan: DpdkInitPlan = dxt_plan(
+        [0u64], 1u64, 1u64, 0u64, 0u64, false, 0u64, true
+    )?
+    let runtime: SimulatedDpdkRuntime = dxt_runtime_two_faults(
+        1u64, "rte_eth_promiscuous_enable", -5i64,
+        "rte_eth_dev_stop", -5i64,
+    )
+    let session: DpdkInitSession = new_dpdk_init_session()
+    let err: str = try {
+        execute_dpdk_plan(plan, mut runtime, mut session)?
+        "<no error>"
+    } catch {
+        DpdkExecError { msg, .. } => msg.clone(),
+    }
+    assert err == "rte_eth_promiscuous_enable failed: EIO (-5): injected failure"
+    assert session.closed
+    assert session.rollback_errors.len() == 2u64
+    assert session.rollback_errors[0u64] == "port 0 stop: rte_eth_dev_stop failed: EIO (-5): injected failure"
+    assert session.rollback_errors[1u64] == "port 0 close: rte_eth_dev_close failed: EBUSY (-16): port 0 is started; stop it before closing"
+    assert session.stopped_ports.len() == 0u64
+    assert session.closed_ports.len() == 0u64
+    assert session.freed_pools.len() == 1u64
+    let lines: str = format_dpdk_exec_lines(plan, session)
+    assert std.text.contains(lines, "Rollback errors: ")
+}
+
+test "dpdk-exec: close failure aggregates teardown errors" {
+    let plan: DpdkInitPlan = dxt_default_plan()?
+    let runtime: SimulatedDpdkRuntime = dxt_runtime_fault(
+        1u64, "rte_eth_dev_close", -16i64
+    )
+    let session: DpdkInitSession = new_dpdk_init_session()
+    execute_dpdk_plan(plan, mut runtime, mut session)?
+    let err: str = try {
+        let _cleaned: Vec<str> = dpx_session_close(mut session, mut runtime)?
+        "<no error>"
+    } catch {
+        DpdkExecError { msg, .. } => msg.clone(),
+    }
+    assert err == "failed to tear down DPDK session: port 0 close: rte_eth_dev_close failed: EBUSY (-16): injected failure"
+    assert session.closed
+    assert session.stopped_ports.len() == 1u64
+    assert session.closed_ports.len() == 0u64
+    assert session.freed_pools.len() == 1u64
+    assert runtime.pools.len() == 0u64
+    let cleaned: Vec<str> = dpx_session_close(mut session, mut runtime)?
+    assert cleaned.len() == 0u64
+}
+
+test "dpdk-exec: stop failure in close blocks close but frees pool" {
+    let plan: DpdkInitPlan = dxt_default_plan()?
+    let runtime: SimulatedDpdkRuntime = dxt_runtime_fault(
+        1u64, "rte_eth_dev_stop", -5i64
+    )
+    let session: DpdkInitSession = new_dpdk_init_session()
+    execute_dpdk_plan(plan, mut runtime, mut session)?
+    let err: str = try {
+        let _cleaned: Vec<str> = dpx_session_close(mut session, mut runtime)?
+        "<no error>"
+    } catch {
+        DpdkExecError { msg, .. } => msg.clone(),
+    }
+    assert err == "failed to tear down DPDK session: port 0 stop: rte_eth_dev_stop failed: EIO (-5): injected failure; port 0 close: rte_eth_dev_close failed: EBUSY (-16): port 0 is started; stop it before closing"
+    assert session.stopped_ports.len() == 0u64
+    assert session.closed_ports.len() == 0u64
+    assert session.freed_pools.len() == 1u64
+    assert runtime.ports[0u64].started
+}
+
+test "dpdk-exec: restricted caps fail rollback cleanly" {
+    let rx_hash: u64 = parse_dpdk_offload_flags(
+        "rss-hash", DPINIT_FLAG_SET_RX
+    )?
+    let rss_hash: u64 = parse_dpdk_offload_flags(
+        "tcp-ipv4", DPINIT_FLAG_SET_RSS
+    )?
+    let plan: DpdkInitPlan = dxt_plan(
+        [0u64], 1u64, 1u64, rx_hash, 0u64, true, rss_hash, false
+    )?
+    let runtime: SimulatedDpdkRuntime = dxt_runtime_capped(
+        1u64, 0u64, 0u64, 0u64
+    )
+    let session: DpdkInitSession = new_dpdk_init_session()
+    let err: str = try {
+        execute_dpdk_plan(plan, mut runtime, mut session)?
+        "<no error>"
+    } catch {
+        DpdkExecError { msg, .. } => msg.clone(),
+    }
+    assert std.text.contains(err, "rte_eth_dev_configure failed: EOPNOTSUPP (-95): rx offload bits")
+    assert session.freed_pools.len() == 1u64
+    assert session.closed_ports.len() == 0u64
+    assert session.rollback_errors.len() == 0u64
+    assert session.closed
+}
+
+test "dpdk-exec: runtime validation errors" {
+    let runtime: SimulatedDpdkRuntime = dxt_runtime(1u64)
+    let e1: str = try {
+        let _n: u64 = runtime.eth_dev_count_avail()?
+        "<none>"
+    } catch {
+        DpdkExecError { msg, .. } => msg.clone(),
+    }
+    assert e1 == "rte_eth_dev_count_avail failed: EPERM (-1): EAL is not initialized"
+    let empty: Vec<str> = []
+    let e2: str = try {
+        runtime.eal_init(empty)?
+        "<none>"
+    } catch {
+        DpdkExecError { msg, .. } => msg.clone(),
+    }
+    assert e2 == "rte_eal_init failed: EINVAL (-22): argv must not be empty"
+    let argv: Vec<str> = ["firebreak", "-l", "0"]
+    runtime.eal_init(argv)?
+    let e3: str = try {
+        runtime.eal_init(argv)?
+        "<none>"
+    } catch {
+        DpdkExecError { msg, .. } => msg.clone(),
+    }
+    assert e3 == "rte_eal_init failed: EBUSY (-16): EAL is already initialized"
+    let e4: str = try {
+        runtime.eth_dev_configure(3u64, 1u64, 1u64, 0u64, 0u64, false, 0u64, "")?
+        "<none>"
+    } catch {
+        DpdkExecError { msg, .. } => msg.clone(),
+    }
+    assert e4 == "rte_eth_dev_configure failed: ENODEV (-19): no ethdev port 3; available ports: 0-0"
+    assert runtime.events[runtime.events.len() - 1u64] == "rte_eth_dev_configure(3, 1, 1)"
+    let e5: str = try {
+        runtime.eth_dev_configure(0u64, 0u64, 1u64, 0u64, 0u64, false, 0u64, "")?
+        "<none>"
+    } catch {
+        DpdkExecError { msg, .. } => msg.clone(),
+    }
+    assert e5 == "rte_eth_dev_configure failed: EINVAL (-22): port needs at least one RX and one TX queue"
+    let e6: str = try {
+        runtime.eth_dev_configure(0u64, 1u64, 1u64, 1099511627776u64, 0u64, false, 0u64, "")?
+        "<none>"
+    } catch {
+        DpdkExecError { msg, .. } => msg.clone(),
+    }
+    assert e6 == "rte_eth_dev_configure failed: EOPNOTSUPP (-95): rx offload bits 0x10000000000 are not supported by this device"
+    let caps_rt: SimulatedDpdkRuntime = dxt_runtime_capped(1u64, 0u64, 0u64, 0u64)
+    let argv2: Vec<str> = ["firebreak"]
+    caps_rt.eal_init(argv2)?
+    let e7: str = try {
+        caps_rt.eth_dev_configure(0u64, 1u64, 1u64, 0u64, 0u64, true, 0u64, "")?
+        "<none>"
+    } catch {
+        DpdkExecError { msg, .. } => msg.clone(),
+    }
+    assert e7 == "rte_eth_dev_configure failed: EINVAL (-22): rss_hf must be positive, got 0"
+    let e8: str = try {
+        caps_rt.eth_dev_configure(0u64, 1u64, 1u64, 0u64, 0u64, true, 16u64, "")?
+        "<none>"
+    } catch {
+        DpdkExecError { msg, .. } => msg.clone(),
+    }
+    assert e8 == "rte_eth_dev_configure failed: EOPNOTSUPP (-95): rss_hf bits 0x10 are not supported by this device"
+    let e9: str = try {
+        runtime.eth_dev_configure(0u64, 1u64, 1u64, 0u64, 0u64, true, 16u64, "zz")?
+        "<none>"
+    } catch {
+        DpdkExecError { msg, .. } => msg.clone(),
+    }
+    assert e9 == "rte_eth_dev_configure failed: EINVAL (-22): malformed rss_key hex"
+    let e10: str = try {
+        runtime.eth_dev_configure(0u64, 1u64, 1u64, 0u64, 0u64, true, 16u64, "00")?
+        "<none>"
+    } catch {
+        DpdkExecError { msg, .. } => msg.clone(),
+    }
+    assert e10 == "rte_eth_dev_configure failed: EINVAL (-22): rss_key must be 40 bytes, got 1"
+    let e11: str = try {
+        runtime.eth_dev_set_mtu(0u64, 1500u64)?
+        "<none>"
+    } catch {
+        DpdkExecError { msg, .. } => msg.clone(),
+    }
+    assert e11 == "rte_eth_dev_set_mtu failed: EINVAL (-22): port 0 is not configured"
+    runtime.eth_dev_configure(0u64, 2u64, 1u64, 0u64, 0u64, false, 0u64, "")?
+    let e12: str = try {
+        runtime.eth_dev_configure(0u64, 1u64, 1u64, 0u64, 0u64, false, 0u64, "")?
+        "<none>"
+    } catch {
+        DpdkExecError { msg, .. } => msg.clone(),
+    }
+    assert e12 == "rte_eth_dev_configure failed: EBUSY (-16): port is already configured"
+    let e13: str = try {
+        runtime.eth_dev_set_mtu(0u64, 67u64)?
+        "<none>"
+    } catch {
+        DpdkExecError { msg, .. } => msg.clone(),
+    }
+    assert e13 == "rte_eth_dev_set_mtu failed: EINVAL (-22): mtu must be 68-9600, got 67"
+    runtime.eth_dev_set_mtu(0u64, 9000u64)?
+    assert runtime.ports[0u64].mtu == 9000u64
+    let e14: str = try {
+        runtime.eth_dev_start(0u64)?
+        "<none>"
+    } catch {
+        DpdkExecError { msg, .. } => msg.clone(),
+    }
+    assert e14 == "rte_eth_dev_start failed: EINVAL (-22): all RX/TX queues must be set up before start (got 0 rx, 0 tx)"
+    let e15: str = try {
+        runtime.eth_rx_queue_setup(0u64, 2u64, 64u64, 0i64, "firebreak_mbufs")?
+        "<none>"
+    } catch {
+        DpdkExecError { msg, .. } => msg.clone(),
+    }
+    assert e15 == "rte_eth_rx_queue_setup failed: EINVAL (-22): rx queue 2 is outside 0-1"
+    let e16: str = try {
+        runtime.eth_rx_queue_setup(0u64, 0u64, 48u64, 0i64, "firebreak_mbufs")?
+        "<none>"
+    } catch {
+        DpdkExecError { msg, .. } => msg.clone(),
+    }
+    assert e16 == "rte_eth_rx_queue_setup failed: EINVAL (-22): rx descriptors must be a power of two, got 48"
+    let e17: str = try {
+        runtime.eth_rx_queue_setup(0u64, 0u64, 64u64, 0i64, "nope")?
+        "<none>"
+    } catch {
+        DpdkExecError { msg, .. } => msg.clone(),
+    }
+    assert e17 == "rte_eth_rx_queue_setup failed: EINVAL (-22): mempool 'nope' has not been created"
+    let pool: SimulatedDpdkRuntime = runtime
+    let e18: str = try {
+        pool.mempool_free("ghost")?
+        "<none>"
+    } catch {
+        DpdkExecError { msg, .. } => msg.clone(),
+    }
+    assert e18 == "rte_mempool_free failed: EINVAL (-22): unknown mempool 'ghost'"
+}
+
+test "dpdk-exec: runtime pool, queue and lifecycle checks" {
+    let runtime: SimulatedDpdkRuntime = dxt_runtime(1u64)
+    let argv: Vec<str> = ["firebreak", "-l", "0"]
+    runtime.eal_init(argv)?
+    let e1: str = try {
+        runtime.pktmbuf_pool_create("p", 1u64, 0u64, 0u64, 2048u64, 0i64)?
+        "<none>"
+    } catch {
+        DpdkExecError { msg, .. } => msg.clone(),
+    }
+    assert e1 == "rte_pktmbuf_pool_create failed: EINVAL (-22): num_mbufs must be >= 2, got 1"
+    let e2: str = try {
+        runtime.pktmbuf_pool_create("p", 5u64, 10u64, 0u64, 2048u64, 0i64)?
+        "<none>"
+    } catch {
+        DpdkExecError { msg, .. } => msg.clone(),
+    }
+    assert e2 == "rte_pktmbuf_pool_create failed: EINVAL (-22): num_mbufs must be at least 2 * cache_size + 1"
+    runtime.pktmbuf_pool_create("firebreak_mbufs", 4095u64, 256u64, 0u64, 2304u64, 0i64)?
+    let e3: str = try {
+        runtime.pktmbuf_pool_create("firebreak_mbufs", 4095u64, 256u64, 0u64, 2304u64, 0i64)?
+        "<none>"
+    } catch {
+        DpdkExecError { msg, .. } => msg.clone(),
+    }
+    assert e3 == "rte_pktmbuf_pool_create failed: EEXIST (-17): mempool 'firebreak_mbufs' already exists"
+    runtime.eth_dev_configure(0u64, 1u64, 1u64, 0u64, 0u64, false, 0u64, "")?
+    runtime.eth_rx_queue_setup(0u64, 0u64, 64u64, 0i64, "firebreak_mbufs")?
+    let e4: str = try {
+        runtime.eth_tx_queue_setup(0u64, 1u64, 64u64, 0i64, 0u64)?
+        "<none>"
+    } catch {
+        DpdkExecError { msg, .. } => msg.clone(),
+    }
+    assert e4 == "rte_eth_tx_queue_setup failed: EINVAL (-22): tx queue 1 is outside 0-0"
+    let e5: str = try {
+        runtime.eth_tx_queue_setup(0u64, 0u64, 96u64, 0i64, 0u64)?
+        "<none>"
+    } catch {
+        DpdkExecError { msg, .. } => msg.clone(),
+    }
+    assert e5 == "rte_eth_tx_queue_setup failed: EINVAL (-22): tx descriptors must be a power of two, got 96"
+    let e6: str = try {
+        runtime.eth_tx_queue_setup(0u64, 0u64, 64u64, 0i64, 1099511627776u64)?
+        "<none>"
+    } catch {
+        DpdkExecError { msg, .. } => msg.clone(),
+    }
+    assert e6 == "rte_eth_tx_queue_setup failed: EOPNOTSUPP (-95): tx offload bits 0x10000000000 are not supported by this device"
+    runtime.eth_tx_queue_setup(0u64, 0u64, 64u64, 0i64, 0u64)?
+    let e7: str = try {
+        runtime.eth_promiscuous_enable(0u64)?
+        "<none>"
+    } catch {
+        DpdkExecError { msg, .. } => msg.clone(),
+    }
+    assert e7 == "rte_eth_promiscuous_enable failed: EINVAL (-22): port 0 must be started before enabling promiscuous mode"
+    runtime.eth_dev_start(0u64)?
+    let e8: str = try {
+        runtime.eth_dev_start(0u64)?
+        "<none>"
+    } catch {
+        DpdkExecError { msg, .. } => msg.clone(),
+    }
+    assert e8 == "rte_eth_dev_start failed: EBUSY (-16): port is already started"
+    runtime.eth_promiscuous_enable(0u64)?
+    assert runtime.ports[0u64].promiscuous
+    let e9: str = try {
+        runtime.eth_dev_close(0u64)?
+        "<none>"
+    } catch {
+        DpdkExecError { msg, .. } => msg.clone(),
+    }
+    assert e9 == "rte_eth_dev_close failed: EBUSY (-16): port 0 is started; stop it before closing"
+    runtime.eth_dev_stop(0u64)?
+    assert !runtime.ports[0u64].started && !runtime.ports[0u64].promiscuous
+    let e10: str = try {
+        runtime.eth_dev_stop(0u64)?
+        "<none>"
+    } catch {
+        DpdkExecError { msg, .. } => msg.clone(),
+    }
+    assert e10 == "rte_eth_dev_stop failed: EINVAL (-22): port 0 is not started"
+    runtime.eth_dev_close(0u64)?
+    assert !runtime.ports[0u64].configured
+    assert runtime.ports[0u64].mtu == 0u64
+    let e11: str = try {
+        runtime.eth_dev_close(0u64)?
+        "<none>"
+    } catch {
+        DpdkExecError { msg, .. } => msg.clone(),
+    }
+    assert e11 == "rte_eth_dev_close failed: EINVAL (-22): port 0 is not configured"
+    runtime.mempool_free("firebreak_mbufs")?
+    assert runtime.pools.len() == 0u64
+    assert runtime.freed_pools[0u64] == "firebreak_mbufs"
+}
+
+test "dpdk-exec: fault argument parsing" {
+    assert parse_dpdk_fault("rte_eth_dev_start")?.code == -5i64
+    assert parse_dpdk_fault("rte_eth_dev_start:EIO")?.code == -5i64
+    assert parse_dpdk_fault("rte_eth_dev_start:eio")?.code == -5i64
+    assert parse_dpdk_fault("rte_eth_dev_start:5")?.code == -5i64
+    assert parse_dpdk_fault("rte_eth_dev_start:004")?.code == -4i64
+    let f: DpxFault = parse_dpdk_fault(" rte_eth_dev_close : ENODEV ")?
+    assert f.operation == "rte_eth_dev_close" && f.code == -19i64
+    let m1: str = try {
+        let _f: DpxFault = parse_dpdk_fault("nope")?
+        "<none>"
+    } catch {
+        CliError { msg, .. } => msg.clone(),
+    }
+    assert std.text.contains(m1, "argument --fault: unknown DPDK operation 'nope'")
+    assert std.text.contains(m1, "rte_eth_dev_start")
+    let m2: str = try {
+        let _f: DpxFault = parse_dpdk_fault("rte_eth_dev_start:")?
+        "<none>"
+    } catch {
+        CliError { msg, .. } => msg.clone(),
+    }
+    assert m2 == "argument --fault: fault errno must be a Linux errno name or nonzero integer"
+    let m3: str = try {
+        let _f: DpxFault = parse_dpdk_fault("rte_eth_dev_start:0")?
+        "<none>"
+    } catch {
+        CliError { msg, .. } => msg.clone(),
+    }
+    assert m3 == "argument --fault: fault errno integer must be nonzero and at most 4095"
+    let m4: str = try {
+        let _f: DpxFault = parse_dpdk_fault("rte_eth_dev_start:4096")?
+        "<none>"
+    } catch {
+        CliError { msg, .. } => msg.clone(),
+    }
+    assert m4 == "argument --fault: fault errno integer must be nonzero and at most 4095"
+    let m5: str = try {
+        let _f: DpxFault = parse_dpdk_fault("rte_eth_dev_start:BOGUS")?
+        "<none>"
+    } catch {
+        CliError { msg, .. } => msg.clone(),
+    }
+    assert m5 == "argument --fault: unknown Linux errno 'BOGUS'; use a name from EIO, EINVAL, ENODEV, EOPNOTSUPP, ... or a nonzero integer"
+}

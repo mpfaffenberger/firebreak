@@ -1,0 +1,14 @@
+DPDK bring-up executed: 8 calls, 1 mempool(s), 1 configured port(s), 1 started port(s)
+Pools: firebreak_mbufs
+Port 0: rx queues [0], tx queues [0]
+Calls:
+  1. rte_eal_init(argc=11, argv=["firebreak", "-l", "0", "-n", "4", "--socket-mem", "512", "--file-prefix", "firebreak", "--iova-mode", "va"]) -> eal_initialized
+  2. rte_eth_dev_count_avail(expected_ports=[0]) -> nb_ports=1
+  3. rte_pktmbuf_pool_create(name="firebreak_mbufs", n=4095, cache_size=256, priv_size=0, data_room_size=2304, socket_id=0) -> pool:firebreak_mbufs
+  4. rte_eth_dev_configure(port_id=0, nb_rx_queue=1, nb_tx_queue=1, port_conf={"rxmode": {"offloads": 0, "offload_names": []}, "txmode": {"offloads": 0, "offload_names": []}}) -> ok
+  5. rte_eth_dev_set_mtu(port_id=0, mtu=1500) -> ok
+  6. rte_eth_rx_queue_setup(port_id=0, queue_id=0, nb_rx_desc=64, socket_id=0, mbuf_pool="firebreak_mbufs") -> rxq:0:0
+  7. rte_eth_tx_queue_setup(port_id=0, queue_id=0, nb_tx_desc=64, socket_id=0, tx_conf={"offloads": 0}) -> txq:0:0
+  8. rte_eth_dev_start(port_id=0) -> ok
+Teardown: port 0 stop, port 0 close, mempool firebreak_mbufs free
+Closed: yes

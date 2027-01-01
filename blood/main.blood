@@ -268,7 +268,11 @@ fn usage() needs { std.sys.Stdio } {
        firebreak xdp-exec --dry-run [--ifindex N] [--queue N] [--chunk-size N] [--chunks N] [--headroom N] [--rx-ring-size N] [--tx-ring-size N] [--umem-addr ADDR] [--page-size N] [--bind-flags FLAGS] [--shared-umem-fd FD] [--umem-flags FLAGS] [--tx-metadata-len N] [--umem-reg-version 1|2] [--query-statistics] [--query-options] [--json]
        firebreak xdp-verify [--program FILE] [--map-fd FD] [--map-slots N] [--generation N] [--expect-map-fd FD] [--value-size N] [--max-insns N] [--allow-return LIST] [--json]
        firebreak xdp-load [--ifindex N] [--map-slots N] [--generation N] [--map-flags FLAGS] [--map-name NAME] [--license TEXT] [--prog-name NAME] [--prog-flags FLAGS] [--dry-run] [--verify] [--json]
-       firebreak xdp-apply --rules RULES.yaml [--engine cpu] [--batch-size N] [--map-slots N] [--max-inflight N] [--quarantine-after N] [--threads N] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAP"
+       firebreak xdp-apply --rules RULES.yaml [--engine cpu] [--batch-size N] [--map-slots N] [--max-inflight N] [--quarantine-after N] [--threads N] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAP
+       firebreak dpdk-exec [--lcores L] [--channels N] [--socket-mem MB] [--prefix P] [--iova-mode pa|va] [--hugepage-dir DIR] [--allow-device BDF]... [--block-device BDF]... [--vdev DEV]... [--no-huge] [--log-level LVL]
+                           [--mempool-name NAME] [--mbufs N] [--mbuf-cache N] [--data-room N] [--mbuf-priv N] [--mempool-socket ID] [--port N] [--mtu N] [--promiscuous]
+                           [--rx-queues N] [--tx-queues N] [--rx-desc N] [--tx-desc N] [--rx-offloads FLAGS] [--tx-offloads FLAGS] [--rss] [--rss-hash FLAGS] [--rss-key HEX] [--port-socket ID]
+                           [--dry-run] [--avail-ports N] [--fault OP[:ERRNO]]... [--json]"
     )
 }
 
@@ -2908,6 +2912,9 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, s
     }
     if args[0] == "dpdk-plan" {
         return run_dpdk_plan(args)?
+    }
+    if args[0] == "dpdk-exec" {
+        return run_dpdk_exec(args)?
     }
     if args[0] == "dpdk-stats" {
         return run_dpdk_stats(args)?

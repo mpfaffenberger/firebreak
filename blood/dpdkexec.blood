@@ -1,0 +1,2181 @@
+namespace firebreak
+
+// DPDK bring-up executor, rollback/teardown session and simulated ethdev
+// runtime (Blood port of firebreak/dpdkexec.py). The bring-up slice of
+// dpdk-init is ported; the dpdkqueue-backed burst data plane stays in
+// Python until dpdk/dpdkqueue/dpdkburst are ported.
+
+pub struct DpdkExecError {
+    pub msg: str,
+    pub operation: str,
+    pub code: i64,
+    pub errno_value: u64,
+    pub errno_name: str,
+    pub detail: Option<str>,
+    pub is_runtime: bool,
+}
+
+/// DPDK runtime operation names used by the executor and by
+/// `firebreak dpdk-exec --fault` simulated failure injection.
+pub fn dpx_operations() -> Vec<str> {
+    let ops: Vec<str> = [
+        "rte_eal_init",
+        "rte_eth_dev_count_avail",
+        "rte_pktmbuf_pool_create",
+        "rte_eth_dev_configure",
+        "rte_eth_dev_set_mtu",
+        "rte_eth_rx_queue_setup",
+        "rte_eth_tx_queue_setup",
+        "rte_eth_dev_start",
+        "rte_eth_promiscuous_enable",
+        "rte_eth_dev_stop",
+        "rte_eth_dev_close",
+        "rte_mempool_free",
+        "rte_eth_rx_burst",
+        "rte_eth_tx_burst",
+        "rte_pktmbuf_free",
+    ]
+    ops
+}
+
+/// Linux errno name for a positive errno value, matching the Python
+/// reference on the Windows fixture host (DPDK table first, then the
+/// host `errno.errorcode` table with WSA prefixes stripped).
+pub fn dpx_errno_name(value: u64) -> str {
+    if value == 1u64 { return "EPERM" }
+    if value == 2u64 { return "ENOENT" }
+    if value == 3u64 { return "ESRCH" }
+    if value == 4u64 { return "EINTR" }
+    if value == 5u64 { return "EIO" }
+    if value == 6u64 { return "ENXIO" }
+    if value == 7u64 { return "E2BIG" }
+    if value == 8u64 { return "ENOEXEC" }
+    if value == 9u64 { return "EBADF" }
+    if value == 10u64 { return "ECHILD" }
+    if value == 11u64 { return "EAGAIN" }
+    if value == 12u64 { return "ENOMEM" }
+    if value == 13u64 { return "EACCES" }
+    if value == 14u64 { return "EFAULT" }
+    if value == 16u64 { return "EBUSY" }
+    if value == 17u64 { return "EEXIST" }
+    if value == 18u64 { return "EXDEV" }
+    if value == 19u64 { return "ENODEV" }
+    if value == 20u64 { return "ENOTDIR" }
+    if value == 21u64 { return "EISDIR" }
+    if value == 22u64 { return "EINVAL" }
+    if value == 23u64 { return "ENFILE" }
+    if value == 24u64 { return "EMFILE" }
+    if value == 25u64 { return "ENOTTY" }
+    if value == 27u64 { return "EFBIG" }
+    if value == 28u64 { return "ENOSPC" }
+    if value == 29u64 { return "ESPIPE" }
+    if value == 30u64 { return "EROFS" }
+    if value == 31u64 { return "EMLINK" }
+    if value == 32u64 { return "EPIPE" }
+    if value == 33u64 { return "EDOM" }
+    if value == 34u64 { return "ERANGE" }
+    if value == 36u64 { return "EDEADLOCK" }
+    if value == 38u64 { return "ENAMETOOLONG" }
+    if value == 39u64 { return "ENOLCK" }
+    if value == 40u64 { return "ENOSYS" }
+    if value == 41u64 { return "ENOTEMPTY" }
+    if value == 42u64 { return "EILSEQ" }
+    if value == 95u64 { return "EOPNOTSUPP" }
+    if value == 99u64 { return "EADDRNOTAVAIL" }
+    if value == 100u64 { return "ENETDOWN" }
+    if value == 101u64 { return "ENETUNREACH" }
+    if value == 103u64 { return "ECONNABORTED" }
+    if value == 104u64 { return "EBADMSG" }
+    if value == 105u64 { return "ECANCELED" }
+    if value == 110u64 { return "ETIMEDOUT" }
+    if value == 111u64 { return "EIDRM" }
+    if value == 120u64 { return "ENODATA" }
+    if value == 121u64 { return "ENOLINK" }
+    if value == 122u64 { return "ENOMSG" }
+    if value == 124u64 { return "ENOSR" }
+    if value == 125u64 { return "ENOSTR" }
+    if value == 127u64 { return "ENOTRECOVERABLE" }
+    if value == 129u64 { return "ENOTSUP" }
+    if value == 132u64 { return "EOVERFLOW" }
+    if value == 133u64 { return "EOWNERDEAD" }
+    if value == 134u64 { return "EPROTO" }
+    if value == 137u64 { return "ETIME" }
+    if value == 139u64 { return "ETXTBSY" }
+    if value == 10000u64 { return "BASERR" }
+    if value == 10004u64 { return "EINTR" }
+    if value == 10009u64 { return "EBADF" }
+    if value == 10013u64 { return "EACCES" }
+    if value == 10014u64 { return "EFAULT" }
+    if value == 10022u64 { return "EINVAL" }
+    if value == 10024u64 { return "EMFILE" }
+    if value == 10035u64 { return "EWOULDBLOCK" }
+    if value == 10036u64 { return "EINPROGRESS" }
+    if value == 10037u64 { return "EALREADY" }
+    if value == 10038u64 { return "ENOTSOCK" }
+    if value == 10039u64 { return "EDESTADDRREQ" }
+    if value == 10040u64 { return "EMSGSIZE" }
+    if value == 10041u64 { return "EPROTOTYPE" }
+    if value == 10042u64 { return "ENOPROTOOPT" }
+    if value == 10043u64 { return "EPROTONOSUPPORT" }
+    if value == 10044u64 { return "ESOCKTNOSUPPORT" }
+    if value == 10045u64 { return "EOPNOTSUPP" }
+    if value == 10046u64 { return "EPFNOSUPPORT" }
+    if value == 10047u64 { return "EAFNOSUPPORT" }
+    if value == 10048u64 { return "EADDRINUSE" }
+    if value == 10049u64 { return "EADDRNOTAVAIL" }
+    if value == 10050u64 { return "ENETDOWN" }
+    if value == 10051u64 { return "ENETUNREACH" }
+    if value == 10052u64 { return "ENETRESET" }
+    if value == 10053u64 { return "ECONNABORTED" }
+    if value == 10054u64 { return "ECONNRESET" }
+    if value == 10055u64 { return "ENOBUFS" }
+    if value == 10056u64 { return "EISCONN" }
+    if value == 10057u64 { return "ENOTCONN" }
+    if value == 10058u64 { return "ESHUTDOWN" }
+    if value == 10059u64 { return "ETOOMANYREFS" }
+    if value == 10060u64 { return "ETIMEDOUT" }
+    if value == 10061u64 { return "ECONNREFUSED" }
+    if value == 10062u64 { return "ELOOP" }
+    if value == 10063u64 { return "ENAMETOOLONG" }
+    if value == 10064u64 { return "EHOSTDOWN" }
+    if value == 10065u64 { return "EHOSTUNREACH" }
+    if value == 10066u64 { return "ENOTEMPTY" }
+    if value == 10067u64 { return "EPROCLIM" }
+    if value == 10068u64 { return "EUSERS" }
+    if value == 10069u64 { return "EDQUOT" }
+    if value == 10070u64 { return "ESTALE" }
+    if value == 10071u64 { return "EREMOTE" }
+    if value == 10091u64 { return "SYSNOTREADY" }
+    if value == 10092u64 { return "VERNOTSUPPORTED" }
+    if value == 10093u64 { return "NOTINITIALISED" }
+    if value == 10101u64 { return "EDISCON" }
+    "ERRNO_${value}"
+}
+
+/// Positive errno value for a name in the DPDK errno table, if known.
+pub fn dpx_errno_by_name(name: str) -> Option<u64> {
+    if name == "EPERM" { return .Some(1u64) }
+    if name == "ENOENT" { return .Some(2u64) }
+    if name == "EIO" { return .Some(5u64) }
+    if name == "EBADF" { return .Some(9u64) }
+    if name == "EAGAIN" { return .Some(11u64) }
+    if name == "ENOMEM" { return .Some(12u64) }
+    if name == "EACCES" { return .Some(13u64) }
+    if name == "EBUSY" { return .Some(16u64) }
+    if name == "EEXIST" { return .Some(17u64) }
+    if name == "ENODEV" { return .Some(19u64) }
+    if name == "EINVAL" { return .Some(22u64) }
+    if name == "ENOSPC" { return .Some(28u64) }
+    if name == "ENOSYS" { return .Some(38u64) }
+    if name == "EOPNOTSUPP" { return .Some(95u64) }
+    if name == "EADDRNOTAVAIL" { return .Some(99u64) }
+    if name == "ENETDOWN" { return .Some(100u64) }
+    if name == "ENETUNREACH" { return .Some(101u64) }
+    if name == "ECONNABORTED" { return .Some(103u64) }
+    if name == "ECONNRESET" { return .Some(104u64) }
+    if name == "ENOBUFS" { return .Some(105u64) }
+    if name == "ETIMEDOUT" { return .Some(110u64) }
+    if name == "ECONNREFUSED" { return .Some(111u64) }
+    .None
+}
+
+pub fn dpx_exec_error(msg: str) -> DpdkExecError {
+    DpdkExecError {
+        msg: msg.clone(),
+        operation: "",
+        code: 0i64,
+        errno_value: 0u64,
+        errno_name: "",
+        detail: .None,
+        is_runtime: false,
+    }
+}
+
+pub fn new_dpdk_runtime_error(
+    operation: str,
+    code: i64,
+    detail: Option<str>,
+) -> DpdkExecError {
+    let value: u64 = if code < 0i64 {
+        (0i64 - code).to_u64()
+    } else {
+        code.to_u64()
+    }
+    let name: str = dpx_errno_name(value)
+    let msg: str = "${operation} failed: ${name} (${code})"
+    if detail is .Some(text) {
+        if text.len() > 0u64 {
+            msg.push(": ")
+            msg.push(text)
+        }
+    }
+    DpdkExecError {
+        msg: msg,
+        operation: operation.clone(),
+        code: code,
+        errno_value: value,
+        errno_name: name,
+        detail: detail.clone(),
+        is_runtime: true,
+    }
+}
+
+pub struct SimMempool {
+    pub name: str,
+    pub num_mbufs: u64,
+    pub cache_size: u64,
+    pub priv_size: u64,
+    pub data_room_size: u64,
+    pub socket_id: i64,
+    pub elt_size: u64,
+    pub estimated_bytes: u64,
+}
+
+pub struct SimRxQueue {
+    pub queue_id: u64,
+    pub nb_desc: u64,
+    pub socket_id: i64,
+    pub mempool: str,
+}
+
+@derive(Copy)
+pub struct SimTxQueue {
+    pub queue_id: u64,
+    pub nb_desc: u64,
+    pub socket_id: i64,
+    pub offloads: u64,
+}
+
+pub struct SimulatedPortState {
+    pub port_id: u64,
+    pub configured: bool,
+    pub nb_rx_queues: u64,
+    pub nb_tx_queues: u64,
+    pub mtu: u64,
+    pub started: bool,
+    pub promiscuous: bool,
+    pub rx_offloads: u64,
+    pub tx_offloads: u64,
+    pub rss: bool,
+    pub rss_hash_flags: u64,
+    pub rss_key: Option<Vec<u8>>,
+    pub rx_queues: Vec<SimRxQueue>,
+    pub tx_queues: Vec<SimTxQueue>,
+}
+
+pub fn dpx_new_port_state(port_id: u64) -> SimulatedPortState {
+    let rx_queues: Vec<SimRxQueue> = []
+    let tx_queues: Vec<SimTxQueue> = []
+    SimulatedPortState {
+        port_id: port_id,
+        configured: false,
+        nb_rx_queues: 0u64,
+        nb_tx_queues: 0u64,
+        mtu: 0u64,
+        started: false,
+        promiscuous: false,
+        rx_offloads: 0u64,
+        tx_offloads: 0u64,
+        rss: false,
+        rss_hash_flags: 0u64,
+        rss_key: .None,
+        rx_queues: rx_queues,
+        tx_queues: tx_queues,
+    }
+}
+
+/// In-process reference ethdev runtime: models the slice of DPDK the
+/// bring-up plan touches, with capability masks, ordered events and
+/// per-operation fault injection.
+pub struct SimulatedDpdkRuntime {
+    pub nb_ports: u64,
+    pub rx_offload_caps: u64,
+    pub tx_offload_caps: u64,
+    pub rss_hash_caps: u64,
+    pub fail_on: Map<str, i64>,
+    pub eal_initialized: bool,
+    pub eal_argv: Vec<str>,
+    pub pools: Vec<SimMempool>,
+    pub freed_pools: Vec<str>,
+    pub ports: Vec<SimulatedPortState>,
+    pub events: Vec<str>,
+}
+
+priv fn dpx_known_mask(set_id: u64) -> u64 {
+    let defs: Vec<DpdkFlagDef> = dpinit_flag_defs(set_id)
+    let mask: u64 = 0u64
+    for i in 0..defs.len() {
+        mask |= defs[i].bit
+    }
+    mask
+}
+
+priv fn dpx_new_runtime(
+    nb_ports: u64,
+    rx_offload_caps: u64,
+    tx_offload_caps: u64,
+    rss_hash_caps: u64,
+    move fail_on: Map<str, i64>,
+) -> SimulatedDpdkRuntime {
+    let ports: Vec<SimulatedPortState> = Vec.with_capacity<SimulatedPortState>(nb_ports)
+    for pid in 0..nb_ports {
+        ports.push(dpx_new_port_state(pid))
+    }
+    let eal_argv: Vec<str> = []
+    let pools: Vec<SimMempool> = []
+    let freed_pools: Vec<str> = []
+    let events: Vec<str> = []
+    SimulatedDpdkRuntime {
+        nb_ports: nb_ports,
+        rx_offload_caps: rx_offload_caps,
+        tx_offload_caps: tx_offload_caps,
+        rss_hash_caps: rss_hash_caps,
+        fail_on: fail_on,
+        eal_initialized: false,
+        eal_argv: eal_argv,
+        pools: pools,
+        freed_pools: freed_pools,
+        ports: ports,
+        events: events,
+    }
+}
+
+pub fn new_simulated_dpdk_runtime(nb_ports: u64) -> SimulatedDpdkRuntime {
+    let fail_on: Map<str, i64> = Map.new()
+    dpx_new_runtime(
+        nb_ports,
+        dpx_known_mask(DPINIT_FLAG_SET_RX),
+        dpx_known_mask(DPINIT_FLAG_SET_TX),
+        dpx_known_mask(DPINIT_FLAG_SET_RSS),
+        move fail_on,
+    )
+}
+
+pub fn simulated_dpdk_runtime_caps(
+    nb_ports: u64,
+    rx_offload_caps: Option<u64>,
+    tx_offload_caps: Option<u64>,
+    rss_hash_caps: Option<u64>,
+    move fail_on: Map<str, i64>,
+) -> SimulatedDpdkRuntime {
+    let rx_caps: u64 = dpx_known_mask(DPINIT_FLAG_SET_RX)
+    if rx_offload_caps is .Some(caps) {
+        rx_caps = caps
+    }
+    let tx_caps: u64 = dpx_known_mask(DPINIT_FLAG_SET_TX)
+    if tx_offload_caps is .Some(caps) {
+        tx_caps = caps
+    }
+    let rss_caps: u64 = dpx_known_mask(DPINIT_FLAG_SET_RSS)
+    if rss_hash_caps is .Some(caps) {
+        rss_caps = caps
+    }
+    dpx_new_runtime(nb_ports, rx_caps, tx_caps, rss_caps, move fail_on)
+}
+
+pub fn simulated_dpdk_runtime_for_plan(plan: DpdkInitPlan) -> SimulatedDpdkRuntime {
+    let required: u64 = 0u64
+    for i in 0..plan.ports.len() {
+        let pid: u64 = plan.ports[i].port_id
+        if pid + 1u64 > required {
+            required = pid + 1u64
+        }
+    }
+    if required < 1u64 {
+        required = 1u64
+    }
+    new_simulated_dpdk_runtime(required)
+}
+
+priv fn dpx_enter(
+    mut runtime: SimulatedDpdkRuntime,
+    operation: str,
+    label: str,
+) fails { DpdkExecError } {
+    runtime.events.push(label.clone())
+    let code_opt: Option<i64> = runtime.fail_on.lookup(operation)
+    if code_opt is .Some(code) {
+        fail new_dpdk_runtime_error(operation, code, .Some("injected failure"))
+    }
+}
+
+priv fn dpx_require_eal(
+    runtime: SimulatedDpdkRuntime,
+    operation: str,
+) fails { DpdkExecError } {
+    if !runtime.eal_initialized {
+        fail new_dpdk_runtime_error(
+            operation, -1i64, .Some("EAL is not initialized")
+        )
+    }
+}
+
+priv fn dpx_require_port(
+    runtime: SimulatedDpdkRuntime,
+    operation: str,
+    port_id: u64,
+) -> u64 fails { DpdkExecError } {
+    dpx_require_eal(runtime, operation)?
+    if port_id >= runtime.nb_ports {
+        let max_port: i64 = runtime.nb_ports.to_i64() - 1i64
+        let detail: str = "no ethdev port ${port_id}; available ports: 0-${max_port}"
+        fail new_dpdk_runtime_error(operation, -19i64, .Some(detail))
+    }
+    port_id
+}
+
+priv fn dpx_require_configured(
+    runtime: SimulatedDpdkRuntime,
+    operation: str,
+    port_id: u64,
+) -> u64 fails { DpdkExecError } {
+    let idx: u64 = dpx_require_port(runtime, operation, port_id)?
+    if !runtime.ports[idx].configured {
+        let detail: str = "port ${port_id} is not configured"
+        fail new_dpdk_runtime_error(operation, -22i64, .Some(detail))
+    }
+    idx
+}
+
+priv fn dpx_check_offloads(
+    operation: str,
+    offloads: u64,
+    caps: u64,
+    what: str,
+) -> u64 fails { DpdkExecError } {
+    let unsupported: u64 = offloads & ~caps
+    if unsupported != 0u64 {
+        let detail: str = "${what} offload bits ${hex_u64(unsupported)} are not supported by this device"
+        fail new_dpdk_runtime_error(operation, -95i64, .Some(detail))
+    }
+    offloads
+}
+
+priv fn dpx_decode_hex(text: str) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let n: u64 = text.len()
+    if n % 2u64 != 0u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let hi: i64 = dpx_hex_digit(text.byte(i))
+        let lo: i64 = dpx_hex_digit(text.byte(i + 1u64))
+        if hi < 0i64 || lo < 0i64 {
+            return .None
+        }
+        out.push((hi * 16i64 + lo).to_u8())
+        i += 2u64
+    }
+    .Some(out)
+}
+
+priv fn dpx_hex_digit(b: u8) -> i64 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i64() }
+    if b >= 97u8 && b <= 102u8 { return (b - 97u8).to_i64() + 10i64 }
+    if b >= 65u8 && b <= 70u8 { return (b - 65u8).to_i64() + 10i64 }
+    -1i64
+}
+
+priv fn dpx_clone_mempool(pool: SimMempool) -> SimMempool {
+    SimMempool {
+        name: pool.name.clone(),
+        num_mbufs: pool.num_mbufs,
+        cache_size: pool.cache_size,
+        priv_size: pool.priv_size,
+        data_room_size: pool.data_room_size,
+        socket_id: pool.socket_id,
+        elt_size: pool.elt_size,
+        estimated_bytes: pool.estimated_bytes,
+    }
+}
+
+priv fn dpx_clone_rx_queue(q: SimRxQueue) -> SimRxQueue {
+    SimRxQueue {
+        queue_id: q.queue_id,
+        nb_desc: q.nb_desc,
+        socket_id: q.socket_id,
+        mempool: q.mempool.clone(),
+    }
+}
+
+priv fn dpx_pool_index(runtime: SimulatedDpdkRuntime, name: str) -> Option<u64> {
+    for i in 0..runtime.pools.len() {
+        if runtime.pools[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn SimulatedDpdkRuntime.eal_init(
+    mut runtime: SimulatedDpdkRuntime,
+    argv: Vec<str>,
+) fails { DpdkExecError } {
+    let joined: str = std.text.join(argv, " ")
+    let label: str = "rte_eal_init(${joined})"
+    dpx_enter(mut runtime, "rte_eal_init", label)?
+    if runtime.eal_initialized {
+        fail new_dpdk_runtime_error(
+            "rte_eal_init", -16i64, .Some("EAL is already initialized")
+        )
+    }
+    if argv.len() == 0u64 {
+        fail new_dpdk_runtime_error(
+            "rte_eal_init", -22i64, .Some("argv must not be empty")
+        )
+    }
+    runtime.eal_argv = argv.clone()
+    runtime.eal_initialized = true
+}
+
+pub fn SimulatedDpdkRuntime.eth_dev_count_avail(
+    mut runtime: SimulatedDpdkRuntime,
+) -> u64 fails { DpdkExecError } {
+    dpx_enter(
+        mut runtime, "rte_eth_dev_count_avail", "rte_eth_dev_count_avail()"
+    )?
+    dpx_require_eal(runtime, "rte_eth_dev_count_avail")?
+    runtime.nb_ports
+}
+
+pub fn SimulatedDpdkRuntime.pktmbuf_pool_create(
+    mut runtime: SimulatedDpdkRuntime,
+    name: str,
+    num_mbufs: u64,
+    cache_size: u64,
+    priv_size: u64,
+    data_room_size: u64,
+    socket_id: i64,
+) fails { DpdkExecError } {
+    let label: str = "rte_pktmbuf_pool_create(${name}, ${num_mbufs}, ${cache_size}, ${priv_size}, ${data_room_size}, ${socket_id})"
+    dpx_enter(mut runtime, "rte_pktmbuf_pool_create", label)?
+    dpx_require_eal(runtime, "rte_pktmbuf_pool_create")?
+    if dpx_pool_index(runtime, name) is .Some(_) {
+        let detail: str = "mempool ${py_repr(name)} already exists"
+        fail new_dpdk_runtime_error("rte_pktmbuf_pool_create", -17i64, .Some(detail))
+    }
+    if num_mbufs < 2u64 {
+        let detail: str = "num_mbufs must be >= 2, got ${num_mbufs}"
+        fail new_dpdk_runtime_error("rte_pktmbuf_pool_create", -22i64, .Some(detail))
+    }
+    if cache_size != 0u64 && num_mbufs < 2u64 * cache_size + 1u64 {
+        let detail: str = "num_mbufs must be at least 2 * cache_size + 1"
+        fail new_dpdk_runtime_error("rte_pktmbuf_pool_create", -22i64, .Some(detail))
+    }
+    let elt_size: u64 = 128u64 + priv_size + data_room_size
+    let pool = SimMempool {
+        name: name.clone(),
+        num_mbufs: num_mbufs,
+        cache_size: cache_size,
+        priv_size: priv_size,
+        data_room_size: data_room_size,
+        socket_id: socket_id,
+        elt_size: elt_size,
+        estimated_bytes: num_mbufs * elt_size,
+    }
+    runtime.pools.push(pool)
+}
+
+pub fn SimulatedDpdkRuntime.eth_dev_configure(
+    mut runtime: SimulatedDpdkRuntime,
+    port_id: u64,
+    nb_rx_queues: u64,
+    nb_tx_queues: u64,
+    rx_offloads: u64,
+    tx_offloads: u64,
+    rss: bool,
+    rss_hash_flags: u64,
+    rss_key_hex: str,
+) fails { DpdkExecError } {
+    let operation: str = "rte_eth_dev_configure"
+    let label: str = "rte_eth_dev_configure(${port_id}, ${nb_rx_queues}, ${nb_tx_queues})"
+    dpx_enter(mut runtime, operation, label)?
+    let idx: u64 = dpx_require_port(runtime, operation, port_id)?
+    if runtime.ports[idx].configured {
+        fail new_dpdk_runtime_error(
+            operation, -16i64, .Some("port is already configured")
+        )
+    }
+    if nb_rx_queues < 1u64 || nb_tx_queues < 1u64 {
+        fail new_dpdk_runtime_error(
+            operation,
+            -22i64,
+            .Some("port needs at least one RX and one TX queue"),
+        )
+    }
+    let rx_ok: u64 = dpx_check_offloads(
+        operation, rx_offloads, runtime.rx_offload_caps, "rx"
+    )?
+    let tx_ok: u64 = dpx_check_offloads(
+        operation, tx_offloads, runtime.tx_offload_caps, "tx"
+    )?
+    let rss_on: bool = false
+    let rss_flags: u64 = 0u64
+    let key_vec: Vec<u8> = []
+    if rss {
+        if rss_hash_flags == 0u64 {
+            let detail: str = "rss_hf must be positive, got 0"
+            fail new_dpdk_runtime_error(operation, -22i64, .Some(detail))
+        }
+        let unsupported: u64 = rss_hash_flags & ~runtime.rss_hash_caps
+        if unsupported != 0u64 {
+            let detail: str = "rss_hf bits ${hex_u64(unsupported)} are not supported by this device"
+            fail new_dpdk_runtime_error(operation, -95i64, .Some(detail))
+        }
+        let key_opt: Option<Vec<u8>> = dpx_decode_hex(rss_key_hex)
+        if key_opt is .None {
+            fail new_dpdk_runtime_error(
+                operation, -22i64, .Some("malformed rss_key hex")
+            )
+        }
+        key_vec = key_opt ?? []
+        if key_vec.len() != RSS_KEY_LENGTH {
+            let detail: str = "rss_key must be ${RSS_KEY_LENGTH} bytes, got ${key_vec.len()}"
+            fail new_dpdk_runtime_error(operation, -22i64, .Some(detail))
+        }
+        rss_on = true
+        rss_flags = rss_hash_flags
+    }
+    runtime.ports[idx].configured = true
+    runtime.ports[idx].nb_rx_queues = nb_rx_queues
+    runtime.ports[idx].nb_tx_queues = nb_tx_queues
+    runtime.ports[idx].mtu = 0u64
+    runtime.ports[idx].rx_offloads = rx_ok
+    runtime.ports[idx].tx_offloads = tx_ok
+    runtime.ports[idx].rss = rss_on
+    runtime.ports[idx].rss_hash_flags = rss_flags
+    if rss_on {
+        runtime.ports[idx].rss_key = .Some(key_vec)
+    } else {
+        runtime.ports[idx].rss_key = .None
+    }
+    runtime.ports[idx].started = false
+    runtime.ports[idx].promiscuous = false
+    runtime.ports[idx].rx_queues = []
+    runtime.ports[idx].tx_queues = []
+}
+
+pub fn SimulatedDpdkRuntime.eth_dev_set_mtu(
+    mut runtime: SimulatedDpdkRuntime,
+    port_id: u64,
+    mtu: u64,
+) fails { DpdkExecError } {
+    let operation: str = "rte_eth_dev_set_mtu"
+    let label: str = "rte_eth_dev_set_mtu(${port_id}, ${mtu})"
+    dpx_enter(mut runtime, operation, label)?
+    let idx: u64 = dpx_require_configured(runtime, operation, port_id)?
+    if mtu < DPINIT_ETHER_MIN_MTU || mtu > DPINIT_ETHER_MAX_MTU {
+        let detail: str = "mtu must be ${DPINIT_ETHER_MIN_MTU}-${DPINIT_ETHER_MAX_MTU}, got ${mtu}"
+        fail new_dpdk_runtime_error(operation, -22i64, .Some(detail))
+    }
+    runtime.ports[idx].mtu = mtu
+}
+
+pub fn SimulatedDpdkRuntime.eth_rx_queue_setup(
+    mut runtime: SimulatedDpdkRuntime,
+    port_id: u64,
+    queue_id: u64,
+    nb_rx_desc: u64,
+    socket_id: i64,
+    mempool: str,
+) fails { DpdkExecError } {
+    let operation: str = "rte_eth_rx_queue_setup"
+    let label: str = "rte_eth_rx_queue_setup(${port_id}, ${queue_id}, ${nb_rx_desc}, ${socket_id}, ${mempool})"
+    dpx_enter(mut runtime, operation, label)?
+    let idx: u64 = dpx_require_configured(runtime, operation, port_id)?
+    if queue_id >= runtime.ports[idx].nb_rx_queues {
+        let max_q: u64 = runtime.ports[idx].nb_rx_queues - 1u64
+        let detail: str = "rx queue ${queue_id} is outside 0-${max_q}"
+        fail new_dpdk_runtime_error(operation, -22i64, .Some(detail))
+    }
+    if nb_rx_desc == 0u64 || (nb_rx_desc & (nb_rx_desc - 1u64)) != 0u64 {
+        let detail: str = "rx descriptors must be a power of two, got ${nb_rx_desc}"
+        fail new_dpdk_runtime_error(operation, -22i64, .Some(detail))
+    }
+    if dpx_pool_index(runtime, mempool) is .None {
+        let detail: str = "mempool ${py_repr(mempool)} has not been created"
+        fail new_dpdk_runtime_error(operation, -22i64, .Some(detail))
+    }
+    let slot: Option<u64> = .None
+    for k in 0..runtime.ports[idx].rx_queues.len() {
+        if runtime.ports[idx].rx_queues[k].queue_id == queue_id {
+            slot = .Some(k)
+        }
+    }
+    if slot is .Some(k) {
+        let rebuilt: Vec<SimRxQueue> = Vec.with_capacity<SimRxQueue>(runtime.ports[idx].rx_queues.len())
+        for q in 0..runtime.ports[idx].rx_queues.len() {
+            if q == k {
+                rebuilt.push(SimRxQueue {
+                    queue_id: queue_id,
+                    nb_desc: nb_rx_desc,
+                    socket_id: socket_id,
+                    mempool: mempool.clone(),
+                })
+            } else {
+                rebuilt.push(dpx_clone_rx_queue(runtime.ports[idx].rx_queues[q]))
+            }
+        }
+        runtime.ports[idx].rx_queues = rebuilt
+    } else {
+        runtime.ports[idx].rx_queues.push(SimRxQueue {
+            queue_id: queue_id,
+            nb_desc: nb_rx_desc,
+            socket_id: socket_id,
+            mempool: mempool.clone(),
+        })
+    }
+}
+
+pub fn SimulatedDpdkRuntime.eth_tx_queue_setup(
+    mut runtime: SimulatedDpdkRuntime,
+    port_id: u64,
+    queue_id: u64,
+    nb_tx_desc: u64,
+    socket_id: i64,
+    offloads: u64,
+) fails { DpdkExecError } {
+    let operation: str = "rte_eth_tx_queue_setup"
+    let label: str = "rte_eth_tx_queue_setup(${port_id}, ${queue_id}, ${nb_tx_desc}, ${socket_id})"
+    dpx_enter(mut runtime, operation, label)?
+    let idx: u64 = dpx_require_configured(runtime, operation, port_id)?
+    if queue_id >= runtime.ports[idx].nb_tx_queues {
+        let max_q: u64 = runtime.ports[idx].nb_tx_queues - 1u64
+        let detail: str = "tx queue ${queue_id} is outside 0-${max_q}"
+        fail new_dpdk_runtime_error(operation, -22i64, .Some(detail))
+    }
+    if nb_tx_desc == 0u64 || (nb_tx_desc & (nb_tx_desc - 1u64)) != 0u64 {
+        let detail: str = "tx descriptors must be a power of two, got ${nb_tx_desc}"
+        fail new_dpdk_runtime_error(operation, -22i64, .Some(detail))
+    }
+    let tx_ok: u64 = dpx_check_offloads(
+        operation, offloads, runtime.tx_offload_caps, "tx"
+    )?
+    let slot: Option<u64> = .None
+    for k in 0..runtime.ports[idx].tx_queues.len() {
+        if runtime.ports[idx].tx_queues[k].queue_id == queue_id {
+            slot = .Some(k)
+        }
+    }
+    if slot is .Some(k) {
+        let rebuilt: Vec<SimTxQueue> = Vec.with_capacity<SimTxQueue>(runtime.ports[idx].tx_queues.len())
+        for q in 0..runtime.ports[idx].tx_queues.len() {
+            if q == k {
+                rebuilt.push(SimTxQueue {
+                    queue_id: queue_id,
+                    nb_desc: nb_tx_desc,
+                    socket_id: socket_id,
+                    offloads: tx_ok,
+                })
+            } else {
+                rebuilt.push(runtime.ports[idx].tx_queues[q])
+            }
+        }
+        runtime.ports[idx].tx_queues = rebuilt
+    } else {
+        runtime.ports[idx].tx_queues.push(SimTxQueue {
+            queue_id: queue_id,
+            nb_desc: nb_tx_desc,
+            socket_id: socket_id,
+            offloads: tx_ok,
+        })
+    }
+}
+
+pub fn SimulatedDpdkRuntime.eth_dev_start(
+    mut runtime: SimulatedDpdkRuntime,
+    port_id: u64,
+) fails { DpdkExecError } {
+    let operation: str = "rte_eth_dev_start"
+    let label: str = "rte_eth_dev_start(${port_id})"
+    dpx_enter(mut runtime, operation, label)?
+    let idx: u64 = dpx_require_configured(runtime, operation, port_id)?
+    if runtime.ports[idx].started {
+        fail new_dpdk_runtime_error(
+            operation, -16i64, .Some("port is already started")
+        )
+    }
+    let rx_n: u64 = runtime.ports[idx].rx_queues.len()
+    let tx_n: u64 = runtime.ports[idx].tx_queues.len()
+    if rx_n != runtime.ports[idx].nb_rx_queues || tx_n != runtime.ports[idx].nb_tx_queues {
+        let detail: str = "all RX/TX queues must be set up before start (got ${rx_n} rx, ${tx_n} tx)"
+        fail new_dpdk_runtime_error(operation, -22i64, .Some(detail))
+    }
+    runtime.ports[idx].started = true
+}
+
+pub fn SimulatedDpdkRuntime.eth_promiscuous_enable(
+    mut runtime: SimulatedDpdkRuntime,
+    port_id: u64,
+) fails { DpdkExecError } {
+    let operation: str = "rte_eth_promiscuous_enable"
+    let label: str = "rte_eth_promiscuous_enable(${port_id})"
+    dpx_enter(mut runtime, operation, label)?
+    let idx: u64 = dpx_require_configured(runtime, operation, port_id)?
+    if !runtime.ports[idx].started {
+        let detail: str = "port ${port_id} must be started before enabling promiscuous mode"
+        fail new_dpdk_runtime_error(operation, -22i64, .Some(detail))
+    }
+    runtime.ports[idx].promiscuous = true
+}
+
+pub fn SimulatedDpdkRuntime.eth_dev_stop(
+    mut runtime: SimulatedDpdkRuntime,
+    port_id: u64,
+) fails { DpdkExecError } {
+    let operation: str = "rte_eth_dev_stop"
+    let label: str = "rte_eth_dev_stop(${port_id})"
+    dpx_enter(mut runtime, operation, label)?
+    let idx: u64 = dpx_require_configured(runtime, operation, port_id)?
+    if !runtime.ports[idx].started {
+        let detail: str = "port ${port_id} is not started"
+        fail new_dpdk_runtime_error(operation, -22i64, .Some(detail))
+    }
+    runtime.ports[idx].started = false
+    runtime.ports[idx].promiscuous = false
+}
+
+pub fn SimulatedDpdkRuntime.eth_dev_close(
+    mut runtime: SimulatedDpdkRuntime,
+    port_id: u64,
+) fails { DpdkExecError } {
+    let operation: str = "rte_eth_dev_close"
+    let label: str = "rte_eth_dev_close(${port_id})"
+    dpx_enter(mut runtime, operation, label)?
+    let idx: u64 = dpx_require_port(runtime, operation, port_id)?
+    if runtime.ports[idx].started {
+        let detail: str = "port ${port_id} is started; stop it before closing"
+        fail new_dpdk_runtime_error(operation, -16i64, .Some(detail))
+    }
+    if !runtime.ports[idx].configured {
+        let detail: str = "port ${port_id} is not configured"
+        fail new_dpdk_runtime_error(operation, -22i64, .Some(detail))
+    }
+    runtime.ports[idx] = dpx_new_port_state(port_id)
+}
+
+pub fn SimulatedDpdkRuntime.mempool_free(
+    mut runtime: SimulatedDpdkRuntime,
+    name: str,
+) fails { DpdkExecError } {
+    let operation: str = "rte_mempool_free"
+    let label: str = "rte_mempool_free(${name})"
+    dpx_enter(mut runtime, operation, label)?
+    dpx_require_eal(runtime, operation)?
+    let idx_opt: Option<u64> = dpx_pool_index(runtime, name)
+    if idx_opt is .None {
+        let detail: str = "unknown mempool ${py_repr(name)}"
+        fail new_dpdk_runtime_error(operation, -22i64, .Some(detail))
+    }
+    let idx: u64 = idx_opt ?? 0u64
+    let kept: Vec<SimMempool> = Vec.with_capacity<SimMempool>(runtime.pools.len() - 1u64)
+    for i in 0..runtime.pools.len() {
+        if i != idx {
+            kept.push(dpx_clone_mempool(runtime.pools[i]))
+        }
+    }
+    runtime.pools = kept
+    runtime.freed_pools.push(name.clone())
+}
+
+pub struct DpdkCallRecord {
+    pub step: u64,
+    pub call: str,
+    pub result: str,
+}
+
+pub struct DpxPortQueueList {
+    pub port_id: u64,
+    pub queues: Vec<u64>,
+}
+
+pub struct DpdkInitSession {
+    pub calls: Vec<DpdkCallRecord>,
+    pub pools: Vec<str>,
+    pub configured_ports: Vec<u64>,
+    pub started_ports: Vec<u64>,
+    pub rx_queues: Vec<DpxPortQueueList>,
+    pub tx_queues: Vec<DpxPortQueueList>,
+    pub promiscuous_ports: Vec<u64>,
+    pub rss_ports: Vec<u64>,
+    pub stopped_ports: Vec<u64>,
+    pub closed_ports: Vec<u64>,
+    pub freed_pools: Vec<str>,
+    pub rollback_errors: Vec<str>,
+    pub closed: bool,
+}
+
+pub fn new_dpdk_init_session() -> DpdkInitSession {
+    let calls: Vec<DpdkCallRecord> = []
+    let pools: Vec<str> = []
+    let configured_ports: Vec<u64> = []
+    let started_ports: Vec<u64> = []
+    let rx_queues: Vec<DpxPortQueueList> = []
+    let tx_queues: Vec<DpxPortQueueList> = []
+    let promiscuous_ports: Vec<u64> = []
+    let rss_ports: Vec<u64> = []
+    let stopped_ports: Vec<u64> = []
+    let closed_ports: Vec<u64> = []
+    let freed_pools: Vec<str> = []
+    let rollback_errors: Vec<str> = []
+    DpdkInitSession {
+        calls: calls,
+        pools: pools,
+        configured_ports: configured_ports,
+        started_ports: started_ports,
+        rx_queues: rx_queues,
+        tx_queues: tx_queues,
+        promiscuous_ports: promiscuous_ports,
+        rss_ports: rss_ports,
+        stopped_ports: stopped_ports,
+        closed_ports: closed_ports,
+        freed_pools: freed_pools,
+        rollback_errors: rollback_errors,
+        closed: false,
+    }
+}
+
+priv fn dpx_session_ensure_port(mut session: DpdkInitSession, port_id: u64) {
+    let rx_found: bool = false
+    for k in 0..session.rx_queues.len() {
+        if session.rx_queues[k].port_id == port_id {
+            rx_found = true
+        }
+    }
+    if !rx_found {
+        let rx_q: Vec<u64> = []
+        session.rx_queues.push(DpxPortQueueList {
+            port_id: port_id, queues: rx_q
+        })
+    }
+    let tx_found: bool = false
+    for k in 0..session.tx_queues.len() {
+        if session.tx_queues[k].port_id == port_id {
+            tx_found = true
+        }
+    }
+    if !tx_found {
+        let tx_q: Vec<u64> = []
+        session.tx_queues.push(DpxPortQueueList {
+            port_id: port_id, queues: tx_q
+        })
+    }
+}
+
+priv fn dpx_session_add_rx_queue(
+    mut session: DpdkInitSession,
+    port_id: u64,
+    queue_id: u64,
+) {
+    let found: bool = false
+    for k in 0..session.rx_queues.len() {
+        if session.rx_queues[k].port_id == port_id {
+            session.rx_queues[k].queues.push(queue_id)
+            found = true
+        }
+    }
+    if !found {
+        let queues: Vec<u64> = [queue_id]
+        session.rx_queues.push(DpxPortQueueList {
+            port_id: port_id, queues: queues
+        })
+    }
+}
+
+priv fn dpx_session_add_tx_queue(
+    mut session: DpdkInitSession,
+    port_id: u64,
+    queue_id: u64,
+) {
+    let found: bool = false
+    for k in 0..session.tx_queues.len() {
+        if session.tx_queues[k].port_id == port_id {
+            session.tx_queues[k].queues.push(queue_id)
+            found = true
+        }
+    }
+    if !found {
+        let queues: Vec<u64> = [queue_id]
+        session.tx_queues.push(DpxPortQueueList {
+            port_id: port_id, queues: queues
+        })
+    }
+}
+
+pub fn dpx_session_rx_queues_for(
+    session: DpdkInitSession,
+    port_id: u64,
+) -> Vec<u64> {
+    for k in 0..session.rx_queues.len() {
+        if session.rx_queues[k].port_id == port_id {
+            return session.rx_queues[k].queues.clone()
+        }
+    }
+    []
+}
+
+pub fn dpx_session_tx_queues_for(
+    session: DpdkInitSession,
+    port_id: u64,
+) -> Vec<u64> {
+    for k in 0..session.tx_queues.len() {
+        if session.tx_queues[k].port_id == port_id {
+            return session.tx_queues[k].queues.clone()
+        }
+    }
+    []
+}
+
+pub struct DpxTeardownResult {
+    pub cleaned: Vec<str>,
+    pub errors: Vec<str>,
+}
+
+priv fn dpx_teardown(
+    mut session: DpdkInitSession,
+    mut runtime: SimulatedDpdkRuntime,
+) -> DpxTeardownResult {
+    let cleaned: Vec<str> = []
+    let errors: Vec<str> = []
+    let stop_n: u64 = session.started_ports.len()
+    for k in 0..stop_n {
+        let port_id: u64 = session.started_ports[stop_n - 1u64 - k]
+        let label: str = "port ${port_id} stop"
+        let err_opt: Option<str> = try {
+            runtime.eth_dev_stop(port_id)?
+            .None
+        } catch {
+            DpdkExecError { msg, .. } => .Some(msg.clone()),
+        }
+        if err_opt is .Some(message) {
+            errors.push("${label}: ${message}")
+        } else {
+            session.stopped_ports.push(port_id)
+            cleaned.push(label)
+        }
+    }
+    let close_n: u64 = session.configured_ports.len()
+    for k in 0..close_n {
+        let port_id: u64 = session.configured_ports[close_n - 1u64 - k]
+        let label: str = "port ${port_id} close"
+        let err_opt: Option<str> = try {
+            runtime.eth_dev_close(port_id)?
+            .None
+        } catch {
+            DpdkExecError { msg, .. } => .Some(msg.clone()),
+        }
+        if err_opt is .Some(message) {
+            errors.push("${label}: ${message}")
+        } else {
+            session.closed_ports.push(port_id)
+            cleaned.push(label)
+        }
+    }
+    let free_n: u64 = session.pools.len()
+    for k in 0..free_n {
+        let name: str = session.pools[free_n - 1u64 - k].clone()
+        let label: str = "mempool ${name} free"
+        let err_opt: Option<str> = try {
+            runtime.mempool_free(name)?
+            .None
+        } catch {
+            DpdkExecError { msg, .. } => .Some(msg.clone()),
+        }
+        if err_opt is .Some(message) {
+            errors.push("${label}: ${message}")
+        } else {
+            session.freed_pools.push(name)
+            cleaned.push(label)
+        }
+    }
+    DpxTeardownResult { cleaned: cleaned, errors: errors }
+}
+
+/// Undo a partial bring-up; never fails, errors are recorded in
+/// `session.rollback_errors`.
+pub fn dpx_session_rollback(
+    mut session: DpdkInitSession,
+    mut runtime: SimulatedDpdkRuntime,
+) -> Vec<str> {
+    if session.closed {
+        return []
+    }
+    let result: DpxTeardownResult = dpx_teardown(mut session, mut runtime)
+    for i in 0..result.errors.len() {
+        session.rollback_errors.push(result.errors[i].clone())
+    }
+    session.closed = true
+    result.cleaned
+}
+
+/// Tear down every resource; every cleanup is attempted even if an earlier
+/// one fails, and a failure is raised after the attempt.
+pub fn dpx_session_close(
+    mut session: DpdkInitSession,
+    mut runtime: SimulatedDpdkRuntime,
+) -> Vec<str> fails { DpdkExecError } {
+    if session.closed {
+        return []
+    }
+    let result: DpxTeardownResult = dpx_teardown(mut session, mut runtime)
+    session.closed = true
+    if result.errors.len() > 0u64 {
+        let joined: str = std.text.join(result.errors, "; ")
+        fail dpx_exec_error("failed to tear down DPDK session: ${joined}")
+    }
+    result.cleaned
+}
+
+priv fn dpx_execute_step(
+    number: u64,
+    step: DpdkBringupStep,
+    mut runtime: SimulatedDpdkRuntime,
+    mut session: DpdkInitSession,
+) fails { DpdkExecError } {
+    let result: str = ""
+    match step.kind {
+        .EalInit => {
+            runtime.eal_init(step.argv)?
+            result = "eal_initialized"
+        }
+        .CountAvail => {
+            let nb_ports: u64 = runtime.eth_dev_count_avail()?
+            let required: u64 = 0u64
+            for i in 0..step.expected_ports.len() {
+                let pid: u64 = step.expected_ports[i]
+                if pid + 1u64 > required {
+                    required = pid + 1u64
+                }
+            }
+            if nb_ports < required {
+                let detail: str = "reported ${nb_ports} port(s), plan needs ${required}"
+                fail new_dpdk_runtime_error(
+                    step.function, -19i64, .Some(detail)
+                )
+            }
+            result = "nb_ports=${nb_ports}"
+        }
+        .PoolCreate => {
+            runtime.pktmbuf_pool_create(
+                step.name,
+                step.num_mbufs,
+                step.cache_size,
+                step.priv_size,
+                step.data_room_size,
+                step.socket_id,
+            )?
+            session.pools.push(step.name.clone())
+            result = "pool:${step.name}"
+        }
+        .DevConfigure => {
+            runtime.eth_dev_configure(
+                step.port_id,
+                step.rx_queues,
+                step.tx_queues,
+                step.rx_offloads,
+                step.tx_offloads,
+                step.rss,
+                step.rss_hash_flags,
+                step.rss_key_hex,
+            )?
+            session.configured_ports.push(step.port_id)
+            dpx_session_ensure_port(mut session, step.port_id)
+            if step.rss {
+                session.rss_ports.push(step.port_id)
+            }
+            result = "ok"
+        }
+        .SetMtu => {
+            runtime.eth_dev_set_mtu(step.port_id, step.mtu)?
+            result = "ok"
+        }
+        .RxQueueSetup => {
+            runtime.eth_rx_queue_setup(
+                step.port_id,
+                step.queue_id,
+                step.nb_desc,
+                step.socket_id,
+                step.name,
+            )?
+            dpx_session_add_rx_queue(mut session, step.port_id, step.queue_id)
+            result = "rxq:${step.port_id}:${step.queue_id}"
+        }
+        .TxQueueSetup => {
+            runtime.eth_tx_queue_setup(
+                step.port_id,
+                step.queue_id,
+                step.nb_desc,
+                step.socket_id,
+                0u64,
+            )?
+            dpx_session_add_tx_queue(mut session, step.port_id, step.queue_id)
+            result = "txq:${step.port_id}:${step.queue_id}"
+        }
+        .DevStart => {
+            runtime.eth_dev_start(step.port_id)?
+            session.started_ports.push(step.port_id)
+            result = "ok"
+        }
+        .PromiscuousEnable => {
+            runtime.eth_promiscuous_enable(step.port_id)?
+            session.promiscuous_ports.push(step.port_id)
+            result = "ok"
+        }
+    }
+    session.calls.push(DpdkCallRecord {
+        step: number,
+        call: step.function.clone(),
+        result: result,
+    })
+}
+
+/// Execute every step of the plan against the runtime. On failure the
+/// session is rolled back (best effort) and the original error is raised.
+pub fn execute_dpdk_plan(
+    plan: DpdkInitPlan,
+    mut runtime: SimulatedDpdkRuntime,
+    mut session: DpdkInitSession,
+) fails { DpdkExecError } {
+    let steps: Vec<DpdkBringupStep> = dpdk_init_plan_steps(plan)
+    let i: u64 = 0u64
+    while i < steps.len() {
+        let failure: Option<DpdkExecError> = try {
+            dpx_execute_step(i + 1u64, steps[i], mut runtime, mut session)?
+            .None
+        } catch {
+            DpdkExecError { msg, operation, code, errno_value, errno_name, detail, is_runtime } => .Some(DpdkExecError {
+                msg: msg,
+                operation: operation,
+                code: code,
+                errno_value: errno_value,
+                errno_name: errno_name,
+                detail: detail,
+                is_runtime: is_runtime,
+            }),
+        }
+        if failure is .Some(err) {
+            let _cleaned: Vec<str> = dpx_session_rollback(mut session, mut runtime)
+            fail err
+        }
+        i += 1u64
+    }
+}
+
+pub fn format_dpdk_exec_lines(
+    plan: DpdkInitPlan,
+    session: DpdkInitSession,
+) -> str {
+    let steps: Vec<DpdkBringupStep> = dpdk_init_plan_steps(plan)
+    let lines: Vec<str> = []
+    let summary: str = "DPDK bring-up executed: ${session.calls.len()} calls, ${session.pools.len()} mempool(s), ${session.configured_ports.len()} configured port(s), ${session.started_ports.len()} started port(s)"
+    lines.push(summary)
+    if session.pools.len() > 0u64 {
+        lines.push("Pools: ${std.text.join(session.pools, ", ")}")
+    }
+    for i in 0..session.configured_ports.len() {
+        let pid: u64 = session.configured_ports[i]
+        let rx: Vec<u64> = dpx_session_rx_queues_for(session, pid)
+        let tx: Vec<u64> = dpx_session_tx_queues_for(session, pid)
+        let port_line: str = "Port ${pid}: rx queues ${dpx_fmt_py_list(rx)}, tx queues ${dpx_fmt_py_list(tx)}"
+        let extras: Vec<str> = []
+        for k in 0..session.rss_ports.len() {
+            if session.rss_ports[k] == pid {
+                extras.push("rss")
+            }
+        }
+        for k in 0..session.promiscuous_ports.len() {
+            if session.promiscuous_ports[k] == pid {
+                extras.push("promiscuous")
+            }
+        }
+        if extras.len() > 0u64 {
+            port_line.push(" (")
+            port_line.push(std.text.join(extras, ", "))
+            port_line.push(")")
+        }
+        lines.push(port_line)
+    }
+    if session.rollback_errors.len() > 0u64 {
+        lines.push(
+            "Rollback errors: ${std.text.join(session.rollback_errors, "; ")}"
+        )
+    }
+    lines.push("Calls:")
+    for i in 0..session.calls.len() {
+        let step_number: u64 = session.calls[i].step
+        let call_name: str = session.calls[i].call.clone()
+        let call_result: str = session.calls[i].result.clone()
+        let matched: bool = false
+        let args_text: str = ""
+        if step_number >= 1u64 && step_number <= steps.len() {
+            let step: DpdkBringupStep = steps[step_number - 1u64]
+            if step.function == call_name {
+                matched = true
+                let args_bytes = std.bytes.Bytes.new()
+                dpinit_push_step_arguments_compact(mut args_bytes, step)
+                args_text = std.text.from_utf8_lossy(std.bytes.Bytes.view_of(args_bytes))
+            }
+        }
+        if matched {
+            lines.push("  ${step_number}. ${call_name}(${args_text}) -> ${call_result}")
+        } else {
+            lines.push("  ${step_number}. ${call_name} -> ${call_result}")
+        }
+    }
+    let teardown: Vec<str> = []
+    for i in 0..session.stopped_ports.len() {
+        teardown.push("port ${session.stopped_ports[i]} stop")
+    }
+    for i in 0..session.closed_ports.len() {
+        teardown.push("port ${session.closed_ports[i]} close")
+    }
+    for i in 0..session.freed_pools.len() {
+        teardown.push("mempool ${session.freed_pools[i]} free")
+    }
+    if teardown.len() > 0u64 {
+        lines.push("Teardown: ${std.text.join(teardown, ", ")}")
+    }
+    if session.closed {
+        lines.push("Closed: yes")
+    } else {
+        lines.push("Closed: no")
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn dpx_fmt_py_list(values: Vec<u64>) -> str {
+    let out: str = "["
+    for i in 0..values.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push_u64(values[i])
+    }
+    out.push("]")
+    out
+}
+
+/// Pretty-printed JSON document matching `DpdkInitSession.to_dict()`
+/// (the `dpdk-plan` document plus the `execution` block).
+pub fn render_dpdk_exec_json(
+    plan: DpdkInitPlan,
+    session: DpdkInitSession,
+) -> str {
+    let steps: Vec<DpdkBringupStep> = dpdk_init_plan_steps(plan)
+    let argv: Vec<str> = dpdk_eal_argv(plan.eal)
+    let eal_argc: u64 = argv.len()
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"eal\": ")
+    dpinit_push_eal_json(mut out, plan.eal, std.Vec.view_of(argv), 2u64)
+    out.push_str(",\n  \"mempools\": ")
+    if plan.mempools.len() == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..plan.mempools.len() {
+            push_spaces(mut out, 4u64)
+            dpinit_push_pool_json(mut out, plan.mempools[i], 4u64)
+            if i + 1u64 < plan.mempools.len() {
+                out.push_byte(44u8)
+            }
+            out.push_byte(10u8)
+        }
+        push_spaces(mut out, 2u64)
+        out.push_byte(93u8)
+    }
+    out.push_str(",\n  \"ports\": ")
+    if plan.ports.len() == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..plan.ports.len() {
+            push_spaces(mut out, 4u64)
+            dpinit_push_port_json(mut out, plan.ports[i], 4u64)
+            if i + 1u64 < plan.ports.len() {
+                out.push_byte(44u8)
+            }
+            out.push_byte(10u8)
+        }
+        push_spaces(mut out, 2u64)
+        out.push_byte(93u8)
+    }
+    out.push_str(",\n  \"steps\": ")
+    if steps.len() == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..steps.len() {
+            push_spaces(mut out, 4u64)
+            dpinit_push_step_json(mut out, steps[i], 4u64)
+            if i + 1u64 < steps.len() {
+                out.push_byte(44u8)
+            }
+            out.push_byte(10u8)
+        }
+        push_spaces(mut out, 2u64)
+        out.push_byte(93u8)
+    }
+    out.push_str(",\n  \"summary\": {\n    \"mempools\": ")
+    out.push_u64(plan.mempools.len())
+    out.push_str(",\n    \"ports\": ")
+    out.push_u64(plan.ports.len())
+    out.push_str(",\n    \"steps\": ")
+    out.push_u64(steps.len())
+    out.push_str(",\n    \"eal_argc\": ")
+    out.push_u64(eal_argc)
+    out.push_str("\n  },\n  \"execution\": {\n    \"calls\": ")
+    dpx_push_calls_json(mut out, session.calls, 4u64)
+    out.push_str(",\n    \"pools\": ")
+    dpx_push_str_array_json(mut out, session.pools, 4u64)
+    out.push_str(",\n    \"configured_ports\": ")
+    dpx_push_u64_array_json(mut out, session.configured_ports, 4u64)
+    out.push_str(",\n    \"started_ports\": ")
+    dpx_push_u64_array_json(mut out, session.started_ports, 4u64)
+    out.push_str(",\n    \"rx_queues\": ")
+    dpx_push_queue_map_json(mut out, session.rx_queues, 4u64)
+    out.push_str(",\n    \"tx_queues\": ")
+    dpx_push_queue_map_json(mut out, session.tx_queues, 4u64)
+    out.push_str(",\n    \"promiscuous_ports\": ")
+    dpx_push_u64_array_json(mut out, session.promiscuous_ports, 4u64)
+    out.push_str(",\n    \"rss_ports\": ")
+    dpx_push_u64_array_json(mut out, session.rss_ports, 4u64)
+    out.push_str(",\n    \"closed\": ")
+    if session.closed {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+    out.push_str(",\n    \"stopped_ports\": ")
+    dpx_push_u64_array_json(mut out, session.stopped_ports, 4u64)
+    out.push_str(",\n    \"closed_ports\": ")
+    dpx_push_u64_array_json(mut out, session.closed_ports, 4u64)
+    out.push_str(",\n    \"freed_pools\": ")
+    dpx_push_str_array_json(mut out, session.freed_pools, 4u64)
+    out.push_str(",\n    \"rollback_errors\": ")
+    dpx_push_str_array_json(mut out, session.rollback_errors, 4u64)
+    out.push_str("\n  }\n}")
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}
+
+priv fn dpx_push_str_array_json(
+    mut out: std.bytes.Bytes,
+    values: Vec<str>,
+    base: u64,
+) {
+    if values.len() == 0u64 {
+        out.push_str("[]")
+        return
+    }
+    out.push_str("[\n")
+    for i in 0..values.len() {
+        push_spaces(mut out, base + 2u64)
+        push_json_string(mut out, values[i])
+        if i + 1u64 < values.len() {
+            out.push_byte(44u8)
+        }
+        out.push_byte(10u8)
+    }
+    push_spaces(mut out, base)
+    out.push_byte(93u8)
+}
+
+priv fn dpx_push_u64_array_json(
+    mut out: std.bytes.Bytes,
+    values: Vec<u64>,
+    base: u64,
+) {
+    if values.len() == 0u64 {
+        out.push_str("[]")
+        return
+    }
+    out.push_str("[\n")
+    for i in 0..values.len() {
+        push_spaces(mut out, base + 2u64)
+        out.push_u64(values[i])
+        if i + 1u64 < values.len() {
+            out.push_byte(44u8)
+        }
+        out.push_byte(10u8)
+    }
+    push_spaces(mut out, base)
+    out.push_byte(93u8)
+}
+
+priv fn dpx_push_calls_json(
+    mut out: std.bytes.Bytes,
+    calls: Vec<DpdkCallRecord>,
+    base: u64,
+) {
+    if calls.len() == 0u64 {
+        out.push_str("[]")
+        return
+    }
+    out.push_str("[\n")
+    for i in 0..calls.len() {
+        push_spaces(mut out, base + 2u64)
+        out.push_str("{\n")
+        push_spaces(mut out, base + 4u64)
+        out.push_str("\"step\": ")
+        out.push_u64(calls[i].step)
+        out.push_str(",\n")
+        push_spaces(mut out, base + 4u64)
+        out.push_str("\"call\": ")
+        push_json_string(mut out, calls[i].call)
+        out.push_str(",\n")
+        push_spaces(mut out, base + 4u64)
+        out.push_str("\"result\": ")
+        push_json_string(mut out, calls[i].result)
+        out.push_str("\n")
+        push_spaces(mut out, base + 2u64)
+        out.push_byte(125u8)
+        if i + 1u64 < calls.len() {
+            out.push_byte(44u8)
+        }
+        out.push_byte(10u8)
+    }
+    push_spaces(mut out, base)
+    out.push_byte(93u8)
+}
+
+priv fn dpx_push_queue_map_json(
+    mut out: std.bytes.Bytes,
+    entries: Vec<DpxPortQueueList>,
+    base: u64,
+) {
+    if entries.len() == 0u64 {
+        out.push_str("{}")
+        return
+    }
+    let ids: Vec<u64> = Vec.with_capacity<u64>(entries.len())
+    for i in 0..entries.len() {
+        ids.push(entries[i].port_id)
+    }
+    ids.sort()
+    out.push_str("{\n")
+    for k in 0..ids.len() {
+        let pid: u64 = ids[k]
+        let qidx: u64 = 0u64
+        for i in 0..entries.len() {
+            if entries[i].port_id == pid {
+                qidx = i
+            }
+        }
+        push_spaces(mut out, base + 2u64)
+        out.push_byte(34u8)
+        out.push_u64(pid)
+        out.push_str("\": ")
+        if entries[qidx].queues.len() == 0u64 {
+            out.push_str("[]")
+        } else {
+            out.push_str("[\n")
+            for q in 0..entries[qidx].queues.len() {
+                push_spaces(mut out, base + 4u64)
+                out.push_u64(entries[qidx].queues[q])
+                if q + 1u64 < entries[qidx].queues.len() {
+                    out.push_byte(44u8)
+                }
+                out.push_byte(10u8)
+            }
+            push_spaces(mut out, base + 2u64)
+            out.push_byte(93u8)
+        }
+        if k + 1u64 < ids.len() {
+            out.push_byte(44u8)
+        }
+        out.push_byte(10u8)
+    }
+    push_spaces(mut out, base)
+    out.push_byte(125u8)
+}
+
+pub struct DpxFault {
+    pub operation: str,
+    pub code: i64,
+}
+
+priv fn dpx_ascii_upper(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let c: u8 = text.byte(i)
+        if c >= 97u8 && c <= 122u8 {
+            out.push_byte(c - 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}
+
+priv fn dpx_operation_known(name: str) -> bool {
+    let ops: Vec<str> = dpx_operations()
+    for i in 0..ops.len() {
+        if ops[i] == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Parse one `--fault OP[:ERRNO]` value, mirroring the Python CLI's
+/// validation messages and exit code (2).
+pub fn parse_dpdk_fault(value: str) -> DpxFault fails { CliError } {
+    let text: str = std.text.trim(value)
+    let colon: i64 = -1i64
+    for i in 0..text.len() {
+        if text.byte(i) == 58u8 && colon < 0i64 {
+            colon = i.to_i64()
+        }
+    }
+    let operation: str = ""
+    let errno_text: str = ""
+    let has_colon: bool = colon >= 0i64
+    if has_colon {
+        operation = std.text.trim(text[0u64..colon.to_u64()].clone())
+        errno_text = std.text.trim(
+            text[colon.to_u64() + 1u64..text.len()].clone()
+        )
+    } else {
+        operation = text.clone()
+    }
+    if !dpx_operation_known(operation) {
+        let known: str = std.text.join(dpx_operations(), ", ")
+        fail CliError {
+            msg: "argument --fault: unknown DPDK operation ${py_repr(operation)} (expected one of: ${known})",
+            code: 2u8,
+        }
+    }
+    if !has_colon {
+        return DpxFault { operation: operation, code: -5i64 }
+    }
+    if errno_text.len() == 0u64 {
+        fail CliError {
+            msg: "argument --fault: fault errno must be a Linux errno name or nonzero integer",
+            code: 2u8,
+        }
+    }
+    let digits: str = errno_text.clone()
+    if digits.len() > 0u64 {
+        let first: u8 = digits.byte(0u64)
+        if first == 43u8 || first == 45u8 {
+            digits = digits[1u64..digits.len()].clone()
+        }
+    }
+    let is_number: bool = digits.len() > 0u64
+    if is_number {
+        for i in 0..digits.len() {
+            if !std.text.is_ascii_digit(digits.byte(i)) {
+                is_number = false
+            }
+        }
+    }
+    if is_number {
+        let number: u64 = std.text.parse_u64(digits) catch {
+            std.Malformed { .. } => fail CliError {
+                msg: "argument --fault: fault errno integer must be nonzero and at most 4095",
+                code: 2u8,
+            },
+            std.Overflow { .. } => fail CliError {
+                msg: "argument --fault: fault errno integer must be nonzero and at most 4095",
+                code: 2u8,
+            },
+        }
+        if number == 0u64 || number > 4095u64 {
+            fail CliError {
+                msg: "argument --fault: fault errno integer must be nonzero and at most 4095",
+                code: 2u8,
+            }
+        }
+        return DpxFault {
+            operation: operation,
+            code: 0i64 - number.to_i64(),
+        }
+    }
+    let code_opt: Option<u64> = dpx_errno_by_name(
+        dpx_ascii_upper(errno_text)
+    )
+    if code_opt is .None {
+        let detail: str = "argument --fault: unknown Linux errno ${py_repr(errno_text)}; use a name from EIO, EINVAL, ENODEV, EOPNOTSUPP, ... or a nonzero integer"
+        fail CliError { msg: detail, code: 2u8 }
+    }
+    let code_value: u64 = code_opt ?? 0u64
+    DpxFault { operation: operation, code: 0i64 - code_value.to_i64() }
+}
+
+/// `firebreak dpdk-exec`: execute the DPDK bring-up plan against the
+/// simulated ethdev runtime, roll back on failure and tear down.
+pub fn run_dpdk_exec(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { CliError } {
+    let lcores: str = "0"
+    let channels: u64 = 4u64
+    let memory_mb: u64 = 512u64
+    let prefix: str = "firebreak"
+    let iova_mode: str = "va"
+    let hugepage_dir: Option<str> = .None
+    let allow_devices: Vec<str> = []
+    let block_devices: Vec<str> = []
+    let vdevs: Vec<str> = []
+    let no_huge: bool = false
+    let log_level: Option<str> = .None
+    let mempool_name: str = "firebreak_mbufs"
+    let mbufs: u64 = 4095u64
+    let mbuf_cache: u64 = 256u64
+    let data_room: u64 = 2304u64
+    let mbuf_priv: u64 = 0u64
+    let mempool_socket: i64 = 0i64
+    let port: u64 = 0u64
+    let mtu: u64 = 1500u64
+    let promiscuous: bool = false
+    let rx_queues: u64 = 1u64
+    let tx_queues: u64 = 1u64
+    let rx_desc: u64 = 64u64
+    let tx_desc: u64 = 64u64
+    let rx_offloads: u64 = 0u64
+    let tx_offloads: u64 = 0u64
+    let rss: bool = false
+    let rss_hash: u64 = 0u64
+    let rss_key: [u8; 40] = default_rss_key_bytes()
+    let port_socket: i64 = 0i64
+    let want_json: bool = false
+    let dry_run: bool = false
+    let avail_ports: Option<u64> = .None
+    let faults: Vec<DpxFault> = []
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--no-huge" {
+            no_huge = true
+            i += 1u64
+        } else if arg == "--promiscuous" {
+            promiscuous = true
+            i += 1u64
+        } else if arg == "--rss" {
+            rss = true
+            i += 1u64
+        } else if arg == "--json" {
+            want_json = true
+            i += 1u64
+        } else if arg == "--dry-run" {
+            dry_run = true
+            i += 1u64
+        } else if arg == "--avail-ports" || arg.starts_with("--avail-ports=") {
+            let vopt: Option<str> = dpinit_cli_value(
+                args, i, arg, "--avail-ports"
+            )
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            avail_ports = .Some(
+                reta_parse_flag_int(value, "--avail-ports", false)?
+            )
+            i = dpinit_cli_next(i, arg, "--avail-ports")
+        } else if arg == "--fault" || arg.starts_with("--fault=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--fault")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            faults.push(parse_dpdk_fault(value)?)
+            i = dpinit_cli_next(i, arg, "--fault")
+        } else if arg == "--lcores" || arg.starts_with("--lcores=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--lcores")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            lcores = vopt ?? ""
+            i = dpinit_cli_next(i, arg, "--lcores")
+        } else if arg == "--channels" || arg.starts_with("--channels=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--channels")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            channels = reta_parse_flag_int(value, "--channels", true)?
+            i = dpinit_cli_next(i, arg, "--channels")
+        } else if arg == "--socket-mem" || arg.starts_with("--socket-mem=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--socket-mem")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            memory_mb = reta_parse_flag_int(value, "--socket-mem", true)?
+            i = dpinit_cli_next(i, arg, "--socket-mem")
+        } else if arg == "--prefix" || arg.starts_with("--prefix=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--prefix")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            prefix = vopt ?? ""
+            i = dpinit_cli_next(i, arg, "--prefix")
+        } else if arg == "--iova-mode" || arg.starts_with("--iova-mode=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--iova-mode")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            if value != "pa" && value != "va" {
+                fail CliError {
+                    msg: "argument --iova-mode: invalid choice: ${py_repr(value)} (choose from 'pa', 'va')",
+                    code: 2u8,
+                }
+            }
+            iova_mode = value
+            i = dpinit_cli_next(i, arg, "--iova-mode")
+        } else if arg == "--hugepage-dir" || arg.starts_with("--hugepage-dir=") {
+            let vopt: Option<str> = dpinit_cli_value(
+                args, i, arg, "--hugepage-dir"
+            )
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            hugepage_dir = .Some(vopt ?? "")
+            i = dpinit_cli_next(i, arg, "--hugepage-dir")
+        } else if arg == "--allow-device" || arg.starts_with("--allow-device=") {
+            let vopt: Option<str> = dpinit_cli_value(
+                args, i, arg, "--allow-device"
+            )
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            allow_devices.push(vopt ?? "")
+            i = dpinit_cli_next(i, arg, "--allow-device")
+        } else if arg == "--block-device" || arg.starts_with("--block-device=") {
+            let vopt: Option<str> = dpinit_cli_value(
+                args, i, arg, "--block-device"
+            )
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            block_devices.push(vopt ?? "")
+            i = dpinit_cli_next(i, arg, "--block-device")
+        } else if arg == "--vdev" || arg.starts_with("--vdev=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--vdev")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            vdevs.push(vopt ?? "")
+            i = dpinit_cli_next(i, arg, "--vdev")
+        } else if arg == "--log-level" || arg.starts_with("--log-level=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--log-level")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            log_level = .Some(vopt ?? "")
+            i = dpinit_cli_next(i, arg, "--log-level")
+        } else if arg == "--mempool-name" || arg.starts_with("--mempool-name=") {
+            let vopt: Option<str> = dpinit_cli_value(
+                args, i, arg, "--mempool-name"
+            )
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            mempool_name = vopt ?? ""
+            i = dpinit_cli_next(i, arg, "--mempool-name")
+        } else if arg == "--mbufs" || arg.starts_with("--mbufs=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--mbufs")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            mbufs = reta_parse_flag_int(value, "--mbufs", true)?
+            i = dpinit_cli_next(i, arg, "--mbufs")
+        } else if arg == "--mbuf-cache" || arg.starts_with("--mbuf-cache=") {
+            let vopt: Option<str> = dpinit_cli_value(
+                args, i, arg, "--mbuf-cache"
+            )
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            mbuf_cache = reta_parse_flag_int(value, "--mbuf-cache", false)?
+            i = dpinit_cli_next(i, arg, "--mbuf-cache")
+        } else if arg == "--data-room" || arg.starts_with("--data-room=") {
+            let vopt: Option<str> = dpinit_cli_value(
+                args, i, arg, "--data-room"
+            )
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            data_room = reta_parse_flag_int(value, "--data-room", true)?
+            i = dpinit_cli_next(i, arg, "--data-room")
+        } else if arg == "--mbuf-priv" || arg.starts_with("--mbuf-priv=") {
+            let vopt: Option<str> = dpinit_cli_value(
+                args, i, arg, "--mbuf-priv"
+            )
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            mbuf_priv = reta_parse_flag_int(value, "--mbuf-priv", false)?
+            i = dpinit_cli_next(i, arg, "--mbuf-priv")
+        } else if arg == "--mempool-socket" || arg.starts_with("--mempool-socket=") {
+            let vopt: Option<str> = dpinit_cli_value(
+                args, i, arg, "--mempool-socket"
+            )
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            mempool_socket = dpinit_parse_signed_flag(
+                value, "--mempool-socket"
+            )?
+            i = dpinit_cli_next(i, arg, "--mempool-socket")
+        } else if arg == "--port" || arg.starts_with("--port=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--port")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            port = reta_parse_flag_int(value, "--port", false)?
+            i = dpinit_cli_next(i, arg, "--port")
+        } else if arg == "--mtu" || arg.starts_with("--mtu=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--mtu")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            mtu = reta_parse_flag_int(value, "--mtu", true)?
+            i = dpinit_cli_next(i, arg, "--mtu")
+        } else if arg == "--rx-queues" || arg.starts_with("--rx-queues=") {
+            let vopt: Option<str> = dpinit_cli_value(
+                args, i, arg, "--rx-queues"
+            )
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            rx_queues = reta_parse_flag_int(value, "--rx-queues", true)?
+            i = dpinit_cli_next(i, arg, "--rx-queues")
+        } else if arg == "--tx-queues" || arg.starts_with("--tx-queues=") {
+            let vopt: Option<str> = dpinit_cli_value(
+                args, i, arg, "--tx-queues"
+            )
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            tx_queues = reta_parse_flag_int(value, "--tx-queues", true)?
+            i = dpinit_cli_next(i, arg, "--tx-queues")
+        } else if arg == "--rx-desc" || arg.starts_with("--rx-desc=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--rx-desc")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            rx_desc = reta_parse_flag_int(value, "--rx-desc", true)?
+            i = dpinit_cli_next(i, arg, "--rx-desc")
+        } else if arg == "--tx-desc" || arg.starts_with("--tx-desc=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--tx-desc")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            tx_desc = reta_parse_flag_int(value, "--tx-desc", true)?
+            i = dpinit_cli_next(i, arg, "--tx-desc")
+        } else if arg == "--rx-offloads" || arg.starts_with("--rx-offloads=") {
+            let vopt: Option<str> = dpinit_cli_value(
+                args, i, arg, "--rx-offloads"
+            )
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            rx_offloads = parse_dpdk_offload_flags(
+                value, DPINIT_FLAG_SET_RX
+            ) catch {
+                DpdkInitError { msg } => fail CliError {
+                    msg: "argument --rx-offloads: ${msg}",
+                    code: 2u8,
+                },
+            }
+            i = dpinit_cli_next(i, arg, "--rx-offloads")
+        } else if arg == "--tx-offloads" || arg.starts_with("--tx-offloads=") {
+            let vopt: Option<str> = dpinit_cli_value(
+                args, i, arg, "--tx-offloads"
+            )
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            tx_offloads = parse_dpdk_offload_flags(
+                value, DPINIT_FLAG_SET_TX
+            ) catch {
+                DpdkInitError { msg } => fail CliError {
+                    msg: "argument --tx-offloads: ${msg}",
+                    code: 2u8,
+                },
+            }
+            i = dpinit_cli_next(i, arg, "--tx-offloads")
+        } else if arg == "--rss-hash" || arg.starts_with("--rss-hash=") {
+            let vopt: Option<str> = dpinit_cli_value(
+                args, i, arg, "--rss-hash"
+            )
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            rss_hash = parse_dpdk_offload_flags(
+                value, DPINIT_FLAG_SET_RSS
+            ) catch {
+                DpdkInitError { msg } => fail CliError {
+                    msg: "argument --rss-hash: ${msg}",
+                    code: 2u8,
+                },
+            }
+            i = dpinit_cli_next(i, arg, "--rss-hash")
+        } else if arg == "--rss-key" || arg.starts_with("--rss-key=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--rss-key")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            rss_key = parse_rss_key_hex(value)?
+            i = dpinit_cli_next(i, arg, "--rss-key")
+        } else if arg == "--port-socket" || arg.starts_with("--port-socket=") {
+            let vopt: Option<str> = dpinit_cli_value(
+                args, i, arg, "--port-socket"
+            )
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            port_socket = dpinit_parse_signed_flag(value, "--port-socket")?
+            i = dpinit_cli_next(i, arg, "--port-socket")
+        } else {
+            usage()
+            return 2u8
+        }
+    }
+    let eal: DpdkEalConfig = new_dpdk_eal_config(
+        lcores, channels, memory_mb, prefix, iova_mode, hugepage_dir,
+        allow_devices, block_devices, vdevs, no_huge, log_level,
+    ) catch {
+        DpdkInitError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    let pools: Vec<DpdkMempoolConfig> = []
+    let pool: DpdkMempoolConfig = new_dpdk_mempool_config(
+        mempool_name, mbufs, mbuf_cache, data_room, mbuf_priv, mempool_socket
+    ) catch {
+        DpdkInitError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    pools.push(pool)
+    let key_vec: Vec<u8> = Vec.with_capacity<u8>(RSS_KEY_LENGTH)
+    for k in 0..RSS_KEY_LENGTH {
+        key_vec.push(rss_key[k])
+    }
+    let ports: Vec<DpdkPortConfig> = []
+    let toggles = DpdkPortToggles { promiscuous: promiscuous, rss: rss }
+    let port_cfg: DpdkPortConfig = new_dpdk_port_config(
+        port, mtu, toggles, rx_offloads, tx_offloads, rss_hash,
+        key_vec, rx_queues, tx_queues, rx_desc, tx_desc, mempool_name,
+        port_socket,
+    ) catch {
+        DpdkInitError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    ports.push(port_cfg)
+    let plan: DpdkInitPlan = new_dpdk_init_plan(
+        .Some(eal), .Some(pools), .Some(ports)
+    ) catch {
+        DpdkInitError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    let fault_map: Map<str, i64> = Map.new()
+    for f in 0..faults.len() {
+        if fault_map.lookup(faults[f].operation) is .Some(_) {
+            let dup: str = "duplicate fault for ${faults[f].operation}"
+            fail CliError { msg: dup, code: 2u8 }
+        }
+        fault_map.insert(faults[f].operation.clone(), faults[f].code)
+    }
+    if dry_run {
+        let text: str = if want_json {
+            render_dpdk_init_json(plan)
+        } else {
+            render_dpdk_init_text(plan)
+        }
+        write_stdout("${text}\n")?
+        return 0u8
+    }
+    let runtime: SimulatedDpdkRuntime = if avail_ports is .Some(_) || faults.len() > 0u64 {
+        let nb_ports: u64 = 0u64
+        let explicit: Option<u64> = avail_ports
+        if explicit is .Some(n) {
+            nb_ports = n
+        } else {
+            let required: u64 = 0u64
+            for p in 0..plan.ports.len() {
+                if plan.ports[p].port_id + 1u64 > required {
+                    required = plan.ports[p].port_id + 1u64
+                }
+            }
+            nb_ports = if required < 1u64 { 1u64 } else { required }
+        }
+        simulated_dpdk_runtime_caps(
+            nb_ports, .None, .None, .None, move fault_map
+        )
+    } else {
+        simulated_dpdk_runtime_for_plan(plan)
+    }
+    let session: DpdkInitSession = new_dpdk_init_session()
+    let exec_msg: Option<str> = try {
+        execute_dpdk_plan(plan, mut runtime, mut session)?
+        .None
+    } catch {
+        DpdkExecError { msg, .. } => .Some(msg.clone()),
+    }
+    if exec_msg is .Some(message) {
+        std.sys.Stdio.eprintln("error: ${message}")
+        if want_json {
+            write_stdout("${render_dpdk_exec_json(plan, session)}\n")?
+        }
+        return 1u8
+    }
+    let close_msg: Option<str> = try {
+        let _cleaned: Vec<str> = dpx_session_close(mut session, mut runtime)?
+        .None
+    } catch {
+        DpdkExecError { msg, .. } => .Some(msg.clone()),
+    }
+    if close_msg is .Some(message) {
+        std.sys.Stdio.eprintln("error: ${message}")
+        if want_json {
+            write_stdout("${render_dpdk_exec_json(plan, session)}\n")?
+        }
+        return 1u8
+    }
+    if want_json {
+        write_stdout("${render_dpdk_exec_json(plan, session)}\n")?
+    } else {
+        write_stdout("${format_dpdk_exec_lines(plan, session)}\n")?
+    }
+    0u8
+}
