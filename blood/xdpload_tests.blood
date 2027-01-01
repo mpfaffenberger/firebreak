@@ -1,0 +1,151 @@
+namespace firebreak
+
+test "xdp-load: build_program_load pairs the verdict template with its plan" {
+    let load: XdpProgramLoad = build_program_load(
+        3u64,
+        64u64,
+        2u64,
+        0u64,
+        "firebreak_vmap",
+        "GPL",
+        "firebreak_xdp",
+        0u64,
+    )?
+    assert load.program.map_fd == 0u64
+    assert load.program.map_slots == 64u64
+    assert load.program.generation == 2u64
+    assert load.program.instructions.len() == 23u64
+    assert load.plan.map_slots == 64u64
+    assert load.plan.value_size == 16u64
+    assert load.plan.map_name == "firebreak_vmap"
+    assert load.plan.license == "GPL"
+    assert load.plan.prog_name == "firebreak_xdp"
+    assert load.plan.ifindex == 3u64
+    assert load.plan.insn_count == 23u64
+    assert load.plan.program_size == 184u64
+}
+
+fn xld_describe(
+    map_slots: u64,
+    generation: u64,
+    map_name: str,
+    license: str,
+    prog_name: str,
+    verify: bool,
+) -> XdpLoadDoc fails { XdpLoadError } {
+    describe_xdp_program_load(
+        1u64,
+        map_slots,
+        generation,
+        0u64,
+        map_name,
+        license,
+        prog_name,
+        0u64,
+        verify,
+    )?
+}
+
+fn xld_error(
+    map_slots: u64,
+    generation: u64,
+    map_name: str,
+    license: str,
+    prog_name: str,
+) -> str {
+    let message: str = try {
+        let _: XdpLoadDoc = xld_describe(
+            map_slots, generation, map_name, license, prog_name, false,
+        )?
+        "<no error>"
+    } catch {
+        XdpLoadError { msg } => msg,
+    }
+    message
+}
+
+test "xdp-load: default dry-run document, text report and JSON" {
+    let doc: XdpLoadDoc = xld_describe(256u64, 0u64, "firebreak_vmap", "GPL", "firebreak_xdp", false)?
+    assert doc.exec.ifindex == 1u64
+    assert doc.generation == 0u64
+    assert doc.map_fd_placeholder == 0u64
+    assert doc.disassembly.len() == 22u64
+    assert doc.fd_flow.len() == 4u64
+    assert doc.fd_flow[0u64] == "BPF_MAP_CREATE -> map_fd"
+    assert doc.fd_flow[1u64] == "patch map_fd into BPF_PSEUDO_MAP_FD instruction(s)"
+    assert doc.fd_flow[2u64] == "BPF_PROG_LOAD(insns, license) -> prog_fd"
+    assert doc.fd_flow[3u64] == "BPF_LINK_CREATE(prog_fd, ifindex) -> link_fd"
+    assert doc.verification is .None
+    let text: str = format_xdp_load_dry_run_lines(doc)
+    let lines: Vec<str> = std.text.split(text, "\n")
+    assert lines[0u64] == "XDP load (dry run): ifindex 1, generation 0, map slots 256 (slot mask 0xff), value size 16"
+    assert lines[1u64] == "Map: firebreak_vmap, type BPF_MAP_TYPE_ARRAY (2), max entries 256, bpf_attr 72 bytes"
+    assert lines[2u64] == "Program: firebreak_xdp, type BPF_PROG_TYPE_XDP (6), 23 instructions (184 bytes), license GPL, map_fd placeholder 0, bpf_attr 72 bytes"
+    assert lines[3u64] == "Link: ifindex 1, attach type BPF_XDP (37), bpf_attr 16 bytes"
+    assert lines[4u64] == "Map fd patch: BPF_PSEUDO_MAP_FD ldimm64 ld_map immediate 0 <- BPF_MAP_CREATE -> map_fd"
+    assert lines[5u64] == "FD flow:"
+    assert lines[6u64] == "  BPF_MAP_CREATE -> map_fd"
+    assert lines[7u64] == "  patch map_fd into BPF_PSEUDO_MAP_FD instruction(s)"
+    assert lines[10u64] == "Syscalls:"
+    assert lines[11u64] == "  1. BPF_MAP_CREATE (0): 72 bytes -> map_fd"
+    assert lines[12u64] == "  2. BPF_PROG_LOAD (5): 72 bytes -> prog_fd"
+    assert lines[13u64] == "  3. BPF_LINK_CREATE (28): 16 bytes -> link_fd"
+    assert lines[14u64] == "Disassembly (map_fd placeholder):"
+    assert lines[15u64] == "  0000: jeq r1, 0, 0019"
+    assert lines[16u64] == "  0001: ldxw r6, [r1+8]"
+    assert lines.len() == 37u64
+    let json: str = render_xdp_load_json(doc)
+    assert json.starts_with("{\n  \"ifindex\": 1,\n  \"map\": {\n    \"name\": \"firebreak_vmap\",\n")
+    assert json.contains("    \"map_fd_placeholder\": 0,\n    \"disassembly\": [\n      \"0000: jeq r1, 0, 0019\",\n")
+    assert json.contains("  \"generation\": 0,\n  \"map_fd_patch\": {\n    \"mnemonic\": \"ld_map\",\n    \"encoding\": \"BPF_PSEUDO_MAP_FD ldimm64\",\n    \"placeholder\": 0,\n    \"source\": \"BPF_MAP_CREATE -> map_fd\"\n  }\n}\n")
+    assert !json.contains("verification")
+}
+
+test "xdp-load: custom parameters and verification summary" {
+    let doc: XdpLoadDoc = xld_describe(64u64, 1u64, "firebreak_vmap", "GPL", "firebreak_xdp", true)?
+    assert doc.exec.ifindex == 1u64
+    assert doc.generation == 1u64
+    assert doc.exec.map_slots == 64u64
+    assert doc.exec.slot_mask == 63u64
+    let verified: bool = false
+    if doc.verification is .Some(result) {
+        verified = true
+        assert result.insn_count == 23u64
+        assert result.exit_pcs.len() == 2u64
+        assert result.exit_pcs[0u64] == 20u64
+        assert result.exit_pcs[1u64] == 22u64
+        let first_ok: bool = false
+        if result.exit_actions[0u64] is .Some(first_action) {
+            first_ok = first_action == 1u64
+        }
+        assert first_ok
+        assert result.stack_bytes == 4u64
+    }
+    assert verified
+    let text: str = format_xdp_load_dry_run_lines(doc)
+    assert text.contains("XDP load (dry run): ifindex 1, generation 1, map slots 64 (slot mask 0x3f), value size 16")
+    assert text.contains("\nVerification: passed\n  XDP program verified: 23 instructions (184 bytes), map value 16 bytes\n")
+    assert text.ends_with("    stack bytes initialized: 4")
+    let json: str = render_xdp_load_json(doc)
+    assert json.contains("  },\n  \"verification\": {\n    \"verified\": true,\n    \"insn_count\": 23,\n")
+    assert json.contains("    \"exit_action_names\": [\n      \"XDP_DROP\",\n      \"XDP_PASS\"\n    ],\n")
+    assert json.ends_with("    \"stack_bytes\": 4\n  }\n}\n")
+}
+
+test "xdp-load: validation errors match Python" {
+    assert xld_error(3u64, 0u64, "firebreak_vmap", "GPL", "firebreak_xdp") == "map_slots must be a power of two, got 3"
+    assert xld_error(256u64, 2147483648u64, "firebreak_vmap", "GPL", "firebreak_xdp") == "generation must fit in the signed 32-bit mov immediate, got 2147483648"
+    assert xld_error(256u64, 0u64, "bad-name!", "GPL", "firebreak_xdp") == "map_name must contain only letters, digits, '_' or '.', got 'bad-name!'"
+    assert xld_error(256u64, 0u64, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "GPL", "firebreak_xdp") == "map_name must be at most 15 characters, got 40"
+    assert xld_error(256u64, 0u64, "firebreak_vmap", "GPL", "bad-name!") == "prog_name must contain only letters, digits, '_' or '.', got 'bad-name!'"
+    assert xld_error(0u64, 0u64, "firebreak_vmap", "GPL", "firebreak_xdp") == "map_slots must be a power of two, got 0"
+    let plan_err: str = try {
+        let _: XdpProgramLoad = build_program_load(
+            0u64, 3u64, 0u64, 0u64, "m", "GPL", "p", 0u64,
+        )?
+        "<no error>"
+    } catch {
+        XdpLoadError { msg } => msg,
+    }
+    assert plan_err == "map_slots must be a power of two, got 3"
+}

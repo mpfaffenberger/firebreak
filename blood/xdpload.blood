@@ -1,0 +1,596 @@
+namespace firebreak
+
+/// Raised when the XDP load dry-run planner cannot produce a document.
+pub struct XdpLoadError {
+    pub msg: str,
+}
+
+/// Verdict program template paired with its matching `bpf()` load plan.
+pub struct XdpProgramLoad {
+    pub program: XdpVerdictProgram,
+    pub plan: BpfXdpLoadPlan,
+}
+
+/// Dry-run description of an XDP verdict program load.
+pub struct XdpLoadDoc {
+    pub exec: BpfExecDoc,
+    pub generation: u64,
+    pub map_fd_placeholder: u64,
+    pub disassembly: Vec<str>,
+    pub fd_flow: Vec<str>,
+    pub verification: Option<XdpVerifyResult>,
+}
+
+/// Build the verdict program template (placeholder map fd 0) and its load
+/// plan, matching Python `build_program_load`.
+pub fn build_program_load(
+    ifindex: u64,
+    map_slots: u64,
+    generation: u64,
+    map_flags: u64,
+    map_name: str,
+    license: str,
+    prog_name: str,
+    prog_flags: u64,
+) -> XdpProgramLoad fails { XdpLoadError } {
+    let program: XdpVerdictProgram = build_verdict_program(0u64, map_slots, generation) catch {
+        XdpProgramError { msg } => fail XdpLoadError { msg: msg },
+    }
+    let program_bytes: Vec<u8> = xp_program_bytes(program) catch {
+        XdpProgramError { msg } => fail XdpLoadError { msg: msg },
+    }
+    let plan: BpfXdpLoadPlan = bpf_xdp_load_plan(
+        map_slots,
+        XP_VERDICT_VALUE_SIZE,
+        map_flags,
+        map_name,
+        true,
+        std.Vec.view_of(program_bytes),
+        .None,
+        license,
+        prog_name,
+        prog_flags,
+        0u64,
+        0u64,
+        ifindex,
+    ) catch {
+        BpfAbiError { msg } => fail XdpLoadError { msg: msg },
+    }
+    XdpProgramLoad { program: program, plan: plan }
+}
+
+/// Describe the verdict program load without issuing `bpf()` syscalls,
+/// matching Python `describe_xdp_program_load`.
+pub fn describe_xdp_program_load(
+    ifindex: u64,
+    map_slots: u64,
+    generation: u64,
+    map_flags: u64,
+    map_name: str,
+    license: str,
+    prog_name: str,
+    prog_flags: u64,
+    verify: bool,
+) -> XdpLoadDoc fails { XdpLoadError } {
+    let program: XdpVerdictProgram = build_verdict_program(0u64, map_slots, generation) catch {
+        XdpProgramError { msg } => fail XdpLoadError { msg: msg },
+    }
+    let placeholder: u64 = program.map_fd
+    let program_bytes: Vec<u8> = xp_program_bytes(program) catch {
+        XdpProgramError { msg } => fail XdpLoadError { msg: msg },
+    }
+    let disassembly: Vec<str> = disassemble_bpf(program.instructions) catch {
+        XdpProgramError { msg } => fail XdpLoadError { msg: msg },
+    }
+    let plan: BpfXdpLoadPlan = bpf_xdp_load_plan(
+        map_slots,
+        XP_VERDICT_VALUE_SIZE,
+        map_flags,
+        map_name,
+        true,
+        std.Vec.view_of(program_bytes),
+        .None,
+        license,
+        prog_name,
+        prog_flags,
+        0u64,
+        0u64,
+        ifindex,
+    ) catch {
+        BpfAbiError { msg } => fail XdpLoadError { msg: msg },
+    }
+    let exec: BpfExecDoc = describe_bpf_load(plan, std.Vec.view_of(program_bytes)) catch {
+        BpfExecError { msg } => fail XdpLoadError { msg: msg },
+    }
+    let fd_flow: Vec<str> = []
+    if exec.fd_flow.len() > 0u64 {
+        fd_flow.push(exec.fd_flow[0u64].clone())
+    }
+    fd_flow.push("patch map_fd into BPF_PSEUDO_MAP_FD instruction(s)")
+    for i in 1..exec.fd_flow.len() {
+        fd_flow.push(exec.fd_flow[i].clone())
+    }
+    let verification: Option<XdpVerifyResult> = .None
+    if verify {
+        let result: XdpVerifyResult = verify_verdict_program(
+            std.Vec.view_of(program_bytes),
+            XP_VERDICT_VALUE_SIZE,
+            BPF_MAXINSNS,
+            .Some(placeholder),
+        ) catch {
+            XdpVerifyError { msg, pc: _p, reason: _r } => fail XdpLoadError { msg: msg },
+        }
+        verification = .Some(result)
+    }
+    XdpLoadDoc {
+        exec: exec,
+        generation: generation,
+        map_fd_placeholder: placeholder,
+        disassembly: disassembly,
+        fd_flow: fd_flow,
+        verification: verification,
+    }
+}
+
+/// Human-readable dry-run report matching Python `format_xdp_load_lines`
+/// (the non-live branch).
+pub fn format_xdp_load_dry_run_lines(doc: XdpLoadDoc) -> str {
+    let lines: Vec<str> = []
+    let l1 = "XDP load (dry run): ifindex "
+    l1.push_u64(doc.exec.ifindex)
+    l1.push(", generation ")
+    l1.push_u64(doc.generation)
+    l1.push(", map slots ")
+    l1.push_u64(doc.exec.map_slots)
+    l1.push(" (slot mask 0x")
+    std.text.push_hex_u64(mut l1, doc.exec.slot_mask, 1u64)
+    l1.push("), value size ")
+    l1.push_u64(doc.exec.value_size)
+    lines.push(l1)
+    let l2 = "Map: "
+    l2.push(doc.exec.map_name)
+    l2.push(", type ")
+    l2.push(doc.exec.map_type_name)
+    l2.push(" (")
+    l2.push_u64(doc.exec.map_type)
+    l2.push("), max entries ")
+    l2.push_u64(doc.exec.map_slots)
+    l2.push(", bpf_attr ")
+    l2.push_u64(doc.exec.map_attr_size)
+    l2.push(" bytes")
+    lines.push(l2)
+    let l3 = "Program: "
+    l3.push(doc.exec.prog_name)
+    l3.push(", type ")
+    l3.push(doc.exec.prog_type_name)
+    l3.push(" (")
+    l3.push_u64(doc.exec.prog_type)
+    l3.push("), ")
+    l3.push_u64(doc.exec.insn_count)
+    l3.push(" instructions (")
+    l3.push_u64(doc.exec.program_size)
+    l3.push(" bytes), license ")
+    l3.push(doc.exec.license)
+    l3.push(", map_fd placeholder ")
+    l3.push_u64(doc.map_fd_placeholder)
+    l3.push(", bpf_attr ")
+    l3.push_u64(doc.exec.prog_attr_size)
+    l3.push(" bytes")
+    lines.push(l3)
+    let l4 = "Link: ifindex "
+    l4.push_u64(doc.exec.target_ifindex)
+    l4.push(", attach type ")
+    l4.push(doc.exec.attach_type_name)
+    l4.push(" (")
+    l4.push_u64(doc.exec.attach_type)
+    l4.push("), bpf_attr ")
+    l4.push_u64(doc.exec.link_attr_size)
+    l4.push(" bytes")
+    lines.push(l4)
+    let l5 = "Map fd patch: BPF_PSEUDO_MAP_FD ldimm64 ld_map immediate "
+    l5.push_u64(doc.map_fd_placeholder)
+    l5.push(" <- BPF_MAP_CREATE -> map_fd")
+    lines.push(l5)
+    lines.push("FD flow:")
+    for i in 0..doc.fd_flow.len() {
+        let f = "  "
+        f.push(doc.fd_flow[i].clone())
+        lines.push(f)
+    }
+    lines.push("Syscalls:")
+    for i in 0..doc.exec.syscalls.len() {
+        let call = "  "
+        call.push_u64(i + 1u64)
+        call.push(". ")
+        call.push(doc.exec.syscalls[i].name.clone())
+        call.push(" (")
+        call.push_u64(doc.exec.syscalls[i].command)
+        call.push("): ")
+        call.push_u64(doc.exec.syscalls[i].length)
+        call.push(" bytes -> ")
+        call.push(doc.exec.syscalls[i].result.clone())
+        lines.push(call)
+    }
+    lines.push("Disassembly (map_fd placeholder):")
+    for i in 0..doc.disassembly.len() {
+        let d = "  "
+        d.push(doc.disassembly[i].clone())
+        lines.push(d)
+    }
+    if doc.verification is .Some(result) {
+        lines.push("Verification: passed")
+        let verify_lines: Vec<str> = format_xdp_verify_lines(result, .None)
+        for i in 0..verify_lines.len() {
+            let v = "  "
+            v.push(verify_lines[i].clone())
+            lines.push(v)
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+fn xl_kv_u64(mut out: std.bytes.Bytes, indent: u64, key: str, value: u64, comma: bool) {
+    push_spaces(mut out, indent)
+    out.push_byte(34u8)
+    out.push_str(key)
+    out.push_str("\": ")
+    bpf_push_u64(mut out, value)
+    if comma {
+        out.push_str(",\n")
+    } else {
+        out.push_byte(10u8)
+    }
+}
+
+fn xl_kv_str(mut out: std.bytes.Bytes, indent: u64, key: str, value: str, comma: bool) {
+    push_spaces(mut out, indent)
+    out.push_byte(34u8)
+    out.push_str(key)
+    out.push_str("\": ")
+    bpf_push_json_string(mut out, value)
+    if comma {
+        out.push_str(",\n")
+    } else {
+        out.push_byte(10u8)
+    }
+}
+
+fn xl_push_str_array(
+    mut out: std.bytes.Bytes,
+    indent: u64,
+    values: Vec<str>,
+    comma: bool,
+) {
+    if values.len() == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..values.len() {
+            push_spaces(mut out, indent + 2u64)
+            bpf_push_json_string(mut out, values[i].clone())
+            if i + 1u64 < values.len() {
+                out.push_str(",\n")
+            } else {
+                out.push_byte(10u8)
+            }
+        }
+        push_spaces(mut out, indent)
+        out.push_byte(93u8)
+    }
+    if comma {
+        out.push_str(",\n")
+    } else {
+        out.push_byte(10u8)
+    }
+}
+
+fn xl_push_u64_array(
+    mut out: std.bytes.Bytes,
+    indent: u64,
+    values: Vec<u64>,
+    comma: bool,
+) {
+    if values.len() == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..values.len() {
+            push_spaces(mut out, indent + 2u64)
+            bpf_push_u64(mut out, values[i])
+            if i + 1u64 < values.len() {
+                out.push_str(",\n")
+            } else {
+                out.push_byte(10u8)
+            }
+        }
+        push_spaces(mut out, indent)
+        out.push_byte(93u8)
+    }
+    if comma {
+        out.push_str(",\n")
+    } else {
+        out.push_byte(10u8)
+    }
+}
+
+fn xl_push_opt_u64_array(
+    mut out: std.bytes.Bytes,
+    indent: u64,
+    values: Vec<Option<u64>>,
+    comma: bool,
+) {
+    if values.len() == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..values.len() {
+            push_spaces(mut out, indent + 2u64)
+            let item: Option<u64> = values[i]
+            if item is .Some(code) {
+                bpf_push_u64(mut out, code)
+            } else {
+                out.push_str("null")
+            }
+            if i + 1u64 < values.len() {
+                out.push_str(",\n")
+            } else {
+                out.push_byte(10u8)
+            }
+        }
+        push_spaces(mut out, indent)
+        out.push_byte(93u8)
+    }
+    if comma {
+        out.push_str(",\n")
+    } else {
+        out.push_byte(10u8)
+    }
+}
+
+fn xl_push_action_names(
+    mut out: std.bytes.Bytes,
+    indent: u64,
+    values: Vec<Option<u64>>,
+    comma: bool,
+) {
+    if values.len() == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..values.len() {
+            push_spaces(mut out, indent + 2u64)
+            let item: Option<u64> = values[i]
+            if item is .Some(code) {
+                let name: str = xdp_action_name(code)
+                bpf_push_json_string(mut out, name)
+            } else {
+                out.push_str("null")
+            }
+            if i + 1u64 < values.len() {
+                out.push_str(",\n")
+            } else {
+                out.push_byte(10u8)
+            }
+        }
+        push_spaces(mut out, indent)
+        out.push_byte(93u8)
+    }
+    if comma {
+        out.push_str(",\n")
+    } else {
+        out.push_byte(10u8)
+    }
+}
+
+/// Pretty JSON document for `firebreak xdp-load --dry-run --json`, matching
+/// Python `json.dumps(document, indent=2)` plus the trailing newline.
+pub fn render_xdp_load_json(doc: XdpLoadDoc) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n")
+    xl_kv_u64(mut out, 2u64, "ifindex", doc.exec.ifindex, true)
+    out.push_str("  \"map\": {\n")
+    xl_kv_str(mut out, 4u64, "name", doc.exec.map_name, true)
+    xl_kv_u64(mut out, 4u64, "type", doc.exec.map_type, true)
+    xl_kv_str(mut out, 4u64, "type_name", doc.exec.map_type_name, true)
+    xl_kv_u64(mut out, 4u64, "slots", doc.exec.map_slots, true)
+    xl_kv_u64(mut out, 4u64, "slot_mask", doc.exec.slot_mask, true)
+    xl_kv_u64(mut out, 4u64, "key_size", doc.exec.key_size, true)
+    xl_kv_u64(mut out, 4u64, "value_size", doc.exec.value_size, true)
+    xl_kv_u64(mut out, 4u64, "attr_size", doc.exec.map_attr_size, false)
+    out.push_str("  },\n")
+    out.push_str("  \"program\": {\n")
+    xl_kv_str(mut out, 4u64, "name", doc.exec.prog_name, true)
+    xl_kv_u64(mut out, 4u64, "type", doc.exec.prog_type, true)
+    xl_kv_str(mut out, 4u64, "type_name", doc.exec.prog_type_name, true)
+    xl_kv_u64(mut out, 4u64, "insn_count", doc.exec.insn_count, true)
+    xl_kv_u64(mut out, 4u64, "program_size", doc.exec.program_size, true)
+    xl_kv_str(mut out, 4u64, "license", doc.exec.license, true)
+    xl_kv_u64(mut out, 4u64, "license_size", doc.exec.license_size, true)
+    xl_kv_u64(mut out, 4u64, "attr_size", doc.exec.prog_attr_size, true)
+    xl_kv_u64(mut out, 4u64, "map_fd_placeholder", doc.map_fd_placeholder, true)
+    out.push_str("    \"disassembly\": ")
+    xl_push_str_array(mut out, 4u64, doc.disassembly, false)
+    out.push_str("  },\n")
+    out.push_str("  \"link\": {\n")
+    xl_kv_u64(mut out, 4u64, "target_ifindex", doc.exec.target_ifindex, true)
+    xl_kv_u64(mut out, 4u64, "attach_type", doc.exec.attach_type, true)
+    xl_kv_str(mut out, 4u64, "attach_type_name", doc.exec.attach_type_name, true)
+    xl_kv_u64(mut out, 4u64, "attr_size", doc.exec.link_attr_size, false)
+    out.push_str("  },\n")
+    out.push_str("  \"buffers\": {\n")
+    xl_kv_u64(mut out, 4u64, "insns_size", doc.exec.insns_size, true)
+    xl_kv_u64(mut out, 4u64, "license_size", doc.exec.license_size, false)
+    out.push_str("  },\n")
+    out.push_str("  \"fd_flow\": ")
+    xl_push_str_array(mut out, 2u64, doc.fd_flow, true)
+    out.push_str("  \"syscalls\": [\n")
+    for i in 0..doc.exec.syscalls.len() {
+        out.push_str("    {\n")
+        xl_kv_u64(mut out, 6u64, "command", doc.exec.syscalls[i].command, true)
+        xl_kv_str(mut out, 6u64, "name", doc.exec.syscalls[i].name.clone(), true)
+        xl_kv_u64(mut out, 6u64, "length", doc.exec.syscalls[i].length, true)
+        xl_kv_str(mut out, 6u64, "result", doc.exec.syscalls[i].result.clone(), false)
+        out.push_str("    }")
+        if i + 1u64 < doc.exec.syscalls.len() {
+            out.push_str(",\n")
+        } else {
+            out.push_byte(10u8)
+        }
+    }
+    out.push_str("  ],\n")
+    xl_kv_u64(mut out, 2u64, "generation", doc.generation, true)
+    out.push_str("  \"map_fd_patch\": {\n")
+    xl_kv_str(mut out, 4u64, "mnemonic", "ld_map", true)
+    xl_kv_str(mut out, 4u64, "encoding", "BPF_PSEUDO_MAP_FD ldimm64", true)
+    xl_kv_u64(mut out, 4u64, "placeholder", doc.map_fd_placeholder, true)
+    xl_kv_str(mut out, 4u64, "source", "BPF_MAP_CREATE -> map_fd", false)
+    out.push_str("  }")
+    if doc.verification is .Some(result) {
+        out.push_str(",\n  \"verification\": {\n")
+        out.push_str("    \"verified\": true,\n")
+        xl_kv_u64(mut out, 4u64, "insn_count", result.insn_count, true)
+        xl_kv_u64(mut out, 4u64, "program_size", result.insn_count * 8u64, true)
+        xl_kv_u64(mut out, 4u64, "value_size", result.value_size, true)
+        xl_kv_u64(mut out, 4u64, "max_insns", result.max_insns, true)
+        xl_kv_u64(mut out, 4u64, "reachable_insn_count", result.reachable_insns.len(), true)
+        out.push_str("    \"reachable_insns\": ")
+        xl_push_u64_array(mut out, 4u64, result.reachable_insns, true)
+        xl_kv_u64(mut out, 4u64, "unreachable_insn_count", result.unreachable_insns.len(), true)
+        out.push_str("    \"unreachable_insns\": ")
+        xl_push_u64_array(mut out, 4u64, result.unreachable_insns, true)
+        xl_kv_u64(mut out, 4u64, "exit_count", result.exit_pcs.len(), true)
+        out.push_str("    \"exit_pcs\": ")
+        xl_push_u64_array(mut out, 4u64, result.exit_pcs, true)
+        out.push_str("    \"exit_actions\": ")
+        xl_push_opt_u64_array(mut out, 4u64, result.exit_actions, true)
+        out.push_str("    \"exit_action_names\": ")
+        xl_push_action_names(mut out, 4u64, result.exit_actions, true)
+        out.push_str("    \"helper_calls\": ")
+        xl_push_u64_array(mut out, 4u64, result.helper_calls, true)
+        out.push_str("    \"map_fds\": ")
+        xl_push_u64_array(mut out, 4u64, result.map_fds, true)
+        xl_kv_u64(mut out, 4u64, "stack_bytes", result.stack_bytes, false)
+        out.push_str("  }\n")
+    } else {
+        out.push_str("\n")
+    }
+    out.push_str("}\n")
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}
+
+/// `firebreak xdp-load` command entry point (dry-run planner port).
+pub fn run_xdp_load(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env } fails { CliError } {
+    let argv: Vec<str> = xa_normalize_args(args)
+    let ifindex: u64 = 1u64
+    let map_slots: u64 = 256u64
+    let generation: u64 = 0u64
+    let map_flags: u64 = 0u64
+    let map_name: str = "firebreak_vmap"
+    let license: str = "GPL"
+    let prog_name: str = "firebreak_xdp"
+    let prog_flags: u64 = 0u64
+    let verify: bool = false
+    let dry_run: bool = false
+    let want_json: bool = false
+    let i: u64 = 1u64
+    while i < argv.len() {
+        let arg: str = argv[i]
+        if arg == "--json" {
+            want_json = true
+            i += 1u64
+        } else if arg == "--dry-run" {
+            dry_run = true
+            i += 1u64
+        } else if arg == "--verify" {
+            verify = true
+            i += 1u64
+        } else if arg == "--ifindex" {
+            if i + 1u64 >= argv.len() {
+                fail CliError { msg: "argument --ifindex: expected one argument", code: 2u8 }
+            }
+            ifindex = xa_parse_or_fail("--ifindex", argv[i + 1u64], true)?
+            i += 2u64
+        } else if arg == "--map-slots" {
+            if i + 1u64 >= argv.len() {
+                fail CliError { msg: "argument --map-slots: expected one argument", code: 2u8 }
+            }
+            map_slots = xa_parse_or_fail("--map-slots", argv[i + 1u64], true)?
+            i += 2u64
+        } else if arg == "--generation" {
+            if i + 1u64 >= argv.len() {
+                fail CliError { msg: "argument --generation: expected one argument", code: 2u8 }
+            }
+            generation = xa_parse_or_fail("--generation", argv[i + 1u64], false)?
+            i += 2u64
+        } else if arg == "--map-flags" {
+            if i + 1u64 >= argv.len() {
+                fail CliError { msg: "argument --map-flags: expected one argument", code: 2u8 }
+            }
+            map_flags = bpf_parse_map_flags(argv[i + 1u64]) catch {
+                BpfAbiError { msg } => fail CliError { msg: "argument --map-flags: ${msg}", code: 2u8 },
+            }
+            i += 2u64
+        } else if arg == "--map-name" {
+            if i + 1u64 >= argv.len() {
+                fail CliError { msg: "argument --map-name: expected one argument", code: 2u8 }
+            }
+            map_name = argv[i + 1u64].clone()
+            i += 2u64
+        } else if arg == "--license" {
+            if i + 1u64 >= argv.len() {
+                fail CliError { msg: "argument --license: expected one argument", code: 2u8 }
+            }
+            license = argv[i + 1u64].clone()
+            i += 2u64
+        } else if arg == "--prog-name" {
+            if i + 1u64 >= argv.len() {
+                fail CliError { msg: "argument --prog-name: expected one argument", code: 2u8 }
+            }
+            prog_name = argv[i + 1u64].clone()
+            i += 2u64
+        } else if arg == "--prog-flags" {
+            if i + 1u64 >= argv.len() {
+                fail CliError { msg: "argument --prog-flags: expected one argument", code: 2u8 }
+            }
+            prog_flags = bpf_parse_prog_flags(argv[i + 1u64]) catch {
+                BpfAbiError { msg } => fail CliError { msg: "argument --prog-flags: ${msg}", code: 2u8 },
+            }
+            i += 2u64
+        } else {
+            fail CliError { msg: "unrecognized arguments: ${arg}", code: 2u8 }
+        }
+    }
+    let doc: XdpLoadDoc = describe_xdp_program_load(
+        ifindex,
+        map_slots,
+        generation,
+        map_flags,
+        map_name,
+        license,
+        prog_name,
+        prog_flags,
+        verify,
+    ) catch {
+        XdpLoadError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    if !dry_run {
+        if std.sys.host_is_windows() {
+            fail CliError {
+                msg: "bpf() syscalls require Linux, this host is 'win32'; use a simulated syscall callable or --dry-run",
+                code: 2u8,
+            }
+        }
+        fail CliError {
+            msg: "live XDP program load is not ported to Blood yet; use --dry-run",
+            code: 2u8,
+        }
+    }
+    if want_json {
+        let text: str = render_xdp_load_json(doc)
+        write_stdout(text)?
+    } else {
+        let text: str = format_xdp_load_dry_run_lines(doc)
+        write_stdout("${text}\n")?
+    }
+    0u8
+}

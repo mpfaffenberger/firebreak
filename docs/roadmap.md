@@ -400,6 +400,12 @@ follow-ups.
       `XDP_STATISTICS`/`XDP_OPTIONS` queries, text and `--json` output) with
       Python differential fixtures and in-memory Blood tests; real AF_XDP
       syscalls stay Python-only.
+- [x] `firebreak xdp-load --dry-run` XDP verdict program load planner in
+      `blood/xdpload.blood` (`build_program_load` template + `BpfXdpLoadPlan`,
+      `describe_xdp_program_load` with inserted map-fd patch fd-flow step,
+      disassembly, `map_fd_patch` record and optional verifier summary,
+      text/`--json` output) with Python differential fixtures and in-memory
+      Blood tests; live `bpf()` loading stays Python-only.
 - [ ] Live-path telemetry exports (`--prometheus`/`--dashboard`/`--otlp-file`/
       `--serve`), `ingest --serve` / `--engine gpu` / threaded pipeline,
       executor models and the GPU batch path.

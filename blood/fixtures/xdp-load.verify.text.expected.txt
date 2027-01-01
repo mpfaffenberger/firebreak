@@ -1,0 +1,46 @@
+XDP load (dry run): ifindex 2, generation 1, map slots 64 (slot mask 0x3f), value size 16
+Map: firebreak_vmap, type BPF_MAP_TYPE_ARRAY (2), max entries 64, bpf_attr 72 bytes
+Program: firebreak_xdp, type BPF_PROG_TYPE_XDP (6), 23 instructions (184 bytes), license GPL, map_fd placeholder 0, bpf_attr 72 bytes
+Link: ifindex 2, attach type BPF_XDP (37), bpf_attr 16 bytes
+Map fd patch: BPF_PSEUDO_MAP_FD ldimm64 ld_map immediate 0 <- BPF_MAP_CREATE -> map_fd
+FD flow:
+  BPF_MAP_CREATE -> map_fd
+  patch map_fd into BPF_PSEUDO_MAP_FD instruction(s)
+  BPF_PROG_LOAD(insns, license) -> prog_fd
+  BPF_LINK_CREATE(prog_fd, ifindex) -> link_fd
+Syscalls:
+  1. BPF_MAP_CREATE (0): 72 bytes -> map_fd
+  2. BPF_PROG_LOAD (5): 72 bytes -> prog_fd
+  3. BPF_LINK_CREATE (28): 16 bytes -> link_fd
+Disassembly (map_fd placeholder):
+  0000: jeq r1, 0, 0019
+  0001: ldxw r6, [r1+8]
+  0002: mov64 r7, 1
+  0003: mov64 r2, r6
+  0004: and64 r2, 63
+  0005: stxw [r10-4], r2
+  0006: ld_map r1, 0
+  0008: mov64 r2, r10
+  0009: add64 r2, -4
+  0010: call map_lookup
+  0011: jeq r0, 0, 0019
+  0012: mov64 r9, r0
+  0013: ldxw r3, [r9+4]
+  0014: jne r3, r6, 0019
+  0015: ldxw r3, [r9+8]
+  0016: jne r3, r7, 0019
+  0017: ldxw r3, [r9]
+  0018: jeq r3, 2, 0021
+  0019: mov64 r0, 1
+  0020: exit
+  0021: mov64 r0, 2
+  0022: exit
+Verification: passed
+  XDP program verified: 23 instructions (184 bytes), map value 16 bytes
+    reachable instructions: 23 of 23
+    exits: 2
+      pc 0020 -> XDP_DROP (1)
+      pc 0022 -> XDP_PASS (2)
+    helper calls: map_lookup at pc 0010
+    map fds: 0
+    stack bytes initialized: 4

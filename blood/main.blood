@@ -266,7 +266,8 @@ fn usage() needs { std.sys.Stdio } {
        firebreak xdp-config [--ifindex N] [--queue N] [--chunk-size N] [--chunks N] [--headroom N] [--rx-ring-size N] [--tx-ring-size N] [--umem-addr ADDR] [--page-size N] [--bind-flags FLAGS] [--shared-umem-fd FD] [--umem-flags FLAGS] [--tx-metadata-len N] [--umem-reg-version 1|2] [--json]
        firebreak xdp-program [--map-fd FD] [--map-slots N] [--generation N] [--output FILE] [--json]
        firebreak xdp-exec --dry-run [--ifindex N] [--queue N] [--chunk-size N] [--chunks N] [--headroom N] [--rx-ring-size N] [--tx-ring-size N] [--umem-addr ADDR] [--page-size N] [--bind-flags FLAGS] [--shared-umem-fd FD] [--umem-flags FLAGS] [--tx-metadata-len N] [--umem-reg-version 1|2] [--query-statistics] [--query-options] [--json]
-       firebreak xdp-verify [--program FILE] [--map-fd FD] [--map-slots N] [--generation N] [--expect-map-fd FD] [--value-size N] [--max-insns N] [--allow-return LIST] [--json]"
+       firebreak xdp-verify [--program FILE] [--map-fd FD] [--map-slots N] [--generation N] [--expect-map-fd FD] [--value-size N] [--max-insns N] [--allow-return LIST] [--json]
+       firebreak xdp-load [--ifindex N] [--map-slots N] [--generation N] [--map-flags FLAGS] [--map-name NAME] [--license TEXT] [--prog-name NAME] [--prog-flags FLAGS] [--dry-run] [--verify] [--json]"
     )
 }
 
@@ -2942,6 +2943,9 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, s
     }
     if args[0] == "xdp-verify" {
         return run_xdp_verify(args)?
+    }
+    if args[0] == "xdp-load" {
+        return run_xdp_load(args)?
     }
     if args[0] != "pcap" {
         usage()

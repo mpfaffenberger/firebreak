@@ -1,0 +1,91 @@
+{
+  "ifindex": 1,
+  "map": {
+    "name": "firebreak_vmap",
+    "type": 2,
+    "type_name": "BPF_MAP_TYPE_ARRAY",
+    "slots": 256,
+    "slot_mask": 255,
+    "key_size": 4,
+    "value_size": 16,
+    "attr_size": 72
+  },
+  "program": {
+    "name": "firebreak_xdp",
+    "type": 6,
+    "type_name": "BPF_PROG_TYPE_XDP",
+    "insn_count": 23,
+    "program_size": 184,
+    "license": "GPL",
+    "license_size": 4,
+    "attr_size": 72,
+    "map_fd_placeholder": 0,
+    "disassembly": [
+      "0000: jeq r1, 0, 0019",
+      "0001: ldxw r6, [r1+8]",
+      "0002: mov64 r7, 0",
+      "0003: mov64 r2, r6",
+      "0004: and64 r2, 255",
+      "0005: stxw [r10-4], r2",
+      "0006: ld_map r1, 0",
+      "0008: mov64 r2, r10",
+      "0009: add64 r2, -4",
+      "0010: call map_lookup",
+      "0011: jeq r0, 0, 0019",
+      "0012: mov64 r9, r0",
+      "0013: ldxw r3, [r9+4]",
+      "0014: jne r3, r6, 0019",
+      "0015: ldxw r3, [r9+8]",
+      "0016: jne r3, r7, 0019",
+      "0017: ldxw r3, [r9]",
+      "0018: jeq r3, 2, 0021",
+      "0019: mov64 r0, 1",
+      "0020: exit",
+      "0021: mov64 r0, 2",
+      "0022: exit"
+    ]
+  },
+  "link": {
+    "target_ifindex": 1,
+    "attach_type": 37,
+    "attach_type_name": "BPF_XDP",
+    "attr_size": 16
+  },
+  "buffers": {
+    "insns_size": 184,
+    "license_size": 4
+  },
+  "fd_flow": [
+    "BPF_MAP_CREATE -> map_fd",
+    "patch map_fd into BPF_PSEUDO_MAP_FD instruction(s)",
+    "BPF_PROG_LOAD(insns, license) -> prog_fd",
+    "BPF_LINK_CREATE(prog_fd, ifindex) -> link_fd"
+  ],
+  "syscalls": [
+    {
+      "command": 0,
+      "name": "BPF_MAP_CREATE",
+      "length": 72,
+      "result": "map_fd"
+    },
+    {
+      "command": 5,
+      "name": "BPF_PROG_LOAD",
+      "length": 72,
+      "result": "prog_fd"
+    },
+    {
+      "command": 28,
+      "name": "BPF_LINK_CREATE",
+      "length": 16,
+      "result": "link_fd"
+    }
+  ],
+  "generation": 0,
+  "map_fd_patch": {
+    "mnemonic": "ld_map",
+    "encoding": "BPF_PSEUDO_MAP_FD ldimm64",
+    "placeholder": 0,
+    "source": "BPF_MAP_CREATE -> map_fd"
+  }
+}
