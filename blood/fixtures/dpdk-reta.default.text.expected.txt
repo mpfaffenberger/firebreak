@@ -1,0 +1,5 @@
+DPDK RSS RETA update: port 0, 2 RX queue(s), reta_size 128 (2 group(s), 272 bytes)
+queue counts: 0=64, 1=64
+call: rte_eth_dev_rss_reta_update(port_id=0, reta_conf=<272 bytes>, reta_size=128)
+group 0: mask=0xffffffffffffffff 0:32 1:32
+group 1: mask=0xffffffffffffffff 0:32 1:32

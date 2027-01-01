@@ -1,0 +1,529 @@
+namespace firebreak
+
+priv fn rtx_default_error(rx_queues: u64, reta_size: u64) -> str {
+    try {
+        let _entries = default_reta(rx_queues, reta_size)?
+        "<no error>"
+    } catch {
+        DpdkRetaError { msg } => msg.clone(),
+    }
+}
+
+priv fn rtx_weighted_error(rx_queues: u64, weights: [i64], reta_size: u64) -> str {
+    try {
+        let _entries = weighted_reta(rx_queues, weights, reta_size)?
+        "<no error>"
+    } catch {
+        DpdkRetaError { msg } => msg.clone(),
+    }
+}
+
+priv fn rtx_masks_error(reta_size: u64) -> str {
+    try {
+        let _masks = table_masks(reta_size)?
+        "<no error>"
+    } catch {
+        DpdkRetaError { msg } => msg.clone(),
+    }
+}
+
+priv fn rtx_group_error(entries: [i64]) -> str {
+    try {
+        let _group = new_reta_group(1u64, entries)?
+        "<no error>"
+    } catch {
+        DpdkRetaError { msg } => msg.clone(),
+    }
+}
+
+priv fn rtx_encode_error(groups: [RetaGroup]) -> str {
+    try {
+        let _payload = encode_reta_conf(groups)?
+        "<no error>"
+    } catch {
+        DpdkRetaError { msg } => msg.clone(),
+    }
+}
+
+priv fn rtx_decode_error(data: [u8]) -> str {
+    try {
+        let _groups = decode_reta_conf(data)?
+        "<no error>"
+    } catch {
+        DpdkRetaError { msg } => msg.clone(),
+    }
+}
+
+priv fn rtx_pack_error(entries: [u64], rx_queues: Option<u64>, masks: Option<Vec<u64>>) -> str {
+    try {
+        let _groups = pack_reta_groups(entries, rx_queues, masks)?
+        "<no error>"
+    } catch {
+        DpdkRetaError { msg } => msg.clone(),
+    }
+}
+
+priv fn rtx_plan_error(
+    port: u64,
+    rx_queues: u64,
+    reta_size: u64,
+    entries: Option<Vec<i64>>,
+    weights: Option<Vec<i64>>,
+    masks: Option<Vec<u64>>,
+) -> str {
+    try {
+        let _plan = new_dpdk_reta_plan(
+            port, rx_queues, reta_size, entries, weights, masks
+        )?
+        "<no error>"
+    } catch {
+        DpdkRetaError { msg } => msg.clone(),
+    }
+}
+
+priv fn rtx_cli_error(value: str, flag: str, positive: bool) -> str {
+    try {
+        let _parsed = reta_parse_flag_int(value, flag, positive)?
+        "<no error>"
+    } catch {
+        CliError { msg, code: _code } => msg.clone(),
+    }
+}
+
+priv fn rtx_list_error(value: str, flag: str) -> str {
+    try {
+        let _parsed = reta_parse_int_list(value, flag)?
+        "<no error>"
+    } catch {
+        CliError { msg, code: _code } => msg.clone(),
+    }
+}
+
+test "dpdkreta default round robin and validation" {
+    let d = default_reta(3u64, 8u64)?
+    assert d.len() == 8u64
+    assert d[0] == 0u64
+    assert d[1] == 1u64
+    assert d[2] == 2u64
+    assert d[3] == 0u64
+    assert d[4] == 1u64
+    assert d[5] == 2u64
+    assert d[6] == 0u64
+    assert d[7] == 1u64
+    let full = default_reta(2u64, 128u64)?
+    assert full.len() == 128u64
+    assert full[127] == 1u64
+    assert rtx_default_error(0u64, 128u64).contains("between 1 and 64")
+    assert rtx_default_error(65u64, 128u64).contains("between 1 and 64")
+    assert rtx_default_error(2u64, 0u64).contains("between 1 and 512")
+    assert rtx_default_error(2u64, 1024u64).contains("between 1 and 512")
+    assert rtx_default_error(2u64, 3u64).contains("power of two")
+}
+
+test "dpdkreta weighted smooth round robin" {
+    let w1: Vec<i64> = []
+    w1.push(3i64)
+    w1.push(1i64)
+    let d = weighted_reta(2u64, std.Vec.view_of(w1), 8u64)?
+    assert d[0] == 0u64
+    assert d[1] == 0u64
+    assert d[2] == 1u64
+    assert d[3] == 0u64
+    assert d[4] == 0u64
+    assert d[5] == 0u64
+    assert d[6] == 1u64
+    assert d[7] == 0u64
+    let big = weighted_reta(2u64, std.Vec.view_of(w1), 128u64)?
+    let c0: u64 = 0
+    let c1: u64 = 0
+    for i in 0..big.len() {
+        if big[i] == 0u64 {
+            c0 += 1u64
+        } else {
+            c1 += 1u64
+        }
+    }
+    assert c0 == 96u64
+    assert c1 == 32u64
+    let w2: Vec<i64> = []
+    w2.push(3i64)
+    w2.push(2i64)
+    w2.push(2i64)
+    w2.push(1i64)
+    let four = weighted_reta(4u64, std.Vec.view_of(w2), 16u64)?
+    let counts: Vec<u64> = Vec.filled<u64>(4u64, 0)
+    for i in 0..four.len() {
+        counts[four[i]] += 1u64
+    }
+    assert counts[0] == 6u64
+    assert counts[1] == 4u64
+    assert counts[2] == 4u64
+    assert counts[3] == 2u64
+    let w3: Vec<i64> = []
+    w3.push(1i64)
+    w3.push(1i64)
+    w3.push(1i64)
+    w3.push(1i64)
+    let even = weighted_reta(4u64, std.Vec.view_of(w3), 8u64)?
+    assert even[0] == 0u64
+    assert even[1] == 1u64
+    assert even[2] == 2u64
+    assert even[3] == 3u64
+    assert even[4] == 0u64
+    assert even[7] == 3u64
+    let w4: Vec<i64> = []
+    w4.push(1i64)
+    w4.push(0i64)
+    w4.push(0i64)
+    let single = weighted_reta(3u64, std.Vec.view_of(w4), 8u64)?
+    for i in 0..single.len() {
+        assert single[i] == 0u64
+    }
+    let w5: Vec<i64> = []
+    w5.push(0i64)
+    w5.push(3i64)
+    w5.push(1i64)
+    let skip = weighted_reta(3u64, std.Vec.view_of(w5), 8u64)?
+    let s0: u64 = 0
+    let s1: u64 = 0
+    let s2: u64 = 0
+    for i in 0..skip.len() {
+        if skip[i] == 0u64 {
+            s0 += 1u64
+        }
+        if skip[i] == 1u64 {
+            s1 += 1u64
+        }
+        if skip[i] == 2u64 {
+            s2 += 1u64
+        }
+    }
+    assert s0 == 0u64
+    assert s1 == 6u64
+    assert s2 == 2u64
+}
+
+test "dpdkreta weighted validation" {
+    let bad: Vec<i64> = []
+    bad.push(1i64)
+    assert rtx_weighted_error(2u64, std.Vec.view_of(bad), 8u64).contains("one value per RX queue")
+    let neg: Vec<i64> = []
+    neg.push(2i64)
+    neg.push(-1i64)
+    assert rtx_weighted_error(2u64, std.Vec.view_of(neg), 8u64).contains("not be negative")
+    let zero: Vec<i64> = []
+    zero.push(0i64)
+    zero.push(0i64)
+    assert rtx_weighted_error(2u64, std.Vec.view_of(zero), 8u64).contains("sum to at least 1")
+    let ok: Vec<i64> = []
+    ok.push(1i64)
+    ok.push(1i64)
+    assert rtx_weighted_error(2u64, std.Vec.view_of(ok), 10u64).contains("power of two")
+}
+
+test "dpdkreta table masks" {
+    let m1 = table_masks(1u64)?
+    assert m1[0] == 1u64
+    let m32 = table_masks(32u64)?
+    assert m32[0] == 4294967295u64
+    let m64 = table_masks(64u64)?
+    assert m64[0] == RETA_MASK_ALL
+    let m128 = table_masks(128u64)?
+    assert m128.len() == 2u64
+    assert m128[0] == RETA_MASK_ALL
+    assert m128[1] == RETA_MASK_ALL
+    let m512 = table_masks(512u64)?
+    assert m512.len() == 8u64
+    for i in 0..m512.len() {
+        assert m512[i] == RETA_MASK_ALL
+    }
+    assert rtx_masks_error(65u64).contains("power of two")
+}
+
+test "dpdkreta group packing and layout" {
+    let values: Vec<i64> = Vec.with_capacity<i64>(64u64)
+    for i in 0..64u64 {
+        values.push(i.to_i64())
+    }
+    let group = new_reta_group(0x0102030405060708u64, std.Vec.view_of(values))?
+    assert group.mask == 0x0102030405060708u64
+    assert group.entries[0] == 0u16
+    assert group.entries[63] == 63u16
+    let groups: Vec<RetaGroup> = []
+    groups.push(group)
+    let payload = encode_reta_conf(std.Vec.view_of(groups))?
+    assert payload.len() == 136u64
+    assert payload.len() == RETA_ENTRY64_SIZE
+    let hex = std.enc.hex_str(std.Vec.view_of(payload))
+    assert hex.starts_with("080706050403020100000100")
+    assert hex.ends_with("3f00")
+    let decoded = decode_reta_conf(std.Vec.view_of(payload))?
+    assert decoded.len() == 1u64
+    assert decoded[0].mask == 0x0102030405060708u64
+    assert decoded[0].entries[0] == 0u16
+    assert decoded[0].entries[63] == 63u16
+    let short: Vec<i64> = Vec.with_capacity<i64>(63u64)
+    for i in 0..63u64 {
+        short.push(i.to_i64())
+    }
+    assert rtx_group_error(std.Vec.view_of(short)).contains("needs 64 entries")
+    let bad: Vec<i64> = []
+    for i in 0..64u64 {
+        bad.push(0i64)
+    }
+    bad[0] = -1i64
+    assert rtx_group_error(std.Vec.view_of(bad)).contains("16 bits")
+    bad[0] = 65536i64
+    assert rtx_group_error(std.Vec.view_of(bad)).contains("16 bits")
+}
+
+test "dpdkreta encode decode round trip" {
+    let entries = default_reta(3u64, 128u64)?
+    let groups = pack_reta_groups(std.Vec.view_of(entries), .Some(3u64), .None)?
+    let payload = encode_reta_conf(groups)?
+    assert payload.len() == 272u64
+    let decoded = decode_reta_conf(std.Vec.view_of(payload))?
+    assert decoded.len() == 2u64
+    assert decoded[0].mask == RETA_MASK_ALL
+    assert decoded[1].mask == RETA_MASK_ALL
+    assert decoded[0].entries[0] == 0u16
+    assert decoded[0].entries[1] == 1u16
+    assert decoded[0].entries[2] == 2u16
+    assert decoded[0].entries[3] == 0u16
+    assert decoded[1].entries[0] == 1u16
+    let partial: Vec<u64> = []
+    partial.push(0u64)
+    partial.push(1u64)
+    partial.push(1u64)
+    partial.push(0u64)
+    let pg = pack_reta_groups(std.Vec.view_of(partial), .Some(2u64), .None)?
+    let pbytes = encode_reta_conf(pg)?
+    assert pbytes.len() == 136u64
+    let pdec = decode_reta_conf(std.Vec.view_of(pbytes))?
+    assert pdec[0].mask == 15u64
+    assert pdec[0].entries[0] == 0u16
+    assert pdec[0].entries[1] == 1u16
+    assert pdec[0].entries[2] == 1u16
+    assert pdec[0].entries[3] == 0u16
+    assert pdec[0].entries[4] == 0u16
+    assert pdec[0].entries[63] == 0u16
+}
+
+test "dpdkreta partial masks pack and decode" {
+    let entries = default_reta(2u64, 128u64)?
+    let masks: Vec<u64> = []
+    masks.push(1u64)
+    masks.push(2u64)
+    let groups = pack_reta_groups(std.Vec.view_of(entries), .Some(2u64), .Some(masks))?
+    let payload = encode_reta_conf(groups)?
+    let decoded = decode_reta_conf(std.Vec.view_of(payload))?
+    assert decoded[0].mask == 1u64
+    assert decoded[1].mask == 2u64
+    assert decoded[1].entries[0] == entries[64].to_u16()
+    assert decoded[1].entries[1] == entries[65].to_u16()
+}
+
+test "dpdkreta encode and decode validation" {
+    let none: Vec<RetaGroup> = []
+    assert rtx_encode_error(std.Vec.view_of(none)).contains("at least one")
+    let empty: Vec<u8> = []
+    assert rtx_decode_error(std.Vec.view_of(empty)).contains("not be empty")
+    let short = Vec.filled<u8>(135u64, 0u8)
+    assert rtx_decode_error(std.Vec.view_of(short)).contains("multiple of 136")
+    let odd = Vec.filled<u8>(200u64, 0u8)
+    assert rtx_decode_error(std.Vec.view_of(odd)).contains("multiple of 136")
+    let zero_payload = Vec.filled<u8>(136u64, 0u8)
+    let decoded = decode_reta_conf(std.Vec.view_of(zero_payload))?
+    assert decoded[0].mask == 0u64
+    assert decoded[0].entries[0] == 0u16
+    assert decoded[0].entries[63] == 0u16
+}
+
+test "dpdkreta pack validation" {
+    let odd: Vec<u64> = []
+    odd.push(0u64)
+    odd.push(1u64)
+    odd.push(0u64)
+    assert rtx_pack_error(std.Vec.view_of(odd), .None, .None).contains("power of two")
+    let badq: Vec<u64> = []
+    badq.push(0u64)
+    badq.push(2u64)
+    assert rtx_pack_error(std.Vec.view_of(badq), .Some(2u64), .None).contains("outside 0")
+    let two: Vec<u64> = []
+    two.push(0u64)
+    two.push(1u64)
+    assert rtx_pack_error(std.Vec.view_of(two), .Some(0u64), .None).contains("between 1 and 64")
+    let big: Vec<u64> = []
+    big.push(0u64)
+    big.push(65536u64)
+    assert rtx_pack_error(std.Vec.view_of(big), .None, .None).contains("16 bits")
+    let entries = default_reta(2u64, 128u64)?
+    let one_mask: Vec<u64> = []
+    one_mask.push(1u64)
+    assert rtx_pack_error(std.Vec.view_of(entries), .None, .Some(one_mask)).contains("group mask")
+    let partial: Vec<u64> = []
+    partial.push(0u64)
+    partial.push(1u64)
+    partial.push(0u64)
+    partial.push(1u64)
+    let beyond: Vec<u64> = []
+    beyond.push(32u64)
+    assert rtx_pack_error(std.Vec.view_of(partial), .None, .Some(beyond)).contains("beyond the 4-entry")
+    let zero_mask: Vec<u64> = []
+    zero_mask.push(0u64)
+    assert rtx_pack_error(std.Vec.view_of(partial), .None, .Some(zero_mask)).contains("at least one entry")
+}
+
+test "dpdkreta plan defaults and rendering" {
+    let plan = new_dpdk_reta_plan(0u64, 2u64, 128u64, .None, .None, .None)?
+    assert plan.port_id == 0u64
+    assert plan.rx_queues == 2u64
+    assert plan.reta_size == 128u64
+    assert !plan.has_weights
+    assert !plan.has_masks
+    let counts = reta_plan_queue_counts(plan.entries, plan.rx_queues)
+    assert counts.len() == 2u64
+    assert counts[0] == 64u64
+    assert counts[1] == 64u64
+    let groups = reta_plan_groups(clone_dpdk_reta_plan(plan))?
+    assert groups.len() == 2u64
+    let payload = encode_reta_conf(groups)?
+    assert payload.len() == 272u64
+    let text = render_dpdk_reta_text(clone_dpdk_reta_plan(plan))?
+    assert text.contains("DPDK RSS RETA update: port 0, 2 RX queue(s), reta_size 128 (2 group(s), 272 bytes)")
+    assert text.contains("queue counts: 0=64, 1=64")
+    assert text.contains("call: rte_eth_dev_rss_reta_update(port_id=0, reta_conf=<272 bytes>, reta_size=128)")
+    assert text.contains("group 0: mask=0xffffffffffffffff 0:32 1:32")
+    let json = render_dpdk_reta_json(plan)?
+    assert json.contains("\"port_id\": 0")
+    assert json.contains("\"weights\": null")
+    assert json.contains("\"masks\": null")
+    assert json.contains("\"mask\": \"0xffffffffffffffff\"")
+    assert json.contains("\"payload_bytes\": 272")
+    assert json.contains("\"description\": \"program 128 RSS redirection entries across 2 RX queues on port 0\"")
+    assert json.ends_with("}\n}")
+}
+
+test "dpdkreta plan entries weights and masks" {
+    let entries: Vec<i64> = []
+    for i in 0..16u64 {
+        entries.push((i % 4u64).to_i64())
+    }
+    let plan = new_dpdk_reta_plan(3u64, 4u64, 16u64, .Some(entries), .None, .None)?
+    let counts = reta_plan_queue_counts(plan.entries, plan.rx_queues)
+    assert counts[0] == 4u64
+    assert counts[1] == 4u64
+    assert counts[2] == 4u64
+    assert counts[3] == 4u64
+    let text = render_dpdk_reta_text(plan)?
+    assert text.contains("port 3, 4 RX queue(s), reta_size 16 (1 group(s), 136 bytes)")
+    assert text.contains("group 0: mask=0x000000000000ffff 0:4 1:4 2:4 3:4")
+    let weights: Vec<i64> = []
+    weights.push(3i64)
+    weights.push(1i64)
+    let wplan = new_dpdk_reta_plan(0u64, 2u64, 16u64, .None, .Some(weights), .None)?
+    assert wplan.has_weights
+    assert wplan.weights[0] == 3i64
+    assert wplan.weights[1] == 1i64
+    let wcounts = reta_plan_queue_counts(wplan.entries, wplan.rx_queues)
+    assert wcounts[0] == 12u64
+    assert wcounts[1] == 4u64
+    let json = render_dpdk_reta_json(wplan)?
+    assert json.contains("\"weights\": [\n    3,\n    1\n  ]")
+    let masks: Vec<u64> = []
+    masks.push(1u64)
+    masks.push(0x8000000000000000u64)
+    let mplan = new_dpdk_reta_plan(0u64, 2u64, 128u64, .None, .None, .Some(masks))?
+    assert mplan.has_masks
+    assert mplan.masks[0] == 1u64
+    let mjson = render_dpdk_reta_json(mplan)?
+    assert mjson.contains("\"masks\": [\n    1,\n    9223372036854775808\n  ]")
+    assert mjson.contains("\"mask\": \"0x8000000000000000\"")
+    let masks2: Vec<u64> = []
+    masks2.push(1u64)
+    masks2.push(0x8000000000000000u64)
+    let mtext = render_dpdk_reta_text(new_dpdk_reta_plan(0u64, 2u64, 128u64, .None, .None, .Some(masks2))?)?
+    assert mtext.contains("group 1: mask=0x8000000000000000 1:1")
+}
+
+test "dpdkreta plan validation" {
+    assert rtx_plan_error(32u64, 2u64, 128u64, .None, .None, .None).contains("port_id must be below 32")
+    assert rtx_plan_error(0u64, 65u64, 128u64, .None, .None, .None).contains("rx_queues must be between")
+    assert rtx_plan_error(0u64, 0u64, 128u64, .None, .None, .None).contains("rx_queues must be between")
+    assert rtx_plan_error(0u64, 2u64, 100u64, .None, .None, .None).contains("power of two")
+    assert rtx_plan_error(0u64, 2u64, 1024u64, .None, .None, .None).contains("between 1 and 512")
+    let short: Vec<i64> = []
+    short.push(0i64)
+    short.push(1i64)
+    assert rtx_plan_error(0u64, 2u64, 8u64, .Some(short), .None, .None).contains("RETA must have 8 entries")
+    let bad_entry: Vec<i64> = []
+    bad_entry.push(0i64)
+    bad_entry.push(2i64)
+    assert rtx_plan_error(0u64, 2u64, 2u64, .Some(bad_entry), .None, .None).contains("outside 0..1")
+    let bad_weight: Vec<i64> = []
+    bad_weight.push(1i64)
+    bad_weight.push(1i64)
+    bad_weight.push(1i64)
+    assert rtx_plan_error(0u64, 2u64, 8u64, .None, .Some(bad_weight), .None).contains("one value per RX queue")
+    let neg_weight: Vec<i64> = []
+    neg_weight.push(2i64)
+    neg_weight.push(-1i64)
+    assert rtx_plan_error(0u64, 2u64, 8u64, .None, .Some(neg_weight), .None).contains("not be negative")
+    let e4: Vec<i64> = []
+    e4.push(0i64)
+    e4.push(1i64)
+    e4.push(0i64)
+    e4.push(1i64)
+    let w2: Vec<i64> = []
+    w2.push(1i64)
+    w2.push(1i64)
+    assert rtx_plan_error(0u64, 2u64, 4u64, .Some(e4), .Some(w2), .None).contains("either entries or weights")
+    let one_mask: Vec<u64> = []
+    one_mask.push(1u64)
+    assert rtx_plan_error(0u64, 2u64, 128u64, .None, .None, .Some(one_mask)).contains("group mask")
+    let beyond: Vec<u64> = []
+    beyond.push(256u64)
+    assert rtx_plan_error(0u64, 2u64, 8u64, .None, .None, .Some(beyond)).contains("beyond the 8-entry")
+    let zero_mask: Vec<u64> = []
+    zero_mask.push(0u64)
+    assert rtx_plan_error(0u64, 2u64, 8u64, .None, .None, .Some(zero_mask)).contains("at least one entry")
+}
+
+test "dpdkreta cli argument parsing" {
+    assert reta_parse_flag_int("5", "--port", false)? == 5u64
+    assert reta_parse_flag_int("+7", "--port", false)? == 7u64
+    assert reta_parse_flag_int("-0", "--port", false)? == 0u64
+    assert reta_parse_flag_int(" 12 ", "--rx-queues", true)? == 12u64
+    assert rtx_cli_error("-1", "--port", false).contains("non-negative integer")
+    assert rtx_cli_error("-0", "--rx-queues", true).contains("positive integer")
+    assert rtx_cli_error("0", "--rx-queues", true).contains("positive integer")
+    assert rtx_cli_error("x", "--port", false).contains("got 'x'")
+    let list = reta_parse_int_list("0, 1,-2", "--weights")?
+    assert list.len() == 3u64
+    assert list[0] == 0i64
+    assert list[1] == 1i64
+    assert list[2] == -2i64
+    assert rtx_list_error("0,x", "--entries").contains("comma-separated list of integers")
+    assert rtx_list_error("0,", "--entries").contains("comma-separated list of integers")
+    assert rtx_list_error("1,,2", "--weights").contains("comma-separated list of integers")
+    assert rtx_list_error("0,x", "--entries").contains("--entries must be")
+}
+
+test "dpdkreta json document for small entries plan" {
+    let entries: Vec<i64> = []
+    entries.push(0i64)
+    entries.push(1i64)
+    entries.push(1i64)
+    entries.push(0i64)
+    let plan = new_dpdk_reta_plan(1u64, 2u64, 4u64, .Some(entries), .None, .None)?
+    let json = render_dpdk_reta_json(plan)?
+    assert json.contains("\"port_id\": 1")
+    assert json.contains("\"reta_size\": 4")
+    assert json.contains("\"entries\": [\n    0,\n    1,\n    1,\n    0\n  ]")
+    assert json.contains("\"queue_counts\": [\n    2,\n    2\n  ]")
+    assert json.contains("\"mask\": \"0x000000000000000f\"")
+    assert json.contains("\"mask_value\": 15")
+    assert json.contains("\"payload_hex\": \"0f000000000000000000010001000000")
+    assert json.contains("\"payload_bytes\": 136")
+    assert json.contains("\"groups\": 1")
+}

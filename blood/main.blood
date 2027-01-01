@@ -256,7 +256,8 @@ fn sort_reload_specs(mut specs: Vec<ReloadSpec>) {
 
 fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(
-        "usage: firebreak pcap --rules RULES.yaml [--json] [--reload INDEX=FILE]... PCAPFILE\n       firebreak flows [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak nat --nat NAT.yaml [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak stream-scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak rulepack list|show|validate [--packs DIR] [--json] [NAME]\n       firebreak bench-suite --suite SUITE.yaml [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE]\n       firebreak bench --rules RULES.yaml [--repeat N] [--warmup N] [--json] PCAPFILE\n       firebreak live-apply --rules RULES.yaml [--engine cpu] [--batch-size N] [--max-inflight N] [--quarantine-after N] [--reload INDEX=FILE]... [--json] PCAPFILE\n       firebreak dpdk-rss [--port N] [--rss-key HEX | --key-seed TEXT | --random-key] [--rss-hash FLAGS] [--rss-caps FLAGS] [--json]\n       firebreak bpf-plan [--ifindex N] [--map-slots N] [--value-size N] [--map-flags FLAGS] [--map-name NAME] [--program FILE] [--insn-count N] [--license TEXT] [--prog-name NAME] [--prog-flags FLAGS] [--insns-addr ADDR] [--license-addr ADDR] [--json]
+        "usage: firebreak pcap --rules RULES.yaml [--json] [--reload INDEX=FILE]... PCAPFILE\n       firebreak flows [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak nat --nat NAT.yaml [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak stream-scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak rulepack list|show|validate [--packs DIR] [--json] [NAME]\n       firebreak bench-suite --suite SUITE.yaml [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE]\n       firebreak bench --rules RULES.yaml [--repeat N] [--warmup N] [--json] PCAPFILE\n       firebreak live-apply --rules RULES.yaml [--engine cpu] [--batch-size N] [--max-inflight N] [--quarantine-after N] [--reload INDEX=FILE]... [--json] PCAPFILE\n       firebreak dpdk-rss [--port N] [--rss-key HEX | --key-seed TEXT | --random-key] [--rss-hash FLAGS] [--rss-caps FLAGS] [--json]\n       firebreak dpdk-reta [--port N] [--rx-queues N] [--reta-size N] [--entries Q,Q,... | --weights W,W,...] [--json]
+       firebreak bpf-plan [--ifindex N] [--map-slots N] [--value-size N] [--map-flags FLAGS] [--map-name NAME] [--program FILE] [--insn-count N] [--license TEXT] [--prog-name NAME] [--prog-flags FLAGS] [--insns-addr ADDR] [--license-addr ADDR] [--json]
        firebreak xdp-config [--ifindex N] [--queue N] [--chunk-size N] [--chunks N] [--headroom N] [--rx-ring-size N] [--tx-ring-size N] [--umem-addr ADDR] [--page-size N] [--bind-flags FLAGS] [--shared-umem-fd FD] [--umem-flags FLAGS] [--tx-metadata-len N] [--umem-reg-version 1|2] [--json]"
     )
 }
@@ -2274,6 +2275,131 @@ priv fn parse_rss_key_hex(value: str) -> [u8; 40] fails { CliError } {
     key
 }
 
+/// `firebreak dpdk-reta`: plan a DPDK RSS redirection table (RETA) update.
+pub fn run_dpdk_reta(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { CliError } {
+    let port: u64 = 0
+    let rx_queues: u64 = 2
+    let reta_size: u64 = 128
+    let want_json: bool = false
+    let entries_set: bool = false
+    let weights_set: bool = false
+    let entries_list: Vec<i64> = []
+    let weights_list: Vec<i64> = []
+    let i: u64 = 1
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--port" || arg.starts_with("--port=") {
+            let value: str = ""
+            if arg == "--port" {
+                if i + 1u64 >= args.len() {
+                    usage()
+                    return 2u8
+                }
+                i += 1u64
+                value = args[i].clone()
+            } else {
+                value = arg[7u64..arg.len()].clone()
+            }
+            port = reta_parse_flag_int(value, "--port", false)?
+            i += 1u64
+        } else if arg == "--rx-queues" || arg.starts_with("--rx-queues=") {
+            let value: str = ""
+            if arg == "--rx-queues" {
+                if i + 1u64 >= args.len() {
+                    usage()
+                    return 2u8
+                }
+                i += 1u64
+                value = args[i].clone()
+            } else {
+                value = arg[12u64..arg.len()].clone()
+            }
+            rx_queues = reta_parse_flag_int(value, "--rx-queues", true)?
+            i += 1u64
+        } else if arg == "--reta-size" || arg.starts_with("--reta-size=") {
+            let value: str = ""
+            if arg == "--reta-size" {
+                if i + 1u64 >= args.len() {
+                    usage()
+                    return 2u8
+                }
+                i += 1u64
+                value = args[i].clone()
+            } else {
+                value = arg[12u64..arg.len()].clone()
+            }
+            reta_size = reta_parse_flag_int(value, "--reta-size", true)?
+            i += 1u64
+        } else if arg == "--entries" || arg.starts_with("--entries=") {
+            if weights_set {
+                fail CliError {
+                    msg: "argument --entries: not allowed with argument --weights",
+                    code: 2u8,
+                }
+            }
+            let value: str = ""
+            if arg == "--entries" {
+                if i + 1u64 >= args.len() {
+                    usage()
+                    return 2u8
+                }
+                i += 1u64
+                value = args[i].clone()
+            } else {
+                value = arg[10u64..arg.len()].clone()
+            }
+            entries_list = reta_parse_int_list(value, "--entries")?
+            entries_set = true
+            i += 1u64
+        } else if arg == "--weights" || arg.starts_with("--weights=") {
+            if entries_set {
+                fail CliError {
+                    msg: "argument --weights: not allowed with argument --entries",
+                    code: 2u8,
+                }
+            }
+            let value: str = ""
+            if arg == "--weights" {
+                if i + 1u64 >= args.len() {
+                    usage()
+                    return 2u8
+                }
+                i += 1u64
+                value = args[i].clone()
+            } else {
+                value = arg[10u64..arg.len()].clone()
+            }
+            weights_list = reta_parse_int_list(value, "--weights")?
+            weights_set = true
+            i += 1u64
+        } else if arg == "--json" {
+            want_json = true
+            i += 1u64
+        } else {
+            usage()
+            return 2u8
+        }
+    }
+    let entries_opt: Option<Vec<i64>> = if entries_set { .Some(entries_list) } else { .None }
+    let weights_opt: Option<Vec<i64>> = if weights_set { .Some(weights_list) } else { .None }
+    let plan: DpdkRetaPlan = new_dpdk_reta_plan(
+        port, rx_queues, reta_size, entries_opt, weights_opt, .None
+    ) catch {
+        DpdkRetaError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    let text: str = if want_json {
+        render_dpdk_reta_json(clone_dpdk_reta_plan(plan)) catch {
+            DpdkRetaError { msg } => fail CliError { msg: msg, code: 2u8 },
+        }
+    } else {
+        render_dpdk_reta_text(plan) catch {
+            DpdkRetaError { msg } => fail CliError { msg: msg, code: 2u8 },
+        }
+    }
+    write_stdout("${text}\n")?
+    0u8
+}
+
 /// `firebreak dpdk-rss`: plan a DPDK RSS hash key/hash-function update.
 pub fn run_dpdk_rss(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Random } fails { CliError } {
     let port: u64 = 0
@@ -2625,6 +2751,9 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, s
     }
     if args[0] == "dpdk-rss" {
         return run_dpdk_rss(args)?
+    }
+    if args[0] == "dpdk-reta" {
+        return run_dpdk_reta(args)?
     }
     if args[0] == "bench" {
         return run_bench(args)?
