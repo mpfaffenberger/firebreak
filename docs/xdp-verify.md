@@ -17,6 +17,12 @@ program file or the standard verdict program emitted for given map
 parameters, and `firebreak xdp-load --verify` runs the same check on the
 template and the map-fd-patched program before `BPF_PROG_LOAD`.
 
+The instruction model, static verifier and the `firebreak xdp-verify` CLI
+(text, `--json` and `error:` stderr behavior) are ported to Blood
+(`blood/xdpverify.blood`, `firebreak xdp-verify`); the `xdp-load --verify`
+wiring, the interpreter and the verdict value codecs remain Python-only for
+now.
+
 ## What is checked
 
 - **Encoding and size.** The program is non-empty, its length is a multiple

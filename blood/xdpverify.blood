@@ -1,0 +1,1847 @@
+namespace firebreak
+
+// Blood port of firebreak.xdpverify: static verifier for the eBPF XDP
+// verdict-program subset built by firebreak.xdpprogram, plus the
+// `firebreak xdp-verify` CLI. Parity oracle: firebreak/xdpverify.py and
+// firebreak/cli.py (`_run_xdp_verify` / `format_xdp_verify_lines`).
+
+pub const XV_STACK_SIZE: u64 = 512u64
+pub const XV_KEY_SIZE: u64 = 4u64
+pub const XV_XDP_MD_SIZE: u64 = 24u64
+pub const XV_MASK32: u64 = 4294967295u64
+pub const XV_MASK64: u64 = 18446744073709551615u64
+
+/// Argument-validation failure (the Python ValueError path).
+pub struct XvArgError { pub msg: str }
+
+/// The program failed static verification (Python XdpVerifyError).
+pub struct XdpVerifyError {
+    pub msg: str
+    pub pc: Option<u64>
+    pub reason: str
+}
+
+fn xv_err(msg: str, pc: Option<u64>, reason: str) -> XdpVerifyError {
+    let text: str = msg.clone()
+    if pc is .Some(index) {
+        if !text.starts_with("pc ") {
+            text = "pc ${index}: ${msg}"
+        }
+    }
+    XdpVerifyError { msg: text.clone(), pc: pc, reason: reason.clone() }
+}
+
+/// Return the kernel XDP action name for `code` (or `XDP_<code>`).
+pub fn xdp_action_name(code: u64) -> str {
+    if code == 0u64 {
+        return "XDP_ABORTED"
+    }
+    if code == 1u64 {
+        return "XDP_DROP"
+    }
+    if code == 2u64 {
+        return "XDP_PASS"
+    }
+    if code == 3u64 {
+        return "XDP_TX"
+    }
+    if code == 4u64 {
+        return "XDP_REDIRECT"
+    }
+    "XDP_${code}"
+}
+
+fn xv_action_alias(name: str) -> Option<u64> {
+    if name == "aborted" {
+        return .Some(0u64)
+    }
+    if name == "drop" {
+        return .Some(1u64)
+    }
+    if name == "pass" {
+        return .Some(2u64)
+    }
+    if name == "tx" {
+        return .Some(3u64)
+    }
+    if name == "redirect" {
+        return .Some(4u64)
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+pub enum XvIntStatus { NotInt, Fits, Huge }
+
+pub struct XvIntParse {
+    pub status: XvIntStatus
+    pub value: i64
+    pub text: str
+}
+
+fn xv_int_notint() -> XvIntParse {
+    XvIntParse { status: .NotInt, value: 0i64, text: "" }
+}
+
+fn xv_digit_value(c: u8) -> Option<u64> {
+    if c >= '0' && c <= '9' {
+        return .Some((c - '0').to_u64())
+    }
+    if c >= 'a' && c <= 'f' {
+        return .Some((c - 'a').to_u64() + 10u64)
+    }
+    if c >= 'A' && c <= 'F' {
+        return .Some((c - 'A').to_u64() + 10u64)
+    }
+    .None
+}
+
+/// Parse an integer literal the way Python `int(text, 0)` does (optionally
+/// signed, 0x/0o/0b prefixes, underscores between digits, no leading-zero
+/// decimal beyond zero). Values outside signed 64-bit report `.Huge`.
+fn xv_parse_int_base0(text: str) -> XvIntParse {
+    let n: u64 = text.len()
+    let i: u64 = 0u64
+    let negative: bool = false
+    if i < n {
+        let c: u8 = text.byte(i)
+        if c == '+' || c == '-' {
+            negative = c == '-'
+            i += 1u64
+        }
+    }
+    let base: u64 = 10u64
+    let prefixed: bool = false
+    if i + 1u64 < n && text.byte(i) == '0' {
+        let c: u8 = text.byte(i + 1u64)
+        if c == 'x' || c == 'X' {
+            base = 16u64
+            i += 2u64
+            prefixed = true
+        } else if c == 'o' || c == 'O' {
+            base = 8u64
+            i += 2u64
+            prefixed = true
+        } else if c == 'b' || c == 'B' {
+            base = 2u64
+            i += 2u64
+            prefixed = true
+        }
+    }
+    if prefixed && i < n && text.byte(i) == '_' {
+        i += 1u64
+    }
+    let plain_decimal: bool = base == 10u64 && !prefixed
+    let mag: u64 = 0u64
+    let huge: bool = false
+    let any_digit: bool = false
+    let need_digit: bool = false
+    let first_digit: bool = false
+    let leading_zero: bool = false
+    while i < n {
+        let c: u8 = text.byte(i)
+        i += 1u64
+        if c == '_' {
+            if need_digit || !any_digit {
+                return xv_int_notint()
+            }
+            need_digit = true
+            continue
+        }
+        let parsed: Option<u64> = xv_digit_value(c)
+        if parsed is .Some(dv) {
+            if dv >= base {
+                return xv_int_notint()
+            }
+            if !first_digit {
+                first_digit = true
+                leading_zero = plain_decimal && dv == 0u64
+            } else if leading_zero && dv != 0u64 {
+                return xv_int_notint()
+            }
+            need_digit = false
+            any_digit = true
+            if !huge {
+                if mag > (XV_MASK64 - dv) / base {
+                    huge = true
+                } else {
+                    mag = mag * base + dv
+                }
+            }
+        } else {
+            return xv_int_notint()
+        }
+    }
+    if !any_digit || need_digit {
+        return xv_int_notint()
+    }
+    if huge {
+        return XvIntParse { status: .Huge, value: 0i64, text: text.clone() }
+    }
+    if negative {
+        if mag > 9223372036854775808u64 {
+            return XvIntParse { status: .Huge, value: 0i64, text: text.clone() }
+        }
+        let bits: u64 = 0u64.wrapping_sub(mag)
+        return XvIntParse { status: .Fits, value: bits.to_i64(), text: "" }
+    }
+    if mag > 9223372036854775807u64 {
+        return XvIntParse { status: .Huge, value: 0i64, text: text.clone() }
+    }
+    XvIntParse { status: .Fits, value: mag.to_i64(), text: "" }
+}
+
+/// Parse a comma-separated list of XDP action names or integer codes.
+pub fn parse_xdp_action_list(text: str) -> Vec<u64> fails { XvArgError } {
+    if std.text.trim(text).len() == 0u64 {
+        fail XvArgError { msg: "XDP action list must not be empty" }
+    }
+    let codes: Vec<u64> = []
+    let items: Vec<str> = text.split(",")
+    for idx in 0..items.len() {
+        let raw: str = items[idx]
+        let stripped: str = std.text.trim(raw)
+        let lowered: str = std.text.lower(stripped)
+        if lowered.len() == 0u64 {
+            fail XvArgError { msg: "empty XDP action in ${py_repr(text)}" }
+        }
+        let name: str = lowered.clone()
+        if lowered.starts_with("xdp_") {
+            name = lowered[4u64..lowered.len()].clone()
+        }
+        let code: u64 = 0u64
+        let alias: Option<u64> = xv_action_alias(name)
+        if alias is .Some(found) {
+            code = found
+        } else {
+            let parsed: XvIntParse = xv_parse_int_base0(name)
+            if parsed.status == .NotInt {
+                fail XvArgError {
+                    msg: "unknown XDP action ${py_repr(stripped)}",
+                }
+            }
+            if parsed.status == .Huge {
+                fail XvArgError {
+                    msg: "XDP action code ${parsed.text} must be an unsigned 32-bit integer",
+                }
+            }
+            if parsed.value < 0i64 {
+                fail XvArgError {
+                    msg: "XDP action code ${parsed.value} must be an unsigned 32-bit integer",
+                }
+            }
+            if parsed.value.to_u64() > XV_MASK32 {
+                fail XvArgError {
+                    msg: "XDP action code ${parsed.value} must be an unsigned 32-bit integer",
+                }
+            }
+            code = parsed.value.to_u64()
+        }
+        if !codes.contains(code) {
+            codes.push(code)
+        }
+    }
+    codes
+}
+
+
+// ---- Register abstraction (mirrors Scalar / CtxPtr / StackPtr / MapPtr /
+// MapValuePtr / MapValueOrNull / None in firebreak.xdpverify).
+
+@derive(Copy, Eq)
+pub enum XvKind {
+    Uninit,
+    Scalar,
+    CtxPtr,
+    StackPtr,
+    MapPtr,
+    MapValuePtr,
+    MapValueOrNull,
+}
+
+@derive(Copy)
+pub struct XvReg {
+    pub kind: XvKind
+    pub known: bool
+    pub val: u64
+    pub off: i64
+}
+
+fn xv_reg_uninit() -> XvReg {
+    XvReg { kind: .Uninit, known: false, val: 0u64, off: 0i64 }
+}
+
+fn xv_reg_scalar(value: u64) -> XvReg {
+    XvReg { kind: .Scalar, known: true, val: value, off: 0i64 }
+}
+
+fn xv_reg_scalar_unknown() -> XvReg {
+    XvReg { kind: .Scalar, known: false, val: 0u64, off: 0i64 }
+}
+
+fn xv_reg_ctx(off: i64) -> XvReg {
+    XvReg { kind: .CtxPtr, known: true, val: 0u64, off: off }
+}
+
+fn xv_reg_ctx_unknown() -> XvReg {
+    XvReg { kind: .CtxPtr, known: false, val: 0u64, off: 0i64 }
+}
+
+fn xv_reg_stack(off: i64) -> XvReg {
+    XvReg { kind: .StackPtr, known: true, val: 0u64, off: off }
+}
+
+fn xv_reg_stack_unknown() -> XvReg {
+    XvReg { kind: .StackPtr, known: false, val: 0u64, off: 0i64 }
+}
+
+fn xv_reg_map(fd: u64) -> XvReg {
+    XvReg { kind: .MapPtr, known: true, val: fd, off: 0i64 }
+}
+
+fn xv_reg_map_unknown() -> XvReg {
+    XvReg { kind: .MapPtr, known: false, val: 0u64, off: 0i64 }
+}
+
+fn xv_reg_map_value(off: i64) -> XvReg {
+    XvReg { kind: .MapValuePtr, known: true, val: 0u64, off: off }
+}
+
+fn xv_reg_map_value_unknown() -> XvReg {
+    XvReg { kind: .MapValuePtr, known: false, val: 0u64, off: 0i64 }
+}
+
+fn xv_reg_map_value_or_null() -> XvReg {
+    XvReg { kind: .MapValueOrNull, known: false, val: 0u64, off: 0i64 }
+}
+
+fn xv_reg_eq(a: XvReg, b: XvReg) -> bool {
+    if a.kind != b.kind {
+        return false
+    }
+    if a.kind == .Uninit || a.kind == .MapValueOrNull {
+        return true
+    }
+    if a.known != b.known {
+        return false
+    }
+    if !a.known {
+        return true
+    }
+    if a.kind == .Scalar || a.kind == .MapPtr {
+        return a.val == b.val
+    }
+    a.off == b.off
+}
+
+fn xv_describe(v: XvReg) -> str {
+    if v.kind == .Uninit {
+        return "uninitialized"
+    }
+    if v.kind == .Scalar {
+        if v.known {
+            return "scalar ${v.val}"
+        }
+        return "scalar"
+    }
+    if v.kind == .CtxPtr {
+        return "context pointer"
+    }
+    if v.kind == .StackPtr {
+        return "stack pointer"
+    }
+    if v.kind == .MapPtr {
+        return "map reference"
+    }
+    if v.kind == .MapValuePtr {
+        return "map value pointer"
+    }
+    "possibly-null map value"
+}
+
+fn xv_join_value(a: XvReg, b: XvReg) -> XvReg {
+    if a.kind == .Uninit || b.kind == .Uninit {
+        return xv_reg_uninit()
+    }
+    if xv_reg_eq(a, b) {
+        return a
+    }
+    if a.kind == .Scalar && b.kind == .Scalar {
+        return xv_reg_scalar_unknown()
+    }
+    if a.kind == .CtxPtr && b.kind == .CtxPtr {
+        return xv_reg_ctx_unknown()
+    }
+    if a.kind == .StackPtr && b.kind == .StackPtr {
+        return xv_reg_stack_unknown()
+    }
+    if a.kind == .MapPtr && b.kind == .MapPtr {
+        return xv_reg_map_unknown()
+    }
+    if a.kind == .MapValuePtr && b.kind == .MapValuePtr {
+        return xv_reg_map_value_unknown()
+    }
+    if a.kind == .MapValueOrNull || b.kind == .MapValueOrNull {
+        let other: XvReg = if a.kind == .MapValueOrNull { b } else { a }
+        if other.kind == .MapValuePtr || other.kind == .MapValueOrNull {
+            return xv_reg_map_value_or_null()
+        }
+        return xv_reg_scalar_unknown()
+    }
+    xv_reg_scalar_unknown()
+}
+
+// ---- Abstract machine state: 11 registers plus the initialized stack
+// bitset (512 bits over 8 words, bit index 512 + offset).
+
+@derive(Copy)
+pub struct XvState {
+    pub regs: [XvReg; 11]
+    pub stack: [u64; 8]
+}
+
+fn xv_stack_and(a: [u64; 8], b: [u64; 8]) -> [u64; 8] {
+    let out: [u64; 8] = a
+    let i: u64 = 0u64
+    while i < 8u64 {
+        out[i] = a[i] & b[i]
+        i += 1u64
+    }
+    out
+}
+
+fn xv_stack_set(stack: [u64; 8], start: u64, len: u64) -> [u64; 8] {
+    let out: [u64; 8] = stack
+    let i: u64 = 0u64
+    while i < len {
+        let bit: u64 = start + i
+        let word: u64 = bit / 64u64
+        let shift: u64 = bit % 64u64
+        out[word] = out[word] | (1u64 << shift)
+        i += 1u64
+    }
+    out
+}
+
+fn xv_stack_has(stack: [u64; 8], start: u64, len: u64) -> bool {
+    let i: u64 = 0u64
+    while i < len {
+        let bit: u64 = start + i
+        let word: u64 = bit / 64u64
+        let shift: u64 = bit % 64u64
+        if (stack[word] & (1u64 << shift)) == 0u64 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn xv_popcount(value: u64) -> u64 {
+    let x: u64 = value
+    let count: u64 = 0u64
+    while x != 0u64 {
+        count += x & 1u64
+        x = x >> 1u64
+    }
+    count
+}
+
+fn xv_stack_count(stack: [u64; 8]) -> u64 {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        total += xv_popcount(stack[i])
+        i += 1u64
+    }
+    total
+}
+
+fn xv_join_state(a: XvState, b: XvState) -> XvState {
+    let regs: [XvReg; 11] = a.regs
+    let i: u64 = 0u64
+    while i < 11u64 {
+        regs[i] = xv_join_value(a.regs[i], b.regs[i])
+        i += 1u64
+    }
+    XvState { regs: regs, stack: xv_stack_and(a.stack, b.stack) }
+}
+
+fn xv_initial_state() -> XvState {
+    let regs: [XvReg; 11] = [xv_reg_uninit(); 11]
+    regs[1u64] = xv_reg_ctx(0i64)
+    regs[10u64] = xv_reg_stack(0i64)
+    XvState { regs: regs, stack: [0u64; 8] }
+}
+
+/// Summary of a program that passed verification (XdpVerifyResult).
+pub struct XdpVerifyResult {
+    pub insn_count: u64
+    pub reachable_insns: Vec<u64>
+    pub unreachable_insns: Vec<u64>
+    pub exit_pcs: Vec<u64>
+    pub exit_actions: Vec<Option<u64>>
+    pub helper_calls: Vec<u64>
+    pub map_fds: Vec<u64>
+    pub stack_bytes: u64
+    pub value_size: u64
+    pub max_insns: u64
+}
+
+fn xv_hex2(value: u64) -> str {
+    let s: str = "0x"
+    std.text.push_hex_u64(mut s, value, 2u64)
+    s
+}
+
+
+// ---- Verifier state and helpers.
+
+pub struct XvVerifier {
+    pub insns: Vec<BpfInstruction>
+    pub count: u64
+    pub value_size: u64
+    pub has_allowed: bool
+    pub allowed_returns: Vec<u64>
+    pub max_insns: u64
+    pub has_expect: bool
+    pub expect_map_fd: u64
+    pub exit_pcs: Vec<u64>
+    pub exit_actions: Vec<Option<u64>>
+    pub helper_calls: Vec<u64>
+    pub map_fds: Vec<u64>
+    pub reachable: Vec<bool>
+    pub continuations: Vec<bool>
+    pub states: Vec<XvState>
+    pub has_state: Vec<bool>
+}
+
+priv fn xv_new_verifier(
+    move insns: Vec<BpfInstruction>,
+    value_size: u64,
+    has_allowed: bool,
+    move allowed_returns: Vec<u64>,
+    max_insns: u64,
+    has_expect: bool,
+    expect_map_fd: u64,
+) -> XvVerifier {
+    let count: u64 = insns.len()
+    let states: Vec<XvState> = []
+    let has_state: Vec<bool> = []
+    let reachable: Vec<bool> = []
+    let continuations: Vec<bool> = []
+    let i: u64 = 0u64
+    while i < count {
+        states.push(xv_initial_state())
+        has_state.push(false)
+        reachable.push(false)
+        continuations.push(false)
+        i += 1u64
+    }
+    XvVerifier {
+        insns: insns,
+        count: count,
+        value_size: value_size,
+        has_allowed: has_allowed,
+        allowed_returns: allowed_returns,
+        max_insns: max_insns,
+        has_expect: has_expect,
+        expect_map_fd: expect_map_fd,
+        exit_pcs: [],
+        exit_actions: [],
+        helper_calls: [],
+        map_fds: [],
+        reachable: reachable,
+        continuations: continuations,
+        states: states,
+        has_state: has_state,
+    }
+}
+
+fn xv_scan_continuations(mut v: XvVerifier) -> () fails { XdpVerifyError } {
+    let pc: u64 = 0u64
+    while pc < v.count {
+        let insn: BpfInstruction = v.insns[pc]
+        if insn.code == XP_OPCODE_LD_IMM64 {
+            if pc + 1u64 >= v.count {
+                fail xv_err("truncated ldimm64", .Some(pc), "truncated_ldimm64")
+            }
+            let high: BpfInstruction = v.insns[pc + 1u64]
+            if high.code != 0u64 || high.dst != 0u64 || high.src != 0u64 || high.off != 0i64 {
+                fail xv_err("missing ldimm64 continuation slot", .Some(pc), "bad_ldimm64")
+            }
+            if insn.src == XP_BPF_PSEUDO_MAP_FD && high.imm != 0i64 {
+                fail xv_err("map ldimm64 continuation must be zero", .Some(pc), "bad_ldimm64")
+            }
+            v.continuations[pc + 1u64] = true
+            pc += 2u64
+        } else {
+            pc += 1u64
+        }
+    }
+}
+
+fn xv_add_state(mut v: XvVerifier, target: u64, state: XvState) {
+    if v.has_state[target] {
+        let existing: XvState = v.states[target]
+        v.states[target] = xv_join_state(existing, state)
+    } else {
+        v.states[target] = state
+        v.has_state[target] = true
+    }
+}
+
+fn xv_advance(mut v: XvVerifier, pc: u64, target: u64, state: XvState) -> () fails { XdpVerifyError } {
+    if target >= v.count {
+        fail xv_err("program falls off the end without exit", .Some(pc), "no_exit")
+    }
+    if v.continuations[target] {
+        fail xv_err("falls into the second slot of an ldimm64 pair", .Some(pc), "bad_ldimm64")
+    }
+    xv_add_state(mut v, target, state)
+}
+
+fn xv_check_target(v: XvVerifier, target: i64, pc: u64) -> u64 fails { XdpVerifyError } {
+    if target <= pc.to_i64() {
+        fail xv_err(
+            "jump target ${target} is not forward; loops are not supported",
+            .Some(pc),
+            "loop",
+        )
+    }
+    if target >= v.count.to_i64() {
+        fail xv_err("jump target ${target} out of range", .Some(pc), "bad_jump")
+    }
+    let target_u: u64 = target.to_u64()
+    if v.continuations[target_u] {
+        fail xv_err(
+            "jump target ${target} is the second slot of an ldimm64 pair",
+            .Some(pc),
+            "bad_jump",
+        )
+    }
+    target_u
+}
+
+fn xv_read(regs: [XvReg; 11], index: u64, pc: u64) -> XvReg fails { XdpVerifyError } {
+    if index > 10u64 {
+        fail xv_err("invalid register r${index}", .Some(pc), "invalid_register")
+    }
+    let value: XvReg = regs[index]
+    if value.kind == .Uninit {
+        fail xv_err(
+            "read of uninitialized register r${index}",
+            .Some(pc),
+            "uninitialized_register",
+        )
+    }
+    value
+}
+
+fn xv_write(mut regs: [XvReg; 11], index: u64, value: XvReg, pc: u64) -> () fails { XdpVerifyError } {
+    if index > 10u64 {
+        fail xv_err("invalid register r${index}", .Some(pc), "invalid_register")
+    }
+    if index == 10u64 {
+        fail xv_err("cannot write frame pointer r10", .Some(pc), "write_framepointer")
+    }
+    regs[index] = value
+}
+
+fn xv_adjust_pointer(v: XvVerifier, value: XvReg, delta: i64, pc: u64) -> XvReg fails { XdpVerifyError } {
+    if value.kind == .StackPtr {
+        if !value.known {
+            fail xv_err("stack pointer offset differs across paths", .Some(pc), "invalid_pointer")
+        }
+        let off: i64 = value.off.wrapping_add(delta)
+        if off < -512i64 || off > 0i64 {
+            fail xv_err("stack pointer offset ${off} out of bounds", .Some(pc), "invalid_pointer")
+        }
+        return xv_reg_stack(off)
+    }
+    if value.kind == .CtxPtr {
+        if !value.known {
+            fail xv_err("context pointer offset differs across paths", .Some(pc), "invalid_pointer")
+        }
+        let off: i64 = value.off.wrapping_add(delta)
+        if off < 0i64 || off > 24i64 {
+            fail xv_err("context pointer offset ${off} out of bounds", .Some(pc), "invalid_pointer")
+        }
+        return xv_reg_ctx(off)
+    }
+    if value.kind == .MapValuePtr {
+        if !value.known {
+            fail xv_err("map value pointer offset differs across paths", .Some(pc), "invalid_pointer")
+        }
+        let off: i64 = value.off.wrapping_add(delta)
+        if off < 0i64 || off > v.value_size.to_i64() {
+            fail xv_err("map value pointer offset ${off} out of bounds", .Some(pc), "invalid_pointer")
+        }
+        return xv_reg_map_value(off)
+    }
+    if value.kind == .MapValueOrNull {
+        fail xv_err(
+            "pointer arithmetic on a possibly-null map value; check it against 0 first",
+            .Some(pc),
+            "null_pointer",
+        )
+    }
+    let desc: str = xv_describe(value)
+    fail xv_err("pointer arithmetic on ${desc} is not supported", .Some(pc), "invalid_pointer")
+}
+
+fn xv_branch_values(value: XvReg, op: u64, right: XvReg) -> (XvReg, XvReg) {
+    if right.kind == .Scalar && right.known && right.val == 0u64 && (op == XP_BPF_JEQ || op == XP_BPF_JNE) {
+        if value.kind == .MapValueOrNull {
+            let ptr: XvReg = xv_reg_map_value(0i64)
+            let null: XvReg = xv_reg_scalar(0u64)
+            if op == XP_BPF_JEQ {
+                return (null, ptr)
+            }
+            return (ptr, null)
+        }
+        if value.kind == .CtxPtr {
+            let null: XvReg = xv_reg_scalar(0u64)
+            if op == XP_BPF_JEQ {
+                return (null, value)
+            }
+            return (value, null)
+        }
+    }
+    (value, value)
+}
+
+fn xv_mem_read(
+    v: XvVerifier,
+    value: XvReg,
+    off: i64,
+    size: u64,
+    pc: u64,
+    base_name: str,
+    stack: [u64; 8],
+) -> XvReg fails { XdpVerifyError } {
+    if value.kind == .StackPtr {
+        if !value.known {
+            fail xv_err("${base_name} stack pointer offset differs across paths", .Some(pc), "invalid_pointer")
+        }
+        let eff: i64 = value.off.wrapping_add(off)
+        let size_i: i64 = size.to_i64()
+        let end_off: i64 = eff.wrapping_add(size_i)
+        if eff < -512i64 || end_off > 0i64 {
+            fail xv_err("stack read at offset ${eff} (${size} bytes) out of bounds", .Some(pc), "out_of_bounds_stack")
+        }
+        if eff % size_i != 0i64 {
+            fail xv_err("misaligned stack read at offset ${eff} (${size} bytes)", .Some(pc), "misaligned_access")
+        }
+        let start: u64 = (512i64 + eff).to_u64()
+        if !xv_stack_has(stack, start, size) {
+            fail xv_err(
+                "read of uninitialized stack bytes at offset ${eff} (${size} bytes)",
+                .Some(pc),
+                "uninitialized_stack",
+            )
+        }
+        return xv_reg_scalar_unknown()
+    }
+    if value.kind == .CtxPtr {
+        if !value.known {
+            fail xv_err("${base_name} context pointer offset differs across paths", .Some(pc), "invalid_pointer")
+        }
+        let eff: i64 = value.off.wrapping_add(off)
+        let size_i: i64 = size.to_i64()
+        let end_off: i64 = eff.wrapping_add(size_i)
+        if eff < 0i64 || end_off > 24i64 {
+            fail xv_err("context read at offset ${eff} (${size} bytes) out of bounds", .Some(pc), "out_of_bounds_ctx")
+        }
+        if eff % size_i != 0i64 {
+            fail xv_err("misaligned context read at offset ${eff} (${size} bytes)", .Some(pc), "misaligned_access")
+        }
+        return xv_reg_scalar_unknown()
+    }
+    if value.kind == .MapValuePtr {
+        if !value.known {
+            fail xv_err("${base_name} map value pointer offset differs across paths", .Some(pc), "invalid_pointer")
+        }
+        let eff: i64 = value.off.wrapping_add(off)
+        let size_i: i64 = size.to_i64()
+        let end_off: i64 = eff.wrapping_add(size_i)
+        let vmax: i64 = v.value_size.to_i64()
+        let vsize: u64 = v.value_size
+        if eff < 0i64 || end_off > vmax {
+            fail xv_err(
+                "map value read at offset ${eff} (${size} bytes) out of bounds (value size ${vsize})",
+                .Some(pc),
+                "out_of_bounds_map_value",
+            )
+        }
+        if eff % size_i != 0i64 {
+            fail xv_err("misaligned map value read at offset ${eff} (${size} bytes)", .Some(pc), "misaligned_access")
+        }
+        return xv_reg_scalar_unknown()
+    }
+    if value.kind == .MapValueOrNull {
+        fail xv_err(
+            "dereference of a possibly-null map value; check it against 0 first",
+            .Some(pc),
+            "null_pointer",
+        )
+    }
+    let desc: str = xv_describe(value)
+    fail xv_err("invalid memory access through ${base_name} (${desc})", .Some(pc), "invalid_memory_access")
+}
+
+fn xv_mem_write(
+    v: XvVerifier,
+    value: XvReg,
+    off: i64,
+    size: u64,
+    pc: u64,
+    base_name: str,
+    stack: [u64; 8],
+) -> [u64; 8] fails { XdpVerifyError } {
+    if value.kind == .StackPtr {
+        if !value.known {
+            fail xv_err("${base_name} stack pointer offset differs across paths", .Some(pc), "invalid_pointer")
+        }
+        let eff: i64 = value.off.wrapping_add(off)
+        let size_i: i64 = size.to_i64()
+        let end_off: i64 = eff.wrapping_add(size_i)
+        if eff < -512i64 || end_off > 0i64 {
+            fail xv_err("stack write at offset ${eff} (${size} bytes) out of bounds", .Some(pc), "out_of_bounds_stack")
+        }
+        if eff % size_i != 0i64 {
+            fail xv_err("misaligned stack write at offset ${eff} (${size} bytes)", .Some(pc), "misaligned_access")
+        }
+        let start: u64 = (512i64 + eff).to_u64()
+        return xv_stack_set(stack, start, size)
+    }
+    if value.kind == .MapValuePtr {
+        if !value.known {
+            fail xv_err("${base_name} map value pointer offset differs across paths", .Some(pc), "invalid_pointer")
+        }
+        let eff: i64 = value.off.wrapping_add(off)
+        let size_i: i64 = size.to_i64()
+        let end_off: i64 = eff.wrapping_add(size_i)
+        let vmax: i64 = v.value_size.to_i64()
+        let vsize: u64 = v.value_size
+        if eff < 0i64 || end_off > vmax {
+            fail xv_err(
+                "map value write at offset ${eff} (${size} bytes) out of bounds (value size ${vsize})",
+                .Some(pc),
+                "out_of_bounds_map_value",
+            )
+        }
+        if eff % size_i != 0i64 {
+            fail xv_err("misaligned map value write at offset ${eff} (${size} bytes)", .Some(pc), "misaligned_access")
+        }
+        return stack
+    }
+    if value.kind == .CtxPtr {
+        fail xv_err("cannot write to the context through ${base_name}", .Some(pc), "ctx_write")
+    }
+    if value.kind == .MapValueOrNull {
+        fail xv_err(
+            "write through a possibly-null map value; check it against 0 first",
+            .Some(pc),
+            "null_pointer",
+        )
+    }
+    let desc: str = xv_describe(value)
+    fail xv_err("invalid memory write through ${base_name} (${desc})", .Some(pc), "invalid_memory_access")
+}
+
+
+fn xv_to_signed(value: u64, bits: u64) -> i64 {
+    let limit: u64 = 1u64 << (bits - 1u64)
+    if value < limit {
+        return value.to_i64()
+    }
+    let low: i64 = (value - limit).to_i64()
+    if bits == 64u64 {
+        let min_i64: i64 = 0i64.wrapping_sub(9223372036854775807i64).wrapping_sub(1i64)
+        return min_i64.wrapping_add(low)
+    }
+    low - 2147483648i64
+}
+
+fn xv_apply_alu(op: u64, a: u64, b: u64, bits: u64, pc: u64) -> u64 fails { XdpVerifyError } {
+    let mask: u64 = if bits == 64u64 { XV_MASK64 } else { XV_MASK32 }
+    let shift: u64 = b & (bits - 1u64)
+    if op == XP_BPF_ADD {
+        return a.wrapping_add(b) & mask
+    }
+    if op == XP_BPF_SUB {
+        return a.wrapping_sub(b) & mask
+    }
+    if op == XP_BPF_MUL {
+        return a.wrapping_mul(b) & mask
+    }
+    if op == XP_BPF_OR {
+        return (a | b) & mask
+    }
+    if op == XP_BPF_AND {
+        return (a & b) & mask
+    }
+    if op == XP_BPF_XOR {
+        return (a ^ b) & mask
+    }
+    if op == XP_BPF_LSH {
+        return (a << shift) & mask
+    }
+    if op == XP_BPF_RSH {
+        return (a >> shift) & mask
+    }
+    if op == XP_BPF_ARSH {
+        let signed: i64 = xv_to_signed(a, bits)
+        let shift_i: i64 = shift.to_i64()
+        return (signed >> shift_i).to_u64() & mask
+    }
+    if op == XP_BPF_DIV {
+        if b == 0u64 {
+            fail xv_err("division by zero", .Some(pc), "invalid_alu")
+        }
+        return (a / b) & mask
+    }
+    if op == XP_BPF_MOD {
+        if b == 0u64 {
+            fail xv_err("modulo by zero", .Some(pc), "invalid_alu")
+        }
+        return (a % b) & mask
+    }
+    let op_text: str = xv_hex2(op)
+    fail xv_err("unsupported ALU opcode ${op_text}", .Some(pc), "invalid_alu")
+}
+
+fn xv_fold_alu(op: u64, left: u64, right: u64, is64: bool, pc: u64) -> u64 fails { XdpVerifyError } {
+    let mask: u64 = if is64 { XV_MASK64 } else { XV_MASK32 }
+    if op == XP_BPF_NEG {
+        let value: u64 = left & mask
+        return 0u64.wrapping_sub(value) & mask
+    }
+    let bits: u64 = if is64 { 64u64 } else { 32u64 }
+    xv_apply_alu(op, left & mask, right & mask, bits, pc)?
+}
+
+fn xv_is_alu_op(op: u64) -> bool {
+    if op == XP_BPF_ADD || op == XP_BPF_SUB || op == XP_BPF_MUL || op == XP_BPF_DIV {
+        return true
+    }
+    if op == XP_BPF_OR || op == XP_BPF_AND || op == XP_BPF_LSH || op == XP_BPF_RSH {
+        return true
+    }
+    if op == XP_BPF_NEG || op == XP_BPF_MOD || op == XP_BPF_XOR || op == XP_BPF_MOV || op == XP_BPF_ARSH {
+        return true
+    }
+    false
+}
+
+fn xv_is_jump_op(op: u64) -> bool {
+    if op == XP_BPF_JEQ || op == XP_BPF_JGT || op == XP_BPF_JGE || op == XP_BPF_JSET {
+        return true
+    }
+    if op == XP_BPF_JNE || op == XP_BPF_JSGT || op == XP_BPF_JSGE {
+        return true
+    }
+    if op == XP_BPF_JLT || op == XP_BPF_JLE || op == XP_BPF_JSLT || op == XP_BPF_JSLE {
+        return true
+    }
+    false
+}
+
+fn xv_jump_taken(op: u64, a: u64, b: u64) -> bool fails { XdpVerifyError } {
+    if op == XP_BPF_JEQ {
+        return a == b
+    }
+    if op == XP_BPF_JNE {
+        return a != b
+    }
+    if op == XP_BPF_JGT {
+        return a > b
+    }
+    if op == XP_BPF_JGE {
+        return a >= b
+    }
+    if op == XP_BPF_JLT {
+        return a < b
+    }
+    if op == XP_BPF_JLE {
+        return a <= b
+    }
+    if op == XP_BPF_JSET {
+        return (a & b) != 0u64
+    }
+    let signed_a: i64 = xv_to_signed(a, 64u64)
+    let signed_b: i64 = xv_to_signed(b, 64u64)
+    if op == XP_BPF_JSGT {
+        return signed_a > signed_b
+    }
+    if op == XP_BPF_JSGE {
+        return signed_a >= signed_b
+    }
+    if op == XP_BPF_JSLT {
+        return signed_a < signed_b
+    }
+    if op == XP_BPF_JSLE {
+        return signed_a <= signed_b
+    }
+    let op_text: str = xv_hex2(op)
+    fail xv_err("not a conditional jump opcode: ${op_text}", .None, "unsupported_opcode")
+}
+
+fn xv_step_alu(v: XvVerifier, mut regs: [XvReg; 11], pc: u64, insn: BpfInstruction) -> () fails { XdpVerifyError } {
+    let code: u64 = insn.code
+    let is64: bool = (code & 0x07u64) == XP_BPF_ALU64
+    let op: u64 = code & 0xF0u64
+    let source_bits: u64 = code & 0x08u64
+    if !xv_is_alu_op(op) {
+        let op_text: str = xv_hex2(op)
+        fail xv_err("unsupported ALU opcode ${op_text}", .Some(pc), "unsupported_opcode")
+    }
+    if source_bits != XP_BPF_K && source_bits != XP_BPF_X {
+        let source_text: str = xv_hex2(source_bits)
+        fail xv_err("unsupported ALU source ${source_text}", .Some(pc), "unsupported_opcode")
+    }
+    let mask: u64 = if is64 { XV_MASK64 } else { XV_MASK32 }
+    if op == XP_BPF_NEG {
+        let value: XvReg = xv_read(regs, insn.dst, pc)?
+        if value.kind != .Scalar {
+            let desc: str = xv_describe(value)
+            fail xv_err("cannot negate ${desc}", .Some(pc), "invalid_alu")
+        }
+        let result: XvReg = xv_reg_scalar_unknown()
+        if value.known {
+            let folded: u64 = xv_fold_alu(XP_BPF_NEG, value.val, 0u64, is64, pc)?
+            result = xv_reg_scalar(folded)
+        }
+        xv_write(mut regs, insn.dst, result, pc)?
+        return
+    }
+    if op == XP_BPF_MOV {
+        if source_bits == XP_BPF_X {
+            let value: XvReg = xv_read(regs, insn.src, pc)?
+            let result: XvReg = value
+            if !is64 {
+                if value.kind != .Scalar {
+                    let desc: str = xv_describe(value)
+                    fail xv_err("32-bit mov cannot copy ${desc}", .Some(pc), "invalid_alu")
+                }
+                if value.known {
+                    result = xv_reg_scalar(value.val & XV_MASK32)
+                } else {
+                    result = xv_reg_scalar_unknown()
+                }
+            }
+            xv_write(mut regs, insn.dst, result, pc)?
+        } else {
+            let imm_bits: u64 = insn.imm.to_u64() & mask
+            xv_write(mut regs, insn.dst, xv_reg_scalar(imm_bits), pc)?
+        }
+        return
+    }
+    let left: XvReg = xv_read(regs, insn.dst, pc)?
+    let right: XvReg = xv_reg_scalar(insn.imm.to_u64() & mask)
+    if source_bits == XP_BPF_X {
+        right = xv_read(regs, insn.src, pc)?
+    }
+    if right.kind != .Scalar {
+        let desc: str = xv_describe(right)
+        fail xv_err("ALU operand must be a scalar, got ${desc}", .Some(pc), "invalid_alu")
+    }
+    if left.kind != .Scalar {
+        if !is64 || (op != XP_BPF_ADD && op != XP_BPF_SUB) {
+            let desc: str = xv_describe(left)
+            fail xv_err("unsupported ALU operation on ${desc}", .Some(pc), "invalid_alu")
+        }
+        if !right.known {
+            fail xv_err(
+                "pointer arithmetic with an unknown scalar is not supported",
+                .Some(pc),
+                "invalid_alu",
+            )
+        }
+        let magnitude: i64 = right.val.to_i64()
+        let delta: i64 = magnitude
+        if op == XP_BPF_SUB {
+            delta = 0i64.wrapping_sub(magnitude)
+        }
+        let result: XvReg = xv_adjust_pointer(v, left, delta, pc)?
+        xv_write(mut regs, insn.dst, result, pc)?
+        return
+    }
+    if (op == XP_BPF_DIV || op == XP_BPF_MOD) && right.known && (right.val & mask) == 0u64 {
+        fail xv_err("division by zero", .Some(pc), "division_by_zero")
+    }
+    let result: XvReg = xv_reg_scalar_unknown()
+    if left.known && right.known {
+        let folded: u64 = xv_fold_alu(op, left.val, right.val, is64, pc)?
+        result = xv_reg_scalar(folded)
+    }
+    xv_write(mut regs, insn.dst, result, pc)?
+}
+
+
+fn xv_size_bytes(bits: u64) -> u64 {
+    if bits == XP_BPF_B {
+        return 1u64
+    }
+    if bits == XP_BPF_H {
+        return 2u64
+    }
+    if bits == XP_BPF_W {
+        return 4u64
+    }
+    if bits == XP_BPF_DW {
+        return 8u64
+    }
+    0u64
+}
+
+fn xv_step_memory(
+    v: XvVerifier,
+    mut regs: [XvReg; 11],
+    pc: u64,
+    insn: BpfInstruction,
+    stack: [u64; 8],
+) -> [u64; 8] fails { XdpVerifyError } {
+    let code: u64 = insn.code
+    let cls: u64 = code & 0x07u64
+    if (code & 0xE0u64) != XP_BPF_MEM {
+        let code_text: str = xv_hex2(code)
+        fail xv_err("unsupported memory opcode ${code_text}", .Some(pc), "unsupported_opcode")
+    }
+    let size: u64 = xv_size_bytes(code & 0x18u64)
+    if size == 0u64 {
+        let code_text: str = xv_hex2(code)
+        fail xv_err("unsupported memory opcode ${code_text}", .Some(pc), "unsupported_opcode")
+    }
+    if cls == XP_BPF_LDX {
+        let base: XvReg = xv_read(regs, insn.src, pc)?
+        let src_index: u64 = insn.src
+        let base_name: str = "r${src_index}"
+        let value: XvReg = xv_mem_read(v, base, insn.off, size, pc, base_name, stack)?
+        xv_write(mut regs, insn.dst, value, pc)?
+        return stack
+    }
+    if cls == XP_BPF_STX {
+        let base: XvReg = xv_read(regs, insn.dst, pc)?
+        let _ignored: XvReg = xv_read(regs, insn.src, pc)?
+        let dst_index: u64 = insn.dst
+        let base_name: str = "r${dst_index}"
+        let out: [u64; 8] = xv_mem_write(v, base, insn.off, size, pc, base_name, stack)?
+        return out
+    }
+    if size == 8u64 {
+        let code_text: str = xv_hex2(code)
+        fail xv_err("unsupported memory opcode ${code_text}", .Some(pc), "unsupported_opcode")
+    }
+    let base: XvReg = xv_read(regs, insn.dst, pc)?
+    let dst_index: u64 = insn.dst
+    let base_name: str = "r${dst_index}"
+    xv_mem_write(v, base, insn.off, size, pc, base_name, stack)?
+}
+
+fn xv_step_call(
+    mut v: XvVerifier,
+    pc: u64,
+    insn: BpfInstruction,
+    mut regs: [XvReg; 11],
+    stack: [u64; 8],
+) -> () fails { XdpVerifyError } {
+    let helper: u64 = insn.imm.to_u64() & XV_MASK32
+    if helper != XP_BPF_FUNC_MAP_LOOKUP_ELEM {
+        let helper_name: str = "${helper}"
+        fail xv_err("unsupported helper ${helper_name}", .Some(pc), "unsupported_helper")
+    }
+    let r1: XvReg = xv_read(regs, 1u64, pc)?
+    let r2: XvReg = xv_read(regs, 2u64, pc)?
+    if r1.kind != .MapPtr {
+        let desc: str = xv_describe(r1)
+        fail xv_err("map lookup r1 must be a map reference from ld_map, got ${desc}", .Some(pc), "invalid_helper_arg")
+    }
+    if !r1.known {
+        fail xv_err("map reference fd differs across paths", .Some(pc), "invalid_helper_arg")
+    }
+    if v.has_expect && r1.val != v.expect_map_fd {
+        let fd_val: u64 = r1.val
+        let expected: u64 = v.expect_map_fd
+        fail xv_err("references map fd ${fd_val}, expected ${expected}", .Some(pc), "unexpected_map_fd")
+    }
+    if r2.kind != .StackPtr {
+        let desc: str = xv_describe(r2)
+        fail xv_err("map lookup key r2 must be a stack pointer, got ${desc}", .Some(pc), "invalid_helper_arg")
+    }
+    if !r2.known {
+        fail xv_err("map lookup key pointer offset differs across paths", .Some(pc), "invalid_helper_arg")
+    }
+    let key_off: i64 = r2.off
+    if key_off < -512i64 || key_off + 4i64 > 0i64 {
+        fail xv_err(
+            "map lookup key pointer offset ${key_off} is out of stack bounds",
+            .Some(pc),
+            "invalid_helper_arg",
+        )
+    }
+    if key_off % 4i64 != 0i64 {
+        fail xv_err("map lookup key pointer offset ${key_off} is misaligned", .Some(pc), "invalid_helper_arg")
+    }
+    let start: u64 = (512i64 + key_off).to_u64()
+    if !xv_stack_has(stack, start, XV_KEY_SIZE) {
+        fail xv_err("map lookup key stack bytes are not initialized", .Some(pc), "uninitialized_stack")
+    }
+    v.helper_calls.push(pc)
+    for idx in 1..6 {
+        regs[idx] = xv_reg_uninit()
+    }
+    regs[0u64] = xv_reg_map_value_or_null()
+    xv_advance(mut v, pc, pc + 1u64, XvState { regs: regs, stack: stack })?
+}
+
+fn xv_step_jump(
+    mut v: XvVerifier,
+    pc: u64,
+    insn: BpfInstruction,
+    mut regs: [XvReg; 11],
+    stack: [u64; 8],
+) -> () fails { XdpVerifyError } {
+    let code: u64 = insn.code
+    let op: u64 = code & 0xF0u64
+    let source_bits: u64 = code & 0x08u64
+    if op == XP_BPF_EXIT {
+        let r0: XvReg = xv_read(regs, 0u64, pc)?
+        if r0.kind != .Scalar {
+            let desc: str = xv_describe(r0)
+            fail xv_err("exit value r0 must be a scalar, got ${desc}", .Some(pc), "invalid_exit")
+        }
+        if v.has_allowed {
+            if !r0.known {
+                fail xv_err(
+                    "cannot prove the exit action is one of the allowed XDP actions",
+                    .Some(pc),
+                    "unknown_return",
+                )
+            }
+            if !v.allowed_returns.contains(r0.val) {
+                let allowed_names: str = ""
+                let ai: u64 = 0u64
+                while ai < v.allowed_returns.len() {
+                    if ai > 0u64 {
+                        allowed_names.push(", ")
+                    }
+                    let allowed_code: u64 = v.allowed_returns[ai]
+                    let allowed_name: str = xdp_action_name(allowed_code)
+                    allowed_names.push(allowed_name)
+                    ai += 1u64
+                }
+                let action: str = xdp_action_name(r0.val)
+                let code_val: u64 = r0.val
+                fail xv_err(
+                    "exit returns ${action} (${code_val}), allowed: ${allowed_names}",
+                    .Some(pc),
+                    "disallowed_return",
+                )
+            }
+        }
+        v.exit_pcs.push(pc)
+        if r0.known {
+            let action_code: u64 = r0.val
+            v.exit_actions.push(.Some(action_code))
+        } else {
+            v.exit_actions.push(.None)
+        }
+        return
+    }
+    if op == XP_BPF_CALL {
+        xv_step_call(mut v, pc, insn, mut regs, stack)?
+        return
+    }
+    if op == XP_BPF_JA {
+        let target: i64 = pc.to_i64() + 1i64 + insn.imm
+        let target_u: u64 = xv_check_target(v, target, pc)?
+        xv_add_state(mut v, target_u, XvState { regs: regs, stack: stack })
+        return
+    }
+    if !xv_is_jump_op(op) {
+        let op_text: str = xv_hex2(op)
+        fail xv_err("unsupported jump opcode ${op_text}", .Some(pc), "unsupported_opcode")
+    }
+    if source_bits != XP_BPF_K && source_bits != XP_BPF_X {
+        let source_text: str = xv_hex2(source_bits)
+        fail xv_err("unsupported jump source ${source_text}", .Some(pc), "unsupported_opcode")
+    }
+    let left: XvReg = xv_read(regs, insn.dst, pc)?
+    let right: XvReg = xv_reg_scalar(insn.imm.to_u64() & XV_MASK64)
+    if source_bits == XP_BPF_X {
+        right = xv_read(regs, insn.src, pc)?
+    }
+    let target: i64 = pc.to_i64() + 1i64 + insn.off
+    let target_u: u64 = xv_check_target(v, target, pc)?
+    let is_const: bool = false
+    let const_taken: bool = false
+    if left.kind == .Scalar && left.known && right.kind == .Scalar && right.known {
+        is_const = true
+        const_taken = xv_jump_taken(op, left.val & XV_MASK64, right.val & XV_MASK64)?
+    }
+    let pair: (XvReg, XvReg) = xv_branch_values(left, op, right)
+    let taken_value: XvReg = pair.0
+    let fall_value: XvReg = pair.1
+    let dst: u64 = insn.dst
+    if !is_const || const_taken {
+        let taken_regs: [XvReg; 11] = regs
+        taken_regs[dst] = taken_value
+        xv_add_state(mut v, target_u, XvState { regs: taken_regs, stack: stack })
+    }
+    if !is_const || !const_taken {
+        let fall_regs: [XvReg; 11] = regs
+        fall_regs[dst] = fall_value
+        xv_advance(mut v, pc, pc + 1u64, XvState { regs: fall_regs, stack: stack })?
+    }
+}
+
+fn xv_step(mut v: XvVerifier, pc: u64) -> () fails { XdpVerifyError } {
+    let insn: BpfInstruction = v.insns[pc]
+    let code: u64 = insn.code
+    let cls: u64 = code & 0x07u64
+    let regs: [XvReg; 11] = v.states[pc].regs
+    let stack: [u64; 8] = v.states[pc].stack
+    if insn.dst > 10u64 || insn.src > 10u64 {
+        let bad: u64 = insn.dst
+        if insn.dst <= 10u64 {
+            bad = insn.src
+        }
+        fail xv_err("invalid register r${bad}", .Some(pc), "invalid_register")
+    }
+    if cls == XP_BPF_LD {
+        if code != XP_OPCODE_LD_IMM64 {
+            let code_text: str = xv_hex2(code)
+            fail xv_err("unsupported load opcode ${code_text}", .Some(pc), "unsupported_opcode")
+        }
+        let high: BpfInstruction = v.insns[pc + 1u64]
+        if insn.src == XP_BPF_PSEUDO_MAP_FD {
+            if insn.imm < 0i64 {
+                let imm: i64 = insn.imm
+                fail xv_err("negative map fd ${imm}", .Some(pc), "bad_map_fd")
+            }
+            let fd: u64 = insn.imm.to_u64()
+            if v.has_expect && fd != v.expect_map_fd {
+                let imm: i64 = insn.imm
+                let expected: u64 = v.expect_map_fd
+                fail xv_err("references map fd ${imm}, expected ${expected}", .Some(pc), "unexpected_map_fd")
+            }
+            if !v.map_fds.contains(fd) {
+                v.map_fds.push(fd)
+            }
+            xv_write(mut regs, insn.dst, xv_reg_map(fd), pc)?
+        } else if insn.src == 0u64 {
+            let value: u64 = ((high.imm.to_u64() & XV_MASK32) << 32u64) | (insn.imm.to_u64() & XV_MASK32)
+            xv_write(mut regs, insn.dst, xv_reg_scalar(value), pc)?
+        } else {
+            let src: u64 = insn.src
+            fail xv_err("unsupported ldimm64 source ${src}", .Some(pc), "unsupported_opcode")
+        }
+        xv_advance(mut v, pc, pc + 2u64, XvState { regs: regs, stack: stack })?
+        return
+    }
+    if cls == XP_BPF_ALU64 || cls == XP_BPF_ALU {
+        xv_step_alu(v, mut regs, pc, insn)?
+        xv_advance(mut v, pc, pc + 1u64, XvState { regs: regs, stack: stack })?
+        return
+    }
+    if cls == XP_BPF_LDX || cls == XP_BPF_STX || cls == XP_BPF_ST {
+        let new_stack: [u64; 8] = xv_step_memory(v, mut regs, pc, insn, stack)?
+        xv_advance(mut v, pc, pc + 1u64, XvState { regs: regs, stack: new_stack })?
+        return
+    }
+    if cls == XP_BPF_JMP {
+        xv_step_jump(mut v, pc, insn, mut regs, stack)?
+        return
+    }
+    let code_text: str = xv_hex2(code)
+    fail xv_err("unsupported opcode ${code_text}", .Some(pc), "unsupported_opcode")
+}
+
+/// Verify already-assembled instructions (see docs/xdp-verify.md).
+pub fn verify_xdp_instructions(
+    insns: Vec<BpfInstruction>,
+    value_size: u64,
+    allowed_returns: Option<Vec<u64>>,
+    max_insns: u64,
+    expect_map_fd: Option<u64>,
+) -> XdpVerifyResult fails { XdpVerifyError } {
+    let count: u64 = insns.len()
+    let insns_copy: Vec<BpfInstruction> = []
+    let ii: u64 = 0u64
+    while ii < count {
+        insns_copy.push(insns[ii])
+        ii += 1u64
+    }
+    let has_allowed: bool = false
+    let allowed_copy: Vec<u64> = []
+    if allowed_returns is .Some(codes) {
+        has_allowed = true
+        let ci: u64 = 0u64
+        while ci < codes.len() {
+            allowed_copy.push(codes[ci])
+            ci += 1u64
+        }
+    }
+    let has_expect: bool = false
+    let expect_fd: u64 = 0u64
+    if expect_map_fd is .Some(found_fd) {
+        has_expect = true
+        expect_fd = found_fd
+    }
+    let v: XvVerifier = xv_new_verifier(move insns_copy, value_size, has_allowed, move allowed_copy, max_insns, has_expect, expect_fd)
+    let max_text: u64 = v.max_insns
+    if count > v.max_insns {
+        fail xv_err("program has ${count} instructions, max ${max_text}", .None, "too_many_instructions")
+    }
+    xv_scan_continuations(mut v)?
+    v.states[0u64] = xv_initial_state()
+    v.has_state[0u64] = true
+    let pc: u64 = 0u64
+    while pc < v.count {
+        if v.has_state[pc] {
+            if v.continuations[pc] {
+                fail xv_err("jump into the second slot of an ldimm64 pair", .Some(pc), "bad_jump")
+            }
+            v.reachable[pc] = true
+            if v.insns[pc].code == XP_OPCODE_LD_IMM64 {
+                v.reachable[pc + 1u64] = true
+            }
+            xv_step(mut v, pc)?
+        }
+        pc += 1u64
+    }
+    if v.exit_pcs.len() == 0u64 {
+        fail xv_err("program has no reachable exit", .None, "no_exit")
+    }
+    let reachable: Vec<u64> = []
+    let unreachable: Vec<u64> = []
+    let stack_bytes: u64 = 0u64
+    let i: u64 = 0u64
+    while i < v.count {
+        if v.reachable[i] {
+            reachable.push(i)
+        } else {
+            unreachable.push(i)
+        }
+        if v.has_state[i] {
+            let bytes: u64 = xv_stack_count(v.states[i].stack)
+            if bytes > stack_bytes {
+                stack_bytes = bytes
+            }
+        }
+        i += 1u64
+    }
+    let exit_pcs: Vec<u64> = []
+    let exit_actions: Vec<Option<u64>> = []
+    let helper_calls: Vec<u64> = []
+    let map_fds: Vec<u64> = []
+    let j: u64 = 0u64
+    while j < v.exit_pcs.len() {
+        exit_pcs.push(v.exit_pcs[j])
+        j += 1u64
+    }
+    let k: u64 = 0u64
+    while k < v.exit_actions.len() {
+        exit_actions.push(v.exit_actions[k])
+        k += 1u64
+    }
+    let h: u64 = 0u64
+    while h < v.helper_calls.len() {
+        helper_calls.push(v.helper_calls[h])
+        h += 1u64
+    }
+    let m: u64 = 0u64
+    while m < v.map_fds.len() {
+        map_fds.push(v.map_fds[m])
+        m += 1u64
+    }
+    let vmax: u64 = v.max_insns
+    XdpVerifyResult {
+        insn_count: count,
+        reachable_insns: reachable,
+        unreachable_insns: unreachable,
+        exit_pcs: exit_pcs,
+        exit_actions: exit_actions,
+        helper_calls: helper_calls,
+        map_fds: map_fds,
+        stack_bytes: stack_bytes,
+        value_size: value_size,
+        max_insns: vmax,
+    }
+}
+
+/// Verify an XDP program from raw instruction bytes (see docs/xdp-verify.md).
+pub fn verify_xdp_program(
+    data: [u8],
+    value_size: u64,
+    allowed_returns: Option<Vec<u64>>,
+    max_insns: u64,
+    expect_map_fd: Option<u64>,
+) -> XdpVerifyResult fails { XdpVerifyError } {
+    let insns: Vec<BpfInstruction> = unpack_program(data) catch {
+        XdpProgramError { msg } => fail xv_err(msg, .None, "malformed_program"),
+    }
+    if insns.len() == 0u64 {
+        fail xv_err("program must contain at least one instruction", .None, "empty_program")
+    }
+    verify_xdp_instructions(insns, value_size, allowed_returns, max_insns, expect_map_fd)?
+}
+
+/// Verify a verdict program with the fail-closed XDP_DROP/XDP_PASS contract.
+pub fn verify_verdict_program(
+    data: [u8],
+    value_size: u64,
+    max_insns: u64,
+    expect_map_fd: Option<u64>,
+) -> XdpVerifyResult fails { XdpVerifyError } {
+    let allowed: Vec<u64> = [XP_XDP_ACTION_DROP, XP_XDP_ACTION_PASS]
+    verify_xdp_program(data, value_size, .Some(allowed), max_insns, expect_map_fd)?
+}
+
+
+fn xv_pad4(value: u64) -> str {
+    let digits: str = "${value}"
+    while digits.len() < 4u64 {
+        let padded: str = "0${digits}"
+        digits = padded
+    }
+    digits
+}
+
+fn xv_push_u64_array(mut out: std.bytes.Bytes, values: Vec<u64>) {
+    if values.len() == 0u64 {
+        out.push_str("[]")
+        return
+    }
+    out.push_str("[\n")
+    for i in 0..values.len() {
+        out.push_str("    ")
+        bpf_push_u64(mut out, values[i])
+        if i + 1u64 < values.len() {
+            out.push_str(",\n")
+        } else {
+            out.push_str("\n")
+        }
+    }
+    out.push_str("  ]")
+}
+
+fn xv_push_opt_u64_array(mut out: std.bytes.Bytes, values: Vec<Option<u64>>) {
+    if values.len() == 0u64 {
+        out.push_str("[]")
+        return
+    }
+    out.push_str("[\n")
+    for i in 0..values.len() {
+        out.push_str("    ")
+        let item: Option<u64> = values[i]
+        if item is .Some(code) {
+            bpf_push_u64(mut out, code)
+        } else {
+            out.push_str("null")
+        }
+        if i + 1u64 < values.len() {
+            out.push_str(",\n")
+        } else {
+            out.push_str("\n")
+        }
+    }
+    out.push_str("  ]")
+}
+
+fn xv_push_action_names(mut out: std.bytes.Bytes, values: Vec<Option<u64>>) {
+    if values.len() == 0u64 {
+        out.push_str("[]")
+        return
+    }
+    out.push_str("[\n")
+    for i in 0..values.len() {
+        out.push_str("    ")
+        let item: Option<u64> = values[i]
+        if item is .Some(code) {
+            let name: str = xdp_action_name(code)
+            bpf_push_json_string(mut out, name)
+        } else {
+            out.push_str("null")
+        }
+        if i + 1u64 < values.len() {
+            out.push_str(",\n")
+        } else {
+            out.push_str("\n")
+        }
+    }
+    out.push_str("  ]")
+}
+
+/// Text report for `firebreak xdp-verify`, matching format_xdp_verify_lines.
+pub fn format_xdp_verify_lines(result: XdpVerifyResult, source: Option<str>) -> Vec<str> {
+    let lines: Vec<str> = []
+    let insn_count: u64 = result.insn_count
+    let program_size: u64 = insn_count * 8u64
+    let value_size: u64 = result.value_size
+    lines.push(
+        "XDP program verified: ${insn_count} instructions (${program_size} bytes), map value ${value_size} bytes",
+    )
+    if source is .Some(name) {
+        lines.push("  source: ${name}")
+    }
+    let reachable_count: u64 = result.reachable_insns.len()
+    lines.push("  reachable instructions: ${reachable_count} of ${insn_count}")
+    let exit_count: u64 = result.exit_pcs.len()
+    lines.push("  exits: ${exit_count}")
+    let i: u64 = 0u64
+    while i < exit_count {
+        let pc: u64 = result.exit_pcs[i]
+        let item: Option<u64> = result.exit_actions[i]
+        let action: str = "unknown scalar"
+        if item is .Some(code) {
+            let name: str = xdp_action_name(code)
+            action = "${name} (${code})"
+        }
+        let padded: str = xv_pad4(pc)
+        lines.push("    pc ${padded} -> ${action}")
+        i += 1u64
+    }
+    if result.helper_calls.len() > 0u64 {
+        let calls: str = ""
+        let h: u64 = 0u64
+        while h < result.helper_calls.len() {
+            if h > 0u64 {
+                calls.push(", ")
+            }
+            let hpc: u64 = result.helper_calls[h]
+            let padded: str = xv_pad4(hpc)
+            calls.push("map_lookup at pc ${padded}")
+            h += 1u64
+        }
+        lines.push("  helper calls: ${calls}")
+    } else {
+        lines.push("  helper calls: none")
+    }
+    let fds: str = ""
+    let f: u64 = 0u64
+    while f < result.map_fds.len() {
+        if f > 0u64 {
+            fds.push(", ")
+        }
+        let fd: u64 = result.map_fds[f]
+        fds.push("${fd}")
+        f += 1u64
+    }
+    if fds.len() == 0u64 {
+        fds.push("none")
+    }
+    lines.push("  map fds: ${fds}")
+    let stack_bytes: u64 = result.stack_bytes
+    lines.push("  stack bytes initialized: ${stack_bytes}")
+    lines
+}
+
+/// Pretty JSON document for `firebreak xdp-verify --json`.
+pub fn render_xdp_verify_json(result: XdpVerifyResult, source: Option<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"verified\": true")
+    out.push_str(",\n  \"insn_count\": ")
+    bpf_push_u64(mut out, result.insn_count)
+    out.push_str(",\n  \"program_size\": ")
+    bpf_push_u64(mut out, result.insn_count * 8u64)
+    out.push_str(",\n  \"value_size\": ")
+    bpf_push_u64(mut out, result.value_size)
+    out.push_str(",\n  \"max_insns\": ")
+    bpf_push_u64(mut out, result.max_insns)
+    out.push_str(",\n  \"reachable_insn_count\": ")
+    bpf_push_u64(mut out, result.reachable_insns.len())
+    out.push_str(",\n  \"reachable_insns\": ")
+    xv_push_u64_array(mut out, result.reachable_insns)
+    out.push_str(",\n  \"unreachable_insn_count\": ")
+    bpf_push_u64(mut out, result.unreachable_insns.len())
+    out.push_str(",\n  \"unreachable_insns\": ")
+    xv_push_u64_array(mut out, result.unreachable_insns)
+    out.push_str(",\n  \"exit_count\": ")
+    bpf_push_u64(mut out, result.exit_pcs.len())
+    out.push_str(",\n  \"exit_pcs\": ")
+    xv_push_u64_array(mut out, result.exit_pcs)
+    out.push_str(",\n  \"exit_actions\": ")
+    xv_push_opt_u64_array(mut out, result.exit_actions)
+    out.push_str(",\n  \"exit_action_names\": ")
+    xv_push_action_names(mut out, result.exit_actions)
+    out.push_str(",\n  \"helper_calls\": ")
+    xv_push_u64_array(mut out, result.helper_calls)
+    out.push_str(",\n  \"map_fds\": ")
+    xv_push_u64_array(mut out, result.map_fds)
+    out.push_str(",\n  \"stack_bytes\": ")
+    bpf_push_u64(mut out, result.stack_bytes)
+    if source is .Some(name) {
+        out.push_str(",\n  \"source\": ")
+        bpf_push_json_string(mut out, name)
+    }
+    out.push_str("\n}\n")
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}
+
+fn xv_emit(result: XdpVerifyResult, move source: str, want_json: bool) -> u8 needs { std.sys.Stdio } fails { CliError } {
+    let source_opt: Option<str> = .Some(move source)
+    if want_json {
+        let document: str = render_xdp_verify_json(result, source_opt)
+        write_stdout(document)?
+    } else {
+        let lines: Vec<str> = format_xdp_verify_lines(result, source_opt)
+        let text: str = ""
+        for li in 0..lines.len() {
+            text.push(lines[li])
+            text.push("\n")
+        }
+        write_stdout(text)?
+    }
+    0u8
+}
+
+/// `firebreak xdp-verify` command entry point.
+pub fn run_xdp_verify(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let program_path: Option<str> = .None
+    let map_fd: u64 = 0u64
+    let map_slots: u64 = 256u64
+    let generation: u64 = 0u64
+    let has_expect: bool = false
+    let expect_map_fd: u64 = 0u64
+    let value_size: u64 = 16u64
+    let max_insns: u64 = BPF_MAXINSNS
+    let allow_text: str = "pass,drop"
+    let want_json: bool = false
+    let argv: Vec<str> = xp_normalize_args(args)
+    let i: u64 = 1u64
+    while i < argv.len() {
+        let arg: str = argv[i]
+        if arg == "--json" {
+            want_json = true
+            i += 1u64
+        } else if arg == "--program" {
+            if i + 1u64 >= argv.len() {
+                fail CliError {
+                    msg: "argument --program: expected one argument",
+                    code: 2u8,
+                }
+            }
+            program_path = .Some(argv[i + 1u64].clone())
+            i += 2u64
+        } else if arg == "--map-fd" {
+            if i + 1u64 >= argv.len() {
+                fail CliError {
+                    msg: "argument --map-fd: expected one argument",
+                    code: 2u8,
+                }
+            }
+            map_fd = xp_cli_uint(argv[i + 1u64], "--map-fd", false)?
+            i += 2u64
+        } else if arg == "--map-slots" {
+            if i + 1u64 >= argv.len() {
+                fail CliError {
+                    msg: "argument --map-slots: expected one argument",
+                    code: 2u8,
+                }
+            }
+            map_slots = xp_cli_uint(argv[i + 1u64], "--map-slots", true)?
+            i += 2u64
+        } else if arg == "--generation" {
+            if i + 1u64 >= argv.len() {
+                fail CliError {
+                    msg: "argument --generation: expected one argument",
+                    code: 2u8,
+                }
+            }
+            generation = xp_cli_uint(argv[i + 1u64], "--generation", false)?
+            i += 2u64
+        } else if arg == "--expect-map-fd" {
+            if i + 1u64 >= argv.len() {
+                fail CliError {
+                    msg: "argument --expect-map-fd: expected one argument",
+                    code: 2u8,
+                }
+            }
+            has_expect = true
+            expect_map_fd = xp_cli_uint(argv[i + 1u64], "--expect-map-fd", false)?
+            i += 2u64
+        } else if arg == "--value-size" {
+            if i + 1u64 >= argv.len() {
+                fail CliError {
+                    msg: "argument --value-size: expected one argument",
+                    code: 2u8,
+                }
+            }
+            value_size = xp_cli_uint(argv[i + 1u64], "--value-size", true)?
+            i += 2u64
+        } else if arg == "--max-insns" {
+            if i + 1u64 >= argv.len() {
+                fail CliError {
+                    msg: "argument --max-insns: expected one argument",
+                    code: 2u8,
+                }
+            }
+            max_insns = xp_cli_uint(argv[i + 1u64], "--max-insns", true)?
+            i += 2u64
+        } else if arg == "--allow-return" {
+            if i + 1u64 >= argv.len() {
+                fail CliError {
+                    msg: "argument --allow-return: expected one argument",
+                    code: 2u8,
+                }
+            }
+            allow_text = argv[i + 1u64].clone()
+            i += 2u64
+        } else {
+            fail CliError { msg: "unrecognized arguments: ${arg}", code: 2u8 }
+        }
+    }
+    let allowed_opt: Option<Vec<u64>> = .None
+    let allow_key: str = std.text.lower(std.text.trim(allow_text))
+    if allow_key != "any" {
+        let parsed_codes: Vec<u64> = parse_xdp_action_list(allow_text) catch {
+            XvArgError { msg } => fail CliError { msg: msg, code: 2u8 },
+        }
+        allowed_opt = .Some(parsed_codes)
+    }
+    let expect_opt: Option<u64> = .None
+    if has_expect {
+        expect_opt = .Some(expect_map_fd)
+    }
+    if program_path is .Some(path) {
+        let read_path: str = path.clone()
+        let program_data: Vec<u8> = std.sys.Fs.read(read_path) catch {
+            std.sys.IoError { .. } => fail CliError {
+                msg: "cannot read program file ${read_path}",
+                code: 1u8,
+            },
+        }
+        let result: XdpVerifyResult = verify_xdp_program(
+            program_data.view_of(),
+            value_size,
+            allowed_opt,
+            max_insns,
+            expect_opt,
+        ) catch {
+            XdpVerifyError { msg: err_msg, pc: err_pc, reason: err_reason } => fail CliError {
+                msg: err_msg,
+                code: 2u8,
+            },
+        }
+        return xv_emit(result, move read_path, want_json)?
+    }
+    let program: XdpVerdictProgram = build_verdict_program(map_fd, map_slots, generation) catch {
+        XdpProgramError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    let result: XdpVerifyResult = verify_xdp_instructions(
+        program.instructions,
+        value_size,
+        allowed_opt,
+        max_insns,
+        expect_opt,
+    ) catch {
+        XdpVerifyError { msg: err_msg, pc: err_pc, reason: err_reason } => fail CliError {
+            msg: err_msg,
+            code: 2u8,
+        },
+    }
+    xv_emit(result, "generated standard verdict program", want_json)?
+}

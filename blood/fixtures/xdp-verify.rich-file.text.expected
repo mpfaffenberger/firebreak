@@ -1,0 +1,9 @@
+XDP program verified: 16 instructions (128 bytes), map value 16 bytes
+  source: blood/fixtures/xdp-verify-rich.bpf
+  reachable instructions: 15 of 16
+  exits: 2
+    pc 0012 -> XDP_PASS (2)
+    pc 0014 -> XDP_DROP (1)
+  helper calls: map_lookup at pc 0006
+  map fds: 0
+  stack bytes initialized: 4

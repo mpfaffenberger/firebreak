@@ -1,0 +1,8 @@
+XDP program verified: 3 instructions (24 bytes), map value 16 bytes
+  source: blood/fixtures/xdp-verify-ctx.bpf
+  reachable instructions: 3 of 3
+  exits: 1
+    pc 0002 -> unknown scalar
+  helper calls: none
+  map fds: none
+  stack bytes initialized: 0

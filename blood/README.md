@@ -36,9 +36,10 @@ This directory is the Blood workspace for the Firebreak rewrite. The Python pack
 | `firebreak.dpdkstats` | `dpdkstats.blood` | DPDK port statistics and link-status model: 704-byte `rte_eth_stats` and 8-byte `rte_eth_link` codecs, `stats_delta` with decrease rejection, ordered stats/link read plan, fail-closed `PortHealthMonitor` / `PortObservation`, and the `firebreak dpdk-stats` text/`--json` output |
 | `firebreak.dpdkinit` | `dpdkinit.blood` | DPDK EAL/mempool/port bring-up planner: lcores/BDF/vdev validation, EAL argv rendering, mempool sizing, RX/TX offload and RSS flag parse/format, port validation, ordered bring-up steps, and the `firebreak dpdk-plan` text/`--json` output |
 | `firebreak.xdpprogram` | `xdpprogram.blood` | eBPF XDP verdict program model: 8-byte `BpfInstruction` codecs, label-resolving assembler and disassembler, `XdpVerdictProgram` validation and deterministic 23-instruction builder, and the `firebreak xdp-program` text/`--json`/`--output` CLI |
+| `firebreak.xdpverify` | `xdpverify.blood` | static eBPF XDP program verifier: register/stack abstract state with branch joins, 32/64-bit ALU constant folding, forward-jump and null-pointer narrowing, context/stack/map-value bounds and alignment checks, `bpf_map_lookup_elem` argument checks, `allowed_returns` / `expect_map_fd` contracts, `XdpVerifyResult` summary and the `firebreak xdp-verify` text/`--json` CLI |
 | `firebreak.bpfinfo` | `bpfinfo.blood` | BPF object identity and bpffs pinning dry-run planner: `BpfObjInfoAttr`/`BpfObjPinAttr` 16-byte `union bpf_attr` codecs, 88-byte `bpf_map_info` and 232-byte `bpf_prog_info` pack/unpack/hex parsers, fail-closed verdict `check_verdict_identity`/`require_verdict_identity`, pin path validation, ordered `pin-map`/`pin-prog`/`get` call plan, and `firebreak bpf-info` text/`--json` output; live `BpfObjectQuery` syscalls stay Python-only |
 
-Not ported yet: the Python `prepare` reload hook, `scan --engine gpu` / `--batch-size` / `--threads`, the `--serve` metrics export and `--otlp-endpoint` / `--otlp-header` exporters, stream `--dashboard` / `--otlp-file`, `live-apply --engine gpu`, `ingest --engine gpu` / `--pipeline threaded` / `--serve`, stream/GPU slices, `bench`, `gpu-bench`, `doctor`, the `bpf-exec` non-dry-run `bpf()` executor and the non-dry-run `xdp-exec` AF_XDP executor, the `bpf-info` live `BpfObjectQuery` syscall boundary (`BPF_OBJ_GET_INFO_BY_FD` / `BPF_OBJ_PIN` / `BPF_OBJ_GET`), the remaining DPDK/XDP planner CLIs (`dpdk-exec`, `xdp-verify`, `xdp-load`, ...), the AF_XDP ring buffer view (`XdpRingBuffer`), and the rest of the CLI. The Blood policy model is single-threaded. See [`docs/blood-rewrite.md`](../docs/blood-rewrite.md) for the phase plan and follow-ups.
+Not ported yet: the Python `prepare` reload hook, `scan --engine gpu` / `--batch-size` / `--threads`, the `--serve` metrics export and `--otlp-endpoint` / `--otlp-header` exporters, stream `--dashboard` / `--otlp-file`, `live-apply --engine gpu`, `ingest --engine gpu` / `--pipeline threaded` / `--serve`, stream/GPU slices, `bench`, `gpu-bench`, `doctor`, the `bpf-exec` non-dry-run `bpf()` executor and the non-dry-run `xdp-exec` AF_XDP executor, the `bpf-info` live `BpfObjectQuery` syscall boundary (`BPF_OBJ_GET_INFO_BY_FD` / `BPF_OBJ_PIN` / `BPF_OBJ_GET`), the remaining DPDK/XDP planner CLIs (`dpdk-exec`, `xdp-load`, ...), the AF_XDP ring buffer view (`XdpRingBuffer`), and the rest of the CLI. The Blood policy model is single-threaded. See [`docs/blood-rewrite.md`](../docs/blood-rewrite.md) for the phase plan and follow-ups.
 
 `blood-lint.json` allows `unwired_export`: the binary wires the `pcap --reload` path, while the rest of the ported `firebreak.policy` API (rollback, generation summaries, `reloadable_reload`) is exercised by `blood test`.
 
@@ -98,6 +99,12 @@ firebreak.exe xdp-exec --dry-run --query-statistics --query-options
 firebreak.exe xdp-program --map-fd 7 --map-slots 64 --generation 9
 firebreak.exe xdp-program --json --map-fd 7 --map-slots 64 --generation 9
 firebreak.exe xdp-program --map-fd 3 --map-slots 8 --output xdp-program.bpf
+firebreak.exe xdp-verify
+firebreak.exe xdp-verify --json --map-fd 7 --map-slots 64 --generation 9
+firebreak.exe xdp-verify --program xdp-program.bpf --expect-map-fd 3 --allow-return pass,drop
+firebreak.exe xdp-verify
+firebreak.exe xdp-verify --json --map-fd 7 --map-slots 64 --generation 9
+firebreak.exe xdp-verify --program xdp-program.bpf --expect-map-fd 3 --allow-return pass,drop
 firebreak.exe bpf-info --map-info-hex <176-char HEX> --prog-info-hex <464-char HEX> --pin-map /sys/fs/bpf/fb/map --json
 firebreak.exe bpf-info --pin-prog /sys/fs/bpf/fb/prog --get-path /sys/fs/bpf/fb/old
 ```
@@ -157,6 +164,9 @@ The `yaml` dependency is pinned to Blood `v0.0.28` in `package.lock`. On non-Win
 - `fixtures/bpf-exec.{default,flags,flags-only,wide}.{text.expected.txt,json.expected.json}` — exact Python `firebreak bpf-exec` text and `--json` output (LF-normalized)
 - `fixtures/xdp-program.{default,custom,single}.{text.expected.txt,json.expected.json}` — exact Python `firebreak xdp-program` text and `--json` output (LF-normalized)
 - `fixtures/xdp-program.bpf` — 184-byte raw verdict program for `--map-fd 3 --map-slots 8 --generation 2`, compared against `--output`
+- `fixtures/xdp-verify-*.bpf` — raw programs for `xdp-verify --program`: the map-fd-5 standard verdict program, a map-lookup/stack/branch program with an unreachable tail, an `XDP_TX` exit, an unknown-scalar exit, a context read, and empty/truncated inputs
+- `fixtures/xdp-verify-cases.json` — the `firebreak xdp-verify` parity manifest (arguments, exit code and expected stdout/stderr file per case)
+- `fixtures/xdp-verify.*.expected` / `fixtures/xdp-verify.*.expected.err` — exact Python `firebreak xdp-verify` text, `--json` and `error:` stderr output for the default/custom/`--allow-return any`/raw-file cases and verification/validation failures
 - `fixtures/bpf-map-info*.hex`, `fixtures/bpf-prog-info*.hex` — hex-encoded matching, mismatching and custom `bpf_map_info` / `bpf_prog_info` buffers for `bpf-info`
 - `fixtures/bpf-info-*.{text.expected.txt,json.expected.json}` — exact Python `firebreak bpf-info` combined, custom, map-only and pin/get-only text and `--json` output (LF-normalized)
 
@@ -190,6 +200,8 @@ The NAT fixtures and expected outputs are generated from the Python reference (`
 `fixtures/dpdk-stats.*.expected.*` are generated from the Python reference (`firebreak dpdk-stats`) by `blood/parity/make_dpdk_stats_fixtures.py`; regenerate with `python blood/parity/make_dpdk_stats_fixtures.py` from the repo root.
 
 `fixtures/dpdk-plan.*.expected.*` are generated from the Python reference (`firebreak dpdk-plan`) by `blood/parity/make_dpdk_plan_fixtures.py`; regenerate with `python blood/parity/make_dpdk_plan_fixtures.py` from the repo root.
+
+`fixtures/xdp-verify-*.bpf` and `fixtures/xdp-verify.*.expected*` (with `fixtures/xdp-verify-cases.json`) are generated from the Python reference (`firebreak xdp-verify` and `firebreak xdp-program`) by `blood/parity/make_xdp_verify_fixtures.py`; regenerate with `python blood/parity/make_xdp_verify_fixtures.py` from the repo root.
 
 `fixtures/xdp-program.*.expected.*` and `fixtures/xdp-program.bpf` are generated from the Python reference (`firebreak xdp-program`) by `blood/parity/make_xdp_program_fixtures.py`; regenerate with `python blood/parity/make_xdp_program_fixtures.py` from the repo root.
 

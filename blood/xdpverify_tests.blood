@@ -1,0 +1,165 @@
+namespace firebreak
+
+fn xv_test_err_list(text: str) -> str {
+    let err: str = try {
+        let _: Vec<u64> = parse_xdp_action_list(text)?
+        ""
+    } catch {
+        XvArgError { msg } => msg,
+    }
+    err
+}
+
+fn xv_test_err_program(source: str) -> str {
+    let asm_err: str = try {
+        let program: Vec<BpfInstruction> = assemble_bpf(source)?
+        let raw: Vec<u8> = pack_program(program)?
+        let allowed: Vec<u64> = [2u64, 1u64]
+        try {
+            let _: XdpVerifyResult = verify_xdp_program(raw.view_of(), 16u64, .Some(allowed), 1000000u64, .None)?
+            ""
+        } catch {
+            XdpVerifyError { msg: m, pc: p, reason: r } => m,
+        }
+    } catch {
+        XdpProgramError { msg } => "asm: ${msg}",
+    }
+    asm_err
+}
+
+test "xdp-verify: action names and allow-return parsing" {
+    assert xdp_action_name(0u64) == "XDP_ABORTED"
+    assert xdp_action_name(1u64) == "XDP_DROP"
+    assert xdp_action_name(2u64) == "XDP_PASS"
+    assert xdp_action_name(3u64) == "XDP_TX"
+    assert xdp_action_name(4u64) == "XDP_REDIRECT"
+    assert xdp_action_name(42u64) == "XDP_42"
+    let codes: Vec<u64> = parse_xdp_action_list("pass, drop ,XDP_TX,0x10,2")?
+    assert codes.len() == 4u64
+    assert codes[0u64] == 2u64
+    assert codes[1u64] == 1u64
+    assert codes[2u64] == 3u64
+    assert codes[3u64] == 16u64
+    let binary: Vec<u64> = parse_xdp_action_list("0b11")?
+    assert binary[0u64] == 3u64
+    let octal: Vec<u64> = parse_xdp_action_list("0o10")?
+    assert octal[0u64] == 8u64
+    let signed: Vec<u64> = parse_xdp_action_list("+4")?
+    assert signed[0u64] == 4u64
+    assert xv_test_err_list("") == "XDP action list must not be empty"
+    assert xv_test_err_list("   ") == "XDP action list must not be empty"
+    assert xv_test_err_list("pass,,drop") == "empty XDP action in 'pass,,drop'"
+    assert xv_test_err_list("bogus") == "unknown XDP action 'bogus'"
+    assert xv_test_err_list("xdp_bogus") == "unknown XDP action 'xdp_bogus'"
+    assert xv_test_err_list("010") == "unknown XDP action '010'"
+    assert xv_test_err_list("-1") == "XDP action code -1 must be an unsigned 32-bit integer"
+    assert xv_test_err_list("4294967296") == "XDP action code 4294967296 must be an unsigned 32-bit integer"
+}
+
+test "xdp-verify: verdict program summary and reports" {
+    let program: XdpVerdictProgram = build_verdict_program(0u64, 256u64, 0u64)?
+    let raw: Vec<u8> = pack_program(program.instructions)?
+    let result: XdpVerifyResult = verify_verdict_program(raw.view_of(), 16u64, 1000000u64, .None)?
+    assert result.insn_count == 23u64
+    assert result.reachable_insns.len() == 23u64
+    assert result.unreachable_insns.len() == 0u64
+    assert result.exit_pcs.len() == 2u64
+    assert result.exit_pcs[0u64] == 20u64
+    assert result.exit_pcs[1u64] == 22u64
+    assert result.exit_actions.len() == 2u64
+    let first_ok: bool = false
+    if result.exit_actions[0u64] is .Some(first_code) {
+        first_ok = first_code == 1u64
+    }
+    assert first_ok
+    let second_ok: bool = false
+    if result.exit_actions[1u64] is .Some(second_code) {
+        second_ok = second_code == 2u64
+    }
+    assert second_ok
+    assert result.helper_calls.len() == 1u64
+    assert result.helper_calls[0u64] == 10u64
+    assert result.map_fds.len() == 1u64
+    assert result.map_fds[0u64] == 0u64
+    assert result.stack_bytes == 4u64
+    assert result.value_size == 16u64
+    assert result.max_insns == 1000000u64
+    let lines: Vec<str> = format_xdp_verify_lines(result, .Some("generated standard verdict program"))
+    assert lines.len() == 9u64
+    assert lines[0u64] == "XDP program verified: 23 instructions (184 bytes), map value 16 bytes"
+    assert lines[1u64] == "  source: generated standard verdict program"
+    assert lines[2u64] == "  reachable instructions: 23 of 23"
+    assert lines[3u64] == "  exits: 2"
+    assert lines[4u64] == "    pc 0020 -> XDP_DROP (1)"
+    assert lines[5u64] == "    pc 0022 -> XDP_PASS (2)"
+    assert lines[6u64] == "  helper calls: map_lookup at pc 0010"
+    assert lines[7u64] == "  map fds: 0"
+    assert lines[8u64] == "  stack bytes initialized: 4"
+    let document: str = render_xdp_verify_json(result, .Some("generated standard verdict program"))
+    assert document.starts_with("{\n  \"verified\": true,\n  \"insn_count\": 23,\n")
+    assert document.contains("\n  \"exit_action_names\": [\n    \"XDP_DROP\",\n    \"XDP_PASS\"\n  ],\n")
+    assert document.ends_with("\n  \"source\": \"generated standard verdict program\"\n}\n")
+    let rich: Vec<BpfInstruction> = assemble_bpf(
+        "mov64 r2, 0\nstxw [r10-4], r2\nld_map r1, 0\nmov64 r2, r10\nadd64 r2, -4\ncall map_lookup\njeq r0, 0, drop\nldxw r1, [r0+0]\nand64 r1, 1\njeq r1, 0, drop\nmov64 r0, 2\nexit\ndrop: mov64 r0, 1\nexit\n",
+    )?
+    let rich_raw: Vec<u8> = pack_program(rich)?
+    let allowed: Vec<u64> = [2u64, 1u64]
+    let checked: XdpVerifyResult = verify_xdp_program(rich_raw.view_of(), 16u64, .Some(allowed), 1000000u64, .None)?
+    assert checked.exit_pcs.len() == 2u64
+    assert checked.exit_pcs[0u64] == 12u64
+    assert checked.exit_pcs[1u64] == 14u64
+    assert checked.stack_bytes == 4u64
+    assert checked.helper_calls[0u64] == 6u64
+}
+
+test "xdp-verify: rejects invalid programs with parity reasons" {
+    assert xv_test_err_program("mov64 r0, r2\nexit") == "pc 0: read of uninitialized register r2"
+    assert xv_test_err_program("ldxw r0, [r1+0]\nexit") == "pc 1: cannot prove the exit action is one of the allowed XDP actions"
+    assert xv_test_err_program("mov64 r0, 3\nexit") == "pc 1: exit returns XDP_TX (3), allowed: XDP_PASS, XDP_DROP"
+    assert xv_test_err_program("call 2\nexit") == "pc 0: unsupported helper 2"
+    assert xv_test_err_program("mov64 r10, 0\nexit") == "pc 0: cannot write frame pointer r10"
+    assert xv_test_err_program("ldxw r0, [r10-8]\nexit") == "pc 0: read of uninitialized stack bytes at offset -8 (4 bytes)"
+    assert xv_test_err_program("mov64 r0, 0\nstxw [r1+0], r0\nexit") == "pc 1: cannot write to the context through r1"
+    assert xv_test_err_program("mov64 r0, 2") == "pc 0: program falls off the end without exit"
+    let null_deref: str = xv_test_err_program(
+        "mov64 r2, 0\nstxw [r10-4], r2\nld_map r1, 0\nmov64 r2, r10\nadd64 r2, -4\ncall map_lookup\nldxw r1, [r0+0]\nmov64 r0, 2\nexit",
+    )
+    assert null_deref == "pc 7: dereference of a possibly-null map value; check it against 0 first"
+    let fd_err: str = xv_test_err_program(
+        "ld_map r1, 1\nmov64 r2, r10\nadd64 r2, -4\ncall map_lookup\nmov64 r0, 2\nexit",
+    )
+    assert fd_err == "pc 4: map lookup key stack bytes are not initialized"
+    let program: XdpVerdictProgram = build_verdict_program(5u64, 8u64, 4u64)?
+    let raw: Vec<u8> = pack_program(program.instructions)?
+    let mismatch: str = try {
+        let _: XdpVerifyResult = verify_verdict_program(raw.view_of(), 16u64, 1000000u64, .Some(6u64))?
+        ""
+    } catch {
+        XdpVerifyError { msg: m, pc: p, reason: r } => m,
+    }
+    assert mismatch.starts_with("pc ")
+    assert mismatch.ends_with("references map fd 5, expected 6")
+    let too_many: str = try {
+        let _: XdpVerifyResult = verify_verdict_program(raw.view_of(), 16u64, 8u64, .None)?
+        ""
+    } catch {
+        XdpVerifyError { msg: m, pc: p, reason: r } => m,
+    }
+    assert too_many == "program has 23 instructions, max 8"
+    let empty: Vec<u8> = []
+    let empty_err: str = try {
+        let _: XdpVerifyResult = verify_verdict_program(empty.view_of(), 16u64, 1000000u64, .None)?
+        ""
+    } catch {
+        XdpVerifyError { msg: m, pc: p, reason: r } => m,
+    }
+    assert empty_err == "program must contain at least one instruction"
+    let truncated: Vec<u8> = [149u8, 0u8, 0u8]
+    let bad_err: str = try {
+        let _: XdpVerifyResult = verify_verdict_program(truncated.view_of(), 16u64, 1000000u64, .None)?
+        ""
+    } catch {
+        XdpVerifyError { msg: m, pc: p, reason: r } => m,
+    }
+    assert bad_err == "program length 3 is not a multiple of 8 bytes per instruction"
+}

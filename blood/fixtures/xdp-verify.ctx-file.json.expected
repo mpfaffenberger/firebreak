@@ -1,0 +1,29 @@
+{
+  "verified": true,
+  "insn_count": 3,
+  "program_size": 24,
+  "value_size": 16,
+  "max_insns": 1000000,
+  "reachable_insn_count": 3,
+  "reachable_insns": [
+    0,
+    1,
+    2
+  ],
+  "unreachable_insn_count": 0,
+  "unreachable_insns": [],
+  "exit_count": 1,
+  "exit_pcs": [
+    2
+  ],
+  "exit_actions": [
+    null
+  ],
+  "exit_action_names": [
+    null
+  ],
+  "helper_calls": [],
+  "map_fds": [],
+  "stack_bytes": 0,
+  "source": "blood/fixtures/xdp-verify-ctx.bpf"
+}

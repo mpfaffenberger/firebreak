@@ -1,0 +1,267 @@
+[
+  {
+    "name": "default.text",
+    "args": [
+      "xdp-verify"
+    ],
+    "rc": 0,
+    "stdout": "xdp-verify.default.text.expected"
+  },
+  {
+    "name": "default.json",
+    "args": [
+      "xdp-verify",
+      "--json"
+    ],
+    "rc": 0,
+    "stdout": "xdp-verify.default.json.expected"
+  },
+  {
+    "name": "custom.text",
+    "args": [
+      "xdp-verify",
+      "--map-fd",
+      "7",
+      "--map-slots",
+      "64",
+      "--generation",
+      "9"
+    ],
+    "rc": 0,
+    "stdout": "xdp-verify.custom.text.expected"
+  },
+  {
+    "name": "custom.json",
+    "args": [
+      "xdp-verify",
+      "--map-fd",
+      "7",
+      "--map-slots",
+      "64",
+      "--generation",
+      "9",
+      "--json"
+    ],
+    "rc": 0,
+    "stdout": "xdp-verify.custom.json.expected"
+  },
+  {
+    "name": "any.text",
+    "args": [
+      "xdp-verify",
+      "--allow-return",
+      "any"
+    ],
+    "rc": 0,
+    "stdout": "xdp-verify.any.text.expected"
+  },
+  {
+    "name": "any.json",
+    "args": [
+      "xdp-verify",
+      "--allow-return",
+      "any",
+      "--json"
+    ],
+    "rc": 0,
+    "stdout": "xdp-verify.any.json.expected"
+  },
+  {
+    "name": "verdict-file.text",
+    "args": [
+      "xdp-verify",
+      "--program",
+      "blood/fixtures/xdp-verify-verdict.bpf",
+      "--expect-map-fd",
+      "5"
+    ],
+    "rc": 0,
+    "stdout": "xdp-verify.verdict-file.text.expected"
+  },
+  {
+    "name": "verdict-file.json",
+    "args": [
+      "xdp-verify",
+      "--program",
+      "blood/fixtures/xdp-verify-verdict.bpf",
+      "--expect-map-fd",
+      "5",
+      "--json"
+    ],
+    "rc": 0,
+    "stdout": "xdp-verify.verdict-file.json.expected"
+  },
+  {
+    "name": "rich-file.text",
+    "args": [
+      "xdp-verify",
+      "--program",
+      "blood/fixtures/xdp-verify-rich.bpf"
+    ],
+    "rc": 0,
+    "stdout": "xdp-verify.rich-file.text.expected"
+  },
+  {
+    "name": "rich-file.json",
+    "args": [
+      "xdp-verify",
+      "--program",
+      "blood/fixtures/xdp-verify-rich.bpf",
+      "--json"
+    ],
+    "rc": 0,
+    "stdout": "xdp-verify.rich-file.json.expected"
+  },
+  {
+    "name": "tx-file.text",
+    "args": [
+      "xdp-verify",
+      "--program",
+      "blood/fixtures/xdp-verify-tx.bpf",
+      "--allow-return",
+      "tx"
+    ],
+    "rc": 0,
+    "stdout": "xdp-verify.tx-file.text.expected"
+  },
+  {
+    "name": "tx-file.json",
+    "args": [
+      "xdp-verify",
+      "--program",
+      "blood/fixtures/xdp-verify-tx.bpf",
+      "--allow-return",
+      "tx",
+      "--json"
+    ],
+    "rc": 0,
+    "stdout": "xdp-verify.tx-file.json.expected"
+  },
+  {
+    "name": "ctx-file.text",
+    "args": [
+      "xdp-verify",
+      "--program",
+      "blood/fixtures/xdp-verify-ctx.bpf",
+      "--allow-return",
+      "any"
+    ],
+    "rc": 0,
+    "stdout": "xdp-verify.ctx-file.text.expected"
+  },
+  {
+    "name": "ctx-file.json",
+    "args": [
+      "xdp-verify",
+      "--program",
+      "blood/fixtures/xdp-verify-ctx.bpf",
+      "--allow-return",
+      "any",
+      "--json"
+    ],
+    "rc": 0,
+    "stdout": "xdp-verify.ctx-file.json.expected"
+  },
+  {
+    "name": "err-disallowed",
+    "args": [
+      "xdp-verify",
+      "--allow-return",
+      "drop"
+    ],
+    "rc": 2,
+    "stderr": "xdp-verify.err-disallowed.expected.err"
+  },
+  {
+    "name": "err-expect-map-fd",
+    "args": [
+      "xdp-verify",
+      "--program",
+      "blood/fixtures/xdp-verify-verdict.bpf",
+      "--expect-map-fd",
+      "6"
+    ],
+    "rc": 2,
+    "stderr": "xdp-verify.err-expect-map-fd.expected.err"
+  },
+  {
+    "name": "err-unknown-return",
+    "args": [
+      "xdp-verify",
+      "--program",
+      "blood/fixtures/xdp-verify-unknown-return.bpf"
+    ],
+    "rc": 2,
+    "stderr": "xdp-verify.err-unknown-return.expected.err"
+  },
+  {
+    "name": "err-max-insns",
+    "args": [
+      "xdp-verify",
+      "--max-insns",
+      "8"
+    ],
+    "rc": 2,
+    "stderr": "xdp-verify.err-max-insns.expected.err"
+  },
+  {
+    "name": "err-map-slots",
+    "args": [
+      "xdp-verify",
+      "--map-slots",
+      "100"
+    ],
+    "rc": 2,
+    "stderr": "xdp-verify.err-map-slots.expected.err"
+  },
+  {
+    "name": "err-bad-action",
+    "args": [
+      "xdp-verify",
+      "--allow-return",
+      "bogus"
+    ],
+    "rc": 2,
+    "stderr": "xdp-verify.err-bad-action.expected.err"
+  },
+  {
+    "name": "err-empty-action",
+    "args": [
+      "xdp-verify",
+      "--allow-return",
+      " , "
+    ],
+    "rc": 2,
+    "stderr": "xdp-verify.err-empty-action.expected.err"
+  },
+  {
+    "name": "err-empty-file",
+    "args": [
+      "xdp-verify",
+      "--program",
+      "blood/fixtures/xdp-verify-empty.bpf"
+    ],
+    "rc": 2,
+    "stderr": "xdp-verify.err-empty-file.expected.err"
+  },
+  {
+    "name": "err-truncated",
+    "args": [
+      "xdp-verify",
+      "--program",
+      "blood/fixtures/xdp-verify-truncated.bpf"
+    ],
+    "rc": 2,
+    "stderr": "xdp-verify.err-truncated.expected.err"
+  },
+  {
+    "name": "err-value-size",
+    "args": [
+      "xdp-verify",
+      "--value-size",
+      "8"
+    ],
+    "rc": 2,
+    "stderr": "xdp-verify.err-value-size.expected.err"
+  }
+]

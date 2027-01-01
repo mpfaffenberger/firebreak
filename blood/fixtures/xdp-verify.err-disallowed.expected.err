@@ -1,0 +1,1 @@
+error: pc 22: exit returns XDP_PASS (2), allowed: XDP_DROP
