@@ -448,9 +448,10 @@ follow-ups.
       `blood/dpdkqueue_metrics.blood`, `blood/dpdkqueue_render.blood`,
       `blood/dpdkqueue_json.blood` and `blood/dpdkqueue_cli.blood`, plus
       `ShardedVerdictMap` / `ShardedActionShim` in `blood/xdpsharded.blood`
-      with Python-oracle text/`--json`/`--verdict-map-slots` parity fixtures
-      and in-memory Blood tests; telemetry exports and `--serve` for
-      `dpdk-mq-replay` stay follow-ups.
+      with Python-oracle text/`--json`/`--verdict-map-slots` parity fixtures,
+      in-memory Blood tests and Prometheus/dashboard/OTLP telemetry exports
+      (`--prometheus`/`--dashboard`/`--otlp-file`); `--serve` for
+      `dpdk-mq-replay` stays a follow-up.
 - [x] `firebreak dpdk-adapter` DPDK multi-queue pump adapter (`blood/dpdkadapter.blood`,
       `blood/dpdkadapter_render.blood`, `blood/dpdkadapter_cli.blood`): batch receive,
       batch-boundary staged reloads with generation bumps, submit backpressure retries,

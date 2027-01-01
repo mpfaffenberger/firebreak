@@ -2048,10 +2048,36 @@ Closed the `dpdk-adapter` item from the Phase 4v follow-up list:
 - `blood check`, `blood test` (475 tests), `blood lint` and
   `blood build firebreak.main` pass
 
+## Phase 4ab - `firebreak dpdk-mq-replay` telemetry exports (done)
+
+Closed the telemetry-export follow-up from Phase 4v:
+
+- `blood/dpdkqueue_cli.blood` builds the stage metric snapshot for
+  `--prometheus` / `--dashboard` / `--otlp-file` (`live_path_metrics` +
+  `ingest_metrics(..., include_build_info = false)` +
+  `dpdk_queue_model_metrics`, all with `engine="cpu-live"`) and writes the
+  three exports in Python order before stdout
+- `mq_optional_value` parses the export flag values so an empty `--flag ""`
+  path is skipped like Python while missing or option-like values print
+  usage and exit 2
+- `tests/test_blood_dpdk_mq_replay.py` replaces the old "exports
+  unavailable" check with Python differential tests for Prometheus byte
+  parity, timestamp-normalized dashboard/OTLP parity, exports plus `--json`
+  stdout parity, empty path skipping and export write-error exit codes
+- `blood check`, `blood test` (475 tests), `blood lint` and
+  `blood build firebreak.main` pass
+
+Known scope differences for the mq-replay export slice:
+
+- write failures report `cannot write metrics/dashboard/OTLP file FILE`
+  without Python's OS error suffix (exit 1 and empty stdout match)
+- `--serve` / `--serve-seconds`, `--otlp-endpoint` / `--otlp-header` and
+  `--engine gpu` stay follow-ups
+
 ## Next Blood slices
 
 1. `scan --engine gpu`, `--otlp-endpoint` / `--otlp-header` exporter modes and the GPU stream path
 2. `--otlp-endpoint` exporters and `ingest --engine gpu`
 3. Executor models and the GPU batch path (`live-apply --engine gpu`, `gpu-parse`, `gpu-classify`, `gpu-bench`, `bench`)
-4. Remaining pump/executor/replay CLIs (`dpdk-burst`, `xdp-adapter`)
+4. Remaining pump/executor/replay CLIs (`dpdk-burst`, `xdp-adapter`) and `--serve` for `dpdk-mq-replay` / `dpdk-adapter`
 Until parity is reached the Python tests and benchmarks remain the source of truth for the README.

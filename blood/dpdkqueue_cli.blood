@@ -2,7 +2,7 @@ namespace firebreak
 
 /// `firebreak dpdk-mq-replay`: replay a pcap through the multi-queue DPDK
 /// port model, ported from `firebreak.cli._run_dpdk_mq_replay`.
-fn run_dpdk_mq_replay(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+fn run_dpdk_mq_replay(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { CliError } {
     let rules_path: Option<str> = .None
     let pcap_path: Option<str> = .None
     let want_json: bool = false
@@ -244,35 +244,35 @@ fn run_dpdk_mq_replay(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } 
                 CliError { msg } => fail CliError { msg: msg, code: 2u8 },
             }
         } else if arg == "--prometheus" || arg.starts_with("--prometheus=") {
-            let value: str = mq_flag_value(args, i, arg, "--prometheus")
-            if value.len() == 0u64 {
+            let value: Option<str> = mq_optional_value(args, i, arg, "--prometheus")
+            let .Some(export_value) = value else {
                 usage()
                 return 2u8
             }
             if arg == "--prometheus" {
                 i += 1u64
             }
-            prometheus_path = .Some(value)
+            prometheus_path = .Some(export_value)
         } else if arg == "--dashboard" || arg.starts_with("--dashboard=") {
-            let value: str = mq_flag_value(args, i, arg, "--dashboard")
-            if value.len() == 0u64 {
+            let value: Option<str> = mq_optional_value(args, i, arg, "--dashboard")
+            let .Some(export_value) = value else {
                 usage()
                 return 2u8
             }
             if arg == "--dashboard" {
                 i += 1u64
             }
-            dashboard_path = .Some(value)
+            dashboard_path = .Some(export_value)
         } else if arg == "--otlp-file" || arg.starts_with("--otlp-file=") {
-            let value: str = mq_flag_value(args, i, arg, "--otlp-file")
-            if value.len() == 0u64 {
+            let value: Option<str> = mq_optional_value(args, i, arg, "--otlp-file")
+            let .Some(export_value) = value else {
                 usage()
                 return 2u8
             }
             if arg == "--otlp-file" {
                 i += 1u64
             }
-            otlp_path = .Some(value)
+            otlp_path = .Some(export_value)
         } else if arg == "--json" {
             want_json = true
         } else if arg == "-h" || arg == "--help" {
@@ -368,9 +368,61 @@ fn run_dpdk_mq_replay(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } 
         || dashboard_path is .Some(_)
         || otlp_path is .Some(_)
     if need_export {
-        fail CliError {
-            msg: "metric exports are not available in the Blood port of dpdk-mq-replay",
-            code: 2u8,
+        let samples: Vec<Metric> = live_path_metrics(pump.path, LIVE_ENGINE, .None)
+        let ingest_samples: Vec<Metric> = ingest_metrics(counters, LIVE_ENGINE, false)
+        std.Vec.append_move(mut samples, move ingest_samples)
+        let mq: DpdkQueueModelCounters = dpdk_queue_model_counters(
+            pump.port,
+            pump.peer,
+            pump.source,
+            pump.sink,
+        )
+        let mq_samples: Vec<Metric> = dpdk_queue_model_metrics(mq, LIVE_ENGINE)
+        std.Vec.append_move(mut samples, move mq_samples)
+        if prometheus_path is .Some(prom_file) {
+            if prom_file.len() > 0u64 {
+                let body: str = render_prometheus(samples)
+                std.sys.write_text(prom_file, body) catch {
+                    std.sys.IoError { .. } => fail CliError {
+                        msg: "cannot write metrics file ${prom_file}",
+                        code: 1u8,
+                    },
+                }
+            }
+        }
+        if dashboard_path is .Some(dash_file) {
+            if dash_file.len() > 0u64 {
+                let now_ns: i64 = std.time.wall_ns()
+                let stamp: std.time.Timestamp = std.time.Timestamp { ns: now_ns }
+                let generated_at: str = std.time.format_civil(
+                    std.time.utc(stamp),
+                    "%Y-%m-%d %H:%M:%S UTC",
+                )
+                let html: str = render_dashboard(
+                    samples,
+                    "Firebreak live path",
+                    .Some(generated_at),
+                )
+                std.sys.write_text(dash_file, html) catch {
+                    std.sys.IoError { .. } => fail CliError {
+                        msg: "cannot write dashboard file ${dash_file}",
+                        code: 1u8,
+                    },
+                }
+            }
+        }
+        if otlp_path is .Some(otlp_out) {
+            if otlp_out.len() > 0u64 {
+                let now_ns: i64 = std.time.wall_ns()
+                let body: str = render_otlp_json(samples, now_ns.to_u64())
+                body.push("\n")
+                std.sys.write_text(otlp_out, body) catch {
+                    std.sys.IoError { .. } => fail CliError {
+                        msg: "cannot write OTLP file ${otlp_out}",
+                        code: 1u8,
+                    },
+                }
+            }
         }
     }
     let text: str = if want_json {
@@ -385,6 +437,22 @@ fn run_dpdk_mq_replay(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } 
         },
     }
     0u8
+}
+
+/// Return the option value for an export flag (`--flag=value` or
+/// `--flag value`); .None when the value is missing or looks like a flag.
+priv fn mq_optional_value(args: Vec<str>, i: u64, arg: str, flag: str) -> Option<str> {
+    if arg == flag {
+        if i + 1u64 < args.len() {
+            let next_value: str = args[i + 1u64]
+            if !(next_value.len() > 1u64 && next_value.byte(0) == '-') {
+                return .Some(next_value.clone())
+            }
+        }
+        return .None
+    }
+    let prefix_len: u64 = flag.len() + 1u64
+    .Some(arg[prefix_len..arg.len()].clone())
 }
 
 /// Return the option value for `--flag=value` or `--flag value`, or "" if
