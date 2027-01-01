@@ -350,6 +350,11 @@ follow-ups.
 - [x] AF_XDP UAPI codecs (`firebreak.xdpabi`) and the `firebreak xdp-config`
       socket setup plan in `blood/xdpabi.blood` with Python-oracle parity
       fixtures and in-memory Blood tests.
+- [x] `firebreak dpdk-reta` DPDK RSS redirection-table planner in
+      `blood/dpdkreta.blood` (round-robin/weighted RETA builders, 136-byte
+      `rte_eth_rss_reta_entry64` codecs, group masks, plan validation,
+      text/`--json` output) with Python differential fixtures and in-memory
+      Blood tests.
 - [ ] Live-path telemetry exports (`--prometheus`/`--dashboard`/`--otlp-file`/
       `--serve`), `ingest` ingress ring, executor models and the GPU batch path.
 

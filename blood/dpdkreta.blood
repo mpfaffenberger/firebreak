@@ -1,0 +1,757 @@
+namespace firebreak
+
+// DPDK RSS redirection table (RETA) planner: parity port of firebreak/dpdkreta.py.
+// Calls rte_eth_dev_rss_reta_update(port_id, reta_conf, reta_size) planning.
+
+pub const RETA_GROUP_SIZE: u64 = 64
+pub const RETA_MAX_SIZE: u64 = 512
+pub const RETA_ENTRY64_SIZE: u64 = 136
+pub const RETA_MASK_ALL: u64 = 18446744073709551615
+pub const RTE_MAX_QUEUES: u64 = 64
+pub const DEFAULT_RETA_SIZE: u64 = 128
+
+pub struct DpdkRetaError {
+    pub msg: str,
+}
+
+pub struct RetaGroup {
+    pub mask: u64,
+    pub entries: [u16; 64],
+}
+
+priv fn reta_check_rx_queues(rx_queues: u64) -> u64 fails { DpdkRetaError } {
+    if rx_queues < 1u64 || rx_queues > RTE_MAX_QUEUES {
+        fail DpdkRetaError {
+            msg: "rx_queues must be between 1 and ${RTE_MAX_QUEUES}, got ${rx_queues}",
+        }
+    }
+    rx_queues
+}
+
+priv fn reta_check_reta_size(reta_size: u64) -> u64 fails { DpdkRetaError } {
+    if reta_size < 1u64 || reta_size > RETA_MAX_SIZE {
+        fail DpdkRetaError {
+            msg: "reta_size must be between 1 and ${RETA_MAX_SIZE}, got ${reta_size}",
+        }
+    }
+    if (reta_size & (reta_size - 1u64)) != 0u64 {
+        fail DpdkRetaError {
+            msg: "reta_size must be a power of two, got ${reta_size}",
+        }
+    }
+    reta_size
+}
+
+/// Return the round-robin RETA matching DpdkRss's default.
+pub fn default_reta(rx_queues: u64, reta_size: u64) -> Vec<u64> fails { DpdkRetaError } {
+    let queues: u64 = reta_check_rx_queues(rx_queues)?
+    reta_check_reta_size(reta_size)?
+    let entries: Vec<u64> = Vec.with_capacity<u64>(reta_size)
+    for i in 0..reta_size {
+        entries.push(i % queues)
+    }
+    entries
+}
+
+/// Spread reta_size entries over queues by weight using smooth weighted
+/// round-robin (tie-break by lowest queue index).
+pub fn weighted_reta(
+    rx_queues: u64,
+    weights: [i64],
+    reta_size: u64,
+) -> Vec<u64> fails { DpdkRetaError } {
+    let queues: u64 = reta_check_rx_queues(rx_queues)?
+    reta_check_reta_size(reta_size)?
+    if weights.len() != queues {
+        fail DpdkRetaError {
+            msg: "weights must have one value per RX queue (${queues}), got ${weights.len()}",
+        }
+    }
+    let total: i64 = 0
+    for i in 0..weights.len() {
+        let w: i64 = weights[i]
+        if w < 0 {
+            fail DpdkRetaError {
+                msg: "weight for queue ${i} must not be negative, got ${w}",
+            }
+        }
+        total += w
+    }
+    if total < 1 {
+        fail DpdkRetaError { msg: "weights must sum to at least 1" }
+    }
+    let current: Vec<i64> = Vec.filled<i64>(queues, 0)
+    let entries: Vec<u64> = Vec.with_capacity<u64>(reta_size)
+    for _ in 0..reta_size {
+        let best: u64 = 0
+        for q in 0..queues {
+            current[q] += weights[q]
+            if current[q] > current[best] {
+                best = q
+            }
+        }
+        current[best] -= total
+        entries.push(best)
+    }
+    entries
+}
+
+/// Return the full-table mask for each 64-entry group.
+pub fn table_masks(reta_size: u64) -> Vec<u64> fails { DpdkRetaError } {
+    reta_check_reta_size(reta_size)?
+    let groups: u64 = (reta_size + RETA_GROUP_SIZE - 1u64) / RETA_GROUP_SIZE
+    let masks: Vec<u64> = Vec.with_capacity<u64>(groups)
+    for index in 0..groups {
+        let remaining: u64 = reta_size - index * RETA_GROUP_SIZE
+        if remaining >= RETA_GROUP_SIZE {
+            masks.push(RETA_MASK_ALL)
+        } else {
+            masks.push((1u64 << remaining) - 1u64)
+        }
+    }
+    masks
+}
+
+priv fn reta_validate_masks(masks: [u64], reta_size: u64) -> Vec<u64> fails { DpdkRetaError } {
+    let allowed: Vec<u64> = table_masks(reta_size)?
+    if masks.len() != allowed.len() {
+        fail DpdkRetaError {
+            msg: "expected ${allowed.len()} group mask(s) for ${reta_size} entries, got ${masks.len()}",
+        }
+    }
+    let out: Vec<u64> = Vec.with_capacity<u64>(masks.len())
+    for index in 0..masks.len() {
+        let mask: u64 = masks[index]
+        if (mask & allowed[index]) != mask {
+            fail DpdkRetaError {
+                msg: "mask[${index}] has bits set beyond the ${reta_size}-entry table",
+            }
+        }
+        if mask == 0u64 {
+            fail DpdkRetaError {
+                msg: "mask[${index}] must select at least one entry",
+            }
+        }
+        out.push(mask)
+    }
+    out
+}
+
+priv fn reta_clone_u64(values: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(values.len())
+    for i in 0..values.len() {
+        out.push(values[i])
+    }
+    out
+}
+
+priv fn reta_clone_i64(values: [i64]) -> Vec<i64> {
+    let out: Vec<i64> = Vec.with_capacity<i64>(values.len())
+    for i in 0..values.len() {
+        out.push(values[i])
+    }
+    out
+}
+
+/// Build one RETA group from a mask and 64 queue-index entries.
+pub fn new_reta_group(mask: u64, entries: [i64]) -> RetaGroup fails { DpdkRetaError } {
+    if entries.len() != RETA_GROUP_SIZE {
+        fail DpdkRetaError {
+            msg: "RetaGroup needs ${RETA_GROUP_SIZE} entries, got ${entries.len()}",
+        }
+    }
+    let values: [u16; 64] = [0u16; 64]
+    for index in 0..RETA_GROUP_SIZE {
+        let entry: i64 = entries[index]
+        if entry < 0 || entry > 65535 {
+            fail DpdkRetaError {
+                msg: "entry ${index} must fit in 16 bits, got ${entry}",
+            }
+        }
+        values[index] = entry.to_u16()
+    }
+    RetaGroup { mask: mask, entries: values }
+}
+
+/// Encode RetaGroup records as little-endian rte_eth_rss_reta_entry64 bytes.
+pub fn encode_reta_conf(groups: [RetaGroup]) -> Vec<u8> fails { DpdkRetaError } {
+    if groups.len() == 0u64 {
+        fail DpdkRetaError { msg: "at least one RETA group is required" }
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(groups.len() * RETA_ENTRY64_SIZE)
+    for g in 0..groups.len() {
+        let mask: u64 = groups[g].mask
+        for b in 0..8u64 {
+            out.push(((mask >> (8u64 * b)) & 255u64).to_u8())
+        }
+        for j in 0..RETA_GROUP_SIZE {
+            let value: u64 = groups[g].entries[j].to_u64()
+            out.push((value & 255u64).to_u8())
+            out.push(((value >> 8u64) & 255u64).to_u8())
+        }
+    }
+    out
+}
+
+/// Decode reta_conf bytes back into RetaGroup records.
+pub fn decode_reta_conf(data: [u8]) -> Vec<RetaGroup> fails { DpdkRetaError } {
+    if data.len() == 0u64 {
+        fail DpdkRetaError { msg: "RETA payload must not be empty" }
+    }
+    if data.len() % RETA_ENTRY64_SIZE != 0u64 {
+        fail DpdkRetaError {
+            msg: "RETA payload must be a multiple of ${RETA_ENTRY64_SIZE} bytes, got ${data.len()}",
+        }
+    }
+    let count: u64 = data.len() / RETA_ENTRY64_SIZE
+    let groups: Vec<RetaGroup> = Vec.with_capacity<RetaGroup>(count)
+    for g in 0..count {
+        let base: u64 = g * RETA_ENTRY64_SIZE
+        let mask: u64 = 0
+        for b in 0..8u64 {
+            mask |= data[base + b].to_u64() << (8u64 * b)
+        }
+        let values: [u16; 64] = [0u16; 64]
+        for j in 0..RETA_GROUP_SIZE {
+            let offset: u64 = base + 8u64 + j * 2u64
+            let lo: u64 = data[offset].to_u64()
+            let hi: u64 = data[offset + 1u64].to_u64()
+            values[j] = (lo | (hi << 8u64)).to_u16()
+        }
+        groups.push(RetaGroup { mask: mask, entries: values })
+    }
+    groups
+}
+
+/// Pad a RETA into 64-entry groups with masks for valid entries.
+pub fn pack_reta_groups(
+    entries: [u64],
+    rx_queues: Option<u64>,
+    masks: Option<Vec<u64>>,
+) -> Vec<RetaGroup> fails { DpdkRetaError } {
+    let reta_size: u64 = entries.len()
+    reta_check_reta_size(reta_size)?
+    if rx_queues is .Some(queues) {
+        reta_check_rx_queues(queues)?
+        for index in 0..entries.len() {
+            let queue: u64 = entries[index]
+            if queue >= queues {
+                fail DpdkRetaError {
+                    msg: "RETA entry ${index} queue ${queue} outside 0..${queues - 1u64}",
+                }
+            }
+        }
+    } else {
+        for index in 0..entries.len() {
+            if entries[index] > 65535u64 {
+                fail DpdkRetaError {
+                    msg: "RETA entry ${index} must fit in 16 bits, got ${entries[index]}",
+                }
+            }
+        }
+    }
+    let group_masks: Vec<u64> = []
+    if masks is .Some(provided) {
+        group_masks = reta_validate_masks(provided, reta_size)?
+    } else {
+        group_masks = table_masks(reta_size)?
+    }
+    let groups: Vec<RetaGroup> = Vec.with_capacity<RetaGroup>(group_masks.len())
+    for g in 0..group_masks.len() {
+        let values: [u16; 64] = [0u16; 64]
+        let start: u64 = g * RETA_GROUP_SIZE
+        for j in 0..RETA_GROUP_SIZE {
+            let index: u64 = start + j
+            if index < entries.len() {
+                values[j] = entries[index].to_u16()
+            }
+        }
+        groups.push(RetaGroup { mask: group_masks[g], entries: values })
+    }
+    groups
+}
+
+priv fn reta_validate_entries(
+    entries: [i64],
+    rx_queues: u64,
+    reta_size: u64,
+) -> Vec<u64> fails { DpdkRetaError } {
+    if entries.len() != reta_size {
+        fail DpdkRetaError {
+            msg: "RETA must have ${reta_size} entries, got ${entries.len()}",
+        }
+    }
+    let values: Vec<u64> = Vec.with_capacity<u64>(reta_size)
+    for index in 0..entries.len() {
+        let queue: i64 = entries[index]
+        if queue < 0 || queue.to_u64() >= rx_queues {
+            fail DpdkRetaError {
+                msg: "RETA entry ${index} queue ${queue} outside 0..${rx_queues - 1u64}",
+            }
+        }
+        values.push(queue.to_u64())
+    }
+    values
+}
+
+pub struct DpdkRetaPlan {
+    pub port_id: u64,
+    pub rx_queues: u64,
+    pub reta_size: u64,
+    pub entries: Vec<u64>,
+    pub weights: Vec<i64>,
+    pub has_weights: bool,
+    pub masks: Vec<u64>,
+    pub has_masks: bool,
+}
+
+/// Validate a RETA update plan for one port.
+pub fn new_dpdk_reta_plan(
+    port_id: u64,
+    rx_queues: u64,
+    reta_size: u64,
+    entries: Option<Vec<i64>>,
+    weights: Option<Vec<i64>>,
+    masks: Option<Vec<u64>>,
+) -> DpdkRetaPlan fails { DpdkRetaError } {
+    if port_id >= 32u64 {
+        fail DpdkRetaError { msg: "port_id must be below 32, got ${port_id}" }
+    }
+    reta_check_rx_queues(rx_queues)?
+    reta_check_reta_size(reta_size)?
+    let entry_list: Vec<i64> = []
+    let has_entries: bool = false
+    if entries is .Some(list) {
+        entry_list = list.clone()
+        has_entries = true
+    }
+    let weight_list: Vec<i64> = []
+    let has_weights: bool = false
+    if weights is .Some(list) {
+        weight_list = list.clone()
+        has_weights = true
+    }
+    if has_entries && has_weights {
+        fail DpdkRetaError { msg: "provide either entries or weights, not both" }
+    }
+    let resolved: Vec<u64> = []
+    if has_weights {
+        resolved = weighted_reta(rx_queues, weight_list, reta_size)?
+    } else if has_entries {
+        resolved = reta_validate_entries(entry_list, rx_queues, reta_size)?
+    } else {
+        resolved = default_reta(rx_queues, reta_size)?
+    }
+    let mask_list: Vec<u64> = []
+    let has_masks: bool = false
+    if masks is .Some(list) {
+        mask_list = list.clone()
+        has_masks = true
+    }
+    if has_masks {
+        mask_list = reta_validate_masks(mask_list, reta_size)?
+    }
+    DpdkRetaPlan {
+        port_id: port_id,
+        rx_queues: rx_queues,
+        reta_size: reta_size,
+        entries: resolved,
+        weights: weight_list,
+        has_weights: has_weights,
+        masks: mask_list,
+        has_masks: has_masks,
+    }
+}
+
+/// Duplicate a validated plan's owned buffers.
+pub fn clone_dpdk_reta_plan(plan: DpdkRetaPlan) -> DpdkRetaPlan {
+    DpdkRetaPlan {
+        port_id: plan.port_id,
+        rx_queues: plan.rx_queues,
+        reta_size: plan.reta_size,
+        entries: reta_clone_u64(plan.entries),
+        weights: reta_clone_i64(plan.weights),
+        has_weights: plan.has_weights,
+        masks: reta_clone_u64(plan.masks),
+        has_masks: plan.has_masks,
+    }
+}
+
+/// Count how many table slots map to each RX queue.
+pub fn reta_plan_queue_counts(entries: [u64], rx_queues: u64) -> Vec<u64> {
+    let counts: Vec<u64> = Vec.filled<u64>(rx_queues, 0)
+    for i in 0..entries.len() {
+        counts[entries[i]] += 1u64
+    }
+    counts
+}
+
+priv fn reta_groups_for(
+    entries: [u64],
+    rx_queues: u64,
+    masks: [u64],
+    has_masks: bool,
+) -> Vec<RetaGroup> fails { DpdkRetaError } {
+    let mask_opt: Option<Vec<u64>> = if has_masks {
+        .Some(reta_clone_u64(masks))
+    } else {
+        .None
+    }
+    pack_reta_groups(entries, .Some(rx_queues), mask_opt)?
+}
+
+/// Group a plan's entries into packed RetaGroup records.
+pub fn reta_plan_groups(plan: DpdkRetaPlan) -> Vec<RetaGroup> fails { DpdkRetaError } {
+    let entries: Vec<u64> = reta_clone_u64(plan.entries)
+    let masks: Vec<u64> = reta_clone_u64(plan.masks)
+    reta_groups_for(entries, plan.rx_queues, masks, plan.has_masks)?
+}
+
+/// Text report matching Python's `format_dpdk_reta_lines`, lines joined by `\n`.
+pub fn render_dpdk_reta_text(plan: DpdkRetaPlan) -> str fails { DpdkRetaError } {
+    let port_id: u64 = plan.port_id
+    let rx_queues: u64 = plan.rx_queues
+    let reta_size: u64 = plan.reta_size
+    let has_masks: bool = plan.has_masks
+    let entries: Vec<u64> = reta_clone_u64(plan.entries)
+    let masks: Vec<u64> = reta_clone_u64(plan.masks)
+    let groups: Vec<RetaGroup> = reta_groups_for(entries, rx_queues, masks, has_masks)?
+    let payload: Vec<u8> = encode_reta_conf(groups)?
+    let payload_bytes: u64 = payload.len()
+    let group_count: u64 = groups.len()
+    let counts: Vec<u64> = reta_plan_queue_counts(entries, rx_queues)
+    let out = "DPDK RSS RETA update: port "
+    out.push_u64(port_id)
+    out.push(", ")
+    out.push_u64(rx_queues)
+    out.push(" RX queue(s), reta_size ")
+    out.push_u64(reta_size)
+    out.push(" (")
+    out.push_u64(group_count)
+    out.push(" group(s), ")
+    out.push_u64(payload_bytes)
+    out.push(" bytes)\nqueue counts: ")
+    for q in 0..counts.len() {
+        if q > 0u64 {
+            out.push(", ")
+        }
+        out.push_u64(q)
+        out.push("=")
+        out.push_u64(counts[q])
+    }
+    out.push("\ncall: rte_eth_dev_rss_reta_update(port_id=")
+    out.push_u64(port_id)
+    out.push(", reta_conf=<")
+    out.push_u64(payload_bytes)
+    out.push(" bytes>, reta_size=")
+    out.push_u64(reta_size)
+    out.push(")")
+    for g in 0..groups.len() {
+        let mask: u64 = groups[g].mask
+        let group_counts: Vec<u64> = Vec.filled<u64>(rx_queues, 0)
+        for slot in 0..RETA_GROUP_SIZE {
+            if (mask & (1u64 << slot)) != 0u64 {
+                let queue: u64 = groups[g].entries[slot].to_u64()
+                group_counts[queue] += 1u64
+            }
+        }
+        out.push("\ngroup ")
+        out.push_u64(g)
+        out.push(": mask=0x")
+        std.text.push_hex_u64(mut out, mask, 16u64)
+        out.push(" ")
+        let first: bool = true
+        for q in 0..group_counts.len() {
+            if group_counts[q] > 0u64 {
+                if !first {
+                    out.push(" ")
+                }
+                out.push_u64(q)
+                out.push(":")
+                out.push_u64(group_counts[q])
+                first = false
+            }
+        }
+    }
+    out
+}
+
+priv fn reta_push_json_u64_array(
+    mut out: std.bytes.Bytes,
+    values: [u64],
+    indent: u64,
+) {
+    if values.len() == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..values.len() {
+            push_spaces(mut out, indent + 2u64)
+            out.push_u64(values[i])
+            if i + 1u64 < values.len() {
+                out.push_byte(44u8)
+            }
+            out.push_byte(10u8)
+        }
+        push_spaces(mut out, indent)
+        out.push_byte(93u8)
+    }
+}
+
+priv fn reta_push_json_i64_array(
+    mut out: std.bytes.Bytes,
+    values: [i64],
+    indent: u64,
+) {
+    if values.len() == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..values.len() {
+            push_spaces(mut out, indent + 2u64)
+            out.push_i64(values[i])
+            if i + 1u64 < values.len() {
+                out.push_byte(44u8)
+            }
+            out.push_byte(10u8)
+        }
+        push_spaces(mut out, indent)
+        out.push_byte(93u8)
+    }
+}
+
+priv fn reta_push_opt_i64_array(
+    mut out: std.bytes.Bytes,
+    values: [i64],
+    present: bool,
+    indent: u64,
+) {
+    if present {
+        reta_push_json_i64_array(mut out, values, indent)
+    } else {
+        out.push_str("null")
+    }
+}
+
+priv fn reta_push_opt_u64_array(
+    mut out: std.bytes.Bytes,
+    values: [u64],
+    present: bool,
+    indent: u64,
+) {
+    if present {
+        reta_push_json_u64_array(mut out, values, indent)
+    } else {
+        out.push_str("null")
+    }
+}
+
+priv fn reta_push_groups_json(mut out: std.bytes.Bytes, groups: [RetaGroup], indent: u64) {
+    if groups.len() == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for g in 0..groups.len() {
+            push_spaces(mut out, indent + 2u64)
+            out.push_str("{\n")
+            push_spaces(mut out, indent + 4u64)
+            out.push_str("\"mask\": ")
+            let mask_text = "0x"
+            std.text.push_hex_u64(mut mask_text, groups[g].mask, 16u64)
+            push_json_string(mut out, mask_text)
+            out.push_str(",\n")
+            push_spaces(mut out, indent + 4u64)
+            out.push_str("\"mask_value\": ")
+            out.push_u64(groups[g].mask)
+            out.push_str(",\n")
+            push_spaces(mut out, indent + 4u64)
+            out.push_str("\"entries\": ")
+            let entry_values: Vec<u64> = Vec.with_capacity<u64>(RETA_GROUP_SIZE)
+            for j in 0..RETA_GROUP_SIZE {
+                entry_values.push(groups[g].entries[j].to_u64())
+            }
+            reta_push_json_u64_array(mut out, entry_values, indent + 4u64)
+            out.push_str("\n")
+            push_spaces(mut out, indent + 2u64)
+            out.push_str("}")
+            if g + 1u64 < groups.len() {
+                out.push_byte(44u8)
+            }
+            out.push_byte(10u8)
+        }
+        push_spaces(mut out, indent)
+        out.push_byte(93u8)
+    }
+}
+
+/// Pretty-printed JSON document matching Python's `describe_dpdk_reta`.
+pub fn render_dpdk_reta_json(plan: DpdkRetaPlan) -> str fails { DpdkRetaError } {
+    let port_id: u64 = plan.port_id
+    let rx_queues: u64 = plan.rx_queues
+    let reta_size: u64 = plan.reta_size
+    let has_weights: bool = plan.has_weights
+    let has_masks: bool = plan.has_masks
+    let entries: Vec<u64> = reta_clone_u64(plan.entries)
+    let weights: Vec<i64> = reta_clone_i64(plan.weights)
+    let masks: Vec<u64> = reta_clone_u64(plan.masks)
+    let groups: Vec<RetaGroup> = reta_groups_for(entries, rx_queues, masks, has_masks)?
+    let payload: Vec<u8> = encode_reta_conf(groups)?
+    let payload_bytes: u64 = payload.len()
+    let payload_hex: str = std.enc.hex_str(std.Vec.view_of(payload))
+    let counts: Vec<u64> = reta_plan_queue_counts(entries, rx_queues)
+    let group_count: u64 = groups.len()
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"port_id\": ")
+    out.push_u64(port_id)
+    out.push_str(",\n  \"rx_queues\": ")
+    out.push_u64(rx_queues)
+    out.push_str(",\n  \"reta_size\": ")
+    out.push_u64(reta_size)
+    out.push_str(",\n  \"entries\": ")
+    reta_push_json_u64_array(mut out, entries, 2u64)
+    out.push_str(",\n  \"weights\": ")
+    reta_push_opt_i64_array(mut out, weights, has_weights, 2u64)
+    out.push_str(",\n  \"masks\": ")
+    reta_push_opt_u64_array(mut out, masks, has_masks, 2u64)
+    out.push_str(",\n  \"queue_counts\": ")
+    reta_push_json_u64_array(mut out, counts, 2u64)
+    out.push_str(",\n  \"group_size\": ")
+    out.push_u64(RETA_GROUP_SIZE)
+    out.push_str(",\n  \"group_bytes\": ")
+    out.push_u64(RETA_ENTRY64_SIZE)
+    out.push_str(",\n  \"groups\": ")
+    reta_push_groups_json(mut out, groups, 2u64)
+    out.push_str(",\n  \"payload_hex\": ")
+    push_json_string(mut out, payload_hex)
+    out.push_str(",\n  \"payload_bytes\": ")
+    out.push_u64(payload_bytes)
+    out.push_str(",\n  \"step\": {\n    \"function\": \"rte_eth_dev_rss_reta_update\",\n    \"arguments\": {\n      \"port_id\": ")
+    out.push_u64(port_id)
+    out.push_str(",\n      \"reta_conf_hex\": ")
+    push_json_string(mut out, payload_hex)
+    out.push_str(",\n      \"reta_conf_bytes\": ")
+    out.push_u64(payload_bytes)
+    out.push_str(",\n      \"reta_size\": ")
+    out.push_u64(reta_size)
+    out.push_str("\n    },\n    \"description\": ")
+    let description = "program "
+    description.push_u64(reta_size)
+    description.push(" RSS redirection entries across ")
+    description.push_u64(rx_queues)
+    description.push(" RX queues on port ")
+    description.push_u64(port_id)
+    push_json_string(mut out, description)
+    out.push_str("\n  },\n  \"summary\": {\n    \"port_id\": ")
+    out.push_u64(port_id)
+    out.push_str(",\n    \"rx_queues\": ")
+    out.push_u64(rx_queues)
+    out.push_str(",\n    \"reta_size\": ")
+    out.push_u64(reta_size)
+    out.push_str(",\n    \"groups\": ")
+    out.push_u64(group_count)
+    out.push_str(",\n    \"payload_bytes\": ")
+    out.push_u64(payload_bytes)
+    out.push_str("\n  }\n}")
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}
+
+/// Parse a --port/--rx-queues/--reta-size argument with argparse-style errors.
+pub fn reta_parse_flag_int(value: str, flag: str, positive: bool) -> u64 fails { CliError } {
+    let kind: str = if positive { "positive" } else { "non-negative" }
+    let text: str = std.text.trim(value)
+    let negative: bool = false
+    let body: str = text
+    if body.len() > 0u64 && (body.byte(0u64) == 43u8 || body.byte(0u64) == 45u8) {
+        negative = body.byte(0u64) == 45u8
+        body = body[1u64..body.len()].clone()
+    }
+    let ok: bool = body.len() > 0u64
+    if ok {
+        for i in 0..body.len() {
+            if !std.text.is_ascii_digit(body.byte(i)) {
+                ok = false
+            }
+        }
+    }
+    if !ok {
+        fail CliError {
+            msg: "argument ${flag}: expected a ${kind} integer, got ${py_repr(value)}",
+            code: 2u8,
+        }
+    }
+    let parsed: u64 = std.text.parse_u64(body) catch {
+        std.Malformed { .. } => fail CliError {
+            msg: "argument ${flag}: expected a ${kind} integer, got ${py_repr(value)}",
+            code: 2u8,
+        },
+        std.Overflow { .. } => fail CliError {
+            msg: "argument ${flag}: expected a ${kind} integer, got ${py_repr(value)}",
+            code: 2u8,
+        },
+    }
+    if negative && parsed > 0u64 {
+        fail CliError {
+            msg: "argument ${flag}: expected a ${kind} integer, got ${py_repr(value)}",
+            code: 2u8,
+        }
+    }
+    if positive && parsed == 0u64 {
+        fail CliError {
+            msg: "argument ${flag}: expected a positive integer, got ${py_repr(value)}",
+            code: 2u8,
+        }
+    }
+    parsed
+}
+
+/// Parse a comma-separated integer list with argparse-style errors.
+pub fn reta_parse_int_list(value: str, flag: str) -> Vec<i64> fails { CliError } {
+    let parts: Vec<str> = value.split(",")
+    let out: Vec<i64> = Vec.with_capacity<i64>(parts.len())
+    for i in 0..parts.len() {
+        let part: str = std.text.trim(parts[i])
+        let negative: bool = false
+        let body: str = part
+        if body.len() > 0u64 && (body.byte(0u64) == 43u8 || body.byte(0u64) == 45u8) {
+            negative = body.byte(0u64) == 45u8
+            body = body[1u64..body.len()].clone()
+        }
+        let ok: bool = body.len() > 0u64
+        if ok {
+            for j in 0..body.len() {
+                if !std.text.is_ascii_digit(body.byte(j)) {
+                    ok = false
+                }
+            }
+        }
+        if !ok {
+            fail CliError {
+                msg: "argument ${flag}: ${flag} must be a comma-separated list of integers, got ${py_repr(value)}",
+                code: 2u8,
+            }
+        }
+        let magnitude: u64 = std.text.parse_u64(body) catch {
+            std.Malformed { .. } => fail CliError {
+                msg: "argument ${flag}: ${flag} must be a comma-separated list of integers, got ${py_repr(value)}",
+                code: 2u8,
+            },
+            std.Overflow { .. } => fail CliError {
+                msg: "argument ${flag}: ${flag} must be a comma-separated list of integers, got ${py_repr(value)}",
+                code: 2u8,
+            },
+        }
+        if magnitude > 9223372036854775807u64 {
+            fail CliError {
+                msg: "argument ${flag}: ${flag} must be a comma-separated list of integers, got ${py_repr(value)}",
+                code: 2u8,
+            }
+        }
+        let signed: i64 = magnitude.to_i64()
+        if negative {
+            out.push(-signed)
+        } else {
+            out.push(signed)
+        }
+    }
+    out
+}
