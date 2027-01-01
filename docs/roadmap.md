@@ -355,6 +355,11 @@ follow-ups.
       `rte_eth_rss_reta_entry64` codecs, group masks, plan validation,
       text/`--json` output) with Python differential fixtures and in-memory
       Blood tests.
+- [x] `firebreak dpdk-stats` DPDK port statistics and link-status model in
+      `blood/dpdkstats.blood` (704-byte `rte_eth_stats` and 8-byte
+      `rte_eth_link` codecs, ordered stats/link read plan, stats deltas
+      with reset detection, fail-closed `PortHealthMonitor`, text/`--json`
+      output) with Python differential fixtures and in-memory Blood tests.
 - [ ] Live-path telemetry exports (`--prometheus`/`--dashboard`/`--otlp-file`/
       `--serve`), `ingest` ingress ring, executor models and the GPU batch path.
 

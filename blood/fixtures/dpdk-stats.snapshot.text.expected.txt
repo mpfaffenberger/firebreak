@@ -1,0 +1,18 @@
+DPDK port stats plan: port 0, 2 step(s) (rte_eth_stats 704 bytes, rte_eth_link 8 bytes)
+  1. rte_eth_stats_get(port_id=0, stats_bytes=704, queue_stat_counters=16) - read 704-byte rte_eth_stats from port 0 (8 scalars + 5x16 per-queue counters)
+  2. rte_eth_link_get(port_id=0, link_bytes=8) - read rte_eth_link (waits for link status) on port 0
+stats: ipackets=100 opackets=90 ibytes=6400 obytes=5760 imissed=3 ierrors=2 oerrors=1 rx_nombuf=4 errors=3 drops=7
+  q_ipackets: 0=10, 1=20, 3=5
+  q_opackets: 0=20, 1=40, 3=10
+  q_ibytes: 0=1000, 1=2000, 3=500
+  q_obytes: 0=2000, 1=4000, 3=1000
+  q_errors: 2=1
+delta: ipackets=+98 opackets=+89 ibytes=+6272 obytes=+5696 imissed=+3 ierrors=+2 oerrors=+1 rx_nombuf=+4 errors=+3 drops=+7
+  q_ipackets: 0=+10, 1=+20, 3=+5
+  q_opackets: 0=+20, 1=+40, 3=+10
+  q_ibytes: 0=+1000, 1=+2000, 3=+500
+  q_obytes: 0=+2000, 1=+4000, 3=+1000
+  q_errors: 2=+1
+link: up, speed=10G, duplex=full, autoneg=on
+health: up (accepting)
+  event poll 1: link-up (speed=10G duplex=full autoneg=on)

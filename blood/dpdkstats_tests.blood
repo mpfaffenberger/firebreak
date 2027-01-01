@@ -1,0 +1,549 @@
+namespace firebreak
+
+priv fn dst_up_link(speed: u64, duplex: u64, autoneg: bool) -> EthLink {
+    EthLink { speed: speed, duplex: duplex, autoneg: autoneg, up: true }
+}
+
+priv fn dst_down_link(speed: u64, duplex: u64, autoneg: bool) -> EthLink {
+    EthLink { speed: speed, duplex: duplex, autoneg: autoneg, up: false }
+}
+
+priv fn dst_queue(index: u64, value: u64) -> [u64; 16] {
+    let values: [u64; 16] = [0u64; 16]
+    values[index] = value
+    values
+}
+
+priv fn dst_same_queue(a: [u64; 16], b: [u64; 16]) -> bool {
+    let same: bool = true
+    for i in 0..16u64 {
+        if a[i] != b[i] {
+            same = false
+        }
+    }
+    same
+}
+
+priv fn dst_speed_text(speed: u64) -> str {
+    link_speed_name(speed) ?? "<none>"
+}
+
+priv fn dst_empty_monitor() -> PortHealthMonitor {
+    PortHealthMonitor {
+        port_id: 0u64,
+        expected_speed: .None,
+        require_full_duplex: false,
+        polls: 0u64,
+        link_up_polls: 0u64,
+        link_down_polls: 0u64,
+        degraded_polls: 0u64,
+        up_transitions: 0u64,
+        down_transitions: 0u64,
+        speed_changes: 0u64,
+        duplex_changes: 0u64,
+        autoneg_changes: 0u64,
+        stats_resets: 0u64,
+        health: HEALTH_UNKNOWN,
+        has_link: false,
+        link: default_eth_link(),
+        has_stats: false,
+        stats: zero_eth_stats(),
+        has_delta: false,
+        last_delta: zero_eth_stats(),
+        events: [],
+    }
+}
+
+priv fn dst_monitor_new(
+    port_id: u64,
+    speed: Option<u64>,
+    full: bool,
+) -> PortHealthMonitor {
+    try {
+        PortHealthMonitor.new(port_id, speed, full)?
+    } catch {
+        DpdkStatsError { .. } => dst_empty_monitor(),
+    }
+}
+
+priv fn dst_link(
+    speed: u64,
+    duplex: u64,
+    autoneg: bool,
+    up: bool,
+) -> EthLink {
+    try {
+        new_eth_link(speed, duplex, autoneg, up)?
+    } catch {
+        DpdkStatsError { .. } => default_eth_link(),
+    }
+}
+
+priv fn dst_plan(port_id: u64, reset: bool, nowait: bool) -> DpdkStatsPlan {
+    try {
+        new_dpdk_stats_plan(port_id, reset, nowait)?
+    } catch {
+        DpdkStatsError { .. } => DpdkStatsPlan {
+            port_id: 0u64,
+            reset_stats: false,
+            link_nowait: false,
+        },
+    }
+}
+
+priv fn dst_unpack_stats_error(data: [u8]) -> str {
+    try {
+        let _stats = unpack_eth_stats(data)?
+        "<no error>"
+    } catch {
+        DpdkStatsError { msg } => msg.clone(),
+    }
+}
+
+priv fn dst_unpack_link_error(data: [u8]) -> str {
+    try {
+        let _link = unpack_eth_link(data)?
+        "<no error>"
+    } catch {
+        DpdkStatsError { msg } => msg.clone(),
+    }
+}
+
+priv fn dst_new_link_error(speed: u64, duplex: u64) -> str {
+    try {
+        let _link = new_eth_link(speed, duplex, true, true)?
+        "<no error>"
+    } catch {
+        DpdkStatsError { msg } => msg.clone(),
+    }
+}
+
+priv fn dst_delta_error(previous: EthStats, current: EthStats) -> str {
+    try {
+        let _delta = stats_delta(previous, current)?
+        "<no error>"
+    } catch {
+        DpdkStatsError { msg } => msg.clone(),
+    }
+}
+
+priv fn dst_plan_error(port_id: u64) -> str {
+    try {
+        let _plan = new_dpdk_stats_plan(port_id, false, false)?
+        "<no error>"
+    } catch {
+        DpdkStatsError { msg } => msg.clone(),
+    }
+}
+
+priv fn dst_monitor_port_error(port_id: u64) -> str {
+    try {
+        let _monitor = PortHealthMonitor.new(port_id, .None, false)?
+        "<no error>"
+    } catch {
+        DpdkStatsError { msg } => msg.clone(),
+    }
+}
+
+priv fn dst_monitor_speed_error(speed: u64) -> str {
+    try {
+        let _monitor = PortHealthMonitor.new(0u64, .Some(speed), false)?
+        "<no error>"
+    } catch {
+        DpdkStatsError { msg } => msg.clone(),
+    }
+}
+
+priv fn dst_describe_error(
+    has_previous: bool,
+    expected_speed: u64,
+    require_full_duplex: bool,
+) -> str {
+    let previous: Option<EthStats> = if has_previous {
+        .Some(zero_eth_stats())
+    } else {
+        .None
+    }
+    let expected: Option<u64> = if expected_speed > 0u64 {
+        .Some(expected_speed)
+    } else {
+        .None
+    }
+    try {
+        let _doc = describe_dpdk_stats(
+            dst_plan(0u64, false, false),
+            .None,
+            previous,
+            .None,
+            expected,
+            require_full_duplex,
+        )?
+        "<no error>"
+    } catch {
+        DpdkStatsError { msg } => msg.clone(),
+    }
+}
+
+priv fn dst_event_names(observation: PortObservation) -> str {
+    std.text.join(observation.events, ",")
+}
+
+test "dpdkstats abi constants and totals" {
+    assert ETH_STATS_SIZE == 704u64
+    assert ETH_LINK_SIZE == 8u64
+    assert RTE_ETHDEV_QUEUE_STAT_CNTRS == 16u64
+    assert stats_scalar_names().len() == 8u64
+    assert stats_queue_names().len() == 5u64
+    let stats = zero_eth_stats()
+    assert eth_stats_error_total(stats) == 0u64
+    assert eth_stats_drop_total(stats) == 0u64
+    stats.ierrors = 4u64
+    stats.oerrors = 6u64
+    stats.imissed = 2u64
+    stats.rx_nombuf = 5u64
+    assert eth_stats_error_total(stats) == 10u64
+    assert eth_stats_drop_total(stats) == 7u64
+}
+
+test "dpdkstats eth_stats pack and unpack round trip" {
+    let stats = zero_eth_stats()
+    stats.ipackets = 1u64
+    stats.opackets = 2u64
+    stats.ibytes = 3u64
+    stats.obytes = 4u64
+    stats.imissed = 5u64
+    stats.ierrors = 6u64
+    stats.oerrors = 7u64
+    stats.rx_nombuf = 8u64
+    let q: [u64; 16] = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 10u64, 11u64, 12u64, 13u64, 14u64, 15u64]
+    stats.q_ipackets = q
+    stats.q_opackets = dst_queue(15u64, 42u64)
+    stats.q_ibytes = dst_queue(3u64, 300u64)
+    stats.q_obytes = dst_queue(4u64, 400u64)
+    stats.q_errors = dst_queue(5u64, 500u64)
+    let payload: Vec<u8> = pack_eth_stats(stats)
+    assert payload.len() == ETH_STATS_SIZE
+    assert std.enc.hex_str(payload[0u64..16u64]) == "01000000000000000200000000000000"
+    assert std.enc.hex_str(payload[64u64..80u64]) == "00000000000000000100000000000000"
+    let decoded: EthStats = unpack_eth_stats(payload) catch {
+        DpdkStatsError { .. } => zero_eth_stats(),
+    }
+    assert decoded.ipackets == 1u64
+    assert decoded.rx_nombuf == 8u64
+    assert dst_same_queue(decoded.q_ipackets, q)
+    assert decoded.q_opackets[15u64] == 42u64
+    assert decoded.q_errors[5u64] == 500u64
+}
+
+test "dpdkstats eth_stats unpack validation" {
+    let short: [u8] = [0u8, 1u8, 2u8]
+    assert dst_unpack_stats_error(short) == "rte_eth_stats payload must be 704 bytes, got 3"
+}
+
+test "dpdkstats stats_delta basic and decrease rejection" {
+    let previous = zero_eth_stats()
+    previous.ipackets = 10u64
+    previous.q_ipackets = dst_queue(1u64, 2u64)
+    let current = zero_eth_stats()
+    current.ipackets = 25u64
+    current.ierrors = 2u64
+    current.q_ipackets = dst_queue(1u64, 5u64)
+    let delta: EthStats = stats_delta(previous, current) catch {
+        DpdkStatsError { .. } => zero_eth_stats(),
+    }
+    assert delta.ipackets == 15u64
+    assert delta.ierrors == 2u64
+    assert delta.q_ipackets[1u64] == 3u64
+    assert eth_stats_error_total(delta) == 2u64
+    let shrunk = zero_eth_stats()
+    shrunk.ipackets = 3u64
+    assert dst_delta_error(previous, shrunk) == "ipackets decreased from 10 to 3 (statistics reset?)"
+    let qshrunk = zero_eth_stats()
+    qshrunk.ipackets = 25u64
+    qshrunk.q_ipackets = dst_queue(1u64, 1u64)
+    assert dst_delta_error(previous, qshrunk) == "q_ipackets[1] decreased from 2 to 1 (statistics reset?)"
+}
+
+test "dpdkstats eth_link validation and pack round trip" {
+    let link: EthLink = dst_link(10000u64, LINK_DUPLEX_FULL, true, true)
+    let payload: Vec<u8> = pack_eth_link(link)
+    assert payload.len() == ETH_LINK_SIZE
+    assert std.enc.hex_str(payload) == "1027000007000000"
+    let decoded: EthLink = unpack_eth_link(payload) catch {
+        DpdkStatsError { .. } => default_eth_link(),
+    }
+    assert decoded.speed == 10000u64
+    assert decoded.duplex == LINK_DUPLEX_FULL
+    assert decoded.autoneg
+    assert decoded.up
+    assert eth_link_speed_name(decoded) == "10G"
+    assert eth_link_duplex_name(decoded) == "full"
+    assert std.enc.hex_str(pack_eth_link(default_eth_link())) == "0000000000000000"
+    assert dst_speed_text(2500u64) == "2.5G"
+    assert dst_speed_text(1234u64) == "<none>"
+    assert health_name(HEALTH_UNKNOWN) == "unknown"
+    assert health_name(HEALTH_DEGRADED) == "degraded"
+}
+
+test "dpdkstats eth_link error messages" {
+    assert dst_new_link_error(1234u64, LINK_DUPLEX_FULL) == "speed must be a known rte_eth_link speed (0, 10, 100, 1000, 2500, 5000, 10000, 25000, 40000, 50000, 100000, 200000, 250000, 400000, 800000), got 1234"
+    assert dst_new_link_error(1000u64, 2u64) == "duplex must be 'half' or 'full', got 2"
+    let short: [u8] = [0u8, 0u8, 0u8]
+    assert dst_unpack_link_error(short) == "rte_eth_link payload must be 8 bytes, got 3"
+    let bad_flags: [u8] = [0u8, 0u8, 0u8, 0u8, 8u8, 0u8, 0u8, 0u8]
+    assert dst_unpack_link_error(bad_flags) == "unknown rte_eth_link flag bits 0x8"
+    let bad_speed: [u8] = [0xd2u8, 4u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert dst_unpack_link_error(bad_speed) == "speed must be a known rte_eth_link speed (0, 10, 100, 1000, 2500, 5000, 10000, 25000, 40000, 50000, 100000, 200000, 250000, 400000, 800000), got 1234"
+}
+
+test "dpdkstats plan steps and validation" {
+    let plan: DpdkStatsPlan = dst_plan(2u64, false, false)
+    let steps: Vec<DpdkInitStep> = stats_plan_steps(plan)
+    assert steps.len() == 2u64
+    assert steps[0u64].function == "rte_eth_stats_get"
+    assert steps[0u64].arguments.len() == 3u64
+    assert steps[0u64].arguments[0u64].name == "port_id"
+    assert steps[0u64].arguments[0u64].value == 2u64
+    assert steps[0u64].arguments[1u64].value == 704u64
+    assert steps[0u64].arguments[2u64].value == 16u64
+    assert steps[0u64].description == "read 704-byte rte_eth_stats from port 2 (8 scalars + 5x16 per-queue counters)"
+    assert steps[1u64].function == "rte_eth_link_get"
+    assert steps[1u64].description == "read rte_eth_link (waits for link status) on port 2"
+    let reset_plan: DpdkStatsPlan = dst_plan(1u64, true, true)
+    let reset_steps: Vec<DpdkInitStep> = stats_plan_steps(reset_plan)
+    assert reset_steps.len() == 3u64
+    assert reset_steps[0u64].function == "rte_eth_stats_reset"
+    assert reset_steps[0u64].description == "reset statistics counters on port 1"
+    assert reset_steps[2u64].function == "rte_eth_link_get_nowait"
+    assert reset_steps[2u64].description == "read rte_eth_link without waiting for link-up on port 1"
+    assert dst_plan_error(32u64) == "port_id must be below 32, got 32"
+}
+
+test "dpdkstats monitor initial state and validation" {
+    let monitor: PortHealthMonitor = dst_monitor_new(2u64, .Some(10000u64), false)
+    assert monitor.health == HEALTH_UNKNOWN
+    assert !monitor.accepting()
+    assert !monitor.has_link
+    assert !monitor.has_delta
+    assert monitor.polls == 0u64
+    assert monitor.events.len() == 0u64
+    assert monitor.expected_speed == .Some(10000u64)
+    assert link_speed_name(10000u64) == .Some("10G")
+    assert dst_monitor_port_error(32u64) == "port_id must be below 32, got 32"
+    assert dst_monitor_speed_error(0u64) == "expected_speed must be a positive known speed (10, 100, 1000, 2500, 5000, 10000, 25000, 40000, 50000, 100000, 200000, 250000, 400000, 800000), got 0"
+    assert dst_monitor_speed_error(1234u64) == "expected_speed must be a positive known speed (10, 100, 1000, 2500, 5000, 10000, 25000, 40000, 50000, 100000, 200000, 250000, 400000, 800000), got 1234"
+    assert monitor.evaluate(dst_up_link(10000u64, LINK_DUPLEX_FULL, true)) == HEALTH_UP
+    assert monitor.health == HEALTH_UNKNOWN
+}
+
+test "dpdkstats monitor up down transitions" {
+    let monitor: PortHealthMonitor = dst_monitor_new(0u64, .None, false)
+    let observation: PortObservation = monitor.observe(dst_up_link(10000u64, LINK_DUPLEX_FULL, true), .None)
+    assert observation.poll == 1u64
+    assert observation.health == HEALTH_UP
+    assert observation.changed
+    assert dst_event_names(observation) == "link-up"
+    assert !observation.has_delta
+    assert monitor.health == HEALTH_UP
+    assert monitor.accepting()
+    assert monitor.up_transitions == 1u64
+    assert monitor.down_transitions == 0u64
+    assert monitor.link_up_polls == 1u64
+    let steady: PortObservation = monitor.observe(dst_up_link(10000u64, LINK_DUPLEX_FULL, true), .None)
+    assert steady.poll == 2u64
+    assert !steady.changed
+    assert steady.events.len() == 0u64
+    let down: PortObservation = monitor.observe(dst_down_link(10000u64, LINK_DUPLEX_FULL, true), .None)
+    assert down.health == HEALTH_DOWN
+    assert down.changed
+    assert dst_event_names(down) == "link-down"
+    assert !monitor.accepting()
+    assert monitor.down_transitions == 1u64
+    assert monitor.link_down_polls == 1u64
+    let back_up: PortObservation = monitor.observe(dst_up_link(1000u64, LINK_DUPLEX_FULL, false), .None)
+    assert dst_event_names(back_up) == "link-up,speed-change,autoneg-change"
+    assert monitor.up_transitions == 2u64
+    assert monitor.speed_changes == 1u64
+    assert monitor.autoneg_changes == 1u64
+    assert monitor.polls == 4u64
+    assert monitor.link_up_polls == 3u64
+    assert monitor.events.len() == 5u64
+    assert monitor.events[1u64].poll == 3u64
+    assert monitor.events[1u64].event == "link-down"
+    assert monitor.events[1u64].detail == "previous speed=10G"
+    assert monitor.events[3u64].detail == "10G -> 1G"
+}
+
+test "dpdkstats monitor first poll down" {
+    let monitor: PortHealthMonitor = dst_monitor_new(0u64, .None, false)
+    let observation: PortObservation = monitor.observe(dst_down_link(0u64, LINK_DUPLEX_HALF, false), .None)
+    assert observation.health == HEALTH_DOWN
+    assert observation.changed
+    assert dst_event_names(observation) == "link-down"
+    assert monitor.events[0u64].detail == "no link at first poll"
+    assert monitor.down_transitions == 1u64
+    assert monitor.up_transitions == 0u64
+    assert monitor.link_down_polls == 1u64
+    assert monitor.link_up_polls == 0u64
+    assert !monitor.accepting()
+}
+
+test "dpdkstats monitor degraded by expected speed and duplex" {
+    let by_speed: PortHealthMonitor = dst_monitor_new(0u64, .Some(10000u64), false)
+    let obs: PortObservation = by_speed.observe(dst_up_link(1000u64, LINK_DUPLEX_FULL, true), .None)
+    assert obs.health == HEALTH_DEGRADED
+    assert !by_speed.accepting()
+    assert by_speed.degraded_polls == 1u64
+    assert by_speed.link_up_polls == 1u64
+    let by_duplex: PortHealthMonitor = dst_monitor_new(0u64, .None, true)
+    let obs2: PortObservation = by_duplex.observe(dst_up_link(10000u64, LINK_DUPLEX_HALF, true), .None)
+    assert obs2.health == HEALTH_DEGRADED
+    assert by_duplex.degraded_polls == 1u64
+    let good: PortHealthMonitor = dst_monitor_new(0u64, .Some(10000u64), true)
+    let obs3: PortObservation = good.observe(dst_up_link(10000u64, LINK_DUPLEX_FULL, true), .None)
+    assert obs3.health == HEALTH_UP
+    assert good.accepting()
+    assert good.degraded_polls == 0u64
+}
+
+test "dpdkstats monitor speed only change" {
+    let monitor: PortHealthMonitor = dst_monitor_new(0u64, .None, false)
+    let _obs1: PortObservation = monitor.observe(dst_up_link(10000u64, LINK_DUPLEX_FULL, true), .None)
+    let obs: PortObservation = monitor.observe(dst_up_link(25000u64, LINK_DUPLEX_FULL, true), .None)
+    assert dst_event_names(obs) == "speed-change"
+    assert obs.health == HEALTH_UP
+    assert obs.changed
+    assert monitor.speed_changes == 1u64
+    assert monitor.up_transitions == 1u64
+    assert monitor.events[1u64].detail == "10G -> 25G"
+    assert monitor.events[1u64].poll == 2u64
+}
+
+test "dpdkstats monitor duplex and autoneg changes while down" {
+    let monitor: PortHealthMonitor = dst_monitor_new(0u64, .None, false)
+    let _obs1: PortObservation = monitor.observe(dst_up_link(10000u64, LINK_DUPLEX_FULL, true), .None)
+    let obs: PortObservation = monitor.observe(dst_down_link(10000u64, LINK_DUPLEX_HALF, false), .None)
+    assert dst_event_names(obs) == "link-down,duplex-change,autoneg-change"
+    assert obs.health == HEALTH_DOWN
+    assert monitor.duplex_changes == 1u64
+    assert monitor.autoneg_changes == 1u64
+    assert monitor.down_transitions == 1u64
+    assert monitor.events[1u64].detail == "previous speed=10G"
+    assert monitor.events[2u64].detail == "full -> half"
+    assert monitor.events[3u64].detail == "on -> off"
+    assert monitor.events[3u64].poll == 2u64
+}
+
+test "dpdkstats monitor stats delta and reset" {
+    let monitor: PortHealthMonitor = dst_monitor_new(0u64, .None, false)
+    let first = zero_eth_stats()
+    first.ipackets = 10u64
+    first.q_ipackets = dst_queue(0u64, 4u64)
+    let obs1: PortObservation = monitor.observe(
+        dst_up_link(10000u64, LINK_DUPLEX_FULL, true),
+        .Some(first),
+    )
+    assert !obs1.has_delta
+    assert !monitor.has_delta
+    let second = zero_eth_stats()
+    second.ipackets = 16u64
+    second.q_ipackets = dst_queue(0u64, 9u64)
+    let obs2: PortObservation = monitor.observe(
+        dst_up_link(10000u64, LINK_DUPLEX_FULL, true),
+        .Some(second),
+    )
+    assert obs2.has_delta
+    assert obs2.stats_delta.ipackets == 6u64
+    assert obs2.stats_delta.q_ipackets[0u64] == 5u64
+    assert monitor.has_delta
+    assert monitor.last_delta.ipackets == 6u64
+    assert dst_event_names(obs2) == ""
+    assert !obs2.changed
+    let reset = zero_eth_stats()
+    reset.ipackets = 1u64
+    let obs3: PortObservation = monitor.observe(
+        dst_up_link(10000u64, LINK_DUPLEX_FULL, true),
+        .Some(reset),
+    )
+    assert !obs3.has_delta
+    assert !monitor.has_delta
+    assert monitor.stats_resets == 1u64
+    assert dst_event_names(obs3) == "stats-reset"
+    assert obs3.changed
+    assert monitor.events[1u64].detail == "counter decreased; baseline re-armed"
+    assert monitor.stats.ipackets == 1u64
+}
+
+test "dpdkstats monitor stats can come later" {
+    let monitor: PortHealthMonitor = dst_monitor_new(0u64, .None, false)
+    let _obs1: PortObservation = monitor.observe(dst_up_link(10000u64, LINK_DUPLEX_FULL, true), .None)
+    assert !monitor.has_stats
+    let first = zero_eth_stats()
+    first.ipackets = 7u64
+    let obs1: PortObservation = monitor.observe(
+        dst_up_link(10000u64, LINK_DUPLEX_FULL, true),
+        .Some(first),
+    )
+    assert !obs1.has_delta
+    assert monitor.has_stats
+    assert !monitor.has_delta
+    let next = zero_eth_stats()
+    next.ipackets = 9u64
+    let obs2: PortObservation = monitor.observe(
+        dst_up_link(10000u64, LINK_DUPLEX_FULL, true),
+        .Some(next),
+    )
+    assert obs2.has_delta
+    assert obs2.stats_delta.ipackets == 2u64
+}
+
+test "dpdkstats describe validation errors" {
+    assert dst_describe_error(true, 0u64, false) == "previous_stats requires stats"
+    assert dst_describe_error(false, 10000u64, false) == "expected_speed and require_full_duplex require a link"
+    assert dst_describe_error(false, 0u64, true) == "expected_speed and require_full_duplex require a link"
+}
+
+test "dpdkstats describe plan only and text lines" {
+    let outcome: str = try {
+        let doc = describe_dpdk_stats(
+            dst_plan(0u64, false, false),
+            .None,
+            .None,
+            .None,
+            .None,
+            false,
+        )?
+        assert !doc.has_stats
+        assert !doc.has_link
+        assert !doc.has_delta
+        assert !doc.has_monitor
+        let text = render_dpdk_stats_text(doc)
+        let expected = "DPDK port stats plan: port 0, 2 step(s) (rte_eth_stats 704 bytes, rte_eth_link 8 bytes)\n  1. rte_eth_stats_get(port_id=0, stats_bytes=704, queue_stat_counters=16) - read 704-byte rte_eth_stats from port 0 (8 scalars + 5x16 per-queue counters)\n  2. rte_eth_link_get(port_id=0, link_bytes=8) - read rte_eth_link (waits for link status) on port 0"
+        assert text == expected
+        "ok"
+    } catch {
+        DpdkStatsError { msg } => msg.clone(),
+    }
+    assert outcome == "ok"
+}
+
+test "dpdkstats describe down link text lines" {
+    let outcome: str = try {
+        let doc = describe_dpdk_stats(
+            dst_plan(0u64, false, false),
+            .None,
+            .None,
+            .Some(dst_down_link(0u64, LINK_DUPLEX_HALF, false)),
+            .None,
+            false,
+        )?
+        assert doc.has_link
+        assert doc.has_monitor
+        let text = render_dpdk_stats_text(doc)
+        assert text == "DPDK port stats plan: port 0, 2 step(s) (rte_eth_stats 704 bytes, rte_eth_link 8 bytes)\n  1. rte_eth_stats_get(port_id=0, stats_bytes=704, queue_stat_counters=16) - read 704-byte rte_eth_stats from port 0 (8 scalars + 5x16 per-queue counters)\n  2. rte_eth_link_get(port_id=0, link_bytes=8) - read rte_eth_link (waits for link status) on port 0\nlink: down, speed=none, duplex=half, autoneg=off\nhealth: down (fail-closed)\n  event poll 1: link-down (no link at first poll)"
+        "ok"
+    } catch {
+        DpdkStatsError { msg } => msg.clone(),
+    }
+    assert outcome == "ok"
+}

@@ -1,0 +1,3 @@
+DPDK port stats plan: port 0, 2 step(s) (rte_eth_stats 704 bytes, rte_eth_link 8 bytes)
+  1. rte_eth_stats_get(port_id=0, stats_bytes=704, queue_stat_counters=16) - read 704-byte rte_eth_stats from port 0 (8 scalars + 5x16 per-queue counters)
+  2. rte_eth_link_get(port_id=0, link_bytes=8) - read rte_eth_link (waits for link status) on port 0

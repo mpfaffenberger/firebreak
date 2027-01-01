@@ -29,8 +29,9 @@ This directory is the Blood workspace for the Firebreak rewrite. The Python pack
 | `firebreak.dpdkrss` | `dpdkrss.blood` | DPDK RSS hash update planner: RSS hash flag parse/format, 24-byte `rte_eth_rss_conf` pack/unpack, SHA-256 derived and OS-random keys, `DpdkRssHashPlan` validation, steps, text/`--json` report; verified against Python by unit and CLI differential tests |
 | `firebreak.cli` (`dpdk-rss`, text + `--json`) | `main.blood` | `dpdk-rss [--port N] [--rss-key HEX | --key-seed TEXT | --random-key] [--rss-hash FLAGS] [--rss-caps FLAGS] [--json]` text report and JSON document with Python key order and `indent=2` layout |
 | `firebreak.xdpabi` | `xdpabi.blood` | AF_XDP UAPI ABI layer: `if_xdp.h` constants, little-endian struct codecs (`xdp_umem_reg` v1/v2, `xdp_ring_offset`, `xdp_mmap_offsets`, `sockaddr_xdp`, `xdp_desc`, `xdp_statistics`, `xdp_options`), flag parse/format, `XdpSocketPlan` validation, ordered `setsockopt` call plan, ring `mmap` regions and `xdp-config` text/`--json` documents |
+| `firebreak.dpdkstats` | `dpdkstats.blood` | DPDK port statistics and link-status model: 704-byte `rte_eth_stats` and 8-byte `rte_eth_link` codecs, `stats_delta` with decrease rejection, ordered stats/link read plan, fail-closed `PortHealthMonitor` / `PortObservation`, and the `firebreak dpdk-stats` text/`--json` output |
 
-Not ported yet: the Python `prepare` reload hook, `scan --engine gpu` / `--batch-size` / `--threads`, the `--serve` metrics export and `--otlp-endpoint` / `--otlp-header` exporters, stream `--dashboard` / `--otlp-file`, `live-apply --engine gpu` and its telemetry exports, `ingest`, stream/GPU slices, `bench`, `gpu-bench`, `doctor`, the sibling DPDK/XDP planner CLIs (`dpdk-init`, `dpdk-reta`, `dpdk-stats`, `xdp-program`, `xdp-verify`, `xdp-exec`, ...), the AF_XDP ring buffer view (`XdpRingBuffer`), and the rest of the CLI. The Blood policy model is single-threaded. See [`docs/blood-rewrite.md`](../docs/blood-rewrite.md) for the phase plan and follow-ups.
+Not ported yet: the Python `prepare` reload hook, `scan --engine gpu` / `--batch-size` / `--threads`, the `--serve` metrics export and `--otlp-endpoint` / `--otlp-header` exporters, stream `--dashboard` / `--otlp-file`, `live-apply --engine gpu` and its telemetry exports, `ingest`, stream/GPU slices, `bench`, `gpu-bench`, `doctor`, the sibling DPDK/XDP planner CLIs (`dpdk-init`, `dpdk-reta`, `xdp-program`, `xdp-verify`, `xdp-exec`, ...), the AF_XDP ring buffer view (`XdpRingBuffer`), and the rest of the CLI. The Blood policy model is single-threaded. See [`docs/blood-rewrite.md`](../docs/blood-rewrite.md) for the phase plan and follow-ups.
 
 `blood-lint.json` allows `unwired_export`: the binary wires the `pcap --reload` path, while the rest of the ported `firebreak.policy` API (rollback, generation summaries, `reloadable_reload`) is exercised by `blood test`.
 
@@ -72,6 +73,8 @@ firebreak.exe bpf-plan --json --program fixtures/bpf-program.bpf
 firebreak.exe live-apply --rules fixtures/rules.yaml fixtures/sample-us.pcap
 firebreak.exe live-apply --rules fixtures/rules.yaml --json --batch-size 4 --max-inflight 1 --reload 9=fixtures/reload-rules-b.yaml fixtures/sample-us.pcap
 firebreak.exe dpdk-rss --port 2 --key-seed rotate-2026 --json
+firebreak.exe dpdk-stats --port 3 --reset-stats --link-nowait --json
+firebreak.exe dpdk-stats --stats-hex <704-byte HEX> --stats-prev-hex <HEX> --link-hex 1027000007000000 --expected-speed 10000 --json
 firebreak.exe dpdk-rss --port 3 --rss-hash tcp-ipv4,tcp-ipv6 --rss-caps tcp-ipv4,tcp-ipv6 --json
 firebreak.exe xdp-config
 firebreak.exe xdp-config --json --ifindex 2 --bind-flags shared-umem,sg --shared-umem-fd 7 --umem-flags tx-metadata --tx-metadata-len 32
@@ -122,6 +125,7 @@ The `yaml` dependency is pinned to Blood `v0.0.28` in `package.lock`. On non-Win
 - `fixtures/bench-suite.expected.prom` / `fixtures/bench-suite.expected.html` / `fixtures/bench-suite.expected.otlp.json` — exact Python `firebreak bench-suite --prometheus` / `--dashboard` / `--otlp-file` telemetry exports (LF-normalized, wall-clock stamp replaced by `at __GENERATED_AT__`, timestamps by `__TIME_UNIX_NANO__`)
 - `fixtures/xdp-config.{default,shared-txmeta,v1}.text.expected.txt` / `.json.expected.json` — exact Python `firebreak xdp-config` text and `--json` output (LF-normalized)
 - `fixtures/dpdk-rss.{default,seed,caps,key}.{text.expected.txt,json.expected.json}` — exact Python `firebreak dpdk-rss` text and `--json` output (LF-normalized)
+- `fixtures/dpdk-stats.{default,plan,snapshot,degraded,down}.{text.expected.txt,json.expected.json}` — exact Python `firebreak dpdk-stats` text and `--json` output (LF-normalized)
 - `fixtures/bpf-program.bpf` — three raw eBPF `exit` instructions (24 bytes) for `bpf-plan --program`
 - `fixtures/bpf-plan*.expected.txt` / `fixtures/bpf-plan*.expected.json` — exact Python `firebreak bpf-plan` default, custom and `--program` text and `--json` output (LF-normalized)
 
@@ -149,6 +153,8 @@ The NAT fixtures and expected outputs are generated from the Python reference (`
 `fixtures/bpf-program.bpf` and `fixtures/bpf-plan*.expected.*` are generated from the Python reference ('firebreak bpf-plan') by `blood/parity/make_bpf_plan_fixtures.py`; regenerate with `python blood/parity/make_bpf_plan_fixtures.py` from the repo root.
 
 `fixtures/dpdk-rss.*.expected.*` are generated from the Python reference (`firebreak dpdk-rss`) by `blood/parity/make_dpdk_rss_fixtures.py`; regenerate with `python blood/parity/make_dpdk_rss_fixtures.py` from the repo root.
+
+`fixtures/dpdk-stats.*.expected.*` are generated from the Python reference (`firebreak dpdk-stats`) by `blood/parity/make_dpdk_stats_fixtures.py`; regenerate with `python blood/parity/make_dpdk_stats_fixtures.py` from the repo root.
 
 `fixtures/xdp-config.{default,shared-txmeta,v1}.{text.expected.txt,json.expected.json}` are generated from the Python reference CLI by `blood/parity/make_xdp_config_fixtures.py`; regenerate with `python blood/parity/make_xdp_config_fixtures.py` from the repo root.
 

@@ -1,0 +1,201 @@
+{
+  "port_id": 0,
+  "plan": {
+    "port_id": 0,
+    "reset_stats": false,
+    "link_nowait": false,
+    "abi": {
+      "eth_stats_size": 704,
+      "queue_stat_counters": 16,
+      "scalar_fields": [
+        "ipackets",
+        "opackets",
+        "ibytes",
+        "obytes",
+        "imissed",
+        "ierrors",
+        "oerrors",
+        "rx_nombuf"
+      ],
+      "queue_fields": [
+        "q_ipackets",
+        "q_opackets",
+        "q_ibytes",
+        "q_obytes",
+        "q_errors"
+      ],
+      "eth_link_size": 8
+    },
+    "steps": [
+      {
+        "function": "rte_eth_stats_get",
+        "arguments": {
+          "port_id": 0,
+          "stats_bytes": 704,
+          "queue_stat_counters": 16
+        },
+        "description": "read 704-byte rte_eth_stats from port 0 (8 scalars + 5x16 per-queue counters)"
+      },
+      {
+        "function": "rte_eth_link_get",
+        "arguments": {
+          "port_id": 0,
+          "link_bytes": 8
+        },
+        "description": "read rte_eth_link (waits for link status) on port 0"
+      }
+    ],
+    "summary": {
+      "port_id": 0,
+      "steps": 2,
+      "reset_stats": false,
+      "link_nowait": false,
+      "stats_bytes": 704,
+      "link_bytes": 8
+    }
+  },
+  "stats": {
+    "ipackets": 100,
+    "opackets": 90,
+    "ibytes": 6400,
+    "obytes": 5760,
+    "imissed": 3,
+    "ierrors": 2,
+    "oerrors": 1,
+    "rx_nombuf": 4,
+    "q_ipackets": [
+      10,
+      20,
+      0,
+      5,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "q_opackets": [
+      20,
+      40,
+      0,
+      10,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "q_ibytes": [
+      1000,
+      2000,
+      0,
+      500,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "q_obytes": [
+      2000,
+      4000,
+      0,
+      1000,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "q_errors": [
+      0,
+      0,
+      1,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "error_total": 3,
+    "drop_total": 7
+  },
+  "stats_previous": null,
+  "stats_delta": null,
+  "link": {
+    "speed": 1000,
+    "speed_name": "1G",
+    "duplex": "half",
+    "autoneg": true,
+    "up": true
+  },
+  "monitor": {
+    "port_id": 0,
+    "expected_speed": 10000,
+    "expected_speed_name": "10G",
+    "require_full_duplex": true,
+    "polls": 1,
+    "health": "degraded",
+    "accepting": false,
+    "link_up_polls": 1,
+    "link_down_polls": 0,
+    "degraded_polls": 1,
+    "up_transitions": 1,
+    "down_transitions": 0,
+    "speed_changes": 0,
+    "duplex_changes": 0,
+    "autoneg_changes": 0,
+    "stats_resets": 0,
+    "link": {
+      "speed": 1000,
+      "speed_name": "1G",
+      "duplex": "half",
+      "autoneg": true,
+      "up": true
+    },
+    "stats_delta": null,
+    "events": [
+      {
+        "poll": 1,
+        "event": "link-up",
+        "detail": "speed=1G duplex=half autoneg=on"
+      }
+    ]
+  }
+}

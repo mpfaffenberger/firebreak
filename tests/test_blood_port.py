@@ -3779,3 +3779,181 @@ def test_blood_cli_xdp_config_errors_match_python(blood_exe):
             assert reason in blood_result.stderr.decode(
                 "utf-8", errors="replace"
             ), (case, reason)
+
+
+def _dpdk_stats_cases():
+    from firebreak.dpdkstats import EthLink, EthStats, pack_eth_link, pack_eth_stats
+
+    stats_a = EthStats(
+        ipackets=100,
+        opackets=90,
+        ibytes=6400,
+        obytes=5760,
+        imissed=3,
+        ierrors=2,
+        oerrors=1,
+        rx_nombuf=4,
+        q_ipackets=(10, 20, 0, 5) + (0,) * 12,
+        q_opackets=(20, 40, 0, 10) + (0,) * 12,
+        q_ibytes=(1000, 2000, 0, 500) + (0,) * 12,
+        q_obytes=(2000, 4000, 0, 1000) + (0,) * 12,
+        q_errors=(0, 0, 1) + (0,) * 13,
+    )
+    stats_small = EthStats(
+        ipackets=2,
+        opackets=1,
+        ibytes=128,
+        obytes=64,
+    )
+    link_up = EthLink(speed=10000, duplex="full", autoneg=True, up=True)
+    link_degraded = EthLink(speed=1000, duplex="half", autoneg=True, up=True)
+    link_down = EthLink(speed=0, duplex="half", autoneg=False, up=False)
+    a = pack_eth_stats(stats_a).hex()
+    small = pack_eth_stats(stats_small).hex()
+    lu = pack_eth_link(link_up).hex()
+    lg = pack_eth_link(link_degraded).hex()
+    ld = pack_eth_link(link_down).hex()
+    return [
+        ("default", []),
+        ("plan", ["--port", "3", "--reset-stats", "--link-nowait"]),
+        (
+            "snapshot",
+            [
+                "--stats-hex",
+                a,
+                "--stats-prev-hex",
+                small,
+                "--link-hex",
+                lu,
+                "--expected-speed",
+                "10000",
+                "--require-full-duplex",
+            ],
+        ),
+        (
+            "degraded",
+            [
+                "--stats-hex",
+                a,
+                "--link-hex",
+                lg,
+                "--expected-speed",
+                "10000",
+                "--require-full-duplex",
+            ],
+        ),
+        ("down", ["--link-hex", ld]),
+    ]
+
+
+DPDK_STATS_CASES = _dpdk_stats_cases()
+
+
+@pytest.mark.parametrize("json_output", [False, True], ids=["text", "json"])
+@pytest.mark.parametrize(
+    "name,case_args", DPDK_STATS_CASES, ids=[case[0] for case in DPDK_STATS_CASES]
+)
+def test_blood_cli_dpdk_stats_matches_python_reference_and_golden(
+    name, case_args, json_output, blood_exe
+):
+    args = ["dpdk-stats"] + case_args + (["--json"] if json_output else [])
+    suffix = "json.expected.json" if json_output else "text.expected.txt"
+    golden = _normalize_newlines(
+        (FIXTURES / f"dpdk-stats.{name}.{suffix}").read_text(encoding="utf-8")
+    )
+    result = subprocess.run([str(blood_exe)] + args, cwd=ROOT, capture_output=True)
+    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+    assert _normalize_newlines(result.stdout.decode("utf-8")) == golden
+    reference = subprocess.run(
+        [sys.executable, "-m", "firebreak"] + args, cwd=ROOT, capture_output=True
+    )
+    assert reference.returncode == 0
+    assert _normalize_newlines(result.stdout.decode("utf-8")) == (
+        _normalize_newlines(reference.stdout.decode("utf-8"))
+    )
+
+
+def test_blood_cli_dpdk_stats_equals_form_matches_python(blood_exe):
+    from firebreak.dpdkstats import EthLink, EthStats, pack_eth_link, pack_eth_stats
+
+    stats = EthStats(ipackets=9, opackets=4, q_ipackets=(1, 2) + (0,) * 14)
+    link = EthLink(speed=25000, duplex="full", autoneg=True, up=True)
+    args = [
+        "dpdk-stats",
+        "--port=5",
+        "--stats-hex=" + pack_eth_stats(stats).hex(),
+        "--link-hex=" + pack_eth_link(link).hex(),
+        "--expected-speed=25000",
+        "--reset-stats",
+        "--link-nowait",
+        "--require-full-duplex",
+        "--json",
+    ]
+    blood_result = subprocess.run(
+        [str(blood_exe)] + args, cwd=ROOT, capture_output=True
+    )
+    assert blood_result.returncode == 0, blood_result.stderr.decode(
+        "utf-8", errors="replace"
+    )
+    reference = subprocess.run(
+        [sys.executable, "-m", "firebreak"] + args, cwd=ROOT, capture_output=True
+    )
+    assert reference.returncode == 0
+    assert _normalize_newlines(blood_result.stdout.decode("utf-8")) == (
+        _normalize_newlines(reference.stdout.decode("utf-8"))
+    )
+
+
+def test_blood_cli_dpdk_stats_errors_match_python(blood_exe):
+    from firebreak.dpdkstats import EthStats, pack_eth_stats
+
+    stats_a = EthStats(ipackets=100, q_ipackets=(10,) + (0,) * 15)
+    stats_small = EthStats(ipackets=2)
+    a_hex = pack_eth_stats(stats_a).hex()
+    small_hex = pack_eth_stats(stats_small).hex()
+    cases = [
+        ["--port", "99"],
+        ["--port", "-1"],
+        ["--port", "abc"],
+        ["--port"],
+        ["--stats-hex", "zz"],
+        ["--stats-hex", "a"],
+        ["--stats-hex", "00"],
+        ["--stats-prev-hex", "a"],
+        ["--link-hex", "0000000000"],
+        ["--link-hex", "0000000000ff"],
+        ["--link-hex", "0000000001"],
+        ["--link-hex", "0300000008"],
+        ["--link-hex", "0000000000000000", "--expected-speed", "0"],
+        ["--link-hex", "0000000000000000", "--expected-speed", "3000"],
+        ["--link-hex", "0000000000000000", "--expected-speed", "abc"],
+        ["--stats-prev-hex", small_hex],
+        ["--expected-speed", "10000"],
+        ["--require-full-duplex"],
+        ["--stats-hex", small_hex, "--stats-prev-hex", a_hex],
+        ["--stats-hex", small_hex, "--stats-prev-hex", a_hex, "--json"],
+        ["--bogus"],
+        ["--stats-hex"],
+    ]
+    for case in cases:
+        args = ["dpdk-stats"] + case
+        blood_result = subprocess.run(
+            [str(blood_exe)] + args, cwd=ROOT, capture_output=True
+        )
+        reference = subprocess.run(
+            [sys.executable, "-m", "firebreak"] + args, cwd=ROOT, capture_output=True
+        )
+        assert blood_result.returncode == reference.returncode == 2, case
+        assert blood_result.stdout == reference.stdout == b"", case
+        assert blood_result.stderr != b"", case
+        ref_lines = (
+            reference.stderr.decode("utf-8", errors="replace").strip().splitlines()
+        )
+        reason = ref_lines[-1].split("error: ", 1)[-1]
+        if reason.startswith("argument "):
+            reason = reason.split(": ", 1)[1]
+        if "unrecognized arguments" in reason or "expected one argument" in reason:
+            continue
+        assert reason in blood_result.stderr.decode(
+            "utf-8", errors="replace"
+        ), (case, reason)
