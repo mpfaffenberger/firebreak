@@ -1,0 +1,487 @@
+namespace firebreak
+
+priv fn dpt_mbuf(value: Option<u64>) -> u64 {
+    value ?? 9999u64
+}
+
+priv fn dpt_frame(index: u64, length: u64, fill: u64) -> RawFrame {
+    let data: Vec<u8> = []
+    for k in 0..length {
+        data.push(((fill + k) % 251u64).to_u8())
+    }
+    RawFrame {
+        index: index,
+        ts_sec: 1_700_000_000u64 + index,
+        ts_frac: 100u64 + index,
+        ts_resolution: TS_RES_MICROS,
+        orig_len: length,
+        data: data,
+    }
+}
+
+priv fn dpt_decision(index: u64, action: u8, log: bool, mark: bool) -> LiveDecision {
+    LiveDecision {
+        index: index,
+        action: action,
+        verdict_action: .None,
+        rule: .None,
+        generation: .None,
+        log: log,
+        mark: mark,
+        reason: 0u8,
+    }
+}
+
+priv fn dpt_new_pool_error(mbuf_size: u64, pool_size: u64) -> str {
+    try {
+        let _pool: MbufPool = new_mbuf_pool(mbuf_size, pool_size)?
+        "ok"
+    } catch {
+        DpdkError { msg } => msg,
+    }
+}
+
+priv fn dpt_free_error(mut pool: MbufPool, index: u64) -> str {
+    try {
+        pool.free(index)?
+        "ok"
+    } catch {
+        DpdkError { msg } => msg,
+    }
+}
+
+priv fn dpt_link_self_error(mut pool: MbufPool, index: u64) -> str {
+    try {
+        pool.link(index, index)?
+        "ok"
+    } catch {
+        DpdkError { msg } => msg,
+    }
+}
+
+priv fn dpt_link_cycle_error(mut pool: MbufPool) -> str {
+    try {
+        pool.alloc_chain(2u64)?
+        let head: u64 = 0u64
+        let tail: u64 = 1u64
+        pool.link(tail, head)?
+        "ok"
+    } catch {
+        DpdkError { msg } => msg,
+    }
+}
+
+priv fn dpt_free_head_error(mut pool: MbufPool, index: u64) -> str {
+    try {
+        pool.free(index)?
+        "ok"
+    } catch {
+        DpdkError { msg } => msg,
+    }
+}
+
+priv fn dpt_read_chain_error(pool: MbufPool, head: u64, length: u64) -> str {
+    try {
+        let _out: Vec<u8> = pool.read_chain(head, length)?
+        "ok"
+    } catch {
+        DpdkError { msg } => msg,
+    }
+}
+
+priv fn dpt_write_chain_error(mut pool: MbufPool, head: u64, length: u64) -> str {
+    try {
+        let payload: Vec<u8> = []
+        for k in 0..length {
+            payload.push(k.to_u8())
+        }
+        let _written: u64 = pool.write_chain(head, payload)?
+        "ok"
+    } catch {
+        DpdkError { msg } => msg,
+    }
+}
+
+priv fn dpt_index_of_error(pool: MbufPool, addr: u64) -> str {
+    try {
+        let _index: u64 = pool.index_of(addr)?
+        "ok"
+    } catch {
+        DpdkError { msg } => msg,
+    }
+}
+
+priv fn dpt_rx_new_error(size: u64) -> str {
+    try {
+        let _ring: DpdkRxRing = new_dpdk_rx_ring(size, "rx")?
+        "ok"
+    } catch {
+        DpdkError { msg } => msg,
+    }
+}
+
+priv fn dpt_rx_mark_next(mut ring: DpdkRxRing, length: u64) -> u64 {
+    let marked: Option<u64> = ring.mark_ready(length)
+    dpt_mbuf(marked)
+}
+
+priv fn dpt_port_error(
+    mbuf_size: u64,
+    pool_size: u64,
+    rx_desc_size: u64,
+    tx_desc_size: u64,
+    max_segments: u64,
+) -> str {
+    try {
+        let _port: DpdkPort = new_dpdk_port(mbuf_size, pool_size, rx_desc_size, tx_desc_size, max_segments)?
+        "ok"
+    } catch {
+        DpdkError { msg } => msg,
+    }
+}
+
+priv fn dpt_offer_error(mut peer: DpdkPeer, port: DpdkPort, move frame: RawFrame) -> str {
+    try {
+        dpdk_peer_offer(mut peer, port, move frame)?
+        "ok"
+    } catch {
+        DpdkError { msg } => msg,
+    }
+}
+
+priv fn dpt_sink_error(tx_ring_size: u64, tx_free_thresh: u64) -> str {
+    try {
+        let _sink: DpdkVerdictSink = new_dpdk_verdict_sink(tx_ring_size, tx_free_thresh, false, 1u64)?
+        "ok"
+    } catch {
+        DpdkError { msg } => msg,
+        XdpActionError { msg } => msg,
+    }
+}
+
+priv fn dpt_duplicate_receive_error() -> str {
+    try {
+        let port: DpdkPort = new_dpdk_port(64u64, 4u64, 4u64, 4u64, 1u64)?
+        let frames: Vec<RawFrame> = [dpt_frame(7u64, 32u64, 1u64), dpt_frame(7u64, 32u64, 2u64)]
+        let peer: DpdkPeer = new_dpdk_peer(port, false, move frames)?
+        let sink: DpdkVerdictSink = new_dpdk_verdict_sink(4u64, 0u64, false, 1u64)?
+        let replay: DpdkReplay = new_dpdk_replay(port, move peer, move sink)
+        let _first: Vec<RawFrame> = dpdk_replay_receive(mut replay, 1u64)?
+        let _second: Vec<RawFrame> = dpdk_replay_receive(mut replay, 1u64)?
+        "ok"
+    } catch {
+        DpdkError { msg } => msg,
+        XdpActionError { msg } => msg,
+    }
+}
+
+test "dpdkport mbuf pool allocates and recycles in order" {
+    let pool: MbufPool = new_mbuf_pool(64u64, 4u64)?
+    assert pool.total_bytes() == 256u64
+    assert pool.free_mbufs() == 4u64
+    let a: Option<u64> = pool.alloc()
+    let b: Option<u64> = pool.alloc()
+    assert dpt_mbuf(a) == 0u64
+    assert dpt_mbuf(b) == 1u64
+    assert pool.in_use == 2u64
+    assert pool.allocated == 2u64
+    assert pool.is_allocated(0u64)? == true
+    assert pool.addr(2u64)? == 128u64
+    assert pool.index_of(192u64)? == 3u64
+    pool.free(0u64)?
+    assert pool.free_mbufs() == 3u64
+    assert pool.freed == 1u64
+    assert dpt_mbuf(pool.alloc()) == 2u64
+    assert dpt_mbuf(pool.alloc()) == 3u64
+    assert dpt_mbuf(pool.alloc()) == 0u64
+    assert dpt_mbuf(pool.alloc()) == 9999u64
+    assert pool.alloc_failures == 1u64
+    assert dpt_mbuf(pool.alloc_chain(2u64)?) == 9999u64
+    assert pool.alloc_failures == 2u64
+}
+
+test "dpdkport mbuf pool rejects bad operations" {
+    assert dpt_new_pool_error(0u64, 4u64) == "mbuf_size must be at least 1, got 0"
+    assert dpt_new_pool_error(64u64, 0u64) == "pool_size must be at least 1, got 0"
+    let pool: MbufPool = new_mbuf_pool(64u64, 6u64)?
+    assert dpt_free_error(mut pool, 1u64) == "mbuf 1 is not allocated"
+    let head: u64 = dpt_mbuf(pool.alloc_chain(2u64)?)
+    assert dpt_link_self_error(mut pool, head) == "cannot link an mbuf to itself"
+    assert dpt_free_head_error(mut pool, head) == "mbuf 0 heads a multi-segment chain; free the chain"
+    assert dpt_link_cycle_error(mut pool) == "linking would create an mbuf chain cycle"
+    assert dpt_read_chain_error(pool, head, 200u64) == "read length 200 outside mbuf chain capacity 128"
+    assert dpt_write_chain_error(mut pool, head, 129u64) == "payload of 129 bytes does not fit in a 2-segment x 64-byte mbuf chain"
+    assert dpt_index_of_error(pool, 5u64) == "address 5 is not an mbuf boundary"
+    assert dpt_index_of_error(pool, 512u64) == "address 512 is not an mbuf boundary"
+}
+
+test "dpdkport mbuf chain writes reads and frees payloads" {
+    let pool: MbufPool = new_mbuf_pool(16u64, 6u64)?
+    let head: u64 = dpt_mbuf(pool.alloc_chain(4u64)?)
+    assert pool.chain_length(head)? == 4u64
+    assert pool.capacity(head)? == 64u64
+    let payload: Vec<u8> = []
+    for k in 0..40 {
+        payload.push(k.to_u8())
+    }
+    assert pool.write_chain(head, payload)? == 40u64
+    let out: Vec<u8> = pool.read_chain(head, 40u64)?
+    assert out.len() == 40u64
+    for k in 0..40 {
+        assert out[k] == k.to_u8()
+    }
+    let single: u64 = dpt_mbuf(pool.alloc())
+    assert pool.write(single, payload[0u64..8u64])? == 8u64
+    let piece: Vec<u8> = pool.read(single, 8u64)?
+    assert piece.len() == 8u64
+    assert piece[0] == 0u8
+    pool.free(single)?
+    pool.free_chain(head)?
+    assert pool.free_mbufs() == 6u64
+    assert pool.in_use == 0u64
+}
+
+test "dpdkport rx ring refills marks and consumes in order" {
+    assert dpt_rx_new_error(0u64) == "rx size must be at least 1, got 0"
+    assert dpt_rx_new_error(3u64) == "rx size must be a power of two, got 3"
+    let ring: DpdkRxRing = new_dpdk_rx_ring(4u64, "rx")?
+    let fill: Vec<u64> = [0u64, 1u64, 2u64, 3u64]
+    assert ring.refill(fill) == 4u64
+    assert ring.available() == 4u64
+    assert ring.free() == 0u64
+    assert ring.empty() == 4u64
+    let extra: Vec<u64> = [9u64]
+    assert ring.refill(extra) == 0u64
+    assert dpt_mbuf(ring.next_empty_mbuf()) == 0u64
+    assert dpt_rx_mark_next(mut ring, 20u64) == 0u64
+    assert ring.ready == 1u64
+    assert ring.marked == 1u64
+    assert ring.empty() == 3u64
+    let first: Vec<DpdkDescriptor> = ring.consume(1u64)?
+    assert first.len() == 1u64
+    assert first[0].mbuf == 0u64
+    assert first[0].length == 20u64
+    assert ring.tail == 1u64
+    assert ring.consumed == 1u64
+    assert dpt_mbuf(ring.next_empty_mbuf()) == 1u64
+    assert dpt_rx_mark_next(mut ring, 30u64) == 1u64
+    let rest: Vec<DpdkDescriptor> = ring.consume(4u64)?
+    assert rest.len() == 1u64
+    assert rest[0].mbuf == 1u64
+    assert ring.ready == 0u64
+    assert ring.available() == 2u64
+    assert ring.refill([0u64, 0u64, 0u64]) == 2u64
+    assert ring.head == 6u64
+}
+
+test "dpdkport tx ring enqueues dequeues and counts short bursts" {
+    let ring: DpdkTxRing = new_dpdk_tx_ring(2u64, "tx")?
+    let empty: Vec<DpdkDescriptor> = []
+    assert ring.enqueue(empty) == 0u64
+    let first: Vec<DpdkDescriptor> = [
+        DpdkDescriptor { mbuf: 4u64, length: 60u64 },
+        DpdkDescriptor { mbuf: 5u64, length: 61u64 },
+    ]
+    assert ring.enqueue(first) == 2u64
+    assert ring.available() == 2u64
+    assert ring.free() == 0u64
+    let late: Vec<DpdkDescriptor> = [
+        DpdkDescriptor { mbuf: 6u64, length: 62u64 },
+        DpdkDescriptor { mbuf: 7u64, length: 63u64 },
+    ]
+    assert ring.enqueue(late) == 0u64
+    assert ring.short_bursts == 1u64
+    assert ring.full_events == 1u64
+    assert ring.enqueued == 2u64
+    let got: Vec<DpdkDescriptor> = ring.dequeue(1u64)?
+    assert got.len() == 1u64
+    assert got[0].mbuf == 4u64
+    assert ring.tail == 1u64
+    assert ring.dequeued == 1u64
+    assert ring.enqueue(late) == 1u64
+    assert ring.short_bursts == 2u64
+    assert ring.full_events == 1u64
+    let drained: Vec<DpdkDescriptor> = ring.dequeue(8u64)?
+    assert drained.len() == 2u64
+    assert drained[0].mbuf == 5u64
+    assert drained[1].mbuf == 6u64
+    assert ring.dequeue(1u64)?.len() == 0u64
+}
+
+test "dpdkport refill and burst accounting" {
+    assert dpt_port_error(64u64, 4u64, 4u64, 4u64, 0u64) == "max_segments must be at least 1, got 0"
+    assert dpt_port_error(0u64, 4u64, 4u64, 4u64, 1u64) == "mbuf_size must be at least 1, got 0"
+    assert dpt_port_error(64u64, 4u64, 3u64, 4u64, 1u64) == "rx size must be a power of two, got 3"
+    let port: DpdkPort = new_dpdk_port(64u64, 3u64, 4u64, 4u64, 2u64)?
+    assert port.max_frame_bytes() == 128u64
+    assert port.refill_rx(4u64)? == 3u64
+    assert port.refill_shortfalls == 1u64
+    assert port.rx.ready == 0u64
+    assert port.pool.in_use == 3u64
+    let none_ready: Vec<DpdkDescriptor> = port.rx_burst(4u64)?
+    assert none_ready.len() == 0u64
+    assert port.refill_rx(1u64)? == 0u64
+    assert port.refill_shortfalls == 2u64
+    let tx_port: DpdkPort = new_dpdk_port(64u64, 2u64, 4u64, 4u64, 2u64)?
+    let chain: u64 = dpt_mbuf(tx_port.pool.alloc_chain(2u64)?)
+    let bad: Vec<DpdkDescriptor> = [DpdkDescriptor { mbuf: chain, length: 129u64 }]
+    assert dpt_tx_burst_error(mut tx_port, bad) == "TX length 129 outside mbuf chain capacity 128"
+    let good: Vec<DpdkDescriptor> = [DpdkDescriptor { mbuf: chain, length: 128u64 }]
+    assert tx_port.tx_burst(good)? == 1u64
+    assert tx_port.tx_burst_packets == 1u64
+    let narrow: DpdkPort = new_dpdk_port(64u64, 2u64, 4u64, 4u64, 1u64)?
+    let wide: u64 = dpt_mbuf(narrow.pool.alloc_chain(2u64)?)
+    let wide_desc: Vec<DpdkDescriptor> = [DpdkDescriptor { mbuf: wide, length: 64u64 }]
+    assert dpt_tx_burst_error(mut narrow, wide_desc) == "TX mbuf chain of 2 segments exceeds max_segments 1"
+}
+
+priv fn dpt_tx_burst_error(mut port: DpdkPort, descriptors: Vec<DpdkDescriptor>) -> str {
+    try {
+        let _accepted: u64 = port.tx_burst(descriptors)?
+        "ok"
+    } catch {
+        DpdkError { msg } => msg,
+    }
+}
+
+test "dpdkport peer delivers captures tx and preserves bytes" {
+    let port: DpdkPort = new_dpdk_port(64u64, 4u64, 4u64, 4u64, 2u64)?
+    let frames: Vec<RawFrame> = [dpt_frame(0u64, 32u64, 7u64), dpt_frame(1u64, 100u64, 9u64)]
+    let peer: DpdkPeer = new_dpdk_peer(port, true, move frames)?
+    assert peer.offered == 2u64
+    assert dpdk_peer_frames_pending(peer) == 2u64
+    let delivered: u64 = dpdk_peer_deliver(mut peer, mut port, .Some(1u64))?
+    assert delivered == 1u64
+    assert port.rx.ready == 1u64
+    assert dpdk_peer_deliver(mut peer, mut port, .None)? == 1u64
+    assert port.rx.ready == 2u64
+    assert peer.delivered == 2u64
+    assert peer.segmented_frames == 1u64
+    assert dpdk_peer_frames_pending(peer) == 0u64
+    let descriptors: Vec<DpdkDescriptor> = port.rx_burst(4u64)?
+    assert descriptors.len() == 2u64
+    assert descriptors[0].length == 32u64
+    assert descriptors[1].length == 100u64
+    let payload0: Vec<u8> = port.pool.read_chain(descriptors[0].mbuf, descriptors[0].length)?
+    assert payload0.len() == 32u64
+    assert payload0[0] == 7u8
+    assert payload0[31] == (7u64 + 31u64).to_u8()
+    let payload1: Vec<u8> = port.pool.read_chain(descriptors[1].mbuf, descriptors[1].length)?
+    assert payload1.len() == 100u64
+    assert payload1[0] == 9u8
+    let meta0: Option<RawFrameMeta> = dpdk_peer_take_rx_metadata(mut peer, descriptors[0].mbuf)
+    if meta0 is .Some(meta) {
+        assert meta.index == 0u64
+        assert meta.ts_sec == 1_700_000_000u64
+        assert meta.ts_frac == 100u64
+        assert meta.ts_resolution == TS_RES_MICROS
+        assert meta.orig_len == 32u64
+    } else {
+        assert false
+    }
+    assert dpdk_peer_take_rx_metadata(mut peer, descriptors[0].mbuf) is .None
+    let _ignored: Option<RawFrameMeta> = dpdk_peer_take_rx_metadata(mut peer, descriptors[1].mbuf)
+    let accepted: Vec<DpdkDescriptor> = [descriptors[0], descriptors[1]]
+    assert port.tx_burst(accepted)? == 2u64
+    assert dpdk_peer_poll_tx(mut peer, mut port, .Some(1u64))? == 1u64
+    assert peer.tx_consumed == 1u64
+    assert peer.transmitted_bytes == 32u64
+    assert peer.captured_tx.len() == 1u64
+    assert peer.captured_tx[0][0] == 7u8
+    assert dpdk_peer_poll_tx(mut peer, mut port, .None)? == 1u64
+    assert peer.tx_consumed == 2u64
+    assert peer.transmitted_bytes == 132u64
+    assert peer.captured_tx[1].len() == 100u64
+    assert port.pool.in_use == 0u64
+    assert port.pool.free_mbufs() == 4u64
+}
+
+test "dpdkport peer rejects frames larger than mbuf capacity" {
+    let port: DpdkPort = new_dpdk_port(64u64, 4u64, 4u64, 4u64, 1u64)?
+    let peer: DpdkPeer = new_dpdk_peer(port, false, [])?
+    let big: RawFrame = dpt_frame(3u64, 65u64, 1u64)
+    assert dpt_offer_error(mut peer, port, move big) == "frame 3 is 65 bytes, larger than the 64-byte mbuf capacity (64 bytes x 1 segments)"
+    assert peer.offered == 0u64
+    assert dpt_sink_error(4u64, 4u64) == "tx_free_thresh must be smaller than the TX ring size (4), got 4"
+}
+
+test "dpdkport source records metadata and rejects duplicate in-flight frames" {
+    let port: DpdkPort = new_dpdk_port(64u64, 4u64, 4u64, 4u64, 1u64)?
+    let frames: Vec<RawFrame> = [dpt_frame(0u64, 20u64, 1u64), dpt_frame(1u64, 21u64, 2u64)]
+    let peer: DpdkPeer = new_dpdk_peer(port, false, move frames)?
+    let sink: DpdkVerdictSink = new_dpdk_verdict_sink(4u64, 0u64, false, 1u64)?
+    let replay: DpdkReplay = new_dpdk_replay(port, move peer, move sink)
+    let got: Vec<RawFrame> = dpdk_replay_receive(mut replay, 4u64)?
+    assert got.len() == 2u64
+    assert got[0].index == 0u64
+    assert got[0].ts_sec == 1_700_000_000u64
+    assert got[0].data.len() == 20u64
+    assert got[0].data[0] == 1u8
+    assert got[1].index == 1u64
+    assert replay.source.frames_received == 2u64
+    assert dpdk_source_in_flight(replay.source) == 2u64
+    assert replay.source.synthetic_metadata == 0u64
+    let meta: Option<DpdkInFlight> = dpdk_source_take_in_flight(mut replay.source, 1u64)
+    if meta is .Some(entry) {
+        assert entry.length == 21u64
+    } else {
+        assert false
+    }
+    assert dpdk_source_take_in_flight(mut replay.source, 1u64) is .None
+    assert dpdk_source_in_flight(replay.source) == 1u64
+    assert dpt_duplicate_receive_error() == "frame index 7 is already in flight; frame indexes must be unique while queued"
+}
+
+test "dpdkport verdict sink enforces decisions and counts tx headroom drains" {
+    let port: DpdkPort = new_dpdk_port(64u64, 4u64, 4u64, 2u64, 1u64)?
+    let frames: Vec<RawFrame> = [
+        dpt_frame(0u64, 20u64, 1u64),
+        dpt_frame(1u64, 21u64, 2u64),
+        dpt_frame(2u64, 22u64, 3u64),
+    ]
+    let peer: DpdkPeer = new_dpdk_peer(port, false, move frames)?
+    let sink: DpdkVerdictSink = new_dpdk_verdict_sink(2u64, 1u64, false, 1u64)?
+    let replay: DpdkReplay = new_dpdk_replay(port, move peer, move sink)
+    let _got: Vec<RawFrame> = dpdk_replay_receive(mut replay, 4u64)?
+    dpdk_replay_emit(mut replay, dpt_decision(0u64, LIVE_PASS, true, true))?
+    assert replay.sink.transmitted == 1u64
+    assert replay.sink.logged == 1u64
+    assert replay.sink.marked == 1u64
+    assert replay.port.tx.enqueued == 1u64
+    dpdk_replay_emit(mut replay, dpt_decision(1u64, LIVE_DROP, false, true))?
+    assert replay.sink.dropped_freed == 1u64
+    assert replay.sink.marked == 2u64
+    assert replay.port.pool.in_use == 2u64
+    dpdk_replay_emit(mut replay, dpt_decision(2u64, LIVE_PASS, false, false))?
+    assert replay.sink.tx_headroom_drains == 1u64
+    assert replay.sink.transmitted == 2u64
+    assert replay.port.tx.dequeued == 1u64
+    dpdk_replay_emit(mut replay, dpt_decision(42u64, LIVE_PASS, false, false))?
+    assert replay.sink.unmatched_decisions == 1u64
+    let counters: DpdkModelCounters = dpdk_model_counters(replay)
+    assert counters.enforced_passed == 2u64
+    assert counters.enforced_dropped == 1u64
+    assert counters.unmatched_decisions == 1u64
+    assert counters.mbuf_size == 64u64
+    assert counters.pool_size == 4u64
+    assert counters.rx_desc_size == 4u64
+    assert counters.tx_desc_size == 2u64
+    assert counters.frames_received == 3u64
+    assert counters.verdict_map_slots == 0u64
+    assert format_dpdk_line(counters) == "DPDK: 3 received, 2 transmitted, 1 dropped, 0 tx-full drops, 1 of 4 x 64-byte mbufs in use, 1 tx headroom drains"
+}
+
+test "dpdkport verdict path publishes through the shim" {
+    let port: DpdkPort = new_dpdk_port(64u64, 4u64, 4u64, 4u64, 2u64)?
+    let peer: DpdkPeer = new_dpdk_peer(port, false, [dpt_frame(0u64, 30u64, 5u64)])?
+    let sink: DpdkVerdictSink = new_dpdk_verdict_sink(4u64, 0u64, true, 4u64)?
+    let replay: DpdkReplay = new_dpdk_replay(port, move peer, move sink)
+    let _got: Vec<RawFrame> = dpdk_replay_receive(mut replay, 4u64)?
+    dpdk_replay_emit(mut replay, dpt_decision(0u64, LIVE_PASS, true, false))?
+    assert replay.sink.transmitted == 1u64
+    let counters: DpdkModelCounters = dpdk_model_counters(replay)
+    assert counters.verdict_map_slots == 4u64
+    assert counters.verdict_published == 1u64
+    assert counters.verdict_fail_closed_drops == 0u64
+    assert format_dpdk_verdict_shim_line(counters) == "Verdict shim: 4 slots, 1 published, 0 overwrites, 0 invalid decisions, 0 fail-closed drops (0 missing, 0 stale, 0 mismatched, 0 invalid actions)"
+}

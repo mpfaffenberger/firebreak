@@ -430,7 +430,7 @@ follow-ups.
       `XdpPollResult`) with a Python oracle transcript fixture and
       in-memory Blood tests; `XdpSocketIo`/`SimulatedXdpKernel` stay
       Python-only.
-- [ ] Live-path telemetry exports (`--prometheus`/`--dashboard`/`--otlp-file`/
+- [x] `firebreak dpdk-replay` modelled DPDK data plane in `blood/dpdkport.blood` (`MbufPool`, `DpdkRxRing`, `DpdkTxRing`, `DpdkPort`, `DpdkPeer`, `DpdkSource`, `DpdkVerdictSink`, `DpdkLoop` and `dpdk_pump`, `dpdk_model_counters` text and `--json` output, `firebreak_dpdk_*` Prometheus/dashboard/OTLP family, `VerdictShimPath` in `blood/xdpaction.blood`, `RawFrame` / `parse_pcap_frames` in `blood/pcap.blood`) with Python differential fixtures and in-memory Blood tests; `dpdk-mq-replay`, `dpdk-burst`, `dpdk-adapter` and live `dpdk-exec` stay Python-only for now.- [ ] Live-path telemetry exports (`--prometheus`/`--dashboard`/`--otlp-file`/
       `--serve`), `ingest --serve` / `--engine gpu`,
       executor models and the GPU batch path.
 - [ ] `live-apply --serve` / `--otlp-endpoint` exporters, executor models and
