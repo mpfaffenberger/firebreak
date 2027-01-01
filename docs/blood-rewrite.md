@@ -1468,11 +1468,59 @@ Known scope differences for the xdp-apply slice:
 - usage/argparse preamble wording differs from Python for missing arguments
   while exit codes and empty stdout match
 
+## Phase 4q - AF_XDP ring buffer view and poll()/pollfd codecs (done)
+
+Ported `firebreak.xdpabi.XdpRingBuffer` and the pure `firebreak.xdpio`
+poll layer to `blood/xdpring.blood` and `blood/xdpring_tests.blood`:
+
+- `XdpRingBuffer` (`xdp_ring_buffer_*` in Blood): `desc` (16-byte
+  `xdp_desc`) and `addr` (8-byte UMEM address) ring kinds over a ring
+  mapping byte buffer, le32 producer/consumer counters and optional flags
+  word read/written in place at `XDP_MMAP_OFFSETS` byte offsets,
+  power-of-two entries and buffer/offset validation with the Python error
+  messages, producer/consumer setters (cached consumer sync, pending-write
+  guard), `occupied`/`free`/`available`, `reserve` (counts
+  `reserve_failures` on a full ring), `write_descs`/`write_addrs`,
+  `submit`, `peek`, `read_descs`/`read_addrs`, `release` (advances the
+  consumer counter), `ring_flags`/`needs_wakeup` (`XDP_RING_NEED_WAKEUP`,
+  absent on v1 layouts) and the `stats` line
+- `firebreak.xdpio` pure layer: `POLLIN`/`POLLOUT`/`POLLERR`/`POLLHUP`/
+  `POLLNVAL`, `POLL_EVENT_MASK`, `MSG_DONTWAIT`, `XDP_POLLFD_SIZE`,
+  `pack_pollfd`/`unpack_pollfd` (8-byte little-endian `struct pollfd`),
+  `poll_flag_names` (unknown bits as `0x..`) and `XdpPollResult` with
+  `timed_out`/`ready`/`rx_ready`/`tx_ready`/`error`/`hangup`/`invalid`
+
+Parity verification:
+
+- `blood/parity/make_xdp_ring_fixtures.py` drives the Python oracle
+  (`firebreak.xdpabi.XdpRingBuffer` and `firebreak.xdpio`) through desc,
+  addr, flags, constructor and poll scenarios and writes
+  `blood/fixtures/xdp-ring.expected.txt`; `tests/test_blood_xdpring.py`
+  checks the fixture against a fresh oracle run and runs `blood test`
+- `blood/xdpring_tests.blood` replays the same scenario in memory and
+  asserts the byte-identical transcript (stats lines, descriptor/address
+  reads, reserve failures, wraparound, every validation error message,
+  pollfd bytes, flag names and poll result fields)
+- `blood check`, `blood test`, `blood lint` and `blood build firebreak.main`
+  pass
+
+Known scope differences for the ring buffer slice:
+
+- the Blood ring view owns its mapping buffer (`Vec<u8>`); the counter
+  setters simulate the kernel side advancing a counter instead of two
+  Python views sharing one `bytearray`
+- negative counts are not representable in Blood, so the Python
+  `count must not be negative` paths are unreachable
+- `XdpSocketIo` / `SimulatedXdpKernel` (which need the live
+  `XdpSocketSession` boundary from `firebreak.xdpexec`), the
+  `--serve`/`--otlp-endpoint` exporters and the `xdp-replay`/`xdp-adapter`
+  CLI wiring that consumes the ring view stay Python-only for now
+
 ## Next Blood slices
 
 1. `scan --engine gpu`, `--serve` / `--otlp-endpoint` exporter modes and the GPU stream path
 2. `live-apply --serve` / `--otlp-endpoint` exporters, `ingest --serve` / `--engine gpu` / threaded pipeline
 3. Executor models and the GPU batch path (`live-apply --engine gpu`, `gpu-parse`, `gpu-classify`, `gpu-bench`, `bench`)
-4. Remaining pump/executor CLIs (`dpdk-exec`, `dpdk-burst`, `dpdk-adapter`, `xdp-adapter`) and the AF_XDP ring buffer view (`XdpRingBuffer`)
+4. Remaining pump/executor/replay CLIs (`dpdk-exec`, `dpdk-burst`, `dpdk-adapter`, `xdp-adapter`, `xdp-replay`)
 
 Until parity is reached the Python tests and benchmarks remain the source of truth for the README.

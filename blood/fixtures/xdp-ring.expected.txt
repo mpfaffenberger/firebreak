@@ -1,0 +1,133 @@
+== desc ring ==
+stats rx desc entries=8 producer=0 consumer=0 occupied=0 free=8 available=0 ring_flags=0 reserve_failures=0 entries_produced=0 entries_consumed=0
+reserve count=3 start=0
+stats rx desc entries=8 producer=3 consumer=0 occupied=3 free=5 available=3 ring_flags=0 reserve_failures=0 entries_produced=3 entries_consumed=0
+peek max=2 start=0 count=2
+desc addr=2048 length=64 options=0
+desc addr=4096 length=128 options=1
+peek max=2 start=2 count=1
+desc addr=6144 length=256 options=2
+peek max=2 start=3 count=0
+stats rx desc entries=8 producer=3 consumer=3 occupied=0 free=8 available=0 ring_flags=0 reserve_failures=0 entries_produced=3 entries_consumed=3
+reserve count=6 start=3
+stats rx desc entries=8 producer=9 consumer=3 occupied=6 free=2 available=6 ring_flags=0 reserve_failures=0 entries_produced=9 entries_consumed=3
+peek max=100 start=3 count=6
+desc addr=8192 length=64 options=0
+desc addr=10240 length=65 options=1
+desc addr=12288 length=66 options=2
+desc addr=14336 length=67 options=3
+desc addr=16384 length=68 options=4
+desc addr=18432 length=69 options=5
+peek max=100 start=9 count=0
+stats rx desc entries=8 producer=9 consumer=9 occupied=0 free=8 available=0 ring_flags=0 reserve_failures=0 entries_produced=9 entries_consumed=9
+producer-ok ok
+consumer-ok ok
+stats rx desc entries=8 producer=12 consumer=12 occupied=0 free=8 available=0 ring_flags=0 reserve_failures=0 entries_produced=9 entries_consumed=9
+reserve-zero error count must be at least 1, got 0
+peek-zero error max_count must be at least 1, got 0
+write-no-reserve error rx: write requires an outstanding reservation
+submit-no-reserve error rx: no outstanding reservation to submit
+release-too-many error rx: release 1 exceeds 0 peeked entries
+read-unpeeked error rx: read [0, 1) is outside the peeked range starting at 12 (0 entries)
+write-addrs-on-desc error rx: desc ring cannot hold UMEM addresses
+read-addrs-on-desc error rx: ring entries are desc, not addr
+reserve count=2 start=12
+producer-pending error rx: publish the outstanding reservation before changing the producer counter
+write-short error rx: write must fill reserved start 12 with 2 entries, got start 12 and 1 entries
+write-wrong-start error rx: write must fill reserved start 12 with 2 entries, got start 13 and 2 entries
+submit-short error rx: submit must publish the 2 reserved entries, got 1
+reserve-pending error rx: publish the outstanding reservation before reserving again
+peek max=2 start=12 count=2
+desc addr=20480 length=64 options=0
+desc addr=22528 length=96 options=1
+peek max=2 start=14 count=0
+stats rx desc entries=8 producer=14 consumer=14 occupied=0 free=8 available=0 ring_flags=0 reserve_failures=0 entries_produced=11 entries_consumed=11
+reserve count=8 start=14
+stats rx desc entries=8 producer=22 consumer=14 occupied=8 free=0 available=8 ring_flags=0 reserve_failures=0 entries_produced=19 entries_consumed=11
+reserve count=1 start=none
+stats rx desc entries=8 producer=22 consumer=14 occupied=8 free=0 available=8 ring_flags=0 reserve_failures=1 entries_produced=19 entries_consumed=11
+peek max=8 start=14 count=8
+desc addr=32768 length=32 options=0
+desc addr=32832 length=32 options=0
+desc addr=32896 length=32 options=0
+desc addr=32960 length=32 options=0
+desc addr=33024 length=32 options=0
+desc addr=33088 length=32 options=0
+desc addr=33152 length=32 options=0
+desc addr=33216 length=32 options=0
+peek max=8 start=22 count=0
+stats rx desc entries=8 producer=22 consumer=22 occupied=0 free=8 available=0 ring_flags=0 reserve_failures=1 entries_produced=19 entries_consumed=19
+== addr ring ==
+stats fill addr entries=4 producer=0 consumer=0 occupied=0 free=4 available=0 ring_flags=0 reserve_failures=0 entries_produced=0 entries_consumed=0
+reserve count=2 start=0
+peek max=4 start=0 count=2
+addr=2048
+addr=4096
+peek max=4 start=2 count=0
+stats fill addr entries=4 producer=2 consumer=2 occupied=0 free=4 available=0 ring_flags=0 reserve_failures=0 entries_produced=2 entries_consumed=2
+reserve count=3 start=2
+peek max=4 start=2 count=3
+addr=6144
+addr=8192
+addr=10240
+peek max=4 start=5 count=0
+stats fill addr entries=4 producer=5 consumer=5 occupied=0 free=4 available=0 ring_flags=0 reserve_failures=0 entries_produced=5 entries_consumed=5
+reserve count=4 start=5
+stats fill addr entries=4 producer=9 consumer=5 occupied=4 free=0 available=4 ring_flags=0 reserve_failures=0 entries_produced=9 entries_consumed=5
+reserve count=1 start=none
+stats fill addr entries=4 producer=9 consumer=5 occupied=4 free=0 available=4 ring_flags=0 reserve_failures=1 entries_produced=9 entries_consumed=5
+write-descs-on-addr error fill: addr ring cannot hold xdp_desc entries
+read-descs-on-addr error fill: ring entries are addr, not desc
+write-addrs-no-reserve error fill: write requires an outstanding reservation
+peek max=4 start=5 count=4
+addr=2048
+addr=4096
+addr=6144
+addr=8192
+peek max=4 start=9 count=0
+stats fill addr entries=4 producer=9 consumer=9 occupied=0 free=4 available=0 ring_flags=0 reserve_failures=1 entries_produced=9 entries_consumed=9
+reserve count=2 start=9
+write-addrs-wrong-start error fill: write must fill reserved start 9 with 2 entries, got start 10 and 2 entries
+write-addrs-short error fill: write must fill reserved start 9 with 2 entries, got start 9 and 1 entries
+submit-wrong-count error fill: submit must publish the 2 reserved entries, got 1
+peek max=2 start=9 count=2
+addr=1
+addr=2
+peek max=2 start=11 count=0
+stats fill addr entries=4 producer=11 consumer=11 occupied=0 free=4 available=0 ring_flags=0 reserve_failures=1 entries_produced=11 entries_consumed=11
+read-out-of-peek error fill: read [0, 1) is outside the peeked range starting at 11 (0 entries)
+release-zero-ok ok
+== flags ==
+stats rx desc entries=8 producer=0 consumer=0 occupied=0 free=8 available=0 ring_flags=0 reserve_failures=0 entries_produced=0 entries_consumed=0
+needs_wakeup=true
+stats rx desc entries=8 producer=0 consumer=0 occupied=0 free=8 available=0 ring_flags=1 reserve_failures=0 entries_produced=0 entries_consumed=0
+needs_wakeup=false
+ring_flags-max error rx ring_flags must fit in 32 bits, got 4294967296
+stats rx desc entries=8 producer=0 consumer=0 occupied=0 free=8 available=0 ring_flags=4294967295 reserve_failures=0 entries_produced=0 entries_consumed=0
+stats rx desc entries=8 producer=0 consumer=0 occupied=0 free=8 available=0 ring_flags=none reserve_failures=0 entries_produced=0 entries_consumed=0
+needs_wakeup=false
+v1-flags error rx: this ring layout has no flags field (XDP_MMAP_OFFSETS v1)
+== constructor ==
+ctor-bad-kind error ring kind must be one of ['addr', 'desc'], got 'bogus'
+ctor-bad-entries error rx entries must be a power of two, got 3
+ctor-zero-entries error rx entries must be a power of two, got 0
+ctor-short-buffer error rx: 400-byte buffer is too small for 8 16-byte entries at desc offset 320 (need 448 bytes)
+ctor-short-producer error rx: 104-byte buffer is too small for 8 16-byte entries at desc offset 320 (need 448 bytes)
+ctor-short-flags error xdp_ring_offset desc offset 320 must follow the counter/flag fields (end 1026)
+== poll ==
+pollfd-hex 0300000005000000
+pollfd-msg-dontwait 64
+pollfd fd=3 events=5 revents=0
+pollfd-big-hex ffffff7fffff0000
+pollfd-fd-range error fd must be between 0 and 2147483647, got 2147483648
+pollfd-events-range error events must be between 0 and 65535, got 65536
+pollfd-short error struct pollfd needs at least 8 bytes, got 7
+flags bits=0x0 names=[]
+flags bits=0x1 names=[POLLIN]
+flags bits=0x5 names=[POLLIN,POLLOUT]
+flags bits=0x38 names=[POLLERR,POLLHUP,POLLNVAL]
+flags bits=0x3f names=[POLLIN,POLLOUT,POLLERR,POLLHUP,POLLNVAL,0x2]
+flags-range error bits must be between 0 and 65535, got 65536
+poll fd=3 events=0x5[POLLIN,POLLOUT] revents=0x11[POLLIN,POLLHUP] timeout_ms=10 timed_out=false ready=true rx_ready=true tx_ready=false error=false hangup=true invalid=false
+poll fd=3 events=0x5[POLLIN,POLLOUT] revents=0x0[] timeout_ms=10 timed_out=true ready=false rx_ready=false tx_ready=false error=false hangup=false invalid=false
+poll fd=7 events=0x1[POLLIN] revents=0x28[POLLERR,POLLNVAL] timeout_ms=0 timed_out=false ready=true rx_ready=false tx_ready=false error=true hangup=false invalid=true

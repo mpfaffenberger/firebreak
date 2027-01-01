@@ -412,6 +412,13 @@ follow-ups.
       dashboard/OTLP family, text/`--json` and export CLI) with Python
       differential fixtures and in-memory Blood tests; sharded map, pump
       wiring and the GPU engine stay Python-only.
+- [x] AF_XDP ring buffer view and `poll()`/`pollfd` codecs in
+      `blood/xdpring.blood` (`XdpRingBuffer` desc/addr ring kinds with
+      `XDP_MMAP_OFFSETS` counters/flags, reserve/write/submit/peek/read/
+      release, `pack_pollfd`/`unpack_pollfd`/`poll_flag_names`/
+      `XdpPollResult`) with a Python oracle transcript fixture and
+      in-memory Blood tests; `XdpSocketIo`/`SimulatedXdpKernel` stay
+      Python-only.
 - [ ] Live-path telemetry exports (`--prometheus`/`--dashboard`/`--otlp-file`/
       `--serve`), `ingest --serve` / `--engine gpu` / threaded pipeline,
       executor models and the GPU batch path.
