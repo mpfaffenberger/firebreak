@@ -256,7 +256,7 @@ fn sort_reload_specs(mut specs: Vec<ReloadSpec>) {
 
 fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(
-        "usage: firebreak pcap --rules RULES.yaml [--json] [--reload INDEX=FILE]... PCAPFILE\n       firebreak flows [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak nat --nat NAT.yaml [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak stream-scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak rulepack list|show|validate [--packs DIR] [--json] [NAME]\n       firebreak bench-suite --suite SUITE.yaml [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE]\n       firebreak bench --rules RULES.yaml [--repeat N] [--warmup N] [--json] PCAPFILE\n       firebreak live-apply --rules RULES.yaml [--engine cpu] [--batch-size N] [--max-inflight N] [--quarantine-after N] [--reload INDEX=FILE]... [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak dpdk-rss [--port N] [--rss-key HEX | --key-seed TEXT | --random-key] [--rss-hash FLAGS] [--rss-caps FLAGS] [--json]\n       firebreak dpdk-reta [--port N] [--rx-queues N] [--reta-size N] [--entries Q,Q,... | --weights W,W,...] [--json]
+        "usage: firebreak pcap --rules RULES.yaml [--json] [--reload INDEX=FILE]... PCAPFILE\n       firebreak flows [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak nat --nat NAT.yaml [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak stream-scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak rulepack list|show|validate [--packs DIR] [--json] [NAME]\n       firebreak bench-suite --suite SUITE.yaml [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE]\n       firebreak bench --rules RULES.yaml [--repeat N] [--warmup N] [--json] PCAPFILE\n       firebreak live-apply --rules RULES.yaml [--engine cpu] [--batch-size N] [--max-inflight N] [--quarantine-after N] [--reload INDEX=FILE]... [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak ingest --rules RULES.yaml [--engine cpu] [--batch-size N] [--ring-capacity N] [--max-inflight N] [--quarantine-after N] [--pipeline serial] [--threads N] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak dpdk-rss [--port N] [--rss-key HEX | --key-seed TEXT | --random-key] [--rss-hash FLAGS] [--rss-caps FLAGS] [--json]\n       firebreak dpdk-reta [--port N] [--rx-queues N] [--reta-size N] [--entries Q,Q,... | --weights W,W,...] [--json]
        firebreak dpdk-plan [--lcores L] [--channels N] [--socket-mem MB] [--prefix P] [--iova-mode pa|va] [--hugepage-dir DIR] [--allow-device BDF]... [--block-device BDF]... [--vdev DEV]... [--no-huge] [--log-level LVL]
                             [--mempool-name NAME] [--mbufs N] [--mbuf-cache N] [--data-room N] [--mbuf-priv N] [--mempool-socket ID] [--port N] [--mtu N] [--promiscuous]
                             [--rx-queues N] [--tx-queues N] [--rx-desc N] [--tx-desc N] [--rx-offloads FLAGS] [--tx-offloads FLAGS] [--rss] [--rss-hash FLAGS] [--rss-key HEX] [--port-socket ID] [--json]
@@ -2922,6 +2922,9 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, s
     if args[0] == "live-apply" {
         return run_live_apply(args)?
     }
+    if args[0] == "ingest" {
+        return run_ingest_cli(args)?
+    }
     if args[0] == "xdp-config" {
         return run_xdp_config(args)?
     }
@@ -4106,6 +4109,309 @@ fn run_live_apply(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
         render_live_json(path, pcap_file, rules_file, batch_size, decisions)
     } else {
         render_live_text(path, decisions, spec_count > 0u64)
+    }
+    std.sys.Stdio.write_out(text) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "failed to write output",
+            code: 1u8,
+        },
+    }
+    0u8
+}
+
+/// `firebreak ingest`: replay a pcap through the bounded ingress ring and the
+/// CPU live path, ported from `firebreak.cli._run_ingest` (serial pipeline).
+fn run_ingest_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { CliError } {
+    let rules_path: Option<str> = .None
+    let pcap_path: Option<str> = .None
+    let want_json: bool = false
+    let batch_size: u64 = DEFAULT_INGEST_LOOP_BATCH_SIZE
+    let ring_capacity: u64 = DEFAULT_INGEST_RING_CAPACITY
+    let max_inflight: u64 = 4u64
+    let quarantine_after: Option<u64> = .None
+    let prometheus_path: Option<str> = .None
+    let dashboard_path: Option<str> = .None
+    let otlp_path: Option<str> = .None
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--rules" || arg == "-r" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            let value: str = args[i + 1u64]
+            if value.len() > 1u64 && value.byte(0) == '-' {
+                usage()
+                return 2u8
+            }
+            rules_path = .Some(value.clone())
+            i += 2u64
+        } else if arg == "--engine" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            let value: str = args[i + 1u64]
+            if value.len() > 1u64 && value.byte(0) == '-' {
+                usage()
+                return 2u8
+            }
+            if value == "gpu" {
+                fail CliError {
+                    msg: "GPU engine is not available in the Blood port; use --engine cpu",
+                    code: 2u8,
+                }
+            }
+            if value != "cpu" {
+                fail CliError {
+                    msg: "argument --engine: invalid choice: '${value}' (choose from 'cpu', 'gpu')",
+                    code: 2u8,
+                }
+            }
+            i += 2u64
+        } else if arg == "--batch-size" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            let value: str = args[i + 1u64]
+            if value.len() > 1u64 && value.byte(0) == '-' {
+                usage()
+                return 2u8
+            }
+            batch_size = parse_live_positive(value, "--batch-size")?
+            i += 2u64
+        } else if arg == "--ring-capacity" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            let value: str = args[i + 1u64]
+            if value.len() > 1u64 && value.byte(0) == '-' {
+                usage()
+                return 2u8
+            }
+            ring_capacity = parse_live_positive(value, "--ring-capacity")?
+            i += 2u64
+        } else if arg == "--max-inflight" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            let value: str = args[i + 1u64]
+            if value.len() > 1u64 && value.byte(0) == '-' {
+                usage()
+                return 2u8
+            }
+            max_inflight = parse_live_positive(value, "--max-inflight")?
+            i += 2u64
+        } else if arg == "--quarantine-after" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            let value: str = args[i + 1u64]
+            if value.len() > 1u64 && value.byte(0) == '-' {
+                usage()
+                return 2u8
+            }
+            quarantine_after = .Some(parse_live_positive(value, "--quarantine-after")?)
+            i += 2u64
+        } else if arg == "--pipeline" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            let value: str = args[i + 1u64]
+            if value.len() > 1u64 && value.byte(0) == '-' {
+                usage()
+                return 2u8
+            }
+            if value == "threaded" {
+                fail CliError {
+                    msg: "threaded pipeline is not available in the Blood port; use --pipeline serial",
+                    code: 2u8,
+                }
+            }
+            if value != "serial" {
+                fail CliError {
+                    msg: "argument --pipeline: invalid choice: '${value}' (choose from 'serial', 'threaded')",
+                    code: 2u8,
+                }
+            }
+            i += 2u64
+        } else if arg == "--threads" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            let value: str = args[i + 1u64]
+            if value.len() > 1u64 && value.byte(0) == '-' {
+                usage()
+                return 2u8
+            }
+            let _threads: u64 = parse_live_positive(value, "--threads")?
+            i += 2u64
+        } else if arg == "--prometheus" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            let prom_value: str = args[i + 1u64]
+            if prom_value.len() > 1u64 && prom_value.byte(0) == '-' {
+                usage()
+                return 2u8
+            }
+            prometheus_path = .Some(prom_value.clone())
+            i += 2u64
+        } else if arg == "--dashboard" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            let dash_value: str = args[i + 1u64]
+            if dash_value.len() > 1u64 && dash_value.byte(0) == '-' {
+                usage()
+                return 2u8
+            }
+            dashboard_path = .Some(dash_value.clone())
+            i += 2u64
+        } else if arg == "--otlp-file" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            let otlp_value: str = args[i + 1u64]
+            if otlp_value.len() > 1u64 && otlp_value.byte(0) == '-' {
+                usage()
+                return 2u8
+            }
+            otlp_path = .Some(otlp_value.clone())
+            i += 2u64
+        } else if arg == "--json" {
+            want_json = true
+            i += 1u64
+        } else if arg.len() > 1u64 && arg.byte(0) == '-' {
+            usage()
+            return 2u8
+        } else if pcap_path is .None {
+            pcap_path = .Some(arg.clone())
+            i += 1u64
+        } else {
+            usage()
+            return 2u8
+        }
+    }
+
+    let .Some(rules_file) = rules_path else {
+        usage()
+        return 2u8
+    }
+    let .Some(pcap_file) = pcap_path else {
+        usage()
+        return 2u8
+    }
+
+    let rules_text: str = std.sys.Fs.read_text(rules_file) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "cannot read rules file ${rules_file}",
+            code: 1u8,
+        },
+        std.Malformed { .. } => fail CliError {
+            msg: "rules file ${rules_file} is not valid UTF-8",
+            code: 1u8,
+        },
+    }
+    let ruleset: RuleSet = parse_rules_text(rules_text, rules_file) catch {
+        RuleError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    let data: Vec<u8> = std.sys.Fs.read(pcap_file) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "cannot read pcap file ${pcap_file}",
+            code: 1u8,
+        },
+    }
+    let packets: Vec<Packet> = parse_pcap_bytes(data) catch {
+        PcapError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+
+    let path: LivePath = new_live_path(move ruleset, max_inflight, quarantine_after)
+    let source: IngestSource = new_ingest_source(move packets)
+    let pump: IngestLoop = new_ingest_loop(move source, move path, ring_capacity, batch_size) catch {
+        IngestError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    let run: IngestRun = ingest_loop_run(move pump) catch {
+        IngestError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    let counters: IngestCounters = ingest_loop_counters(run.pump)
+
+    if prometheus_path is .Some(prom_file) {
+        if prom_file.len() > 0u64 {
+            let samples: Vec<Metric> = live_path_metrics(run.pump.path, INGEST_ENGINE, .None)
+            let stage_samples: Vec<Metric> = ingest_metrics(counters, INGEST_ENGINE, false)
+            std.Vec.append_move(mut samples, move stage_samples)
+            let metrics: str = render_prometheus(samples)
+            std.sys.write_text(prom_file, metrics) catch {
+                std.sys.IoError { .. } => fail CliError {
+                    msg: "cannot write metrics file ${prom_file}",
+                    code: 1u8,
+                },
+            }
+        }
+    }
+    if dashboard_path is .Some(dash_file) {
+        if dash_file.len() > 0u64 {
+            let samples: Vec<Metric> = live_path_metrics(run.pump.path, INGEST_ENGINE, .None)
+            let stage_samples: Vec<Metric> = ingest_metrics(counters, INGEST_ENGINE, false)
+            std.Vec.append_move(mut samples, move stage_samples)
+            let now_ns: i64 = std.time.wall_ns()
+            let stamp: std.time.Timestamp = std.time.Timestamp { ns: now_ns }
+            let generated_at: str = std.time.format_civil(
+                std.time.utc(stamp),
+                "%Y-%m-%d %H:%M:%S UTC",
+            )
+            let html: str = render_dashboard(
+                samples,
+                "Firebreak live path",
+                .Some(generated_at),
+            )
+            std.sys.write_text(dash_file, html) catch {
+                std.sys.IoError { .. } => fail CliError {
+                    msg: "cannot write dashboard file ${dash_file}",
+                    code: 1u8,
+                },
+            }
+        }
+    }
+    if otlp_path is .Some(otlp_out) {
+        if otlp_out.len() > 0u64 {
+            let samples: Vec<Metric> = live_path_metrics(run.pump.path, INGEST_ENGINE, .None)
+            let stage_samples: Vec<Metric> = ingest_metrics(counters, INGEST_ENGINE, false)
+            std.Vec.append_move(mut samples, move stage_samples)
+            let now_ns: i64 = std.time.wall_ns()
+            let body: str = render_otlp_json(samples, now_ns.to_u64())
+            body.push("\n")
+            std.sys.write_text(otlp_out, body) catch {
+                std.sys.IoError { .. } => fail CliError {
+                    msg: "cannot write OTLP file ${otlp_out}",
+                    code: 1u8,
+                },
+            }
+        }
+    }
+
+    let text: str = if want_json {
+        render_ingest_json(
+            run.pump,
+            counters,
+            pcap_file,
+            rules_file,
+            batch_size,
+            run.decisions,
+        )
+    } else {
+        render_ingest_text(run.pump, counters, run.decisions)
     }
     std.sys.Stdio.write_out(text) catch {
         std.sys.IoError { .. } => fail CliError {

@@ -378,10 +378,16 @@ follow-ups.
       assembler and disassembler, `XdpVerdictProgram` validation and
       deterministic builder, text/`--json`/`--output` output) with Python
       differential fixtures and in-memory Blood tests.
+- [x] `firebreak ingest` CPU ingress ring pump in `blood/ingest.blood` and
+      `blood/main.blood` (`IngestRing`, `IngestSource`, `IngestLoop`
+      batching/backpressure retries, ring counters, `ingest` text/`--json`
+      output and Prometheus/dashboard/OTLP exports) with Python-oracle
+      parity fixtures and in-memory Blood tests.
 - [ ] Live-path telemetry exports (`--prometheus`/`--dashboard`/`--otlp-file`/
-      `--serve`), `ingest` ingress ring, executor models and the GPU batch path.
-- [ ] `live-apply --serve` / `--otlp-endpoint` exporters,
-      `ingest` ingress ring, executor models and the GPU batch path.
+      `--serve`), `ingest --serve` / `--engine gpu` / threaded pipeline,
+      executor models and the GPU batch path.
+- [ ] `live-apply --serve` / `--otlp-endpoint` exporters, executor models and
+      the GPU batch path.
 
 ## First three tasks
 

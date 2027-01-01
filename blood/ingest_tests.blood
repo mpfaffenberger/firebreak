@@ -1,0 +1,339 @@
+namespace firebreak
+
+fn ing_packet(index: u64, dport: u16) -> Packet {
+    Packet {
+        index: index,
+        ts_sec: index,
+        ts_frac: 0u64,
+        ts_resolution: TS_RES_MICROS,
+        parsed: true,
+        orig_len: 60u64,
+        src_ip: 0x0A00_0001u32,
+        dst_ip: 0x0A00_0002u32,
+        protocol: 6u8,
+        src_port: .Some(40000u16),
+        dst_port: .Some(dport),
+        tcp_flags: .Some(2u8),
+        tcp_seq: .None,
+        payload: [],
+    }
+}
+
+fn ing_rules_allow_web() -> RuleSet fails { RuleError } {
+    parse_rules_text(std.text.join([
+        "default_action: drop",
+        "rules:",
+        "  - name: allow-web",
+        "    action: accept",
+        "    protocol: tcp",
+        "    dst_port: 80",
+    ], "\n"), "rules.yaml")?
+}
+
+fn ing_frames(indexes: Vec<u64>) -> Vec<Packet> {
+    let frames: Vec<Packet> = []
+    for i in 0..indexes.len() {
+        frames.push(ing_packet(indexes[i], 80u16))
+    }
+    frames
+}
+
+fn ing_index_of(decisions: Vec<LiveDecision>, position: u64) -> u64 {
+    decisions[position].index
+}
+
+fn ing_ring_error(capacity: u64) -> str {
+    try {
+        let _ring: IngestRing = new_ingest_ring(capacity)?
+    } catch {
+        IngestError { msg } => return msg,
+    }
+    ""
+}
+
+fn ing_batch_error(max_frames: u64) -> str {
+    let ring: IngestRing = try {
+        new_ingest_ring(2u64)?
+    } catch {
+        IngestError { msg } => return msg,
+    }
+    try {
+        let _batch: Vec<Packet> = ingest_ring_pop_batch(mut ring, max_frames)?
+    } catch {
+        IngestError { msg } => return msg,
+    }
+    ""
+}
+
+fn ing_receive_error(max_frames: u64) -> str {
+    let source: IngestSource = new_ingest_source([])
+    try {
+        let _frames: Vec<Packet> = ingest_source_receive(mut source, max_frames)?
+    } catch {
+        IngestError { msg } => return msg,
+    }
+    ""
+}
+
+fn ing_loop_error(ring_capacity: u64, batch_size: u64) -> str {
+    let source: IngestSource = new_ingest_source([])
+    let ruleset: RuleSet = try {
+        ing_rules_allow_web()?
+    } catch {
+        RuleError { msg } => return msg,
+    }
+    let path: LivePath = new_live_path(move ruleset, 4u64, .None)
+    try {
+        let _pump: IngestLoop = new_ingest_loop(move source, move path, ring_capacity, batch_size)?
+    } catch {
+        IngestError { msg } => return msg,
+    }
+    ""
+}
+
+test "ingest ring enforces capacity and keeps FIFO order" {
+    let ring: IngestRing = new_ingest_ring(2u64)?
+    assert ring.capacity == 2u64
+    assert ring.queue.len() == 0u64
+    assert ingest_ring_push(mut ring, move ing_packet(1u64, 80u16))
+    assert ingest_ring_push(mut ring, move ing_packet(2u64, 80u16))
+    assert !ingest_ring_push(mut ring, move ing_packet(3u64, 80u16))
+    assert ring.full_events == 1u64
+    assert ring.enqueued == 2u64
+    assert ring.peak_occupancy == 2u64
+
+    let first: Vec<Packet> = ingest_ring_pop_batch(mut ring, 1u64)?
+    assert first.len() == 1u64
+    assert first[0].index == 1u64
+    assert ring.dequeued == 1u64
+    assert ring.queue.len() == 1u64
+
+    assert ingest_ring_push(mut ring, move ing_packet(3u64, 80u16))
+    let rest: Vec<Packet> = ingest_ring_pop_batch(mut ring, 5u64)?
+    assert rest.len() == 2u64
+    assert rest[0].index == 2u64
+    assert rest[1].index == 3u64
+    assert ring.queue.len() == 0u64
+
+    let stats: IngestRingStats = ingest_ring_stats(ring)
+    assert stats.capacity == 2u64
+    assert stats.occupancy == 0u64
+    assert stats.peak_occupancy == 2u64
+    assert stats.enqueued == 3u64
+    assert stats.dequeued == 3u64
+    assert stats.full_events == 1u64
+
+    assert ingest_ring_push(mut ring, move ing_packet(4u64, 80u16))
+    ingest_ring_clear(mut ring)
+    assert ring.queue.len() == 0u64
+    assert ring.enqueued == 4u64
+}
+
+test "ingest ring push_many accepts up to capacity" {
+    let ring: IngestRing = new_ingest_ring(2u64)?
+    let accepted: u64 = ingest_ring_push_many(mut ring, move ing_frames([1u64, 2u64, 3u64]))
+    assert accepted == 2u64
+    assert ring.queue.len() == 2u64
+    assert ring.full_events == 0u64
+    assert ring.peak_occupancy == 2u64
+    let batch: Vec<Packet> = ingest_ring_pop_batch(mut ring, 4u64)?
+    assert batch.len() == 2u64
+    assert batch[0].index == 1u64
+    assert batch[1].index == 2u64
+}
+
+test "ingest ring validates capacity and batch size" {
+    assert ing_ring_error(0u64) == "capacity must be at least 1, got 0"
+    assert ing_batch_error(0u64) == "max_frames must be at least 1, got 0"
+}
+
+test "ingest source pulls bounded chunks and exhausts lazily" {
+    let source: IngestSource = new_ingest_source(move ing_frames([1u64, 2u64, 3u64]))
+    assert !source.exhausted
+    let first: Vec<Packet> = ingest_source_receive(mut source, 2u64)?
+    assert first.len() == 2u64
+    assert first[0].index == 1u64
+    assert first[1].index == 2u64
+    assert !source.exhausted
+    assert source.pulled == 2u64
+    let rest: Vec<Packet> = ingest_source_receive(mut source, 2u64)?
+    assert rest.len() == 1u64
+    assert rest[0].index == 3u64
+    assert source.exhausted
+    assert source.pulled == 3u64
+    let empty: Vec<Packet> = ingest_source_receive(mut source, 2u64)?
+    assert empty.len() == 0u64
+
+    let none_source: IngestSource = new_ingest_source([])
+    let nothing: Vec<Packet> = ingest_source_receive(mut none_source, 1u64)?
+    assert nothing.len() == 0u64
+    assert none_source.exhausted
+    assert ing_receive_error(0u64) == "max_frames must be at least 1, got 0"
+}
+
+test "ingest loop matches live_run decisions and counts ring metrics" {
+    let path: LivePath = new_live_path(move ing_rules_allow_web()?, 4u64, .None)
+    let source: IngestSource = new_ingest_source(move [
+        ing_packet(0u64, 80u16),
+        ing_packet(1u64, 81u16),
+        ing_packet(2u64, 80u16),
+        ing_packet(3u64, 80u16),
+        ing_packet(4u64, 81u16),
+    ])
+    let pump: IngestLoop = new_ingest_loop(move source, move path, 3u64, 2u64)?
+    let run: IngestRun = ingest_loop_run(move pump)?
+    let counters: IngestCounters = ingest_loop_counters(run.pump)
+    assert counters.ring_capacity == 3u64
+    assert counters.ring_enqueued == 5u64
+    assert counters.ring_dequeued == 5u64
+    assert counters.ring_occupancy == 0u64
+    assert counters.ring_peak_occupancy == 3u64
+    assert counters.ring_full_events == 0u64
+    assert counters.source_frames == 5u64
+    assert counters.batches_submitted == 3u64
+    assert counters.frames_submitted == 5u64
+    assert counters.live_backpressure_retries == 0u64
+    assert run.pump.path.packets == 5u64
+    assert run.pump.path.batches == 3u64
+    assert run.pump.path.passed == 3u64
+    assert run.pump.path.dropped == 2u64
+
+    let reference_path: LivePath = new_live_path(move ing_rules_allow_web()?, 4u64, .None)
+    let reference: Vec<LiveDecision> = live_run(
+        mut reference_path,
+        move [
+            ing_packet(0u64, 80u16),
+            ing_packet(1u64, 81u16),
+            ing_packet(2u64, 80u16),
+            ing_packet(3u64, 80u16),
+            ing_packet(4u64, 81u16),
+        ],
+        2u64,
+        move [],
+    )
+    assert run.decisions.len() == reference.len()
+    for i in 0..reference.len() {
+        assert ing_index_of(run.decisions, i) == ing_index_of(reference, i)
+        assert run.decisions[i].action == reference[i].action
+        assert run.decisions[i].log == reference[i].log
+        assert run.decisions[i].mark == reference[i].mark
+        assert run.decisions[i].reason == reference[i].reason
+    }
+}
+
+test "ingest loop retries batches on live-path backpressure" {
+    let path: LivePath = new_live_path(move ing_rules_allow_web()?, 1u64, .None)
+    let source: IngestSource = new_ingest_source(move ing_frames([0u64, 1u64, 2u64, 3u64, 4u64, 5u64]))
+    let pump: IngestLoop = new_ingest_loop(move source, move path, 3u64, 2u64)?
+    let run: IngestRun = ingest_loop_run(move pump)?
+    let counters: IngestCounters = ingest_loop_counters(run.pump)
+    assert counters.batches_submitted == 3u64
+    assert counters.frames_submitted == 6u64
+    assert counters.live_backpressure_retries == 2u64
+    assert run.pump.path.backpressure_events == 2u64
+    assert run.pump.path.queue.len() == 0u64
+    assert run.decisions.len() == 6u64
+    for i in 0..6u64 {
+        assert ing_index_of(run.decisions, i) == i
+        assert run.decisions[i].action == LIVE_PASS
+    }
+}
+
+test "ingest loop validates batch size before ring capacity" {
+    assert ing_loop_error(0u64, 0u64) == "batch_size must be at least 1, got 0"
+    assert ing_loop_error(0u64, 4u64) == "capacity must be at least 1, got 0"
+}
+
+test "ingest renderers mirror Python text and JSON layout" {
+    let path: LivePath = new_live_path(move ing_rules_allow_web()?, 4u64, .None)
+    let source: IngestSource = new_ingest_source(move ing_frames([0u64, 1u64]))
+    let pump: IngestLoop = new_ingest_loop(move source, move path, 4u64, 2u64)?
+    let run: IngestRun = ingest_loop_run(move pump)?
+    let counters: IngestCounters = ingest_loop_counters(run.pump)
+
+    let text: str = render_ingest_text(run.pump, counters, run.decisions)
+    assert std.text.contains(text, "Packets: 2 (2 passed, 0 dropped; 0 logged, 0 marked)\n")
+    assert std.text.contains(text, "live backpressure retries 0\n")
+
+    let json: str = render_ingest_json(
+        run.pump,
+        counters,
+        "in.pcap",
+        "rules.yaml",
+        2u64,
+        run.decisions,
+    )
+    assert std.text.contains(json, "\"engine\": \"cpu-live\"")
+    assert std.text.contains(json, "\"pipeline\": \"serial\"")
+    assert std.text.contains(json, "\"ring_capacity\": 4")
+    assert std.text.contains(json, "\"max_inflight_batches\": 4")
+    assert std.text.contains(json, "\"decisions\": [\n")
+    let last: u64 = json.len() - 1u64
+    assert std.text.byte(json, last) == 10u8
+    assert std.text.byte(json, last - 1u64) == 125u8
+}
+
+fn ing_expected_metric_names() -> Vec<str> {
+    [
+        "firebreak_ingest_ring_capacity",
+        "firebreak_ingest_ring_enqueued_total",
+        "firebreak_ingest_ring_dequeued_total",
+        "firebreak_ingest_ring_occupancy",
+        "firebreak_ingest_ring_peak_occupancy",
+        "firebreak_ingest_ring_full_events_total",
+        "firebreak_ingest_source_frames_total",
+        "firebreak_ingest_batches_submitted_total",
+        "firebreak_ingest_frames_submitted_total",
+        "firebreak_ingest_live_backpressure_retries_total",
+    ]
+}
+
+test "ingest metrics follow Python spec order and engine label" {
+    let counters: IngestCounters = IngestCounters {
+        ring_capacity: 8u64,
+        ring_enqueued: 18u64,
+        ring_dequeued: 18u64,
+        ring_occupancy: 0u64,
+        ring_peak_occupancy: 5u64,
+        ring_full_events: 0u64,
+        source_frames: 18u64,
+        batches_submitted: 5u64,
+        frames_submitted: 18u64,
+        live_backpressure_retries: 1u64,
+    }
+    let samples: Vec<Metric> = ingest_metrics(counters, INGEST_ENGINE, false)
+    assert samples.len() == 10u64
+    let expected: Vec<str> = ing_expected_metric_names()
+    assert expected.len() == 10u64
+    for i in 0u64..10u64 {
+        assert samples[i].name == expected[i]
+        assert samples[i].labels.len() == 1u64
+        assert samples[i].labels[0].key == "engine"
+        assert samples[i].labels[0].value == "cpu-live"
+        assert samples[i].float_value is .None
+    }
+    assert samples[0u64].kind == .Gauge
+    assert samples[0u64].value == 8u64
+    assert samples[1u64].kind == .Counter
+    assert samples[1u64].value == 18u64
+    assert samples[2u64].kind == .Counter
+    assert samples[3u64].kind == .Gauge
+    assert samples[4u64].kind == .Gauge
+    assert samples[4u64].value == 5u64
+    assert samples[5u64].kind == .Counter
+    assert samples[6u64].kind == .Counter
+    assert samples[7u64].kind == .Counter
+    assert samples[8u64].kind == .Counter
+    assert samples[9u64].kind == .Counter
+    assert samples[9u64].value == 1u64
+    assert samples[0u64].help_text == "Configured ingress ring capacity in frames."
+
+    let with_build: Vec<Metric> = ingest_metrics(counters, INGEST_ENGINE, true)
+    assert with_build.len() == 11u64
+    let build: Metric = with_build[10u64]
+    assert build.name == "firebreak_build_info"
+    assert build.kind == .Gauge
+    assert build.value == 1u64
+    assert build.labels[0].key == "version"
+    assert build.labels[0].value == FIREBREAK_VERSION.clone()
+}

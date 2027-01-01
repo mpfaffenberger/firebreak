@@ -1,0 +1,26 @@
+0 pass accept allow-dns
+1 pass accept allow-web
+2 pass log allow-ack-psh log
+3 pass mark from-admin mark
+4 drop drop deny-icmp
+5 pass log catch-tail log
+6 drop drop - log reason=unparsed-frame
+7 pass mark from-admin mark
+8 drop drop -
+9 pass accept allow-web
+10 drop drop - log reason=unparsed-frame
+11 drop drop deny-icmp
+12 drop drop -
+13 drop drop -
+14 pass accept allow-web
+15 drop drop - log reason=unparsed-frame
+16 drop drop - log reason=unparsed-frame
+17 pass accept allow-web
+
+Packets: 18 (9 passed, 9 dropped; 6 logged, 2 marked)
+Batches: 5 (queue limit 4, backpressure events 1)
+Faults: 0 batches, 0 packets dropped (0 batches processed after faults)
+Quarantine: clear (threshold 0, consecutive faults 0, events 0, 0 batches / 0 packets dropped, 0 resets)
+Fail-closed: 0 invalid actions, 4 unparsed frames, 0 missing verdicts, 0 mismatched verdicts
+Policy: generation 1 (reloads 0, rollbacks 0, staged no)
+Ring: capacity 8, 18 enqueued, 18 dequeued, peak occupancy 8, full events 0, live backpressure retries 1

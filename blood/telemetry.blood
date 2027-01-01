@@ -1550,3 +1550,115 @@ pub fn live_path_metrics(
     }
     samples
 }
+
+/// Builder engine label value for the CPU ingest stage (Python
+/// `DEFAULT_INGEST_ENGINE`).
+pub const INGEST_ENGINE: str = "cpu-live"
+
+/// `(metric name, kind, help text)` specs for the ingress ring stage, in the
+/// same order as `firebreak.telemetry.INGEST_METRIC_SPECS`.
+fn ingest_metric_specs() -> Vec<MetricSpec> {
+    let specs: Vec<MetricSpec> = []
+    specs.push(MetricSpec {
+        name: "firebreak_ingest_ring_capacity",
+        kind: .Gauge,
+        help_text: "Configured ingress ring capacity in frames.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_ingest_ring_enqueued_total",
+        kind: .Counter,
+        help_text: "Frames enqueued into the ingress ring.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_ingest_ring_dequeued_total",
+        kind: .Counter,
+        help_text: "Frames dequeued from the ingress ring.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_ingest_ring_occupancy",
+        kind: .Gauge,
+        help_text: "Frames currently queued in the ingress ring.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_ingest_ring_peak_occupancy",
+        kind: .Gauge,
+        help_text: "Peak frames queued in the ingress ring.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_ingest_ring_full_events_total",
+        kind: .Counter,
+        help_text: "Times the ingress ring was full while frames were waiting.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_ingest_source_frames_total",
+        kind: .Counter,
+        help_text: "Frames received from the ingest source.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_ingest_batches_submitted_total",
+        kind: .Counter,
+        help_text: "Batches submitted to the live path.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_ingest_frames_submitted_total",
+        kind: .Counter,
+        help_text: "Frames submitted to the live path.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_ingest_live_backpressure_retries_total",
+        kind: .Counter,
+        help_text: "Batch submissions retried after live-path backpressure.",
+    })
+    specs
+}
+
+/// Build the exporter samples for the ingress ring stage, matching
+/// `firebreak.telemetry.ingest_metrics`. The `firebreak ingest` CLI passes
+/// `include_build_info = false` because `live_path_metrics` already emitted
+/// `firebreak_build_info`.
+pub fn ingest_metrics(
+    counters: IngestCounters,
+    engine: str,
+    include_build_info: bool,
+) -> Vec<Metric> {
+    let specs: Vec<MetricSpec> = ingest_metric_specs()
+    let values: Vec<u64> = [
+        counters.ring_capacity,
+        counters.ring_enqueued,
+        counters.ring_dequeued,
+        counters.ring_occupancy,
+        counters.ring_peak_occupancy,
+        counters.ring_full_events,
+        counters.source_frames,
+        counters.batches_submitted,
+        counters.frames_submitted,
+        counters.live_backpressure_retries,
+    ]
+    let samples: Vec<Metric> = []
+    for i in 0..specs.len() {
+        samples.push(Metric {
+            name: specs[i].name.clone(),
+            kind: specs[i].kind,
+            help_text: specs[i].help_text.clone(),
+            labels: engine_label(engine),
+            value: values[i],
+            float_value: .None,
+        })
+    }
+    if include_build_info {
+        let build_labels: Vec<MetricLabel> = []
+        build_labels.push(MetricLabel {
+            key: "version",
+            value: FIREBREAK_VERSION.clone(),
+        })
+        samples.push(Metric {
+            name: BUILD_INFO_NAME.clone(),
+            kind: .Gauge,
+            help_text: BUILD_INFO_HELP.clone(),
+            labels: build_labels,
+            value: 1u64,
+            float_value: .None,
+        })
+    }
+    samples
+}

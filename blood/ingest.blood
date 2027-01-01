@@ -1,0 +1,517 @@
+namespace firebreak
+
+/// Raised when an ingest model value is invalid, mirroring the
+/// `firebreak.ingest` `ValueError` messages (`capacity must be at least 1`,
+/// `max_frames must be at least 1`, `batch_size must be at least 1`).
+pub struct IngestError {
+    pub msg: str
+}
+
+pub const DEFAULT_INGEST_RING_CAPACITY: u64 = 1024u64
+pub const DEFAULT_INGEST_LOOP_BATCH_SIZE: u64 = 256u64
+
+/// Bounded FIFO ring of raw frames (the RX-ring contract for ingestion),
+/// ported from `firebreak.ingest.IngestRing`. `ingest_ring_push` refuses a
+/// frame and counts a full event when the ring is at capacity; the ring never
+/// grows past capacity and never overwrites a queued frame.
+pub struct IngestRing {
+    pub capacity: u64
+    pub queue: Vec<Packet>
+    pub enqueued: u64
+    pub dequeued: u64
+    pub full_events: u64
+    pub peak_occupancy: u64
+}
+
+@derive(Copy)
+pub struct IngestRingStats {
+    pub capacity: u64
+    pub occupancy: u64
+    pub peak_occupancy: u64
+    pub enqueued: u64
+    pub dequeued: u64
+    pub full_events: u64
+}
+
+pub fn new_ingest_ring(capacity: u64) -> IngestRing fails { IngestError } {
+    if capacity < 1u64 {
+        fail IngestError {
+            msg: "capacity must be at least 1, got ${capacity}",
+        }
+    }
+    IngestRing {
+        capacity: capacity,
+        queue: [],
+        enqueued: 0u64,
+        dequeued: 0u64,
+        full_events: 0u64,
+        peak_occupancy: 0u64,
+    }
+}
+
+pub fn ingest_ring_push(mut ring: IngestRing, move frame: Packet) -> bool {
+    if ring.queue.len() >= ring.capacity {
+        ring.full_events += 1u64
+        return false
+    }
+    ring.queue.push(frame)
+    ring.enqueued += 1u64
+    if ring.queue.len() > ring.peak_occupancy {
+        ring.peak_occupancy = ring.queue.len()
+    }
+    true
+}
+
+/// Push frames in order until the ring is full; returns how many were accepted
+/// (frames past capacity are dropped).
+pub fn ingest_ring_push_many(mut ring: IngestRing, move frames: Vec<Packet>) -> u64 {
+    let accepted: u64 = 0u64
+    let done: bool = false
+    while !done {
+        if frames.len() == 0u64 || ring.queue.len() >= ring.capacity {
+            done = true
+        } else {
+            let next: Option<Packet> = std.Vec.try_remove(mut frames, 0u64)
+            if next is .Some(frame) {
+                let pushed: bool = ingest_ring_push(mut ring, move frame)
+                if pushed {
+                    accepted += 1u64
+                }
+            }
+        }
+    }
+    accepted
+}
+
+/// Remove up to `max_frames` frames in FIFO order.
+pub fn ingest_ring_pop_batch(
+    mut ring: IngestRing,
+    max_frames: u64,
+) -> Vec<Packet> fails { IngestError } {
+    if max_frames < 1u64 {
+        fail IngestError {
+            msg: "max_frames must be at least 1, got ${max_frames}",
+        }
+    }
+    let count: u64 = max_frames
+    if ring.queue.len() < count {
+        count = ring.queue.len()
+    }
+    let batch: Vec<Packet> = []
+    for k in 0..count {
+        let next: Option<Packet> = std.Vec.try_remove(mut ring.queue, 0u64)
+        if next is .Some(frame) {
+            batch.push(frame)
+        }
+    }
+    ring.dequeued += batch.len()
+    batch
+}
+
+/// Drop every queued frame; counters are kept, as in `IngestRing.clear`.
+pub fn ingest_ring_clear(mut ring: IngestRing) {
+    ring.queue = []
+}
+
+pub fn ingest_ring_stats(ring: IngestRing) -> IngestRingStats {
+    IngestRingStats {
+        capacity: ring.capacity,
+        occupancy: ring.queue.len(),
+        peak_occupancy: ring.peak_occupancy,
+        enqueued: ring.enqueued,
+        dequeued: ring.dequeued,
+        full_events: ring.full_events,
+    }
+}
+
+/// In-memory frame source with the `PcapSource` pull contract: `receive`
+/// returns at most `max_frames` frames in arrival order and `exhausted` turns
+/// true only once a pull runs past the last frame.
+pub struct IngestSource {
+    pub frames: Vec<Packet>
+    pub remaining: u64
+    pub exhausted: bool
+    pub pulled: u64
+}
+
+pub fn new_ingest_source(move frames: Vec<Packet>) -> IngestSource {
+    let total: u64 = frames.len()
+    std.Vec.reverse(mut frames)
+    IngestSource {
+        frames: frames,
+        remaining: total,
+        exhausted: false,
+        pulled: 0u64,
+    }
+}
+
+pub fn ingest_source_receive(
+    mut source: IngestSource,
+    max_frames: u64,
+) -> Vec<Packet> fails { IngestError } {
+    if max_frames < 1u64 {
+        fail IngestError {
+            msg: "max_frames must be at least 1, got ${max_frames}",
+        }
+    }
+    let out: Vec<Packet> = []
+    if source.exhausted {
+        return out
+    }
+    let full: bool = false
+    while !full {
+        if out.len() >= max_frames {
+            full = true
+        } else if source.remaining == 0u64 {
+            source.exhausted = true
+            full = true
+        } else {
+            let next: Option<Packet> = std.Vec.try_pop(mut source.frames)
+            if next is .Some(packet) {
+                source.remaining -= 1u64
+                out.push(packet)
+            }
+        }
+    }
+    source.pulled += out.len()
+    out
+}
+
+/// Ingress pump: source -> bounded ring -> `LivePath`, ported from
+/// `firebreak.ingest.IngestLoop` (serial pipeline, no verdict sink). A batch is
+/// popped when the ring holds `batch_size` frames, when the ring is full, when
+/// the source is exhausted, or when the source has no frames right now.
+/// `LivePath.submit` backpressure drains the live path and retries the same
+/// batch, so frames are never dropped or reordered.
+pub struct IngestLoop {
+    pub source: IngestSource
+    pub path: LivePath
+    pub ring: IngestRing
+    pub batch_size: u64
+    pub source_frames: u64
+    pub batches_submitted: u64
+    pub frames_submitted: u64
+    pub live_backpressure_retries: u64
+    pub decisions: Vec<LiveDecision>
+}
+
+/// Ring and submission counters reported by `IngestLoop.metrics()` (and the
+/// `--json` document and `Ring:` text line).
+pub struct IngestCounters {
+    pub ring_capacity: u64
+    pub ring_enqueued: u64
+    pub ring_dequeued: u64
+    pub ring_occupancy: u64
+    pub ring_peak_occupancy: u64
+    pub ring_full_events: u64
+    pub source_frames: u64
+    pub batches_submitted: u64
+    pub frames_submitted: u64
+    pub live_backpressure_retries: u64
+}
+
+pub struct IngestRun {
+    pub decisions: Vec<LiveDecision>
+    pub pump: IngestLoop
+}
+
+pub fn new_ingest_loop(
+    move source: IngestSource,
+    move path: LivePath,
+    ring_capacity: u64,
+    batch_size: u64,
+) -> IngestLoop fails { IngestError } {
+    if batch_size < 1u64 {
+        fail IngestError {
+            msg: "batch_size must be at least 1, got ${batch_size}",
+        }
+    }
+    let ring: IngestRing = new_ingest_ring(ring_capacity)?
+    IngestLoop {
+        source: source,
+        path: path,
+        ring: ring,
+        batch_size: batch_size,
+        source_frames: 0u64,
+        batches_submitted: 0u64,
+        frames_submitted: 0u64,
+        live_backpressure_retries: 0u64,
+        decisions: [],
+    }
+}
+
+/// Pull from the source only into free ring slots; returns frames added.
+fn ingest_fill_ring(mut pump: IngestLoop) -> u64 fails { IngestError } {
+    let added: u64 = 0u64
+    let more: bool = true
+    while more {
+        if pump.source.exhausted || pump.ring.queue.len() >= pump.ring.capacity {
+            more = false
+        } else {
+            let free: u64 = pump.ring.capacity - pump.ring.queue.len()
+            let frames: Vec<Packet> = ingest_source_receive(mut pump.source, free)?
+            let got: u64 = frames.len()
+            if got > free {
+                fail IngestError {
+                    msg: "source returned ${got} frames for ${free} free ring slots",
+                }
+            }
+            if got == 0u64 {
+                more = false
+            } else {
+                for k in 0..got {
+                    let next: Option<Packet> = std.Vec.try_remove(mut frames, 0u64)
+                    if next is .Some(frame) {
+                        let _pushed: bool = ingest_ring_push(mut pump.ring, move frame)
+                    }
+                }
+                pump.source_frames += got
+                added += got
+            }
+        }
+    }
+    added
+}
+
+/// Submit one batch, draining and retrying on live-path queue backpressure.
+fn ingest_submit_batch(mut pump: IngestLoop, move batch: Vec<Packet>) -> bool {
+    let batch_len: u64 = batch.len()
+    let rejected: Option<Vec<Packet>> = live_submit(mut pump.path, move batch)
+    if rejected is .Some(returned) {
+        pump.live_backpressure_retries += 1u64
+        let flushed: Vec<LiveDecision> = live_drain(mut pump.path)
+        std.Vec.append_move(mut pump.decisions, move flushed)
+        return ingest_submit_batch(mut pump, move returned)
+    }
+    pump.batches_submitted += 1u64
+    pump.frames_submitted += batch_len
+    true
+}
+
+/// Pump the whole source through the ring and live path.
+pub fn ingest_loop_run(move pump: IngestLoop) -> IngestRun fails { IngestError } {
+    let running: bool = true
+    while running {
+        let pulled: u64 = ingest_fill_ring(mut pump)?
+        let draining: bool = pump.ring.queue.len() > 0u64
+        while draining {
+            let occupancy: u64 = pump.ring.queue.len()
+            let keep_filling: bool = pulled > 0u64
+                && !pump.source.exhausted
+                && occupancy < pump.ring.capacity
+                && occupancy < pump.batch_size
+            if keep_filling {
+                draining = false
+            } else {
+                let batch: Vec<Packet> = ingest_ring_pop_batch(mut pump.ring, pump.batch_size)?
+                let _ok: bool = ingest_submit_batch(mut pump, move batch)
+                if pump.ring.queue.len() == 0u64 {
+                    draining = false
+                }
+            }
+        }
+        if pump.ring.queue.len() == 0u64 && (pump.source.exhausted || pulled == 0u64) {
+            running = false
+        }
+    }
+    let final_flush: Vec<LiveDecision> = live_drain(mut pump.path)
+    std.Vec.append_move(mut pump.decisions, move final_flush)
+    let decisions: Vec<LiveDecision> = std.mem.replace(mut pump.decisions, [])
+    IngestRun { decisions: decisions, pump: pump }
+}
+
+pub fn ingest_loop_counters(pump: IngestLoop) -> IngestCounters {
+    IngestCounters {
+        ring_capacity: pump.ring.capacity,
+        ring_enqueued: pump.ring.enqueued,
+        ring_dequeued: pump.ring.dequeued,
+        ring_occupancy: pump.ring.queue.len(),
+        ring_peak_occupancy: pump.ring.peak_occupancy,
+        ring_full_events: pump.ring.full_events,
+        source_frames: pump.source_frames,
+        batches_submitted: pump.batches_submitted,
+        frames_submitted: pump.frames_submitted,
+        live_backpressure_retries: pump.live_backpressure_retries,
+    }
+}
+
+pub fn ingest_format_ring_line(counters: IngestCounters) -> str {
+    let out = ""
+    out.push("Ring: capacity ")
+    out.push_u64(counters.ring_capacity)
+    out.push(", ")
+    out.push_u64(counters.ring_enqueued)
+    out.push(" enqueued, ")
+    out.push_u64(counters.ring_dequeued)
+    out.push(" dequeued, peak occupancy ")
+    out.push_u64(counters.ring_peak_occupancy)
+    out.push(", full events ")
+    out.push_u64(counters.ring_full_events)
+    out.push(", live backpressure retries ")
+    out.push_u64(counters.live_backpressure_retries)
+    out
+}
+
+/// Text output of `firebreak ingest`: decision lines, live-path metrics block
+/// and the `Ring:` summary line.
+pub fn render_ingest_text(
+    pump: IngestLoop,
+    counters: IngestCounters,
+    decisions: Vec<LiveDecision>,
+) -> str {
+    let out = ""
+    let count: u64 = decisions.len()
+    for i in 0..count {
+        out.push(live_format_decision_text(decisions[i], false))
+        out.push("\n")
+    }
+    if count > 0u64 {
+        out.push("\n")
+    }
+    out.push(live_format_metrics_text(pump.path))
+    out.push(ingest_format_ring_line(counters))
+    out.push("\n")
+    out
+}
+
+/// Pretty `--json` output of `firebreak ingest`, matching the Python document
+/// key order: header, `IngestLoop.metrics()` counters, live-path metrics, then
+/// decisions.
+pub fn render_ingest_json(
+    pump: IngestLoop,
+    counters: IngestCounters,
+    pcap_path: str,
+    rules_path: str,
+    batch_size: u64,
+    decisions: Vec<LiveDecision>,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"engine\": \"cpu-live\",\n  \"gpu\": null,\n  \"pcap\": ")
+    push_json_string(mut out, pcap_path)
+    out.push_str(",\n  \"rules\": ")
+    push_json_string(mut out, rules_path)
+    out.push_str(",\n  \"pipeline\": \"serial\",\n  \"batch_size\": ")
+    out.push_u64(batch_size)
+    out.push_str(",\n  \"ring_capacity\": ")
+    out.push_u64(counters.ring_capacity)
+    out.push_str(",\n  \"ring_enqueued\": ")
+    out.push_u64(counters.ring_enqueued)
+    out.push_str(",\n  \"ring_dequeued\": ")
+    out.push_u64(counters.ring_dequeued)
+    out.push_str(",\n  \"ring_occupancy\": ")
+    out.push_u64(counters.ring_occupancy)
+    out.push_str(",\n  \"ring_peak_occupancy\": ")
+    out.push_u64(counters.ring_peak_occupancy)
+    out.push_str(",\n  \"ring_full_events\": ")
+    out.push_u64(counters.ring_full_events)
+    out.push_str(",\n  \"source_frames\": ")
+    out.push_u64(counters.source_frames)
+    out.push_str(",\n  \"batches_submitted\": ")
+    out.push_u64(counters.batches_submitted)
+    out.push_str(",\n  \"frames_submitted\": ")
+    out.push_u64(counters.frames_submitted)
+    out.push_str(",\n  \"live_backpressure_retries\": ")
+    out.push_u64(counters.live_backpressure_retries)
+    out.push_str(",\n  \"batches\": ")
+    out.push_u64(pump.path.batches)
+    out.push_str(",\n  \"packets\": ")
+    out.push_u64(pump.path.packets)
+    out.push_str(",\n  \"passed\": ")
+    out.push_u64(pump.path.passed)
+    out.push_str(",\n  \"dropped\": ")
+    out.push_u64(pump.path.dropped)
+    out.push_str(",\n  \"logged\": ")
+    out.push_u64(pump.path.logged)
+    out.push_str(",\n  \"marked\": ")
+    out.push_u64(pump.path.marked)
+    out.push_str(",\n  \"fault_batches\": ")
+    out.push_u64(pump.path.fault_batches)
+    out.push_str(",\n  \"fault_packets\": ")
+    out.push_u64(pump.path.fault_packets)
+    out.push_str(",\n  \"recovered_batches\": ")
+    out.push_u64(pump.path.recovered_batches)
+    out.push_str(",\n  \"consecutive_faults\": ")
+    out.push_u64(pump.path.consecutive_faults)
+    out.push_str(",\n  \"max_consecutive_faults\": ")
+    if pump.path.max_consecutive_faults is .Some(limit) {
+        out.push_u64(limit)
+    } else {
+        out.push_str("0")
+    }
+    out.push_str(",\n  \"quarantined\": ")
+    if pump.path.quarantined {
+        out.push_str("1")
+    } else {
+        out.push_str("0")
+    }
+    out.push_str(",\n  \"quarantine_events\": ")
+    out.push_u64(pump.path.quarantine_events)
+    out.push_str(",\n  \"quarantine_batches\": ")
+    out.push_u64(pump.path.quarantine_batches)
+    out.push_str(",\n  \"quarantine_packets\": ")
+    out.push_u64(pump.path.quarantine_packets)
+    out.push_str(",\n  \"quarantine_resets\": ")
+    out.push_u64(pump.path.quarantine_resets)
+    out.push_str(",\n  \"invalid_action_packets\": ")
+    out.push_u64(pump.path.invalid_action_packets)
+    out.push_str(",\n  \"unparsed_frames\": ")
+    out.push_u64(pump.path.unparsed_frames)
+    out.push_str(",\n  \"missing_verdict_packets\": ")
+    out.push_u64(pump.path.missing_verdict_packets)
+    out.push_str(",\n  \"mismatched_verdict_packets\": ")
+    out.push_u64(pump.path.mismatched_verdict_packets)
+    out.push_str(",\n  \"extra_verdicts\": ")
+    out.push_u64(pump.path.extra_verdicts)
+    out.push_str(",\n  \"backpressure_events\": ")
+    out.push_u64(pump.path.backpressure_events)
+    out.push_str(",\n  \"pending_batches\": ")
+    out.push_u64(pump.path.queue.len())
+    out.push_str(",\n  \"max_inflight_batches\": ")
+    out.push_u64(pump.path.max_inflight_batches)
+    out.push_str(",\n  \"policy_generation\": ")
+    out.push_u64(policy_generation(pump.path.engine.policy))
+    out.push_str(",\n  \"policy_reloads\": ")
+    out.push_u64(pump.path.policy_reloads)
+    out.push_str(",\n  \"policy_rollbacks\": ")
+    out.push_u64(pump.path.policy_rollbacks)
+    out.push_str(",\n  \"staged_policy\": ")
+    if pump.path.engine.policy.staged is .Some(_) {
+        out.push_str("1")
+    } else {
+        out.push_str("0")
+    }
+    out.push_str(",\n  \"faults\": ")
+    let fault_count: u64 = pump.path.faults.len()
+    if fault_count == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..fault_count {
+            push_json_live_fault(mut out, pump.path.faults[i])
+            if i + 1u64 < fault_count {
+                out.push_str(",")
+            }
+            out.push_byte(10u8)
+        }
+        out.push_str("  ]")
+    }
+    out.push_str(",\n  \"reloads\": ")
+    push_json_reloads(mut out, pump.path.engine.policy.reloads)
+    out.push_str(",\n  \"decisions\": ")
+    let count: u64 = decisions.len()
+    if count == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..count {
+            push_json_live_decision(mut out, decisions[i])
+            if i + 1u64 < count {
+                out.push_str(",")
+            }
+            out.push_byte(10u8)
+        }
+        out.push_str("  ]")
+    }
+    out.push_str("\n}\n")
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}

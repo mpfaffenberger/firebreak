@@ -646,6 +646,13 @@ pub fn render_live_text(
     if count > 0u64 {
         out.push("\n")
     }
+    out.push(live_format_metrics_text(path))
+    out
+}
+
+/// Live-path metrics block lines shared by `live-apply` and `ingest` text output.
+pub fn live_format_metrics_text(path: LivePath) -> str {
+    let out = ""
     out.push("Packets: ")
     out.push_u64(path.packets)
     out.push(" (")
