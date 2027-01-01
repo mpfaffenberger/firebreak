@@ -1,0 +1,728 @@
+namespace firebreak
+
+// Simulated Linux `bpf()` kernel, ported from the Python reference
+// `firebreak.bpfsim.SimulatedBpfKernel`.
+//
+// Offline reference model: decodes every `union bpf_attr` payload with
+// `bpfabi`, keeps a modelled pointer address space for the userspace buffers
+// that the attrs point at (instruction buffer, license string, map element
+// key/value buffers), returns fake fds for `BPF_MAP_CREATE`,
+// `BPF_PROG_LOAD` and `BPF_LINK_CREATE`, stores/reads/deletes map elements,
+// and records every call and closed fd. `fail_on` injects a per-command
+// errno for rollback tests. It makes no syscalls and models no verifier.
+
+// Linux errno values the simulated kernel returns.
+pub const BPF_SIM_EPERM: u64 = 1u64
+pub const BPF_SIM_ENOENT: u64 = 2u64
+pub const BPF_SIM_EIO: u64 = 5u64
+pub const BPF_SIM_EBADF: u64 = 9u64
+pub const BPF_SIM_EACCES: u64 = 13u64
+pub const BPF_SIM_ENODEV: u64 = 19u64
+pub const BPF_SIM_EINVAL: u64 = 22u64
+
+// `BpfSimError.kind` values.
+pub const BPF_SIM_SYSCALL_ERROR: u64 = 1u64
+pub const BPF_SIM_ABI_ERROR: u64 = 2u64
+pub const BPF_SIM_VALUE_ERROR: u64 = 3u64
+pub const BPF_SIM_CLOSE_ERROR: u64 = 4u64
+pub const BPF_SIM_KEY_ERROR: u64 = 5u64
+
+/// Raised by the simulated kernel boundary: `kind` selects the Python
+/// exception class (`BpfSyscallError`, `ValueError`, `BpfAbiError`,
+/// `OSError(EBADF)`, `KeyError`), `errno` is set for syscall/close errors.
+pub struct BpfSimError {
+    pub kind: u64
+    pub command: u64
+    pub errno: u64
+    pub msg: str
+}
+
+/// One injected syscall failure (`fail_on={command: errno}`).
+@derive(Copy)
+pub struct SimBpfFailure {
+    pub command: u64
+    pub errno: u64
+}
+
+/// One recorded `bpf()` call: command number and raw attr payload.
+pub struct SimBpfCall {
+    pub command: u64
+    pub payload: Vec<u8>
+}
+
+/// One stored map element (little-endian 4-byte key, `value_size` value).
+pub struct SimBpfMapEntry {
+    pub key: Vec<u8>
+    pub value: Vec<u8>
+}
+
+/// One created BPF map: fd, attr geometry and stored elements.
+pub struct SimBpfMap {
+    pub fd: u64
+    pub key_size: u64
+    pub value_size: u64
+    pub max_entries: u64
+    pub map_name: str
+    pub entries: Vec<SimBpfMapEntry>
+}
+
+/// One loaded BPF program: fd plus the bytes read through the attr pointers.
+pub struct SimBpfProgram {
+    pub fd: u64
+    pub prog_type: u64
+    pub insn_cnt: u64
+    pub insns: Vec<u8>
+    pub license: Vec<u8>
+    pub prog_name: str
+}
+
+/// One created XDP link: fd, program fd and target ifindex.
+pub struct SimBpfLink {
+    pub fd: u64
+    pub prog_fd: u64
+    pub target_ifindex: u64
+    pub attach_type: u64
+    pub flags: u64
+}
+
+/// One modelled userspace buffer region in the kernel address space.
+pub struct SimBpfRegion {
+    pub base: u64
+    pub data: Vec<u8>
+}
+
+/// Simulated Linux `bpf()` kernel over the encoded payloads.
+pub struct SimBpfKernel {
+    pub fail_on: Vec<SimBpfFailure>
+    pub missing_error: bool
+    pub first_fd: u64
+    pub next_fd: u64
+    pub calls: Vec<SimBpfCall>
+    pub failed: Vec<SimBpfFailure>
+    pub maps: Vec<SimBpfMap>
+    pub programs: Vec<SimBpfProgram>
+    pub links: Vec<SimBpfLink>
+    pub closed: Vec<u64>
+    pub regions: Vec<SimBpfRegion>
+    pub next_addr: u64
+}
+
+@derive(Copy)
+pub struct SimBpfKernelStats {
+    pub calls: u64
+    pub failed_calls: u64
+    pub maps: u64
+    pub programs: u64
+    pub links: u64
+    pub closed_fds: u64
+    pub open_fds: u64
+}
+
+/// The first modelled userspace address handed out to a buffer region.
+pub const SIM_BPF_MEM_BASE: u64 = 0x10000000u64
+
+pub fn new_sim_bpf_kernel(
+    fail_on: Vec<SimBpfFailure>,
+    missing_error: bool,
+    first_fd: u64,
+) -> SimBpfKernel {
+    SimBpfKernel {
+        fail_on: fail_on.clone(),
+        missing_error: missing_error,
+        first_fd: first_fd,
+        next_fd: first_fd,
+        calls: [],
+        failed: [],
+        maps: [],
+        programs: [],
+        links: [],
+        closed: [],
+        regions: [],
+        next_addr: SIM_BPF_MEM_BASE,
+    }
+}
+
+pub fn sim_command_name(command: u64) -> str {
+    let name: Option<str> = bpf_command_name(command)
+    if name is .Some(text) {
+        return text
+    }
+    "bpf command ${command}"
+}
+
+pub fn sim_errno_name(errno: u64) -> str {
+    if errno == BPF_SIM_EPERM {
+        return "EPERM"
+    }
+    if errno == BPF_SIM_ENOENT {
+        return "ENOENT"
+    }
+    if errno == BPF_SIM_EIO {
+        return "EIO"
+    }
+    if errno == BPF_SIM_EBADF {
+        return "EBADF"
+    }
+    if errno == BPF_SIM_EACCES {
+        return "EACCES"
+    }
+    if errno == BPF_SIM_ENODEV {
+        return "ENODEV"
+    }
+    if errno == BPF_SIM_EINVAL {
+        return "EINVAL"
+    }
+    "${errno}"
+}
+
+pub fn sim_strerror(errno: u64) -> str {
+    if errno == BPF_SIM_EPERM {
+        return "Operation not permitted"
+    }
+    if errno == BPF_SIM_ENOENT {
+        return "No such file or directory"
+    }
+    if errno == BPF_SIM_EIO {
+        return "Input/output error"
+    }
+    if errno == BPF_SIM_EBADF {
+        return "Bad file descriptor"
+    }
+    if errno == BPF_SIM_EACCES {
+        return "Permission denied"
+    }
+    if errno == BPF_SIM_ENODEV {
+        return "No such device"
+    }
+    if errno == BPF_SIM_EINVAL {
+        return "Invalid argument"
+    }
+    "error"
+}
+
+/// Python `BpfSyscallError` message for a failed command.
+pub fn sim_syscall_error_text(command: u64, errno: u64) -> str {
+    let name: str = sim_command_name(command)
+    let errno_name: str = sim_errno_name(errno)
+    let text: str = sim_strerror(errno)
+    if errno > 0u64 {
+        return "${name} failed: ${text} (errno ${errno}, ${errno_name})"
+    }
+    "${name} failed: error (errno ${errno}, ${errno_name})"
+}
+// ---------------------------------------------------------------------------
+// Modelled userspace memory (attr pointer regions)
+// ---------------------------------------------------------------------------
+
+fn sim_align8(value: u64) -> u64 {
+    ((value + 7u64) / 8u64) * 8u64
+}
+
+/// Allocate one modelled userspace buffer region and return its address.
+pub fn sim_alloc_region(mut kernel: SimBpfKernel, move data: Vec<u8>) -> u64 {
+    let span: u64 = sim_align8(data.len())
+    if span < 8u64 {
+        span = 8u64
+    }
+    let base: u64 = kernel.next_addr
+    kernel.next_addr = base + span
+    kernel.regions.push(SimBpfRegion { base: base, data: data })
+    base
+}
+
+/// Allocate a zero-filled modelled userspace buffer region.
+pub fn sim_alloc_zeros(mut kernel: SimBpfKernel, size: u64) -> u64 {
+    sim_alloc_region(mut kernel, Vec.filled(size, 0u8))
+}
+
+fn sim_region_index(kernel: SimBpfKernel, addr: u64, size: u64) -> Option<u64> {
+    for i in 0..kernel.regions.len() {
+        let base: u64 = kernel.regions[i].base
+        let len: u64 = kernel.regions[i].data.len()
+        if addr >= base && addr - base <= len && size <= len - (addr - base) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Read `size` bytes from the modelled address space (None when no region
+/// covers the whole range).
+pub fn sim_read_memory(kernel: SimBpfKernel, addr: u64, size: u64) -> Option<Vec<u8>> {
+    let found: Option<u64> = sim_region_index(kernel, addr, size)
+    if found is .Some(index) {
+        let offset: u64 = addr - kernel.regions[index].base
+        let out: Vec<u8> = []
+        for i in 0..size {
+            out.push(kernel.regions[index].data[offset + i])
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+/// Write `data` into the modelled address space (false when no region covers
+/// the whole range).
+pub fn sim_write_memory(mut kernel: SimBpfKernel, addr: u64, data: [u8]) -> bool {
+    let found: Option<u64> = sim_region_index(kernel, addr, data.len())
+    if found is .Some(index) {
+        let offset: u64 = addr - kernel.regions[index].base
+        for i in 0..data.len() {
+            kernel.regions[index].data[offset + i] = data[i]
+        }
+        return true
+    }
+    false
+}
+
+/// Read a NUL-terminated byte string from the modelled address space
+/// (Python `ctypes.string_at`); the returned bytes exclude the NUL.
+pub fn sim_read_cstr(kernel: SimBpfKernel, addr: u64) -> Option<Vec<u8>> {
+    for i in 0..kernel.regions.len() {
+        let base: u64 = kernel.regions[i].base
+        let len: u64 = kernel.regions[i].data.len()
+        if addr >= base && addr - base < len {
+            let start: u64 = addr - base
+            let out: Vec<u8> = []
+            let stop: bool = false
+            let pos: u64 = start
+            while !stop {
+                if pos >= len {
+                    stop = true
+                } else if kernel.regions[i].data[pos] == 0u8 {
+                    stop = true
+                } else {
+                    out.push(kernel.regions[i].data[pos])
+                    pos += 1u64
+                }
+            }
+            return .Some(out)
+        }
+    }
+    .None
+}
+
+fn sim_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn sim_map_index(kernel: SimBpfKernel, map_fd: u64) -> Option<u64> {
+    for i in 0..kernel.maps.len() {
+        if kernel.maps[i].fd == map_fd {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn sim_program_index(kernel: SimBpfKernel, prog_fd: u64) -> Option<u64> {
+    for i in 0..kernel.programs.len() {
+        if kernel.programs[i].fd == prog_fd {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn sim_link_index(kernel: SimBpfKernel, link_fd: u64) -> Option<u64> {
+    for i in 0..kernel.links.len() {
+        if kernel.links[i].fd == link_fd {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn sim_fd_is_known(kernel: SimBpfKernel, fd: u64) -> bool {
+    if sim_map_index(kernel, fd) is .Some(_i) {
+        return true
+    }
+    if sim_program_index(kernel, fd) is .Some(_i) {
+        return true
+    }
+    if sim_link_index(kernel, fd) is .Some(_i) {
+        return true
+    }
+    false
+}
+
+fn sim_fd_is_closed(kernel: SimBpfKernel, fd: u64) -> bool {
+    for i in 0..kernel.closed.len() {
+        if kernel.closed[i] == fd {
+            return true
+        }
+    }
+    false
+}
+
+fn sim_next_fd(mut kernel: SimBpfKernel) -> u64 {
+    let fd: u64 = kernel.next_fd
+    kernel.next_fd += 1u64
+    fd
+}
+fn sim_syscall_fail(command: u64, errno: u64) -> BpfSimError {
+    BpfSimError {
+        kind: BPF_SIM_SYSCALL_ERROR,
+        command: command,
+        errno: errno,
+        msg: sim_syscall_error_text(command, errno),
+    }
+}
+
+fn sim_abi_fail(command: u64, msg: str) -> BpfSimError {
+    BpfSimError {
+        kind: BPF_SIM_ABI_ERROR,
+        command: command,
+        errno: 0u64,
+        msg: msg.clone(),
+    }
+}
+
+fn sim_mem_fail(command: u64, label: str, addr: u64, size: u64) -> BpfSimError {
+    let msg = "unreadable ${label} buffer at 0x"
+    std.text.push_hex_u64(mut msg, addr, 1u64)
+    msg.push(" (")
+    msg.push_u64(size)
+    msg.push(" bytes)")
+    sim_abi_fail(command, msg)
+}
+
+fn sim_entry_index(map: SimBpfMap, key: [u8]) -> Option<u64> {
+    for i in 0..map.entries.len() {
+        if sim_bytes_eq(map.entries[i].key.view_of(), key) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// The simulated `bpf()` syscall boundary: `syscall(command, payload) -> fd/0`.
+pub fn sim_bpf_syscall(
+    mut kernel: SimBpfKernel,
+    command: u64,
+    payload: [u8],
+) -> u64 fails { BpfSimError } {
+    let data: Vec<u8> = payload.to_vec()
+    kernel.calls.push(SimBpfCall { command: command, payload: data })
+    for i in 0..kernel.fail_on.len() {
+        if kernel.fail_on[i].command == command {
+            let code: u64 = kernel.fail_on[i].errno
+            kernel.failed.push(SimBpfFailure { command: command, errno: code })
+            fail sim_syscall_fail(command, code)
+        }
+    }
+    if command == BPF_MAP_CREATE {
+        let attr: BpfMapCreateAttr = bpf_unpack_map_create(payload) catch {
+            BpfAbiError { msg } => fail sim_abi_fail(command, msg),
+        }
+        let fd: u64 = sim_next_fd(mut kernel)
+        kernel.maps.push(SimBpfMap {
+            fd: fd,
+            key_size: attr.key_size,
+            value_size: attr.value_size,
+            max_entries: attr.max_entries,
+            map_name: attr.map_name,
+            entries: [],
+        })
+        return fd
+    }
+    if command == BPF_PROG_LOAD {
+        let attr: BpfProgLoadAttr = bpf_unpack_prog_load(payload) catch {
+            BpfAbiError { msg } => fail sim_abi_fail(command, msg),
+        }
+        let insn_size: u64 = attr.insn_cnt * 8u64
+        let insns_opt: Option<Vec<u8>> = sim_read_memory(kernel, attr.insns, insn_size)
+        if insns_opt is .None {
+            fail sim_mem_fail(command, "instruction", attr.insns, insn_size)
+        }
+        let license_opt: Option<Vec<u8>> = sim_read_cstr(kernel, attr.license)
+        if license_opt is .None {
+            fail sim_mem_fail(command, "license", attr.license, 1u64)
+        }
+        let fd: u64 = sim_next_fd(mut kernel)
+        let insns: Vec<u8> = insns_opt ?? []
+        let license: Vec<u8> = license_opt ?? []
+        kernel.programs.push(SimBpfProgram {
+            fd: fd,
+            prog_type: attr.prog_type,
+            insn_cnt: attr.insn_cnt,
+            insns: insns,
+            license: license,
+            prog_name: attr.prog_name,
+        })
+        return fd
+    }
+    if command == BPF_LINK_CREATE {
+        let attr: BpfLinkCreateAttr = bpf_unpack_link_create(payload) catch {
+            BpfAbiError { msg } => fail sim_abi_fail(command, msg),
+        }
+        if sim_program_index(kernel, attr.prog_fd) is .None {
+            fail sim_syscall_fail(command, BPF_SIM_EBADF)
+        }
+        let fd: u64 = sim_next_fd(mut kernel)
+        kernel.links.push(SimBpfLink {
+            fd: fd,
+            prog_fd: attr.prog_fd,
+            target_ifindex: attr.target_ifindex,
+            attach_type: attr.attach_type,
+            flags: attr.flags,
+        })
+        return fd
+    }
+    if command == BPF_MAP_UPDATE_ELEM
+        || command == BPF_MAP_LOOKUP_ELEM
+        || command == BPF_MAP_DELETE_ELEM {
+        let attr: BpfMapElemAttr = bpf_unpack_map_elem(payload) catch {
+            BpfAbiError { msg } => fail sim_abi_fail(command, msg),
+        }
+        let map_opt: Option<u64> = sim_map_index(kernel, attr.map_fd)
+        if map_opt is .None {
+            fail sim_syscall_fail(command, BPF_SIM_EBADF)
+        }
+        let index: u64 = map_opt ?? 0u64
+        let key_opt: Option<Vec<u8>> = sim_read_memory(kernel, attr.key, 4u64)
+        if key_opt is .None {
+            fail sim_mem_fail(command, "map key", attr.key, 4u64)
+        }
+        let key: Vec<u8> = key_opt ?? []
+        let size: u64 = kernel.maps[index].value_size
+        let found_opt: Option<u64> = sim_entry_index(kernel.maps[index], key.view_of())
+        if command == BPF_MAP_UPDATE_ELEM {
+            let value_opt: Option<Vec<u8>> = sim_read_memory(kernel, attr.value, size)
+            if value_opt is .None {
+                fail sim_mem_fail(command, "map value", attr.value, size)
+            }
+            let value: Vec<u8> = value_opt ?? []
+            if found_opt is .Some(slot) {
+                kernel.maps[index].entries[slot].value = value
+            } else {
+                kernel.maps[index].entries.push(SimBpfMapEntry {
+                    key: key,
+                    value: value,
+                })
+            }
+            return 0u64
+        }
+        if command == BPF_MAP_LOOKUP_ELEM {
+            if found_opt is .None && kernel.missing_error {
+                fail sim_syscall_fail(command, BPF_SIM_ENOENT)
+            }
+            let out: Vec<u8> = Vec.filled(size, 0u8)
+            if found_opt is .Some(slot) {
+                for i in 0..size {
+                    out[i] = kernel.maps[index].entries[slot].value[i]
+                }
+            }
+            if !sim_write_memory(mut kernel, attr.value, out.view_of()) {
+                fail sim_mem_fail(command, "map value", attr.value, size)
+            }
+            return 0u64
+        }
+        if found_opt is .None && kernel.missing_error {
+            fail sim_syscall_fail(command, BPF_SIM_ENOENT)
+        }
+        if found_opt is .Some(slot) {
+            let removed: Option<SimBpfMapEntry> = std.Vec.try_remove(
+                mut kernel.maps[index].entries,
+                slot,
+            )
+            if removed is .None {
+                fail sim_syscall_fail(command, BPF_SIM_ENOENT)
+            }
+        }
+        return 0u64
+    }
+    fail sim_syscall_fail(command, BPF_SIM_EINVAL)
+}
+
+/// Close one simulated fd; an unknown or already closed fd fails with EBADF
+/// (`OSError(errno.EBADF, "bad fd N")` in Python).
+pub fn sim_bpf_close_fd(mut kernel: SimBpfKernel, fd: u64) fails { BpfSimError } {
+    if sim_fd_is_closed(kernel, fd) || !sim_fd_is_known(kernel, fd) {
+        fail BpfSimError {
+            kind: BPF_SIM_CLOSE_ERROR,
+            command: 0u64,
+            errno: BPF_SIM_EBADF,
+            msg: "bad fd ${fd}",
+        }
+    }
+    kernel.closed.push(fd)
+}
+
+/// Copy of one map's stored slot values (KeyError when the fd is unknown).
+pub fn sim_bpf_map_values(
+    kernel: SimBpfKernel,
+    map_fd: u64,
+) -> Vec<SimBpfMapEntry> fails { BpfSimError } {
+    let index: Option<u64> = sim_map_index(kernel, map_fd)
+    if index is .None {
+        fail BpfSimError {
+            kind: BPF_SIM_KEY_ERROR,
+            command: 0u64,
+            errno: 0u64,
+            msg: "unknown map fd ${map_fd}",
+        }
+    }
+    let idx: u64 = index ?? 0u64
+    let out: Vec<SimBpfMapEntry> = []
+    for i in 0..kernel.maps[idx].entries.len() {
+        out.push(SimBpfMapEntry {
+            key: kernel.maps[idx].entries[i].key.clone(),
+            value: kernel.maps[idx].entries[i].value.clone(),
+        })
+    }
+    out
+}
+
+pub fn sim_bpf_kernel_stats(kernel: SimBpfKernel) -> SimBpfKernelStats {
+    let open_fds: u64 = 0u64
+    for i in 0..kernel.maps.len() {
+        if !sim_fd_is_closed(kernel, kernel.maps[i].fd) {
+            open_fds += 1u64
+        }
+    }
+    for i in 0..kernel.programs.len() {
+        if !sim_fd_is_closed(kernel, kernel.programs[i].fd) {
+            open_fds += 1u64
+        }
+    }
+    for i in 0..kernel.links.len() {
+        if !sim_fd_is_closed(kernel, kernel.links[i].fd) {
+            open_fds += 1u64
+        }
+    }
+    SimBpfKernelStats {
+        calls: kernel.calls.len(),
+        failed_calls: kernel.failed.len(),
+        maps: kernel.maps.len(),
+        programs: kernel.programs.len(),
+        links: kernel.links.len(),
+        closed_fds: kernel.closed.len(),
+        open_fds: open_fds,
+    }
+}
+
+fn sim_sorted(values: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = values.clone()
+    for i in 1..out.len() {
+        let value: u64 = out[i]
+        let pos: u64 = i
+        while pos > 0u64 && out[pos - 1u64] > value {
+            out[pos] = out[pos - 1u64]
+            pos -= 1u64
+        }
+        out[pos] = value
+    }
+    out
+}
+
+fn sim_push_fd_array(mut out: std.bytes.Bytes, fds: Vec<u64>, pad: u64) {
+    if fds.len() == 0u64 {
+        out.push_str("[]")
+        return
+    }
+    out.push_str("[\n")
+    for i in 0..fds.len() {
+        bpf_push_spaces(mut out, pad + 2u64)
+        bpf_push_u64(mut out, fds[i])
+        if i + 1u64 < fds.len() {
+            out.push_str(",")
+        }
+        out.push_str("\n")
+    }
+    bpf_push_spaces(mut out, pad)
+    out.push_str("]")
+}
+
+/// JSON document of the simulated kernel, matching Python
+/// `json.dumps(kernel.to_dict(), indent=2)` plus a trailing newline.
+pub fn render_sim_bpf_kernel_json(kernel: SimBpfKernel) -> str {
+    let stats: SimBpfKernelStats = sim_bpf_kernel_stats(kernel)
+    let map_fds: Vec<u64> = []
+    let program_fds: Vec<u64> = []
+    let link_fds: Vec<u64> = []
+    for i in 0..kernel.maps.len() {
+        map_fds.push(kernel.maps[i].fd)
+    }
+    for i in 0..kernel.programs.len() {
+        program_fds.push(kernel.programs[i].fd)
+    }
+    for i in 0..kernel.links.len() {
+        link_fds.push(kernel.links[i].fd)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n")
+    out.push_str("  \"calls\": ")
+    bpf_push_u64(mut out, stats.calls)
+    out.push_str(",\n  \"failed_calls\": ")
+    bpf_push_u64(mut out, stats.failed_calls)
+    out.push_str(",\n  \"maps\": ")
+    bpf_push_u64(mut out, stats.maps)
+    out.push_str(",\n  \"programs\": ")
+    bpf_push_u64(mut out, stats.programs)
+    out.push_str(",\n  \"links\": ")
+    bpf_push_u64(mut out, stats.links)
+    out.push_str(",\n  \"closed_fds\": ")
+    bpf_push_u64(mut out, stats.closed_fds)
+    out.push_str(",\n  \"open_fds\": ")
+    bpf_push_u64(mut out, stats.open_fds)
+    out.push_str(",\n  \"call_names\": [")
+    if kernel.calls.len() > 0u64 {
+        out.push_str("\n")
+    }
+    for i in 0..kernel.calls.len() {
+        bpf_push_spaces(mut out, 4u64)
+        bpf_push_json_string(mut out, sim_command_name(kernel.calls[i].command))
+        if i + 1u64 < kernel.calls.len() {
+            out.push_str(",")
+        }
+        out.push_str("\n")
+    }
+    if kernel.calls.len() > 0u64 {
+        out.push_str("  ")
+    }
+    out.push_str("],\n  \"fds\": {\n")
+    out.push_str("    \"map\": ")
+    sim_push_fd_array(mut out, sim_sorted(map_fds), 4u64)
+    out.push_str(",\n    \"program\": ")
+    sim_push_fd_array(mut out, sim_sorted(program_fds), 4u64)
+    out.push_str(",\n    \"link\": ")
+    sim_push_fd_array(mut out, sim_sorted(link_fds), 4u64)
+    out.push_str("\n  },\n  \"closed\": ")
+    sim_push_fd_array(mut out, kernel.closed, 2u64)
+    out.push_str(",\n  \"failed\": [")
+    if kernel.failed.len() > 0u64 {
+        out.push_str("\n")
+    }
+    for i in 0..kernel.failed.len() {
+        out.push_str("    {\n      \"command\": ")
+        bpf_push_u64(mut out, kernel.failed[i].command)
+        out.push_str(",\n      \"command_name\": ")
+        bpf_push_json_string(
+            mut out,
+            sim_command_name(kernel.failed[i].command),
+        )
+        out.push_str(",\n      \"errno\": ")
+        bpf_push_u64(mut out, kernel.failed[i].errno)
+        out.push_str(",\n      \"errno_name\": ")
+        bpf_push_json_string(mut out, sim_errno_name(kernel.failed[i].errno))
+        out.push_str("\n    }")
+        if i + 1u64 < kernel.failed.len() {
+            out.push_str(",")
+        }
+        out.push_str("\n")
+    }
+    if kernel.failed.len() > 0u64 {
+        out.push_str("  ")
+    }
+    out.push_str("]\n}\n")
+    out.to_str()
+}
