@@ -434,9 +434,10 @@ follow-ups.
 - [x] `firebreak xdp-replay` AF_XDP UMEM/ring/socket peer replay in
       `blood/xdp.blood` (`XdpRing`, `XdpUmem`, `XdpSocket`, `XdpPeer`,
       `XdpSource`, `XdpVerdictSink`, `VerdictShimPath`, `XdpLoop`,
-      `pump_xdp`, xdp metrics/formatting and text/`--json` CLI); the GPU
-      engine, `--serve`/`--otlp-endpoint` exporters and
-      Prometheus/dashboard/OTLP exports stay Python-only/follow-ups.
+      `pump_xdp`, xdp metrics/formatting and text/`--json` CLI), plus the
+      `xdp_model_metrics` Prometheus/dashboard/OTLP telemetry exports in
+      `blood/telemetry.blood` and `blood/main.blood`; the GPU engine and
+      `--serve`/`--otlp-endpoint` exporters stay Python-only.
 - [ ] Live-path telemetry exports (`--prometheus`/`--dashboard`/`--otlp-file`/
       `--serve`), `ingest --serve` / `--engine gpu` / threaded pipeline,
       executor models and the GPU batch path.
