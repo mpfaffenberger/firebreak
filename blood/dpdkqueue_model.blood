@@ -1,0 +1,221 @@
+namespace firebreak
+
+// Multi-queue DPDK reference model ported from firebreak/dpdkqueue.py:
+// Toeplitz RSS steering (`DpdkRss`) and the shared-pool RX/TX queue rings
+// of `DpdkQueuePort`. Ring storage is flattened per queue into parallel
+// vectors so Blood's move-only struct rules do not need per-queue struct
+// moves on every burst.
+
+pub const DPDK_MQ_DEFAULT_RSS_KEY_LEN: u64 = 40u64
+pub const DPDK_MQ_DEFAULT_RETA_SIZE: u64 = 128u64
+pub const DPDK_MQ_DEFAULT_MBUF_SIZE: u64 = 2048u64
+pub const DPDK_MQ_DEFAULT_POOL_SIZE: u64 = 256u64
+pub const DPDK_MQ_DEFAULT_RX_QUEUES: u64 = 2u64
+pub const DPDK_MQ_DEFAULT_TX_QUEUES: u64 = 2u64
+pub const DPDK_MQ_DEFAULT_RX_DESC_SIZE: u64 = 8u64
+pub const DPDK_MQ_DEFAULT_TX_DESC_SIZE: u64 = 8u64
+pub const DPDK_MQ_DEFAULT_MAX_SEGMENTS: u64 = 1u64
+
+pub fn dpdk_mq_default_rss_key() -> Vec<u8> {
+    let key: Vec<u8> = []
+    key.push(0x6du8)
+    key.push(0x5au8)
+    key.push(0x6du8)
+    key.push(0x5au8)
+    key.push(0x6du8)
+    key.push(0x5au8)
+    key.push(0x6du8)
+    key.push(0x5au8)
+    key.push(0x6du8)
+    key.push(0x5au8)
+    key.push(0x6du8)
+    key.push(0x5au8)
+    key.push(0x6du8)
+    key.push(0x5au8)
+    key.push(0x6du8)
+    key.push(0x5au8)
+    key.push(0x6du8)
+    key.push(0x5au8)
+    key.push(0x6du8)
+    key.push(0x5au8)
+    key.push(0x6du8)
+    key.push(0x5au8)
+    key.push(0x6du8)
+    key.push(0x5au8)
+    key.push(0x6du8)
+    key.push(0x5au8)
+    key.push(0x6du8)
+    key.push(0x5au8)
+    key.push(0x6du8)
+    key.push(0x5au8)
+    key.push(0x6du8)
+    key.push(0x5au8)
+    key.push(0x6du8)
+    key.push(0x5au8)
+    key.push(0x6du8)
+    key.push(0x5au8)
+    key.push(0x6du8)
+    key.push(0x5au8)
+    key.push(0x6du8)
+    key.push(0x5au8)
+    key
+}
+
+/// 32-bit Toeplitz hash (MSB-first key bits) matching Python's
+/// `toeplitz_hash(key, data)`.
+pub fn dpdk_mq_toeplitz_hash(key: Vec<u8>, data: Vec<u8>) -> u64 fails { DpdkError } {
+    if key.len() != DPDK_MQ_DEFAULT_RSS_KEY_LEN {
+        fail DpdkError {
+            msg: "RSS key must be 40 bytes",
+        }
+    }
+    let hash: u64 = 0u64
+    let key_bits: u64 = key.len() * 8u64
+    for bi in 0..data.len() {
+        let bv: u64 = data[bi].to_u64()
+        for bit in 0..8u64 {
+            let mask: u64 = 128u64 >> bit
+            if (bv & mask) != 0u64 {
+                let start: u64 = bi * 8u64 + bit
+                let window: u64 = 0u64
+                for k in 0..32u64 {
+                    let pos: u64 = start + k
+                    if pos < key_bits {
+                        let kb: u64 = key[pos / 8u64].to_u64()
+                        let shift: u64 = 7u64 - (pos % 8u64)
+                        window = (window << 1u64) | ((kb >> shift) & 1u64)
+                    } else {
+                        window = window << 1u64
+                    }
+                }
+                hash = hash ^ (window & 0xffffffffu64)
+            }
+        }
+    }
+    hash & 0xffffffffu64
+}
+
+pub struct DpdkRss {
+    pub queues: u64
+    pub key: Vec<u8>
+    pub reta: Vec<u64>
+    pub steered: u64
+    pub fallbacks: u64
+}
+
+pub fn dpdk_mq_new_rss(queues: u64) -> DpdkRss fails { DpdkError } {
+    let key: Vec<u8> = dpdk_mq_default_rss_key()
+    dpdk_mq_new_rss_custom(queues, move key, .None)?
+}
+
+pub fn dpdk_mq_new_rss_custom(
+    queues: u64,
+    move key: Vec<u8>,
+    reta: Option<Vec<u64>>,
+) -> DpdkRss fails { DpdkError } {
+    dpdk_check_positive("queues", queues)?
+    if key.len() != DPDK_MQ_DEFAULT_RSS_KEY_LEN {
+        fail DpdkError {
+            msg: "RSS key must be 40 bytes",
+        }
+    }
+    let r: Vec<u64> = []
+    if reta is .None {
+        for index in 0..DPDK_MQ_DEFAULT_RETA_SIZE {
+            r.push(index % queues)
+        }
+    } else {
+        let .Some(entries) = reta else {
+            return DpdkRss {
+                queues: queues,
+                key: key,
+                reta: r,
+                steered: 0u64,
+                fallbacks: 0u64,
+            }
+        }
+        if entries.len() == 0u64 {
+            fail DpdkError {
+                msg: "RETA must not be empty",
+            }
+        }
+        if (entries.len() & (entries.len() - 1u64)) != 0u64 {
+            fail DpdkError {
+                msg: "RETA size must be a power of two, got ${entries.len()}",
+            }
+        }
+        for i in 0..entries.len() {
+            let entry: u64 = entries[i]
+            if entry >= queues {
+                fail DpdkError {
+                    msg: "RETA entry ${entry} outside 0..${queues - 1u64}",
+                }
+            }
+            r.push(entry)
+        }
+    }
+    DpdkRss {
+        queues: queues,
+        key: key,
+        reta: r,
+        steered: 0u64,
+        fallbacks: 0u64,
+    }
+}
+
+pub fn DpdkRss.reta_size(rss: DpdkRss) -> u64 {
+    rss.reta.len()
+}
+
+pub fn DpdkRss.queue_for_hash(rss: DpdkRss, hash_value: u64) -> u64 {
+    rss.reta[hash_value & (rss.reta.len() - 1u64)]
+}
+
+/// IPv4 5-tuple RSS input bytes, matching `rss_input_from_packet`:
+/// src IPv4 (4), dst IPv4 (4), src port (2), dst port (2), protocol (1).
+pub fn dpdk_mq_rss_input(packet: Packet) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let src_ip: u64 = packet.src_ip.to_u64()
+    let dst_ip: u64 = packet.dst_ip.to_u64()
+    let src_port: u64 = 0u64
+    if packet.src_port is .Some(port) {
+        src_port = port.to_u64()
+    }
+    let dst_port: u64 = 0u64
+    if packet.dst_port is .Some(port) {
+        dst_port = port.to_u64()
+    }
+    out.push(((src_ip >> 24u64) & 0xffu64).to_u8())
+    out.push(((src_ip >> 16u64) & 0xffu64).to_u8())
+    out.push(((src_ip >> 8u64) & 0xffu64).to_u8())
+    out.push((src_ip & 0xffu64).to_u8())
+    out.push(((dst_ip >> 24u64) & 0xffu64).to_u8())
+    out.push(((dst_ip >> 16u64) & 0xffu64).to_u8())
+    out.push(((dst_ip >> 8u64) & 0xffu64).to_u8())
+    out.push((dst_ip & 0xffu64).to_u8())
+    out.push(((src_port >> 8u64) & 0xffu64).to_u8())
+    out.push((src_port & 0xffu64).to_u8())
+    out.push(((dst_port >> 8u64) & 0xffu64).to_u8())
+    out.push((dst_port & 0xffu64).to_u8())
+    out.push(packet.protocol)
+    out
+}
+
+pub fn dpdk_mq_rss_hash_frame(rss: DpdkRss, frame: RawFrame) -> Option<u64> fails { DpdkError } {
+    let packet: Packet = packet_from_raw_frame(frame)
+    if !packet.parsed {
+        return .None
+    }
+    let input: Vec<u8> = dpdk_mq_rss_input(packet)
+    .Some(dpdk_mq_toeplitz_hash(rss.key, input)?)
+}
+
+pub fn DpdkRss.queue_for_frame(mut rss: DpdkRss, frame: RawFrame) -> u64 fails { DpdkError } {
+    let hashed: Option<u64> = dpdk_mq_rss_hash_frame(rss, frame)?
+    if hashed is .Some(value) {
+        rss.steered += 1u64
+        return rss.queue_for_hash(value)
+    }
+    rss.fallbacks += 1u64
+    0u64
+}

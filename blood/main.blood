@@ -2963,6 +2963,9 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, s
     if args[0] == "dpdk-replay" {
         return run_dpdk_replay(args)?
     }
+    if args[0] == "dpdk-mq-replay" {
+        return run_dpdk_mq_replay(args)?
+    }
     if args[0] == "xdp-replay" {
         return run_xdp_replay(args)?
     }

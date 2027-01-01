@@ -1,0 +1,232 @@
+namespace firebreak
+
+// Bounded frame ring plus ingest loop over a multi-queue DPDK port, mirroring
+// `firebreak.ingest.IngestLoop` with `DpdkQueueSource` /
+// `DpdkQueueVerdictSink` wired in (the Blood counterpart of
+// `pump_dpdk_queues`).
+
+pub struct DpdkQueueLoop {
+    pub port: DpdkQueuePort
+    pub peer: DpdkQueuePeer
+    pub source: DpdkQueueSource
+    pub sink: DpdkQueueSink
+    pub path: LivePath
+    pub batch_size: u64
+    pub ring_capacity: u64
+    ring_queue: Vec<RawFrame>
+    pub ring_enqueued: u64
+    pub ring_dequeued: u64
+    pub ring_full_events: u64
+    pub ring_peak_occupancy: u64
+    pub source_frames: u64
+    pub batches_submitted: u64
+    pub frames_submitted: u64
+    pub live_backpressure_retries: u64
+    pub decisions: Vec<LiveDecision>
+}
+
+pub fn DpdkQueueLoop.ring_queue_len(pump: DpdkQueueLoop) -> u64 {
+    pump.ring_queue.len()
+}
+
+pub fn new_dpdk_queue_loop(
+    move port: DpdkQueuePort,
+    move peer: DpdkQueuePeer,
+    move sink: DpdkQueueSink,
+    move path: LivePath,
+    ring_capacity: u64,
+    batch_size: u64,
+) -> DpdkQueueLoop fails { DpdkError } {
+    dpdk_check_positive("batch_size", batch_size)?
+    dpdk_check_positive("capacity", ring_capacity)?
+    let source: DpdkQueueSource = new_dpdk_queue_source(port)
+    DpdkQueueLoop {
+        port: port,
+        peer: peer,
+        source: source,
+        sink: sink,
+        path: path,
+        batch_size: batch_size,
+        ring_capacity: ring_capacity,
+        ring_queue: [],
+        ring_enqueued: 0u64,
+        ring_dequeued: 0u64,
+        ring_full_events: 0u64,
+        ring_peak_occupancy: 0u64,
+        source_frames: 0u64,
+        batches_submitted: 0u64,
+        frames_submitted: 0u64,
+        live_backpressure_retries: 0u64,
+        decisions: [],
+    }
+}
+
+priv fn mq_ring_push(mut pump: DpdkQueueLoop, move frame: RawFrame) -> bool {
+    if pump.ring_queue.len() >= pump.ring_capacity {
+        pump.ring_full_events += 1u64
+        return false
+    }
+    pump.ring_queue.push(frame)
+    pump.ring_enqueued += 1u64
+    if pump.ring_queue.len() > pump.ring_peak_occupancy {
+        pump.ring_peak_occupancy = pump.ring_queue.len()
+    }
+    true
+}
+
+priv fn mq_pop_batch(mut pump: DpdkQueueLoop, max_frames: u64) -> Vec<RawFrame> fails { DpdkError } {
+    dpdk_check_positive("max_frames", max_frames)?
+    let queued: u64 = pump.ring_queue.len()
+    let count: u64 = if max_frames < queued { max_frames } else { queued }
+    let batch: Vec<RawFrame> = []
+    for _k in 0..count {
+        let next: Option<RawFrame> = std.Vec.try_remove(mut pump.ring_queue, 0u64)
+        if next is .Some(frame) {
+            batch.push(frame)
+        }
+    }
+    pump.ring_dequeued += count
+    batch
+}
+
+priv fn mq_fill_ring(mut pump: DpdkQueueLoop) -> u64 fails { DpdkError } {
+    let added: u64 = 0u64
+    let more: bool = true
+    while more {
+        if pump.source.exhausted(pump.peer, pump.port) || pump.ring_queue.len() >= pump.ring_capacity {
+            more = false
+        } else {
+            let free: u64 = pump.ring_capacity - pump.ring_queue.len()
+            let frames: Vec<RawFrame> = dpdk_queue_source_receive(
+                mut pump.source,
+                mut pump.peer,
+                mut pump.port,
+                free,
+            )?
+            let got: u64 = frames.len()
+            if got > free {
+                fail DpdkError {
+                    msg: "source returned ${got} frames for ${free} free ring slots",
+                }
+            }
+            if got == 0u64 {
+                more = false
+            } else {
+                for _k in 0..got {
+                    let next: Option<RawFrame> = std.Vec.try_remove(mut frames, 0u64)
+                    if next is .Some(frame) {
+                        let _pushed: bool = mq_ring_push(mut pump, move frame)
+                    }
+                }
+                pump.source_frames += got
+                added += got
+            }
+        }
+    }
+    added
+}
+
+priv fn mq_packets_from_frames(move batch: Vec<RawFrame>) -> Vec<Packet> {
+    let packets: Vec<Packet> = []
+    let count: u64 = batch.len()
+    for _k in 0..count {
+        let next: Option<RawFrame> = std.Vec.try_remove(mut batch, 0u64)
+        if next is .Some(frame) {
+            packets.push(packet_from_raw_frame(frame))
+        }
+    }
+    packets
+}
+
+priv fn mq_emit_decisions(
+    mut pump: DpdkQueueLoop,
+    move batch: Vec<LiveDecision>,
+) fails { DpdkError, XdpActionError } {
+    let count: u64 = batch.len()
+    for _k in 0..count {
+        let next: Option<LiveDecision> = std.Vec.try_remove(mut batch, 0u64)
+        if next is .Some(decision) {
+            dpdk_queue_sink_emit(
+                mut pump.sink,
+                mut pump.source,
+                mut pump.peer,
+                mut pump.port,
+                decision,
+            )?
+            pump.decisions.push(decision)
+        }
+    }
+}
+
+priv fn mq_submit_packets(
+    mut pump: DpdkQueueLoop,
+    move packets: Vec<Packet>,
+) fails { DpdkError, XdpActionError } {
+    let rejected: Option<Vec<Packet>> = live_submit(mut pump.path, move packets)
+    if rejected is .Some(returned) {
+        pump.live_backpressure_retries += 1u64
+        let flushed: Vec<LiveDecision> = live_drain(mut pump.path)
+        mq_emit_decisions(mut pump, move flushed)?
+        mq_submit_packets(mut pump, move returned)?
+    }
+}
+
+priv fn mq_submit_batch(
+    mut pump: DpdkQueueLoop,
+    move batch: Vec<RawFrame>,
+) fails { DpdkError, XdpActionError } {
+    let frame_count: u64 = batch.len()
+    let packets: Vec<Packet> = mq_packets_from_frames(move batch)
+    mq_submit_packets(mut pump, move packets)?
+    pump.batches_submitted += 1u64
+    pump.frames_submitted += frame_count
+}
+
+priv fn mq_loop_pass(mut pump: DpdkQueueLoop) fails { DpdkError, XdpActionError } {
+    let running: bool = true
+    while running {
+        let pulled: u64 = mq_fill_ring(mut pump)?
+        let draining: bool = pump.ring_queue.len() > 0u64
+        while draining {
+            let occupancy: u64 = pump.ring_queue.len()
+            let keep_filling: bool = pulled > 0u64
+                && !pump.source.exhausted(pump.peer, pump.port)
+                && occupancy < pump.ring_capacity
+                && occupancy < pump.batch_size
+            if keep_filling {
+                draining = false
+            } else {
+                let batch: Vec<RawFrame> = mq_pop_batch(mut pump, pump.batch_size)?
+                mq_submit_batch(mut pump, move batch)?
+                if pump.ring_queue.len() == 0u64 {
+                    draining = false
+                }
+            }
+        }
+        if pump.ring_queue.len() == 0u64 && (pump.source.exhausted(pump.peer, pump.port) || pulled == 0u64) {
+            running = false
+        }
+    }
+    let final_flush: Vec<LiveDecision> = live_drain(mut pump.path)
+    mq_emit_decisions(mut pump, move final_flush)?
+}
+
+/// Run the loop until the source is exhausted, then drain every TX queue,
+/// matching `firebreak.dpdkqueue.pump_dpdk_queues`.
+pub fn pump_dpdk_queues(move pump: DpdkQueueLoop) -> DpdkQueueLoop fails { DpdkError, XdpActionError } {
+    let pumping: bool = true
+    while pumping {
+        mq_loop_pass(mut pump)?
+        if pump.source.exhausted(pump.peer, pump.port) {
+            pumping = false
+        }
+    }
+    let draining: bool = true
+    while draining {
+        let consumed: u64 = dpdk_queue_peer_poll_tx(mut pump.peer, mut pump.port, .None)?
+        if consumed == 0u64 {
+            draining = false
+        }
+    }
+    pump
+}

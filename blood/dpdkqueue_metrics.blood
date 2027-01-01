@@ -1,0 +1,190 @@
+namespace firebreak
+
+// Flattened counter snapshot for the multi-queue DPDK model, matching
+// `firebreak.dpdkqueue.dpdk_queue_metrics` key order.
+
+@derive(Copy)
+pub struct DpdkQueueModelCounters {
+    pub mbuf_size: u64
+    pub mbuf_segments: u64
+    pub pool_size: u64
+    pub rx_queues: u64
+    pub tx_queues: u64
+    pub rx_desc_size: u64
+    pub tx_desc_size: u64
+    pub reta_size: u64
+    pub rss_steered: u64
+    pub rss_fallbacks: u64
+    pub peer_offered: u64
+    pub peer_delivered: u64
+    pub segmented_frames: u64
+    pub peer_pending: u64
+    pub peer_tx_consumed: u64
+    pub peer_tx_bytes: u64
+    pub peer_rx_missed: u64
+    pub peer_rx_nombuf: u64
+    pub frames_received: u64
+    pub frames_in_flight: u64
+    pub synthetic_metadata: u64
+    pub mbufs_in_use: u64
+    pub mbufs_free: u64
+    pub mbufs_allocated: u64
+    pub mbufs_freed: u64
+    pub mbuf_alloc_failures: u64
+    pub rx_refilled: u64
+    pub rx_consumed: u64
+    pub tx_enqueued: u64
+    pub tx_dequeued: u64
+    pub tx_short_bursts: u64
+    pub tx_full_events: u64
+    pub refill_shortfalls: u64
+    pub rx_burst_packets: u64
+    pub tx_burst_packets: u64
+    pub enforced_passed: u64
+    pub enforced_dropped: u64
+    pub tx_full_drops: u64
+    pub tx_headroom_drains: u64
+    pub unmatched_decisions: u64
+    pub logged: u64
+    pub marked: u64
+    pub verdict_shards: u64
+    pub verdict_slots_per_shard: u64
+    pub verdict_map_slots: u64
+    pub verdict_published: u64
+    pub verdict_map_overwrites: u64
+    pub verdict_invalid_decisions: u64
+    pub verdict_fail_closed_drops: u64
+    pub verdict_missing_verdicts: u64
+    pub verdict_stale_verdicts: u64
+    pub verdict_mismatched_verdicts: u64
+    pub verdict_invalid_actions: u64
+    pub verdict_missing_shards: u64
+}
+
+priv fn mq_sum(values: Vec<u64>) -> u64 {
+    let total: u64 = 0u64
+    for i in 0..values.len() {
+        total += values[i]
+    }
+    total
+}
+
+pub fn dpdk_queue_model_counters(
+    port: DpdkQueuePort,
+    peer: DpdkQueuePeer,
+    source: DpdkQueueSource,
+    sink: DpdkQueueSink,
+) -> DpdkQueueModelCounters {
+    let stats: ShardedVerdictCounters = sharded_verdict_metrics(
+        sink.verdict_enabled,
+        sink.verdict_map,
+        sink.shim,
+        sink.invalid_decisions,
+    )
+    DpdkQueueModelCounters {
+        mbuf_size: port.pool.mbuf_size,
+        mbuf_segments: port.max_segments,
+        pool_size: port.pool.pool_size,
+        rx_queues: port.rx_queues,
+        tx_queues: port.tx_queues,
+        rx_desc_size: port.rx_sizes[0u64],
+        tx_desc_size: port.tx_sizes[0u64],
+        reta_size: peer.rss.reta_size(),
+        rss_steered: peer.rss.steered,
+        rss_fallbacks: peer.rss.fallbacks,
+        peer_offered: peer.offered,
+        peer_delivered: peer.delivered,
+        segmented_frames: peer.segmented_frames,
+        peer_pending: peer.frames_pending(),
+        peer_tx_consumed: peer.tx_consumed,
+        peer_tx_bytes: peer.transmitted_bytes,
+        peer_rx_missed: mq_sum(peer.rx_missed),
+        peer_rx_nombuf: mq_sum(peer.rx_nombuf),
+        frames_received: source.frames_received,
+        frames_in_flight: source.in_flight(),
+        synthetic_metadata: source.synthetic_metadata,
+        mbufs_in_use: port.pool.in_use,
+        mbufs_free: port.pool.free_mbufs(),
+        mbufs_allocated: port.pool.allocated,
+        mbufs_freed: port.pool.freed,
+        mbuf_alloc_failures: port.pool.alloc_failures,
+        rx_refilled: mq_sum(port.rx_refilled),
+        rx_consumed: mq_sum(port.rx_consumed),
+        tx_enqueued: mq_sum(port.tx_enqueued),
+        tx_dequeued: mq_sum(port.tx_dequeued),
+        tx_short_bursts: mq_sum(port.tx_short_bursts),
+        tx_full_events: mq_sum(port.tx_full_events),
+        refill_shortfalls: mq_sum(port.refill_shortfalls),
+        rx_burst_packets: mq_sum(port.rx_burst_packets),
+        tx_burst_packets: mq_sum(port.tx_burst_packets),
+        enforced_passed: sink.transmitted,
+        enforced_dropped: sink.dropped_freed,
+        tx_full_drops: sink.tx_full_drops,
+        tx_headroom_drains: sink.tx_headroom_drains,
+        unmatched_decisions: sink.unmatched_decisions,
+        logged: sink.logged,
+        marked: sink.marked,
+        verdict_shards: stats.shards,
+        verdict_slots_per_shard: stats.slots_per_shard,
+        verdict_map_slots: stats.map_slots,
+        verdict_published: stats.published,
+        verdict_map_overwrites: stats.map_overwrites,
+        verdict_invalid_decisions: stats.invalid_decisions,
+        verdict_fail_closed_drops: stats.fail_closed_drops,
+        verdict_missing_verdicts: stats.missing_verdicts,
+        verdict_stale_verdicts: stats.stale_verdicts,
+        verdict_mismatched_verdicts: stats.mismatched_verdicts,
+        verdict_invalid_actions: stats.invalid_actions,
+        verdict_missing_shards: stats.missing_shards,
+    }
+}
+
+pub fn format_dpdk_mq_line(counters: DpdkQueueModelCounters) -> str {
+    let out = "DPDK-MQ: "
+    out.push_u64(counters.frames_received)
+    out.push(" received, ")
+    out.push_u64(counters.enforced_passed)
+    out.push(" transmitted, ")
+    out.push_u64(counters.enforced_dropped)
+    out.push(" dropped, ")
+    out.push_u64(counters.tx_full_drops)
+    out.push(" tx-full drops, ")
+    out.push_u64(counters.mbufs_in_use)
+    out.push(" of ")
+    out.push_u64(counters.pool_size)
+    out.push(" x ")
+    out.push_u64(counters.mbuf_size)
+    out.push("-byte mbufs in use, ")
+    out.push_u64(counters.rx_queues)
+    out.push(" RX / ")
+    out.push_u64(counters.tx_queues)
+    out.push(" TX queues, ")
+    out.push_u64(counters.rss_fallbacks)
+    out.push(" RSS fallbacks")
+    if counters.segmented_frames != 0u64 {
+        out.push(", ")
+        out.push_u64(counters.segmented_frames)
+        out.push(" segmented")
+    }
+    if counters.tx_headroom_drains != 0u64 {
+        out.push(", ")
+        out.push_u64(counters.tx_headroom_drains)
+        out.push(" tx headroom drains")
+    }
+    out
+}
+
+pub fn dpdk_queue_loop_ingest_counters(pump: DpdkQueueLoop) -> IngestCounters {
+    IngestCounters {
+        ring_capacity: pump.ring_capacity,
+        ring_enqueued: pump.ring_enqueued,
+        ring_dequeued: pump.ring_dequeued,
+        ring_occupancy: pump.ring_queue_len(),
+        ring_peak_occupancy: pump.ring_peak_occupancy,
+        ring_full_events: pump.ring_full_events,
+        source_frames: pump.source_frames,
+        batches_submitted: pump.batches_submitted,
+        frames_submitted: pump.frames_submitted,
+        live_backpressure_retries: pump.live_backpressure_retries,
+    }
+}

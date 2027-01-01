@@ -1,0 +1,275 @@
+namespace firebreak
+
+// Simulated NIC/PMD side of the multi-queue DPDK port, ported from
+// `firebreak.dpdkqueue.DpdkQueuePeer`.
+
+pub struct MqPendingFrame {
+    frame: RawFrame
+    queue: u64
+}
+
+pub struct DpdkQueuePeer {
+    pub rss: DpdkRss
+    pub capture_tx: bool
+    pub captured_tx: Vec<Vec<u8>>
+    pending: Vec<MqPendingFrame>
+    has_meta: Vec<bool>
+    meta_index: Vec<u64>
+    meta_ts_sec: Vec<u64>
+    meta_ts_frac: Vec<u64>
+    meta_ts_resolution: Vec<u64>
+    meta_orig_len: Vec<u64>
+    pub offered: u64
+    pub delivered: u64
+    pub tx_consumed: u64
+    pub transmitted_bytes: u64
+    pub segmented_frames: u64
+    pub delivered_by_queue: Vec<u64>
+    pub rx_missed: Vec<u64>
+    pub rx_nombuf: Vec<u64>
+    pub tx_consumed_by_queue: Vec<u64>
+    pub tx_bytes_by_queue: Vec<u64>
+    pub segmented_frames_by_queue: Vec<u64>
+}
+
+pub fn new_dpdk_queue_peer(
+    port: DpdkQueuePort,
+    move frames: Vec<RawFrame>,
+    move rss: DpdkRss,
+    capture_tx: bool,
+) -> DpdkQueuePeer fails { DpdkError } {
+    if rss.queues != port.rx_queues {
+        fail DpdkError {
+            msg: "RSS steers ${rss.queues} queues but port has ${port.rx_queues} RX queues",
+        }
+    }
+    let peer: DpdkQueuePeer = DpdkQueuePeer {
+        rss: rss,
+        capture_tx: capture_tx,
+        captured_tx: [],
+        pending: [],
+        has_meta: Vec.filled<bool>(port.pool.pool_size, false),
+        meta_index: Vec.filled<u64>(port.pool.pool_size, 0u64),
+        meta_ts_sec: Vec.filled<u64>(port.pool.pool_size, 0u64),
+        meta_ts_frac: Vec.filled<u64>(port.pool.pool_size, 0u64),
+        meta_ts_resolution: Vec.filled<u64>(port.pool.pool_size, 0u64),
+        meta_orig_len: Vec.filled<u64>(port.pool.pool_size, 0u64),
+        offered: 0u64,
+        delivered: 0u64,
+        tx_consumed: 0u64,
+        transmitted_bytes: 0u64,
+        segmented_frames: 0u64,
+        delivered_by_queue: Vec.filled<u64>(port.rx_queues, 0u64),
+        rx_missed: Vec.filled<u64>(port.rx_queues, 0u64),
+        rx_nombuf: Vec.filled<u64>(port.rx_queues, 0u64),
+        tx_consumed_by_queue: Vec.filled<u64>(port.tx_queues, 0u64),
+        tx_bytes_by_queue: Vec.filled<u64>(port.tx_queues, 0u64),
+        segmented_frames_by_queue: Vec.filled<u64>(port.rx_queues, 0u64),
+    }
+    while frames.len() > 0u64 {
+        let item: Option<RawFrame> = std.Vec.try_remove(mut frames, 0u64)
+        if item is .Some(frame) {
+            dpdk_queue_peer_offer(mut peer, port, move frame)?
+        }
+    }
+    peer
+}
+
+pub fn dpdk_queue_peer_offer(
+    mut peer: DpdkQueuePeer,
+    port: DpdkQueuePort,
+    move frame: RawFrame,
+) -> bool fails { DpdkError } {
+    let length: u64 = frame.data.len()
+    let max_bytes: u64 = port.max_frame_bytes()
+    if length > max_bytes {
+        fail DpdkError {
+            msg: "frame ${frame.index} is ${length} bytes, larger than the ${max_bytes}-byte mbuf capacity (${port.pool.mbuf_size} bytes x ${port.max_segments} segments)",
+        }
+    }
+    let queue: u64 = peer.rss.queue_for_frame(frame)?
+    peer.pending.push(MqPendingFrame { frame: frame, queue: queue })
+    peer.offered += 1u64
+    true
+}
+
+pub fn DpdkQueuePeer.frames_pending(peer: DpdkQueuePeer) -> u64 {
+    peer.pending.len()
+}
+
+pub fn dpdk_queue_peer_deliver(
+    mut peer: DpdkQueuePeer,
+    mut port: DpdkQueuePort,
+    max_frames: Option<u64>,
+) -> u64 fails { DpdkError } {
+    let limit: u64 = 0u64
+    let bounded: bool = false
+    if max_frames is .Some(value) {
+        dpdk_check_positive("max_frames", value)?
+        limit = value
+        bounded = true
+    }
+    let delivered: u64 = 0u64
+    let keep_going: bool = true
+    while keep_going {
+        if peer.pending.len() == 0u64 {
+            keep_going = false
+        } else if bounded && delivered >= limit {
+            keep_going = false
+        } else {
+            let queue: u64 = peer.pending[0u64].queue
+            let data_len: u64 = peer.pending[0u64].frame.data.len()
+            let empty: Option<u64> = mq_rx_next_empty(port, queue)
+            let have_mbuf: bool = empty is .Some(_)
+            let mbuf_val: u64 = 0u64
+            if have_mbuf {
+                if empty is .Some(m) {
+                    mbuf_val = m
+                }
+            }
+            let stop: bool = false
+            if !have_mbuf {
+                let free: u64 = port.rx_ring_free(queue)?
+                if free == 0u64 {
+                    peer.rx_missed[queue] += 1u64
+                    stop = true
+                } else {
+                    let refilled: u64 = port.refill_rx(queue, 1u64)?
+                    if refilled == 0u64 {
+                        peer.rx_nombuf[queue] += 1u64
+                        stop = true
+                    } else {
+                        let again: Option<u64> = mq_rx_next_empty(port, queue)
+                        if again is .Some(m) {
+                            mbuf_val = m
+                        } else {
+                            stop = true
+                        }
+                    }
+                }
+            }
+            if stop {
+                keep_going = false
+            } else {
+                let mbuf: u64 = mbuf_val
+                let seg_calc: u64 = (data_len + port.pool.mbuf_size - 1u64) / port.pool.mbuf_size
+                let segments: u64 = if seg_calc < 1u64 { 1u64 } else { seg_calc }
+                let alloc_ok: bool = true
+                if segments > 1u64 {
+                    let extra: Option<u64> = port.pool.alloc_chain(segments - 1u64)?
+                    if extra is .Some(tail) {
+                        port.pool.link(mbuf, tail)?
+                    } else {
+                        peer.rx_nombuf[queue] += 1u64
+                        alloc_ok = false
+                    }
+                }
+                if !alloc_ok {
+                    keep_going = false
+                } else {
+                    let removed: Option<MqPendingFrame> = std.Vec.try_remove(mut peer.pending, 0u64)
+                    if removed is .Some(item) {
+                        port.pool.write_chain(mbuf, item.frame.data.view_of())?
+                        let marked: Option<u64> = mq_rx_mark_ready(mut port, queue, data_len)
+                        let mark_ok: bool = false
+                        if marked is .Some(marked_mbuf) {
+                            if marked_mbuf == mbuf {
+                                mark_ok = true
+                            }
+                        }
+                        if !mark_ok {
+                            fail DpdkError {
+                                msg: "RX mark_ready did not match empty descriptor",
+                            }
+                        }
+                        peer.has_meta[mbuf] = true
+                        peer.meta_index[mbuf] = item.frame.index
+                        peer.meta_ts_sec[mbuf] = item.frame.ts_sec
+                        peer.meta_ts_frac[mbuf] = item.frame.ts_frac
+                        peer.meta_ts_resolution[mbuf] = item.frame.ts_resolution
+                        peer.meta_orig_len[mbuf] = item.frame.orig_len
+                    }
+                    if segments > 1u64 {
+                        peer.segmented_frames += 1u64
+                        peer.segmented_frames_by_queue[queue] += 1u64
+                    }
+                    peer.delivered_by_queue[queue] += 1u64
+                    peer.delivered += 1u64
+                    delivered += 1u64
+                }
+            }
+        }
+    }
+    delivered
+}
+
+pub fn DpdkQueuePeer.take_rx_metadata(mut peer: DpdkQueuePeer, mbuf: u64) -> Option<RawFrameMeta> {
+    if mbuf >= peer.has_meta.len() {
+        return .None
+    }
+    if !peer.has_meta[mbuf] {
+        return .None
+    }
+    peer.has_meta[mbuf] = false
+    .Some(RawFrameMeta {
+        index: peer.meta_index[mbuf],
+        ts_sec: peer.meta_ts_sec[mbuf],
+        ts_frac: peer.meta_ts_frac[mbuf],
+        ts_resolution: peer.meta_ts_resolution[mbuf],
+        orig_len: peer.meta_orig_len[mbuf],
+    })
+}
+
+pub fn dpdk_queue_peer_poll_tx(
+    mut peer: DpdkQueuePeer,
+    mut port: DpdkQueuePort,
+    max_frames: Option<u64>,
+) -> u64 fails { DpdkError } {
+    let limit: u64 = 0u64
+    let bounded: bool = false
+    if max_frames is .Some(value) {
+        dpdk_check_positive("max_frames", value)?
+        limit = value
+        bounded = true
+    }
+    let consumed: u64 = 0u64
+    let keep_going: bool = true
+    while keep_going {
+        if bounded && consumed >= limit {
+            keep_going = false
+        } else {
+            let progressed: bool = false
+            for queue in 0..port.tx_queues {
+                if !keep_going {
+                    break
+                }
+                if bounded && consumed >= limit {
+                    keep_going = false
+                } else {
+                    let descriptors: Vec<DpdkDescriptor> = port.dequeue_tx(queue, 1u64)?
+                    if descriptors.len() > 0u64 {
+                        let descriptor: DpdkDescriptor = descriptors[0u64]
+                        let payload: Vec<u8> = port.pool.read_chain(descriptor.mbuf, descriptor.length)?
+                        let plen: u64 = payload.len()
+                        if peer.capture_tx {
+                            peer.captured_tx.push(payload)
+                        }
+                        peer.transmitted_bytes += plen
+                        port.pool.free_chain(descriptor.mbuf)?
+                        peer.tx_consumed += 1u64
+                        peer.tx_consumed_by_queue[queue] += 1u64
+                        peer.tx_bytes_by_queue[queue] += plen
+                        consumed += 1u64
+                        progressed = true
+                    }
+                }
+            }
+            if !progressed {
+                keep_going = false
+            } else if bounded && consumed >= limit {
+                keep_going = false
+            }
+        }
+    }
+    consumed
+}

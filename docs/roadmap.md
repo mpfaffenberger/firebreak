@@ -438,6 +438,16 @@ follow-ups.
       `xdp_model_metrics` Prometheus/dashboard/OTLP telemetry exports in
       `blood/telemetry.blood` and `blood/main.blood`; the GPU engine and
       `--serve`/`--otlp-endpoint` exporters stay Python-only.
+- [x] `firebreak dpdk-mq-replay` multi-queue DPDK RSS port model in
+      `blood/dpdkqueue_model.blood`, `blood/dpdkqueue_rings.blood`,
+      `blood/dpdkqueue_peer.blood`, `blood/dpdkqueue_source.blood`,
+      `blood/dpdkqueue_sink.blood`, `blood/dpdkqueue_loop.blood`,
+      `blood/dpdkqueue_metrics.blood`, `blood/dpdkqueue_render.blood`,
+      `blood/dpdkqueue_json.blood` and `blood/dpdkqueue_cli.blood`, plus
+      `ShardedVerdictMap` / `ShardedActionShim` in `blood/xdpsharded.blood`
+      with Python-oracle text/`--json`/`--verdict-map-slots` parity fixtures
+      and in-memory Blood tests; telemetry exports and `--serve` stay
+      follow-ups.
 - [ ] Live-path telemetry exports (`--prometheus`/`--dashboard`/`--otlp-file`/
       `--serve`), `ingest --serve` / `--engine gpu` / threaded pipeline,
       executor models and the GPU batch path.

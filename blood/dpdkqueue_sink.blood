@@ -1,0 +1,151 @@
+namespace firebreak
+
+// Verdict sink applying live decisions with queue affinity, ported from
+// `firebreak.dpdkqueue.DpdkQueueVerdictSink`.
+
+pub struct DpdkQueueSink {
+    pub rx_queues: u64
+    pub tx_queues: u64
+    pub tx_free_thresh: u64
+    pub verdict_enabled: bool
+    pub verdict_map: ShardedVerdictMap
+    pub shim: ShardedActionShim
+    pub generation: u64
+    pub invalid_decisions: u64
+    pub transmitted: u64
+    pub dropped_freed: u64
+    pub tx_full_drops: u64
+    pub tx_headroom_drains: u64
+    pub unmatched_decisions: u64
+    pub logged: u64
+    pub marked: u64
+    pub transmitted_by_queue: Vec<u64>
+    pub dropped_by_rx_queue: Vec<u64>
+}
+
+pub fn new_dpdk_queue_sink(
+    port: DpdkQueuePort,
+    tx_free_thresh: u64,
+    generation: u64,
+    verdict_enabled: bool,
+    verdict_slots: u64,
+) -> DpdkQueueSink fails { DpdkError, XdpActionError } {
+    let tx_ring_size: u64 = port.tx_sizes[0u64]
+    if tx_free_thresh >= tx_ring_size {
+        fail DpdkError {
+            msg: "tx_free_thresh must be smaller than the TX ring size (${tx_ring_size}), got ${tx_free_thresh}",
+        }
+    }
+    if !verdict_enabled {
+        return DpdkQueueSink {
+            rx_queues: port.rx_queues,
+            tx_queues: port.tx_queues,
+            tx_free_thresh: tx_free_thresh,
+            verdict_enabled: false,
+            verdict_map: new_sharded_verdict_map(1u64, 1u64)?,
+            shim: new_sharded_action_shim(1u64),
+            generation: generation,
+            invalid_decisions: 0u64,
+            transmitted: 0u64,
+            dropped_freed: 0u64,
+            tx_full_drops: 0u64,
+            tx_headroom_drains: 0u64,
+            unmatched_decisions: 0u64,
+            logged: 0u64,
+            marked: 0u64,
+            transmitted_by_queue: Vec.filled<u64>(port.tx_queues, 0u64),
+            dropped_by_rx_queue: Vec.filled<u64>(port.rx_queues, 0u64),
+        }
+    }
+    let map: ShardedVerdictMap = new_sharded_verdict_map(port.rx_queues, verdict_slots)?
+    DpdkQueueSink {
+        rx_queues: port.rx_queues,
+        tx_queues: port.tx_queues,
+        tx_free_thresh: tx_free_thresh,
+        verdict_enabled: true,
+        verdict_map: map,
+        shim: new_sharded_action_shim(port.rx_queues),
+        generation: generation,
+        invalid_decisions: 0u64,
+        transmitted: 0u64,
+        dropped_freed: 0u64,
+        tx_full_drops: 0u64,
+        tx_headroom_drains: 0u64,
+        unmatched_decisions: 0u64,
+        logged: 0u64,
+        marked: 0u64,
+        transmitted_by_queue: Vec.filled<u64>(port.tx_queues, 0u64),
+        dropped_by_rx_queue: Vec.filled<u64>(port.rx_queues, 0u64),
+    }
+}
+
+pub fn dpdk_queue_sink_emit(
+    mut sink: DpdkQueueSink,
+    mut source: DpdkQueueSource,
+    mut peer: DpdkQueuePeer,
+    mut port: DpdkQueuePort,
+    decision: LiveDecision,
+) fails { DpdkError, XdpActionError } {
+    let found: Option<MqInFlight> = source.take_in_flight(decision.index)
+    let entry: MqInFlight = match found {
+        .Some(value) => value,
+        .None => {
+            sink.unmatched_decisions += 1u64
+            return
+        },
+    }
+    let rx_queue: u64 = entry.rx_queue
+    let mbuf: u64 = entry.mbuf
+    let length: u64 = entry.length
+    let tx_queue: u64 = port.tx_queue_for_rx(rx_queue)?
+    let passed_flag: bool = decision.action == LIVE_PASS
+    let log_flag: bool = decision.log
+    let mark_flag: bool = decision.mark
+    if sink.verdict_enabled {
+        if decision.action != LIVE_PASS && decision.action != LIVE_DROP {
+            sink.invalid_decisions += 1u64
+        }
+        let verdict_entry: XdpVerdictEntry = entry_from_decision(decision, sink.generation)
+        let _slot: u64 = sink.verdict_map.put(rx_queue, verdict_entry)?
+        let shim_result: XdpActionResult = sink.shim.apply(
+            sink.verdict_map,
+            rx_queue,
+            decision.index,
+            sink.generation,
+        )
+        passed_flag = shim_result.passed()
+        log_flag = shim_result.log()
+        mark_flag = shim_result.mark()
+    }
+    if passed_flag {
+        let tx_free: u64 = port.tx_ring_free(tx_queue)?
+        if sink.tx_free_thresh > 0u64 && tx_free <= sink.tx_free_thresh {
+            let _drained: u64 = dpdk_queue_peer_poll_tx(mut peer, mut port, .None)?
+            sink.tx_headroom_drains += 1u64
+        }
+        let first_batch: Vec<DpdkDescriptor> = [DpdkDescriptor { mbuf: mbuf, length: length }]
+        let accepted: u64 = port.tx_burst(tx_queue, first_batch)?
+        if accepted == 0u64 {
+            let _drained: u64 = dpdk_queue_peer_poll_tx(mut peer, mut port, .None)?
+            let second_batch: Vec<DpdkDescriptor> = [DpdkDescriptor { mbuf: mbuf, length: length }]
+            accepted = port.tx_burst(tx_queue, second_batch)?
+        }
+        if accepted == 1u64 {
+            sink.transmitted += 1u64
+            sink.transmitted_by_queue[tx_queue] += 1u64
+        } else {
+            sink.tx_full_drops += 1u64
+            port.pool.free_chain(mbuf)?
+        }
+    } else {
+        sink.dropped_freed += 1u64
+        sink.dropped_by_rx_queue[rx_queue] += 1u64
+        port.pool.free_chain(mbuf)?
+    }
+    if log_flag {
+        sink.logged += 1u64
+    }
+    if mark_flag {
+        sink.marked += 1u64
+    }
+}

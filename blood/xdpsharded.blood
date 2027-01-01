@@ -1,0 +1,333 @@
+namespace firebreak
+
+// Sharded XDP verdict map and action shim, ported from the
+// `ShardedVerdictMap` / `ShardedActionShim` / `sharded_verdict_metrics`
+// half of firebreak/xdpaction.py. One verdict map shard is kept per RX
+// queue so DPDK multi-queue ingestion never shares a slot namespace across
+// queues.
+
+pub const XDP_REASON_MISSING_SHARD: u8 = 6u8
+
+pub struct ShardedVerdictMap {
+    pub shards: u64
+    pub slots: u64
+    pub occupied: u64
+    pub published: u64
+    pub overwrites: u64
+    entry_action: Vec<i64>
+    entry_frame: Vec<u64>
+    entry_generation: Vec<u64>
+    entry_flags: Vec<u64>
+    slot_used: Vec<bool>
+}
+
+pub fn new_sharded_verdict_map(
+    shards: u64,
+    slots: u64,
+) -> ShardedVerdictMap fails { XdpActionError } {
+    if shards < 1u64 {
+        fail XdpActionError {
+            msg: "shards must be at least 1, got ${shards}",
+        }
+    }
+    if slots < 1u64 {
+        fail XdpActionError {
+            msg: "slots must be at least 1, got ${slots}",
+        }
+    }
+    let total: u64 = shards * slots
+    ShardedVerdictMap {
+        shards: shards,
+        slots: slots,
+        occupied: 0u64,
+        published: 0u64,
+        overwrites: 0u64,
+        entry_action: Vec.filled<i64>(total, 0i64),
+        entry_frame: Vec.filled<u64>(total, 0u64),
+        entry_generation: Vec.filled<u64>(total, 0u64),
+        entry_flags: Vec.filled<u64>(total, 0u64),
+        slot_used: Vec.filled<bool>(total, false),
+    }
+}
+
+priv fn xdp_shard_check(queue: u64, shards: u64) fails { XdpActionError } {
+    if queue >= shards {
+        fail XdpActionError {
+            msg: "shard queue ${queue} out of range 0..${shards - 1u64}",
+        }
+    }
+}
+
+pub fn ShardedVerdictMap.put(
+    mut map: ShardedVerdictMap,
+    queue: u64,
+    entry: XdpVerdictEntry,
+) -> u64 fails { XdpActionError } {
+    xdp_shard_check(queue, map.shards)?
+    if entry.flags > VERDICT_FLAGS {
+        fail XdpActionError {
+            msg: "verdict flags must be a subset of 0x3, got ${xa_hex_lower(entry.flags)}",
+        }
+    }
+    let slot: u64 = entry.frame % map.slots
+    let at: u64 = queue * map.slots + slot
+    if map.slot_used[at] {
+        map.overwrites += 1u64
+    } else {
+        map.slot_used[at] = true
+        map.occupied += 1u64
+    }
+    map.entry_action[at] = entry.action
+    map.entry_frame[at] = entry.frame
+    map.entry_generation[at] = entry.generation
+    map.entry_flags[at] = entry.flags
+    map.published += 1u64
+    slot
+}
+
+priv fn xdp_shard_get_unchecked(
+    map: ShardedVerdictMap,
+    queue: u64,
+    frame_index: u64,
+) -> Option<XdpVerdictEntry> {
+    let slot: u64 = frame_index % map.slots
+    let at: u64 = queue * map.slots + slot
+    if !map.slot_used[at] {
+        return .None
+    }
+    .Some(XdpVerdictEntry {
+        action: map.entry_action[at],
+        frame: map.entry_frame[at],
+        generation: map.entry_generation[at],
+        flags: map.entry_flags[at],
+    })
+}
+
+pub fn ShardedVerdictMap.get(
+    map: ShardedVerdictMap,
+    queue: u64,
+    frame_index: u64,
+) -> Option<XdpVerdictEntry> fails { XdpActionError } {
+    xdp_shard_check(queue, map.shards)?
+    xdp_shard_get_unchecked(map, queue, frame_index)
+}
+
+pub fn ShardedVerdictMap.reset(mut map: ShardedVerdictMap) {
+    let total: u64 = map.shards * map.slots
+    for i in 0..total {
+        map.slot_used[i] = false
+    }
+    map.occupied = 0u64
+}
+
+/// Kernel-side action shim applying the XDP verdict logic per RX queue.
+/// Counters are aggregated across shards (the Python reference sums per-shard
+/// `XdpActionShim` counters) plus `missing_shards` for out-of-range queues.
+pub struct ShardedActionShim {
+    pub shards: u64
+    pub missing_shards: u64
+    pub applied: u64
+    pub passed: u64
+    pub dropped: u64
+    pub verdict_drops: u64
+    pub fail_closed_drops: u64
+    pub missing_verdicts: u64
+    pub stale_verdicts: u64
+    pub mismatched_verdicts: u64
+    pub invalid_actions: u64
+    pub logged: u64
+    pub marked: u64
+    pub mark_ignored: u64
+}
+
+pub fn new_sharded_action_shim(shards: u64) -> ShardedActionShim {
+    ShardedActionShim {
+        shards: shards,
+        missing_shards: 0u64,
+        applied: 0u64,
+        passed: 0u64,
+        dropped: 0u64,
+        verdict_drops: 0u64,
+        fail_closed_drops: 0u64,
+        missing_verdicts: 0u64,
+        stale_verdicts: 0u64,
+        mismatched_verdicts: 0u64,
+        invalid_actions: 0u64,
+        logged: 0u64,
+        marked: 0u64,
+        mark_ignored: 0u64,
+    }
+}
+
+priv fn xdp_sharded_fail_closed(
+    mut shim: ShardedActionShim,
+    frame_index: u64,
+    reason: u8,
+) -> XdpActionResult {
+    shim.fail_closed_drops += 1u64
+    shim.dropped += 1u64
+    shim.logged += 1u64
+    XdpActionResult {
+        index: frame_index,
+        action: XDP_ACTION_DROP,
+        flags: VERDICT_FLAG_LOG,
+        reason: reason,
+    }
+}
+
+pub fn ShardedActionShim.apply(
+    mut shim: ShardedActionShim,
+    map: ShardedVerdictMap,
+    queue: u64,
+    frame_index: u64,
+    generation: u64,
+) -> XdpActionResult {
+    if queue >= map.shards {
+        shim.missing_shards += 1u64
+        return XdpActionResult {
+            index: frame_index,
+            action: XDP_ACTION_DROP,
+            flags: VERDICT_FLAG_LOG,
+            reason: XDP_REASON_MISSING_SHARD,
+        }
+    }
+    shim.applied += 1u64
+    let found: Option<XdpVerdictEntry> = xdp_shard_get_unchecked(map, queue, frame_index)
+    if found is .None {
+        shim.missing_verdicts += 1u64
+        return xdp_sharded_fail_closed(mut shim, frame_index, XDP_REASON_MISSING_VERDICT)
+    }
+    let .Some(entry) = found else {
+        return xdp_sharded_fail_closed(mut shim, frame_index, XDP_REASON_MISSING_VERDICT)
+    }
+    if entry.frame != frame_index {
+        shim.mismatched_verdicts += 1u64
+        return xdp_sharded_fail_closed(mut shim, frame_index, XDP_REASON_MISMATCHED_VERDICT)
+    }
+    if entry.generation != generation {
+        shim.stale_verdicts += 1u64
+        return xdp_sharded_fail_closed(mut shim, frame_index, XDP_REASON_STALE_VERDICT)
+    }
+    if entry.action == XDP_ACTION_PASS {
+        let flags: u64 = entry.flags & VERDICT_FLAGS
+        let log_flag: bool = (flags & VERDICT_FLAG_LOG) != 0u64
+        let mark_flag: bool = (flags & VERDICT_FLAG_MARK) != 0u64
+        shim.passed += 1u64
+        if log_flag {
+            shim.logged += 1u64
+        }
+        if mark_flag {
+            shim.marked += 1u64
+        }
+        return XdpActionResult {
+            index: frame_index,
+            action: XDP_ACTION_PASS,
+            flags: flags,
+            reason: XDP_REASON_PASS,
+        }
+    }
+    if entry.action == XDP_ACTION_DROP {
+        if (entry.flags & VERDICT_FLAG_MARK) != 0u64 {
+            shim.mark_ignored += 1u64
+        }
+        let flags: u64 = entry.flags & VERDICT_FLAG_LOG
+        shim.verdict_drops += 1u64
+        shim.dropped += 1u64
+        if (flags & VERDICT_FLAG_LOG) != 0u64 {
+            shim.logged += 1u64
+        }
+        return XdpActionResult {
+            index: frame_index,
+            action: XDP_ACTION_DROP,
+            flags: flags,
+            reason: XDP_REASON_DROP,
+        }
+    }
+    shim.invalid_actions += 1u64
+    xdp_sharded_fail_closed(mut shim, frame_index, XDP_REASON_INVALID_ACTION)
+}
+
+/// Flattened sharded verdict-map and shim counters matching
+/// `sharded_verdict_metrics("dpdk_mq", ...)` key order.
+@derive(Copy)
+pub struct ShardedVerdictCounters {
+    pub shards: u64
+    pub slots_per_shard: u64
+    pub map_slots: u64
+    pub published: u64
+    pub map_overwrites: u64
+    pub invalid_decisions: u64
+    pub fail_closed_drops: u64
+    pub missing_verdicts: u64
+    pub stale_verdicts: u64
+    pub mismatched_verdicts: u64
+    pub invalid_actions: u64
+    pub missing_shards: u64
+}
+
+pub fn sharded_verdict_metrics(
+    enabled: bool,
+    map: ShardedVerdictMap,
+    shim: ShardedActionShim,
+    invalid_decisions: u64,
+) -> ShardedVerdictCounters {
+    if !enabled {
+        return ShardedVerdictCounters {
+            shards: 0u64,
+            slots_per_shard: 0u64,
+            map_slots: 0u64,
+            published: 0u64,
+            map_overwrites: 0u64,
+            invalid_decisions: 0u64,
+            fail_closed_drops: 0u64,
+            missing_verdicts: 0u64,
+            stale_verdicts: 0u64,
+            mismatched_verdicts: 0u64,
+            invalid_actions: 0u64,
+            missing_shards: 0u64,
+        }
+    }
+    ShardedVerdictCounters {
+        shards: map.shards,
+        slots_per_shard: map.slots,
+        map_slots: map.shards * map.slots,
+        published: map.published,
+        map_overwrites: map.overwrites,
+        invalid_decisions: invalid_decisions,
+        fail_closed_drops: shim.fail_closed_drops + shim.missing_shards,
+        missing_verdicts: shim.missing_verdicts,
+        stale_verdicts: shim.stale_verdicts,
+        mismatched_verdicts: shim.mismatched_verdicts,
+        invalid_actions: shim.invalid_actions,
+        missing_shards: shim.missing_shards,
+    }
+}
+
+/// `Sharded verdict map: ...` summary line, matching
+/// `format_sharded_verdict_line(metrics, prefix)`.
+pub fn format_sharded_verdict_line(counters: ShardedVerdictCounters) -> str {
+    let out = "Sharded verdict map: "
+    out.push_u64(counters.shards)
+    out.push(" shards x ")
+    out.push_u64(counters.slots_per_shard)
+    out.push(" slots, ")
+    out.push_u64(counters.published)
+    out.push(" published, ")
+    out.push_u64(counters.map_overwrites)
+    out.push(" overwrites, ")
+    out.push_u64(counters.invalid_decisions)
+    out.push(" invalid decisions, ")
+    out.push_u64(counters.fail_closed_drops)
+    out.push(" fail-closed drops (")
+    out.push_u64(counters.missing_verdicts)
+    out.push(" missing, ")
+    out.push_u64(counters.stale_verdicts)
+    out.push(" stale, ")
+    out.push_u64(counters.mismatched_verdicts)
+    out.push(" mismatched, ")
+    out.push_u64(counters.invalid_actions)
+    out.push(" invalid actions, ")
+    out.push_u64(counters.missing_shards)
+    out.push(" missing shards)")
+    out
+}

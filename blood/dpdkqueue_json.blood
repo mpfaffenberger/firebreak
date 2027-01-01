@@ -1,0 +1,149 @@
+namespace firebreak
+
+/// JSON output of `firebreak dpdk-mq-replay --json`: same key order and
+/// layout as the Python handler.
+pub fn render_dpdk_mq_replay_json(
+    pump: DpdkQueueLoop,
+    counters: IngestCounters,
+    pcap_path: str,
+    rules_path: str,
+    batch_size: u64,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    let mq: DpdkQueueModelCounters = dpdk_queue_model_counters(
+        pump.port,
+        pump.peer,
+        pump.source,
+        pump.sink,
+    )
+    out.push_str("{\n  \"engine\": \"cpu-live\",\n  \"gpu\": null,\n  \"pcap\": ")
+    push_json_string(mut out, pcap_path)
+    out.push_str(",\n  \"rules\": ")
+    push_json_string(mut out, rules_path)
+    out.push_str(",\n  \"batch_size\": ")
+    out.push_u64(batch_size)
+    push_mq_json_fields(mut out, mq)
+    out.push_str(",\n  \"ring_capacity\": ")
+    out.push_u64(counters.ring_capacity)
+    out.push_str(",\n  \"ring_enqueued\": ")
+    out.push_u64(counters.ring_enqueued)
+    out.push_str(",\n  \"ring_dequeued\": ")
+    out.push_u64(counters.ring_dequeued)
+    out.push_str(",\n  \"ring_occupancy\": ")
+    out.push_u64(counters.ring_occupancy)
+    out.push_str(",\n  \"ring_peak_occupancy\": ")
+    out.push_u64(counters.ring_peak_occupancy)
+    out.push_str(",\n  \"ring_full_events\": ")
+    out.push_u64(counters.ring_full_events)
+    out.push_str(",\n  \"source_frames\": ")
+    out.push_u64(counters.source_frames)
+    out.push_str(",\n  \"batches_submitted\": ")
+    out.push_u64(counters.batches_submitted)
+    out.push_str(",\n  \"frames_submitted\": ")
+    out.push_u64(counters.frames_submitted)
+    out.push_str(",\n  \"live_backpressure_retries\": ")
+    out.push_u64(counters.live_backpressure_retries)
+    out.push_str(",\n  \"batches\": ")
+    out.push_u64(pump.path.batches)
+    out.push_str(",\n  \"packets\": ")
+    out.push_u64(pump.path.packets)
+    out.push_str(",\n  \"passed\": ")
+    out.push_u64(pump.path.passed)
+    out.push_str(",\n  \"dropped\": ")
+    out.push_u64(pump.path.dropped)
+    out.push_str(",\n  \"logged\": ")
+    out.push_u64(pump.path.logged)
+    out.push_str(",\n  \"marked\": ")
+    out.push_u64(pump.path.marked)
+    out.push_str(",\n  \"fault_batches\": ")
+    out.push_u64(pump.path.fault_batches)
+    out.push_str(",\n  \"fault_packets\": ")
+    out.push_u64(pump.path.fault_packets)
+    out.push_str(",\n  \"recovered_batches\": ")
+    out.push_u64(pump.path.recovered_batches)
+    out.push_str(",\n  \"consecutive_faults\": ")
+    out.push_u64(pump.path.consecutive_faults)
+    out.push_str(",\n  \"max_consecutive_faults\": ")
+    if pump.path.max_consecutive_faults is .Some(limit) {
+        out.push_u64(limit)
+    } else {
+        out.push_str("0")
+    }
+    out.push_str(",\n  \"quarantined\": ")
+    if pump.path.quarantined {
+        out.push_str("1")
+    } else {
+        out.push_str("0")
+    }
+    out.push_str(",\n  \"quarantine_events\": ")
+    out.push_u64(pump.path.quarantine_events)
+    out.push_str(",\n  \"quarantine_batches\": ")
+    out.push_u64(pump.path.quarantine_batches)
+    out.push_str(",\n  \"quarantine_packets\": ")
+    out.push_u64(pump.path.quarantine_packets)
+    out.push_str(",\n  \"quarantine_resets\": ")
+    out.push_u64(pump.path.quarantine_resets)
+    out.push_str(",\n  \"invalid_action_packets\": ")
+    out.push_u64(pump.path.invalid_action_packets)
+    out.push_str(",\n  \"unparsed_frames\": ")
+    out.push_u64(pump.path.unparsed_frames)
+    out.push_str(",\n  \"missing_verdict_packets\": ")
+    out.push_u64(pump.path.missing_verdict_packets)
+    out.push_str(",\n  \"mismatched_verdict_packets\": ")
+    out.push_u64(pump.path.mismatched_verdict_packets)
+    out.push_str(",\n  \"extra_verdicts\": ")
+    out.push_u64(pump.path.extra_verdicts)
+    out.push_str(",\n  \"backpressure_events\": ")
+    out.push_u64(pump.path.backpressure_events)
+    out.push_str(",\n  \"pending_batches\": ")
+    out.push_u64(pump.path.queue.len())
+    out.push_str(",\n  \"max_inflight_batches\": ")
+    out.push_u64(pump.path.max_inflight_batches)
+    out.push_str(",\n  \"policy_generation\": ")
+    out.push_u64(policy_generation(pump.path.engine.policy))
+    out.push_str(",\n  \"policy_reloads\": ")
+    out.push_u64(pump.path.policy_reloads)
+    out.push_str(",\n  \"policy_rollbacks\": ")
+    out.push_u64(pump.path.policy_rollbacks)
+    out.push_str(",\n  \"staged_policy\": ")
+    if pump.path.engine.policy.staged is .Some(_) {
+        out.push_str("1")
+    } else {
+        out.push_str("0")
+    }
+    out.push_str(",\n  \"faults\": ")
+    let fault_count: u64 = pump.path.faults.len()
+    if fault_count == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..fault_count {
+            push_json_live_fault(mut out, pump.path.faults[i])
+            if i + 1u64 < fault_count {
+                out.push_str(",")
+            }
+            out.push_byte(10u8)
+        }
+        out.push_str("  ]")
+    }
+    out.push_str(",\n  \"reloads\": ")
+    push_json_reloads(mut out, pump.path.engine.policy.reloads)
+    push_mq_queues_json(mut out, pump)
+    out.push_str(",\n  \"decisions\": ")
+    let count: u64 = pump.decisions.len()
+    if count == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..count {
+            push_json_live_decision(mut out, pump.decisions[i])
+            if i + 1u64 < count {
+                out.push_str(",")
+            }
+            out.push_byte(10u8)
+        }
+        out.push_str("  ]")
+    }
+    out.push_str("\n}\n")
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}

@@ -1,0 +1,246 @@
+namespace firebreak
+
+priv fn mqt_u16be(mut out: Vec<u8>, value: u64) {
+    out.push(((value >> 8u64) & 0xffu64).to_u8())
+    out.push((value & 0xffu64).to_u8())
+}
+
+priv fn mqt_u32be(mut out: Vec<u8>, value: u64) {
+    out.push(((value >> 24u64) & 0xffu64).to_u8())
+    out.push(((value >> 16u64) & 0xffu64).to_u8())
+    out.push(((value >> 8u64) & 0xffu64).to_u8())
+    out.push((value & 0xffu64).to_u8())
+}
+
+/// Minimal Ethernet/IPv4/UDP-or-TCP frame with controllable tuple and size.
+priv fn mqt_frame(
+    index: u64,
+    src_ip: u64,
+    dst_ip: u64,
+    sport: u64,
+    dport: u64,
+    proto: u8,
+    payload_len: u64,
+) -> RawFrame {
+    let data: Vec<u8> = []
+    for _k in 0..6u64 {
+        data.push(0u8)
+    }
+    for _k in 0..6u64 {
+        data.push(0u8)
+    }
+    mqt_u16be(mut data, 0x0800u64)
+    let l4_len: u64 = if proto == 6u8 { 20u64 } else { 8u64 }
+    let total: u64 = 20u64 + l4_len + payload_len
+    data.push(0x45u8)
+    data.push(0u8)
+    mqt_u16be(mut data, total)
+    mqt_u16be(mut data, 0u64)
+    mqt_u16be(mut data, 0u64)
+    data.push(64u8)
+    data.push(proto)
+    mqt_u16be(mut data, 0u64)
+    mqt_u32be(mut data, src_ip)
+    mqt_u32be(mut data, dst_ip)
+    mqt_u16be(mut data, sport)
+    mqt_u16be(mut data, dport)
+    if proto == 6u8 {
+        data.push(0x50u8)
+        for _k in 0..19u64 {
+            data.push(0u8)
+        }
+    } else {
+        mqt_u16be(mut data, l4_len + payload_len)
+        mqt_u16be(mut data, 0u64)
+    }
+    for _k in 0..payload_len {
+        data.push(0u8)
+    }
+    RawFrame {
+        index: index,
+        ts_sec: 1_700_000_000u64 + index,
+        ts_frac: index,
+        ts_resolution: 1_000_000u64,
+        orig_len: data.len(),
+        data: data,
+    }
+}
+
+priv fn mqt_decision(index: u64, action: u8, log: bool, mark: bool) -> LiveDecision {
+    LiveDecision {
+        index: index,
+        action: action,
+        verdict_action: .None,
+        rule: .None,
+        generation: .None,
+        log: log,
+        mark: mark,
+        reason: 0u8,
+    }
+}
+
+priv fn mqt_sink_error(tx_ring_size: u64, thresh: u64, enabled: bool, slots: u64) -> str {
+    try {
+        let port: DpdkQueuePort = new_dpdk_queue_port(256u64, 8u64, 2u64, tx_ring_size, 2u64, tx_ring_size, 1u64)?
+        let _sink: DpdkQueueSink = new_dpdk_queue_sink(port, thresh, 0u64, enabled, slots)?
+        "ok"
+    } catch {
+        DpdkError { msg } => msg,
+        XdpActionError { msg } => msg,
+    }
+}
+
+test "DPDK MQ RSS steers IPv4 tuples and counts fallback" {
+    let rss: DpdkRss = dpdk_mq_new_rss(3u64)?
+    assert rss.reta_size() == 128u64
+    let parsed: RawFrame = mqt_frame(0u64, 0x0a000001u64, 0x0a000002u64, 40000u64, 80u64, 6u8, 0u64)
+    let first: u64 = rss.queue_for_frame(parsed)?
+    let again: u64 = rss.queue_for_frame(parsed)?
+    assert again == first
+    let bad: RawFrame = RawFrame {
+        index: 9u64,
+        ts_sec: 0u64,
+        ts_frac: 0u64,
+        ts_resolution: 1_000_000u64,
+        orig_len: 4u64,
+        data: [1u8, 2u8, 3u8, 4u8],
+    }
+    assert rss.queue_for_frame(bad)? == 0u64
+}
+
+test "DPDK MQ RSS validates key and RETA" {
+    let key: Vec<u8> = dpdk_mq_default_rss_key()
+    let reta: Vec<u64> = [1u64, 0u64]
+    let rss: DpdkRss = dpdk_mq_new_rss_custom(2u64, move key, .Some(reta))?
+    assert rss.reta_size() == 2u64
+    assert rss.queue_for_hash(0u64) == 1u64
+    assert rss.queue_for_hash(1u64) == 0u64
+}
+
+test "DPDK MQ queue port refills and bursts round-robin" {
+    let port: DpdkQueuePort = new_dpdk_queue_port(256u64, 8u64, 2u64, 4u64, 2u64, 4u64, 1u64)?
+    assert port.rx_ring_free(0u64)? == 4u64
+    assert port.refill_rx(0u64, 2u64)? == 2u64
+    assert port.rx_ring_free(0u64)? == 2u64
+    assert port.rx_ring_ready(0u64)? == 0u64
+    let first: Vec<DpdkDescriptor> = []
+    first.push(DpdkDescriptor { mbuf: 0u64, length: 64u64 })
+    assert port.tx_burst(0u64, first)? == 1u64
+    let sent: Vec<DpdkDescriptor> = port.dequeue_tx(0u64, 4u64)?
+    assert sent.len() == 1u64
+    assert sent[0u64].mbuf == 0u64
+    assert port.pool.free_mbufs() == 6u64
+}
+
+test "DPDK MQ peer segments frames and source orders bursts by queue" {
+    let port: DpdkQueuePort = new_dpdk_queue_port(128u64, 8u64, 3u64, 4u64, 2u64, 4u64, 2u64)?
+    let frames: Vec<RawFrame> = []
+    frames.push(mqt_frame(0u64, 0x0a000001u64, 0x0a000002u64, 40000u64, 80u64, 6u8, 0u64))
+    frames.push(mqt_frame(1u64, 0x0a000001u64, 0x0a000002u64, 40001u64, 443u64, 17u8, 200u64))
+    let rss: DpdkRss = dpdk_mq_new_rss(3u64)?
+    let peer: DpdkQueuePeer = new_dpdk_queue_peer(port, move frames, move rss, false)?
+    assert peer.frames_pending() == 2u64
+    let source: DpdkQueueSource = new_dpdk_queue_source(port)
+    let received: Vec<RawFrame> = dpdk_queue_source_receive(mut source, mut peer, mut port, 8u64)?
+    assert received.len() == 2u64
+    assert peer.delivered == 2u64
+    assert peer.segmented_frames == 1u64
+    assert source.in_flight() == 2u64
+    assert source.exhausted(peer, port)
+}
+
+test "DPDK MQ sink emits pass and drop decisions" {
+    let port: DpdkQueuePort = new_dpdk_queue_port(256u64, 8u64, 2u64, 4u64, 2u64, 4u64, 1u64)?
+    let frames: Vec<RawFrame> = []
+    frames.push(mqt_frame(0u64, 0x0a000001u64, 0x0a000002u64, 40000u64, 80u64, 6u8, 0u64))
+    frames.push(mqt_frame(1u64, 0x0a000001u64, 0x0a000002u64, 40001u64, 443u64, 17u8, 0u64))
+    let rss: DpdkRss = dpdk_mq_new_rss(2u64)?
+    let peer: DpdkQueuePeer = new_dpdk_queue_peer(port, move frames, move rss, false)?
+    let source: DpdkQueueSource = new_dpdk_queue_source(port)
+    let sink: DpdkQueueSink = new_dpdk_queue_sink(port, 0u64, 0u64, false, 1u64)?
+    let received: Vec<RawFrame> = dpdk_queue_source_receive(mut source, mut peer, mut port, 8u64)?
+    assert received.len() == 2u64
+    let first: Option<RawFrame> = std.Vec.try_remove(mut received, 0u64)
+    let first_index: u64 = if first is .Some(frame) { frame.index } else { 999u64 }
+    dpdk_queue_sink_emit(mut sink, mut source, mut peer, mut port, mqt_decision(first_index, LIVE_PASS, false, false))?
+    let second: Option<RawFrame> = std.Vec.try_remove(mut received, 0u64)
+    let second_index: u64 = if second is .Some(frame) { frame.index } else { 999u64 }
+    dpdk_queue_sink_emit(mut sink, mut source, mut peer, mut port, mqt_decision(second_index, LIVE_DROP, false, false))?
+    assert sink.transmitted == 1u64
+    assert sink.dropped_freed == 1u64
+    assert source.in_flight() == 0u64
+    let drained: u64 = dpdk_queue_peer_poll_tx(mut peer, mut port, .None)?
+    assert drained == 1u64
+    assert peer.tx_consumed == 1u64
+    assert port.pool.free_mbufs() == 8u64
+}
+
+test "DPDK MQ sharded verdict map isolates queues and tracks overwrites" {
+    let map: ShardedVerdictMap = new_sharded_verdict_map(2u64, 4u64)?
+    let entry: XdpVerdictEntry = XdpVerdictEntry {
+        action: XDP_ACTION_PASS,
+        frame: 5u64,
+        generation: 0u64,
+        flags: VERDICT_FLAG_LOG,
+    }
+    let slot: u64 = map.put(0u64, entry)?
+    assert slot == 1u64
+    assert map.published == 1u64
+    assert map.occupied == 1u64
+    let found: Option<XdpVerdictEntry> = map.get(0u64, 5u64)?
+    assert found is .Some(_)
+    let other: Option<XdpVerdictEntry> = map.get(1u64, 5u64)?
+    assert other is .None
+    let entry2: XdpVerdictEntry = XdpVerdictEntry {
+        action: XDP_ACTION_DROP,
+        frame: 1u64,
+        generation: 0u64,
+        flags: 0u64,
+    }
+    let _slot2: u64 = map.put(0u64, entry2)?
+    assert map.occupied == 1u64
+    assert map.overwrites == 1u64
+    assert map.published == 2u64
+    map.reset()
+    assert map.occupied == 0u64
+    assert map.published == 2u64
+}
+
+test "DPDK MQ sharded action shim fails closed on missing, stale and mismatched entries" {
+    let map: ShardedVerdictMap = new_sharded_verdict_map(2u64, 8u64)?
+    let shim: ShardedActionShim = new_sharded_action_shim(2u64)
+    let missing: XdpActionResult = shim.apply(map, 0u64, 1u64, 0u64)
+    assert missing.dropped()
+    assert shim.missing_verdicts == 1u64
+    assert shim.fail_closed_drops == 1u64
+    let entry: XdpVerdictEntry = XdpVerdictEntry {
+        action: XDP_ACTION_PASS,
+        frame: 1u64,
+        generation: 1u64,
+        flags: VERDICT_FLAG_LOG,
+    }
+    let _slot: u64 = map.put(0u64, entry)?
+    let stale: XdpActionResult = shim.apply(map, 0u64, 1u64, 0u64)
+    assert stale.dropped()
+    assert shim.stale_verdicts == 1u64
+    let passed: XdpActionResult = shim.apply(map, 0u64, 1u64, 1u64)
+    assert passed.passed()
+    assert passed.log()
+    let missing_shard: XdpActionResult = shim.apply(map, 9u64, 1u64, 1u64)
+    assert missing_shard.dropped()
+    assert missing_shard.reason == XDP_REASON_MISSING_SHARD
+    assert shim.missing_shards == 1u64
+    let stats: ShardedVerdictCounters = sharded_verdict_metrics(true, map, shim, 0u64)
+    assert stats.shards == 2u64
+    assert stats.slots_per_shard == 8u64
+    assert stats.map_slots == 16u64
+    assert stats.fail_closed_drops == 3u64
+    assert stats.missing_shards == 1u64
+    assert stats.missing_verdicts == 1u64
+    assert stats.stale_verdicts == 1u64
+}
+
+test "DPDK MQ sink validates thresholds and slots" {
+    assert mqt_sink_error(4u64, 4u64, false, 1u64) == "tx_free_thresh must be smaller than the TX ring size (4), got 4"
+    assert mqt_sink_error(4u64, 0u64, true, 0u64) == "slots must be at least 1, got 0"
+}

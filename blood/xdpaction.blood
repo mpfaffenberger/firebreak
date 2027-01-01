@@ -71,6 +71,9 @@ pub fn xdp_action_reason_name(reason: u8) -> str {
     if reason == XDP_REASON_MISMATCHED_VERDICT {
         return "mismatched-verdict"
     }
+    if reason == 6u8 {
+        return "missing-shard"
+    }
     "invalid-action"
 }
 
