@@ -4211,3 +4211,153 @@ def test_blood_cli_dpdk_stats_errors_match_python(blood_exe):
         assert reason in blood_result.stderr.decode(
             "utf-8", errors="replace"
         ), (case, reason)
+
+
+XDP_PROGRAM_CASES = [
+    ("xdp-program.default", []),
+    (
+        "xdp-program.custom",
+        ["--map-fd", "7", "--map-slots", "64", "--generation", "9"],
+    ),
+    (
+        "xdp-program.single",
+        ["--map-fd", "0", "--map-slots", "1", "--generation", "1"],
+    ),
+]
+
+
+@pytest.mark.parametrize("json_output", [False, True], ids=["text", "json"])
+@pytest.mark.parametrize(
+    "name,case_args",
+    XDP_PROGRAM_CASES,
+    ids=[case[0] for case in XDP_PROGRAM_CASES],
+)
+def test_blood_cli_xdp_program_matches_python_reference(
+    name, case_args, json_output, blood_exe
+):
+    args = ["xdp-program"] + case_args + (["--json"] if json_output else [])
+    suffix = "json.expected.json" if json_output else "text.expected.txt"
+    golden = _normalize_newlines(
+        (FIXTURES / f"{name}.{suffix}").read_text(encoding="utf-8")
+    )
+    result = subprocess.run([str(blood_exe)] + args, cwd=ROOT, capture_output=True)
+    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+    assert _normalize_newlines(result.stdout.decode("utf-8")) == golden
+    reference = subprocess.run(
+        [sys.executable, "-m", "firebreak"] + args, cwd=ROOT, capture_output=True
+    )
+    assert reference.returncode == 0
+    assert _normalize_newlines(result.stdout.decode("utf-8")) == (
+        _normalize_newlines(reference.stdout.decode("utf-8"))
+    )
+
+
+def test_blood_cli_xdp_program_equals_form_matches_python(blood_exe):
+    args = [
+        "xdp-program",
+        "--map-fd=7",
+        "--map-slots=64",
+        "--generation=9",
+        "--json",
+    ]
+    blood_result = subprocess.run(
+        [str(blood_exe)] + args, cwd=ROOT, capture_output=True
+    )
+    assert blood_result.returncode == 0, blood_result.stderr.decode(
+        "utf-8", errors="replace"
+    )
+    reference = subprocess.run(
+        [sys.executable, "-m", "firebreak"] + args, cwd=ROOT, capture_output=True
+    )
+    assert reference.returncode == 0
+    assert _normalize_newlines(blood_result.stdout.decode("utf-8")) == (
+        _normalize_newlines(reference.stdout.decode("utf-8"))
+    )
+
+
+@pytest.mark.parametrize("json_output", [False, True], ids=["text", "json"])
+def test_blood_cli_xdp_program_output_file_matches_python(
+    json_output, tmp_path, blood_exe
+):
+    expected = (FIXTURES / "xdp-program.bpf").read_bytes()
+    outputs = {}
+    for label, prefix in (
+        ("blood", [str(blood_exe)]),
+        ("python", [sys.executable, "-m", "firebreak"]),
+    ):
+        out_path = tmp_path / f"{label}.bpf"
+        args = [
+            "xdp-program",
+            "--map-fd",
+            "3",
+            "--map-slots",
+            "8",
+            "--generation",
+            "2",
+            "--output",
+            str(out_path),
+        ]
+        if json_output:
+            args.append("--json")
+        result = subprocess.run(prefix + args, cwd=ROOT, capture_output=True)
+        assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+        assert out_path.read_bytes() == expected
+        text = _normalize_newlines(result.stdout.decode("utf-8"))
+        text = text.replace(str(out_path).replace("\\", "\\\\"), "<out>")
+        text = text.replace(str(out_path), "<out>")
+        outputs[label] = text
+    assert outputs["blood"] == outputs["python"]
+    if json_output:
+        assert '"output": "<out>"' in outputs["blood"]
+    else:
+        assert "Program written to" in outputs["blood"]
+
+
+def test_blood_cli_xdp_program_errors_match_python(blood_exe, tmp_path):
+    cases = [
+        ["--map-slots", "3"],
+        ["--map-slots", "0"],
+        ["--map-slots", "-3"],
+        ["--map-fd", "-1"],
+        ["--map-fd", "2147483648"],
+        ["--map-fd", "abc"],
+        ["--generation", "-1"],
+        ["--generation", "2147483648"],
+        ["--map-fd"],
+        ["--output"],
+        ["--bogus"],
+    ]
+    for case in cases:
+        args = ["xdp-program"] + case
+        blood_result = subprocess.run(
+            [str(blood_exe)] + args, cwd=ROOT, capture_output=True
+        )
+        reference = subprocess.run(
+            [sys.executable, "-m", "firebreak"] + args, cwd=ROOT, capture_output=True
+        )
+        assert blood_result.returncode == reference.returncode == 2, case
+        assert blood_result.stdout == reference.stdout == b"", case
+        assert blood_result.stderr != b"", case
+        ref_lines = (
+            reference.stderr.decode("utf-8", errors="replace").strip().splitlines()
+        )
+        reason = ref_lines[-1].split("error: ", 1)[-1]
+        if reason.startswith("argument "):
+            reason = reason.split(": ", 1)[1]
+        if "unrecognized arguments" not in reason:
+            assert reason in blood_result.stderr.decode(
+                "utf-8", errors="replace"
+            ), (case, reason)
+    bad_out = tmp_path / "missing-dir" / "x.bpf"
+    args = ["xdp-program", "--output", str(bad_out)]
+    blood_result = subprocess.run(
+        [str(blood_exe)] + args, cwd=ROOT, capture_output=True
+    )
+    reference = subprocess.run(
+        [sys.executable, "-m", "firebreak"] + args, cwd=ROOT, capture_output=True
+    )
+    assert blood_result.returncode == reference.returncode == 1
+    assert blood_result.stdout == b""
+    assert "cannot write program file" in blood_result.stderr.decode(
+        "utf-8", errors="replace"
+    )

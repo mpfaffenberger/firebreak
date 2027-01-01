@@ -1,0 +1,222 @@
+namespace firebreak
+
+fn xp_test_err_packed(data: Vec<u8>) -> str {
+    let err: str = try {
+        let _: BpfInstruction = unpack_instruction(data.view_of())?
+        ""
+    } catch {
+        XdpProgramError { msg } => msg,
+    }
+    err
+}
+
+fn xp_test_err_asm(source: str) -> str {
+    let err: str = try {
+        let _: Vec<BpfInstruction> = assemble_bpf(source)?
+        ""
+    } catch {
+        XdpProgramError { msg } => msg,
+    }
+    err
+}
+
+fn xp_test_err_build(map_fd: u64, map_slots: u64, generation: u64) -> str {
+    let err: str = try {
+        let _: XdpVerdictProgram = build_verdict_program(map_fd, map_slots, generation)?
+        ""
+    } catch {
+        XdpProgramError { msg } => msg,
+    }
+    err
+}
+
+test "xdp-program: instruction model validation and pack layout" {
+    let mov: BpfInstruction = xp_insn(0xB7i64, 1i64, 0i64, 0i64, 2i64)?
+    assert std.enc.hex_str(std.Vec.view_of(pack_instruction(mov))) == "b701000002000000"
+    let loaded: BpfInstruction = unpack_instruction(pack_instruction(mov).view_of())?
+    assert loaded.code == 0xB7u64
+    assert loaded.dst == 1u64
+    assert loaded.src == 0u64
+    assert loaded.off == 0i64
+    assert loaded.imm == 2i64
+    let store: BpfInstruction = xp_insn(0x63i64, 10i64, 2i64, -4i64, 0i64)?
+    assert std.enc.hex_str(std.Vec.view_of(pack_instruction(store))) == "632afcff00000000"
+    let ld_map: BpfInstruction = xp_insn(0x18i64, 3i64, 1i64, 0i64, 7i64)?
+    assert std.enc.hex_str(std.Vec.view_of(pack_instruction(ld_map))) == "1813000007000000"
+    let back: BpfInstruction = unpack_instruction(pack_instruction(store).view_of())?
+    assert back.dst == 10u64
+    assert back.src == 2u64
+    assert back.off == -4i64
+    let code_err: str = try {
+        let _: BpfInstruction = xp_insn(256i64, 0i64, 0i64, 0i64, 0i64)?
+        ""
+    } catch {
+        XdpProgramError { msg } => msg,
+    }
+    assert code_err == "code must be a byte, got 256"
+    let dst_err: str = try {
+        let _: BpfInstruction = xp_insn(0i64, 16i64, 0i64, 0i64, 0i64)?
+        ""
+    } catch {
+        XdpProgramError { msg } => msg,
+    }
+    assert dst_err == "dst must be a register 0..15, got 16"
+    let src_err: str = try {
+        let _: BpfInstruction = xp_insn(0i64, 0i64, 16i64, 0i64, 0i64)?
+        ""
+    } catch {
+        XdpProgramError { msg } => msg,
+    }
+    assert src_err == "src must be a register 0..15, got 16"
+    let off_err: str = try {
+        let _: BpfInstruction = xp_insn(0i64, 0i64, 0i64, 40000i64, 0i64)?
+        ""
+    } catch {
+        XdpProgramError { msg } => msg,
+    }
+    assert off_err == "off must fit in a signed 16-bit field, got 40000"
+    let imm_err: str = try {
+        let _: BpfInstruction = xp_insn(0i64, 0i64, 0i64, 0i64, 4294967296i64)?
+        ""
+    } catch {
+        XdpProgramError { msg } => msg,
+    }
+    assert imm_err == "imm must fit in a signed 32-bit field, got 4294967296"
+}
+
+test "xdp-program: program pack and unpack roundtrip" {
+    let program: Vec<BpfInstruction> = assemble_bpf("mov64 r1, 2\nexit\n")?
+    let raw: Vec<u8> = pack_program(program)?
+    assert raw.len() == 16u64
+    let decoded: Vec<BpfInstruction> = unpack_program(raw.view_of())?
+    assert decoded.len() == 2u64
+    assert decoded[0u64].code == 0xB7u64
+    assert decoded[0u64].imm == 2i64
+    assert decoded[1u64].code == 0x95u64
+    let empty_err: str = xp_test_err_packed(raw[0u64..7u64].to_vec())
+    assert empty_err == "instruction must be 8 bytes, got 7"
+    let short_prog: Vec<u8> = raw[0u64..15u64].to_vec()
+    let short_err: str = try {
+        let _: Vec<BpfInstruction> = unpack_program(short_prog.view_of())?
+        ""
+    } catch {
+        XdpProgramError { msg } => msg,
+    }
+    assert short_err == "program length 15 is not a multiple of 8 bytes per instruction"
+    let none: Vec<BpfInstruction> = []
+    let none_err: str = try {
+        let _: Vec<u8> = pack_program(none)?
+        ""
+    } catch {
+        XdpProgramError { msg } => msg,
+    }
+    assert none_err == "program must contain at least one instruction"
+}
+
+test "xdp-program: assembler and disassembler coverage" {
+    let source: str = "mov64 r1, 0x10\nadd32 r2, r3\nneg64 r4\njeq r1, r2, done\nld_map r1, 7\nstxw [r10-4], r2\nstw [r1+0x10], 258\ncmp: ja cmp\ndone:\ncall map_lookup\ncall 9\nexit\n"
+    let insns: Vec<BpfInstruction> = assemble_bpf(source)?
+    assert insns.len() == 12u64
+    let lines: Vec<str> = disassemble_bpf(insns)?
+    assert lines.len() == 11u64
+    assert lines[0u64] == "0000: mov64 r1, 16"
+    assert lines[1u64] == "0001: add32 r2, r3"
+    assert lines[2u64] == "0002: neg64 r4"
+    assert lines[3u64] == "0003: jeq r1, r2, 0009"
+    assert lines[4u64] == "0004: ld_map r1, 7"
+    assert lines[5u64] == "0006: stxw [r10-4], r2"
+    assert lines[6u64] == "0007: stw [r1+16], 258"
+    assert lines[7u64] == "0008: ja 0008"
+    assert lines[8u64] == "0009: call map_lookup"
+    assert lines[9u64] == "0010: call 9"
+    assert lines[10u64] == "0011: exit"
+    let commented: Vec<BpfInstruction> = assemble_bpf("; header comment\nmov64 r1, 1 ; inline\n# hash comment\nexit # tail\n")?
+    assert commented.len() == 2u64
+    let upper: Vec<BpfInstruction> = assemble_bpf("MOV64 r1, 1\nEXIT\n")?
+    assert upper.len() == 2u64
+    assert upper[0u64].code == 0xB7u64
+}
+
+test "xdp-program: assembler validation errors" {
+    assert xp_test_err_asm("bogus r1") == "line 1: unknown mnemonic 'bogus'"
+    assert xp_test_err_asm("mov64 r1") == "line 1: mov64 expects 2 operand(s), got 1"
+    assert xp_test_err_asm("mov64 r11, 1") == "line 1: invalid register 'r11'"
+    assert xp_test_err_asm("mov64 r1, 1.5") == "line 1: invalid immediate '1.5'"
+    assert xp_test_err_asm("ldxw r1, [r11]") == "line 1: invalid memory operand '[r11]'"
+    assert xp_test_err_asm("jeq r1, 0, bad-label") == "line 1: invalid jump label 'bad-label'"
+    assert xp_test_err_asm("ja missing") == "unknown label 'missing'"
+    assert xp_test_err_asm("mov64 r1, 1\nmov64 r1, 2\nend: exit\nend: exit") == "line 4: duplicate label 'end'"
+    assert xp_test_err_asm("ld_map r1, -1") == "line 1: map_fd must be non-negative, got -1"
+    assert xp_test_err_asm("add64 r1, 4294967296") == "line 1: imm must fit in a signed 32-bit field, got 4294967296"
+    assert xp_test_err_asm("\n   \n") == "program must contain at least one instruction"
+}
+
+test "xdp-program: disassembler edge cases" {
+    let lddw_first: BpfInstruction = xp_insn(0x18i64, 1i64, 0i64, 0i64, 0x5678i64)?
+    let lddw: Vec<BpfInstruction> = [lddw_first, xp_insn(0i64, 0i64, 0i64, 0i64, 0i64)?]
+    let lines: Vec<str> = disassemble_bpf(lddw)?
+    assert lines.len() == 1u64
+    assert lines[0u64] == "0000: lddw r1, 22136"
+    let truncated: Vec<BpfInstruction> = [xp_insn(0x18i64, 1i64, 0i64, 0i64, 0i64)?]
+    assert disassemble_bpf(truncated)?[0u64] == "0000: unknown 0x18 (truncated ldimm64)"
+    let unknown: Vec<BpfInstruction> = [xp_insn(0x06i64, 1i64, 2i64, 3i64, 4i64)?]
+    assert disassemble_bpf(unknown)?[0u64] == "0000: unknown 0x06 dst=1 src=2 off=3 imm=4"
+    let empty: Vec<BpfInstruction> = []
+    let err: str = try {
+        let _: Vec<str> = disassemble_bpf(empty)?
+        ""
+    } catch {
+        XdpProgramError { msg } => msg,
+    }
+    assert err == "program must contain at least one instruction"
+    let more: Vec<BpfInstruction> = assemble_bpf("neg32 r1\narsh32 r2, 3\njslt r1, r2, end\nldxb r1, [r2]\nstb [r1], 7\nstxdw [r1-8], r2\nadd64 r1, -1\nend:\nexit\n")?
+    let more_lines: Vec<str> = disassemble_bpf(more)?
+    assert more_lines[0u64] == "0000: neg32 r1"
+    assert more_lines[1u64] == "0001: arsh32 r2, 3"
+    assert more_lines[2u64] == "0002: jslt r1, r2, 0007"
+    assert more_lines[3u64] == "0003: ldxb r1, [r2]"
+    assert more_lines[4u64] == "0004: stb [r1], 7"
+    assert more_lines[5u64] == "0005: stxdw [r1-8], r2"
+    assert more_lines[6u64] == "0006: add64 r1, -1"
+    assert more_lines[7u64] == "0007: exit"
+}
+
+test "xdp-program: verdict program build and validation" {
+    let program: XdpVerdictProgram = build_verdict_program(7u64, 64u64, 9u64)?
+    assert program.instructions.len() == 23u64
+    assert xp_slot_mask(program) == 63u64
+    assert xp_program_size(program) == 184u64
+    assert program.value_size == 16u64
+    let lines: Vec<str> = disassemble_bpf(program.instructions)?
+    assert lines.len() == 22u64
+    assert lines[0u64] == "0000: jeq r1, 0, 0019"
+    assert lines[21u64] == "0022: exit"
+    let bytes: Vec<u8> = xp_program_bytes(program)?
+    assert bytes.len() == 184u64
+    assert std.enc.hex_str(std.Vec.view_of(bytes))[0u64..16u64] == "1501120000000000"
+    assert xp_test_err_build(0u64, 3u64, 0u64) == "map_slots must be a power of two, got 3"
+    assert xp_test_err_build(0u64, 0u64, 0u64) == "map_slots must be a power of two, got 0"
+    assert xp_test_err_build(2147483648u64, 256u64, 0u64) == "map_fd must fit in the signed 32-bit map-fd immediate, got 2147483648"
+    assert xp_test_err_build(0u64, 256u64, 2147483648u64) == "generation must fit in the signed 32-bit mov immediate, got 2147483648"
+    let single: XdpVerdictProgram = build_verdict_program(0u64, 1u64, 0u64)?
+    assert xp_slot_mask(single) == 0u64
+}
+
+test "xdp-program: text and json document rendering" {
+    let program: XdpVerdictProgram = build_verdict_program(7u64, 64u64, 9u64)?
+    let none: Option<str> = .None
+    let text: str = format_xdp_program_text(program, none)?
+    assert text.starts_with("XDP verdict program: 23 instructions, 184 bytes\n  map_fd: 7\n  map_slots: 64 (slot mask 0x3f)\n  generation: 9\n  value_size: 16 bytes\nDisassembly:\n  0000: jeq r1, 0, 0019\n")
+    assert text.ends_with("  0022: exit\n")
+    assert !text.contains("Program written to")
+    let out_name: Option<str> = .Some("prog.bpf")
+    let text_out: str = format_xdp_program_text(program, out_name)?
+    assert text_out.contains("\nProgram written to prog.bpf (184 bytes)\n")
+    let json_doc: str = render_xdp_program_json(program, none)?
+    assert json_doc.starts_with("{\n  \"map_fd\": 7,\n  \"map_slots\": 64,\n  \"slot_mask\": 63,\n  \"generation\": 9,\n  \"value_size\": 16,\n  \"insn_count\": 23,\n  \"program_size\": 184,\n  \"program_hex\": \"15011200000000006116080000000000")
+    assert json_doc.contains("\"disassembly\": [\n    \"0000: jeq r1, 0, 0019\",\n")
+    assert json_doc.ends_with("  ]\n}\n")
+    assert !json_doc.contains("\"output\"")
+    let json_out: str = render_xdp_program_json(program, out_name)?
+    assert json_out.contains(",\n  \"output\": \"prog.bpf\"\n}\n")
+}

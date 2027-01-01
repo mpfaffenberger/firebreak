@@ -16,6 +16,12 @@ once a Linux host runs them. The placeholder map fd in those bytes is
 replaced with the real `BPF_MAP_CREATE` fd by the end-to-end loader in
 [xdp-load.md](xdp-load.md) (`firebreak.xdpload` / `firebreak xdp-load`).
 
+The instruction codecs, assembler/disassembler, verdict program builder and the
+`firebreak xdp-program` CLI (text, `--json` and `--output`) are ported to Blood
+(`blood/xdpprogram.blood`, `firebreak xdp-program`); the in-process interpreter,
+verdict value codecs and the `xdp-verify`/`xdp-load`/`bpf-exec` wiring remain
+Python-only for now.
+
 ## Verdict map value
 
 `XdpVerdictEntry` is encoded as a 16-byte little-endian value
