@@ -1,0 +1,712 @@
+namespace firebreak
+
+/// Raised when an AF_XDP ring buffer view value or poll codec is invalid,
+/// mirroring the `firebreak.xdpabi.XdpRingBuffer` / `firebreak.xdpio`
+/// ValueError messages.
+pub struct XdpRingError {
+    pub msg: str
+}
+
+// Linux poll() event bits (bits/poll.h) and the AF_XDP wakeup kick flag.
+pub const POLLIN: u64 = 1u64
+pub const POLLOUT: u64 = 4u64
+pub const POLLERR: u64 = 8u64
+pub const POLLHUP: u64 = 16u64
+pub const POLLNVAL: u64 = 32u64
+pub const POLL_EVENT_MASK: u64 = 5u64
+pub const MSG_DONTWAIT: u64 = 64u64
+pub const XDP_POLLFD_SIZE: u64 = 8u64
+
+/// Result of `peek(max_count)`: the cached consumer start and entry count.
+@derive(Copy, Eq)
+pub struct XdpRingPeek {
+    pub start: u64
+    pub count: u64
+}
+
+/// Byte-level view of one kernel-mapped AF_XDP ring region. Ports
+/// `firebreak.xdpabi.XdpRingBuffer`: `desc` rings hold 16-byte `xdp_desc`
+/// entries, `addr` rings hold 8-byte UMEM chunk addresses, and the le32
+/// producer/consumer counters, optional ring flags and entry slots are read
+/// and written in place at the `XDP_MMAP_OFFSETS` byte offsets. The single
+/// owner wraps the ring mapping buffer; the counter setters simulate the
+/// opposite side of the ring advancing a counter.
+pub struct XdpRingBuffer {
+    pub name: str
+    pub kind: str
+    pub entries: u64
+    pub offsets: XdpRingOffset
+    pub entry_size: u64
+    pub mask: u64
+    pub reserve_failures: u64
+    pub entries_produced: u64
+    pub entries_consumed: u64
+    cached_consumer: u64
+    pending_write: Option<u64>
+    pending_start: u64
+    buffer: Vec<u8>
+}
+
+fn xrb_zero_buffer(size: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < size {
+        out.push(0u8)
+        i += 1u64
+    }
+    out
+}
+
+fn xrb_read_u16(data: [u8], at: u64) -> u64 {
+    let lo: u64 = data[at].to_u64()
+    let hi: u64 = data[at + 1u64].to_u64()
+    lo | (hi << 8u64)
+}
+
+fn xrb_read_u32(data: [u8], at: u64) -> u64 {
+    let b0: u64 = data[at].to_u64()
+    let b1: u64 = data[at + 1u64].to_u64()
+    let b2: u64 = data[at + 2u64].to_u64()
+    let b3: u64 = data[at + 3u64].to_u64()
+    b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64)
+}
+
+fn xrb_read_u64(data: [u8], at: u64) -> u64 {
+    let lo: u64 = xrb_read_u32(data, at)
+    let hi: u64 = xrb_read_u32(data, at + 4u64)
+    lo | (hi << 32u64)
+}
+
+fn xrb_write_u32(mut ring: XdpRingBuffer, at: u64, value: u64) {
+    ring.buffer[at] = (value & 255u64).to_u8()
+    ring.buffer[at + 1u64] = ((value >> 8u64) & 255u64).to_u8()
+    ring.buffer[at + 2u64] = ((value >> 16u64) & 255u64).to_u8()
+    ring.buffer[at + 3u64] = ((value >> 24u64) & 255u64).to_u8()
+}
+
+fn xrb_write_u64(mut ring: XdpRingBuffer, at: u64, value: u64) {
+    xrb_write_u32(mut ring, at, value & 4294967295u64)
+    xrb_write_u32(mut ring, at + 4u64, (value >> 32u64) & 4294967295u64)
+}
+
+fn xrb_check_offset(
+    label: str,
+    offset: u64,
+    size: u64,
+    name: str,
+) -> bool fails { XdpRingError } {
+    if offset + 4u64 > size {
+        fail XdpRingError {
+            msg: "${name}: ${label} offset ${offset} is outside the ${size}-byte buffer"
+        }
+    }
+    true
+}
+
+/// Create a ring buffer view over `buffer`. Fails with `XdpRingError`
+/// messages that mirror `firebreak.xdpabi.XdpRingBuffer.__init__`.
+pub fn xdp_ring_buffer_new(
+    buffer: Vec<u8>,
+    entries: u64,
+    offsets: XdpRingOffset,
+    kind: str,
+    name: str,
+) -> XdpRingBuffer fails { XdpRingError } {
+    if kind != "desc" && kind != "addr" {
+        fail XdpRingError {
+            msg: "ring kind must be one of ['addr', 'desc'], got '${kind}'"
+        }
+    }
+    if entries >= 4294967296u64 {
+        fail XdpRingError {
+            msg: "${name} entries must fit in 32 bits, got ${entries}"
+        }
+    }
+    if entries < 1u64 || (entries & (entries - 1u64)) != 0u64 {
+        fail XdpRingError {
+            msg: "${name} entries must be a power of two, got ${entries}"
+        }
+    }
+    let entry_size: u64 = 16u64
+    if kind == "addr" {
+        entry_size = 8u64
+    }
+    let size: u64 = buffer.len()
+    let required: u64 = offsets.desc + entries * entry_size
+    if size < required {
+        fail XdpRingError {
+            msg: "${name}: ${size}-byte buffer is too small for ${entries} ${entry_size}-byte entries at desc offset ${offsets.desc} (need ${required} bytes)"
+        }
+    }
+    let _: bool = xrb_check_offset("producer", offsets.producer, size, name)?
+    let _: bool = xrb_check_offset("consumer", offsets.consumer, size, name)?
+    if offsets.flags is .Some(f) {
+        let _: bool = xrb_check_offset("flags", f, size, name)?
+    }
+    let cached: u64 = xrb_read_u32(buffer, offsets.consumer)
+    let pending: Option<u64> = .None
+    XdpRingBuffer {
+        name: name.clone(),
+        kind: kind.clone(),
+        entries: entries,
+        offsets: offsets,
+        entry_size: entry_size,
+        mask: entries - 1u64,
+        reserve_failures: 0u64,
+        entries_produced: 0u64,
+        entries_consumed: 0u64,
+        cached_consumer: cached,
+        pending_write: pending,
+        pending_start: 0u64,
+        buffer: buffer.clone(),
+    }
+}
+
+/// Zero-filled ring mapping buffer of `size` bytes (test helper).
+pub fn xdp_ring_buffer_zero(size: u64) -> Vec<u8> {
+    xrb_zero_buffer(size)
+}
+
+pub fn xdp_ring_buffer_producer(mut ring: XdpRingBuffer) -> u64 {
+    xrb_read_u32(ring.buffer, ring.offsets.producer)
+}
+
+pub fn xdp_ring_buffer_consumer(mut ring: XdpRingBuffer) -> u64 {
+    xrb_read_u32(ring.buffer, ring.offsets.consumer)
+}
+
+pub fn xdp_ring_buffer_set_producer(
+    mut ring: XdpRingBuffer,
+    value: u64,
+) -> bool fails { XdpRingError } {
+    if value >= 4294967296u64 {
+        fail XdpRingError {
+            msg: "${ring.name} producer must fit in 32 bits, got ${value}"
+        }
+    }
+    if ring.pending_write is .Some(_p) {
+        fail XdpRingError {
+            msg: "${ring.name}: publish the outstanding reservation before changing the producer counter"
+        }
+    }
+    xrb_write_u32(mut ring, ring.offsets.producer, value)
+    true
+}
+
+pub fn xdp_ring_buffer_set_consumer(
+    mut ring: XdpRingBuffer,
+    value: u64,
+) -> bool fails { XdpRingError } {
+    if value >= 4294967296u64 {
+        fail XdpRingError {
+            msg: "${ring.name} consumer must fit in 32 bits, got ${value}"
+        }
+    }
+    xrb_write_u32(mut ring, ring.offsets.consumer, value)
+    ring.cached_consumer = value
+    true
+}
+
+fn xrb_sync_cached_consumer(mut ring: XdpRingBuffer) {
+    let stored: u64 = xrb_read_u32(ring.buffer, ring.offsets.consumer)
+    let ahead: u64 = (ring.cached_consumer + 4294967296u64 - stored) & 4294967295u64
+    if ahead > ring.entries {
+        ring.cached_consumer = stored
+    }
+}
+
+fn xrb_published(mut ring: XdpRingBuffer, start: u64) -> u64 fails { XdpRingError } {
+    let producer: u64 = xrb_read_u32(ring.buffer, ring.offsets.producer)
+    let published: u64 = (producer + 4294967296u64 - start) & 4294967295u64
+    if published > ring.entries {
+        fail XdpRingError {
+            msg: "${ring.name}: producer ${producer} is more than ${ring.entries} entries ahead of ${start}"
+        }
+    }
+    published
+}
+
+fn xrb_occupancy(mut ring: XdpRingBuffer) -> u64 fails { XdpRingError } {
+    let consumer: u64 = xrb_read_u32(ring.buffer, ring.offsets.consumer)
+    xrb_published(mut ring, consumer)?
+}
+
+pub fn xdp_ring_buffer_occupied(mut ring: XdpRingBuffer) -> u64 fails { XdpRingError } {
+    xrb_occupancy(mut ring)?
+}
+
+pub fn xdp_ring_buffer_free(mut ring: XdpRingBuffer) -> u64 fails { XdpRingError } {
+    let occupied: u64 = xrb_occupancy(mut ring)?
+    let pending: u64 = 0u64
+    if ring.pending_write is .Some(count) {
+        pending = count
+    }
+    ring.entries - occupied - pending
+}
+
+pub fn xdp_ring_buffer_available(mut ring: XdpRingBuffer) -> u64 fails { XdpRingError } {
+    xrb_sync_cached_consumer(mut ring)
+    let cached: u64 = ring.cached_consumer
+    xrb_published(mut ring, cached)?
+}
+
+pub fn xdp_ring_buffer_reserve(
+    mut ring: XdpRingBuffer,
+    count: u64,
+) -> Option<u64> fails { XdpRingError } {
+    if count >= 4294967296u64 {
+        fail XdpRingError {
+            msg: "count must fit in 32 bits, got ${count}"
+        }
+    }
+    if count < 1u64 {
+        fail XdpRingError {
+            msg: "count must be at least 1, got ${count}"
+        }
+    }
+    if ring.pending_write is .Some(_p) {
+        fail XdpRingError {
+            msg: "${ring.name}: publish the outstanding reservation before reserving again"
+        }
+    }
+    let free: u64 = xdp_ring_buffer_free(mut ring)?
+    if count > free {
+        ring.reserve_failures = ring.reserve_failures + 1u64
+        return .None
+    }
+    let start: u64 = xrb_read_u32(ring.buffer, ring.offsets.producer)
+    ring.pending_write = .Some(count)
+    ring.pending_start = start
+    .Some(start)
+}
+
+fn xrb_check_write(
+    mut ring: XdpRingBuffer,
+    start: u64,
+    count: u64,
+) -> bool fails { XdpRingError } {
+    if ring.pending_write is .None {
+        fail XdpRingError {
+            msg: "${ring.name}: write requires an outstanding reservation"
+        }
+    }
+    let pending: u64 = 0u64
+    if ring.pending_write is .Some(n) {
+        pending = n
+    }
+    if start != ring.pending_start || count != pending {
+        fail XdpRingError {
+            msg: "${ring.name}: write must fill reserved start ${ring.pending_start} with ${pending} entries, got start ${start} and ${count} entries"
+        }
+    }
+    true
+}
+
+pub fn xdp_ring_buffer_write_descs(
+    mut ring: XdpRingBuffer,
+    start: u64,
+    descs: Vec<XdpDesc>,
+) -> bool fails { XdpRingError } {
+    if ring.kind != "desc" {
+        fail XdpRingError {
+            msg: "${ring.name}: addr ring cannot hold xdp_desc entries"
+        }
+    }
+    let count: u64 = descs.len()
+    let _: bool = xrb_check_write(mut ring, start, count)?
+    let base: u64 = ring.offsets.desc
+    for i in 0..count {
+        let desc: XdpDesc = descs[i]
+        if desc.length >= 4294967296u64 {
+            fail XdpRingError {
+                msg: "xdp_desc.length must fit in 32 bits, got ${desc.length}"
+            }
+        }
+        if desc.options >= 4294967296u64 {
+            fail XdpRingError {
+                msg: "xdp_desc.options must fit in 32 bits, got ${desc.options}"
+            }
+        }
+        let slot: u64 = (start + i) & ring.mask
+        let offset: u64 = base + slot * ring.entry_size
+        xrb_write_u64(mut ring, offset, desc.addr)
+        xrb_write_u32(mut ring, offset + 8u64, desc.length)
+        xrb_write_u32(mut ring, offset + 12u64, desc.options)
+    }
+    true
+}
+
+pub fn xdp_ring_buffer_write_addrs(
+    mut ring: XdpRingBuffer,
+    start: u64,
+    addrs: Vec<u64>,
+) -> bool fails { XdpRingError } {
+    if ring.kind != "addr" {
+        fail XdpRingError {
+            msg: "${ring.name}: desc ring cannot hold UMEM addresses"
+        }
+    }
+    let count: u64 = addrs.len()
+    let _: bool = xrb_check_write(mut ring, start, count)?
+    let base: u64 = ring.offsets.desc
+    for i in 0..count {
+        let addr: u64 = addrs[i]
+        let slot: u64 = (start + i) & ring.mask
+        let offset: u64 = base + slot * ring.entry_size
+        xrb_write_u64(mut ring, offset, addr)
+    }
+    true
+}
+
+pub fn xdp_ring_buffer_submit(
+    mut ring: XdpRingBuffer,
+    count: u64,
+) -> bool fails { XdpRingError } {
+    if ring.pending_write is .None {
+        fail XdpRingError {
+            msg: "${ring.name}: no outstanding reservation to submit"
+        }
+    }
+    let pending: u64 = 0u64
+    if ring.pending_write is .Some(n) {
+        pending = n
+    }
+    if count != pending {
+        fail XdpRingError {
+            msg: "${ring.name}: submit must publish the ${pending} reserved entries, got ${count}"
+        }
+    }
+    let producer: u64 = xrb_read_u32(ring.buffer, ring.offsets.producer)
+    let new_producer: u64 = (producer + count) & 4294967295u64
+    xrb_write_u32(mut ring, ring.offsets.producer, new_producer)
+    ring.entries_produced = ring.entries_produced + count
+    ring.pending_write = .None
+    ring.pending_start = 0u64
+    true
+}
+
+pub fn xdp_ring_buffer_peek(
+    mut ring: XdpRingBuffer,
+    max_count: u64,
+) -> XdpRingPeek fails { XdpRingError } {
+    if max_count >= 4294967296u64 {
+        fail XdpRingError {
+            msg: "max_count must fit in 32 bits, got ${max_count}"
+        }
+    }
+    if max_count < 1u64 {
+        fail XdpRingError {
+            msg: "max_count must be at least 1, got ${max_count}"
+        }
+    }
+    xrb_sync_cached_consumer(mut ring)
+    let start: u64 = ring.cached_consumer
+    let available: u64 = xrb_published(mut ring, start)?
+    let count: u64 = available
+    if max_count < count {
+        count = max_count
+    }
+    ring.cached_consumer = (start + count) & 4294967295u64
+    XdpRingPeek { start: start, count: count }
+}
+
+fn xrb_check_read(
+    mut ring: XdpRingBuffer,
+    start: u64,
+    count: u64,
+    kind: str,
+) -> bool fails { XdpRingError } {
+    if ring.kind != kind {
+        fail XdpRingError {
+            msg: "${ring.name}: ring entries are ${ring.kind}, not ${kind}"
+        }
+    }
+    xrb_sync_cached_consumer(mut ring)
+    let consumer: u64 = xrb_read_u32(ring.buffer, ring.offsets.consumer)
+    let peeked: u64 = (ring.cached_consumer + 4294967296u64 - consumer) & 4294967295u64
+    let offset: u64 = (start + 4294967296u64 - consumer) & 4294967295u64
+    let out_of_range: bool = offset > peeked
+    if !out_of_range {
+        out_of_range = count > peeked - offset
+    }
+    if out_of_range {
+        fail XdpRingError {
+            msg: "${ring.name}: read [${start}, ${start + count}) is outside the peeked range starting at ${consumer} (${peeked} entries)"
+        }
+    }
+    true
+}
+
+pub fn xdp_ring_buffer_read_descs(
+    mut ring: XdpRingBuffer,
+    start: u64,
+    count: u64,
+) -> Vec<XdpDesc> fails { XdpRingError } {
+    let _: bool = xrb_check_read(mut ring, start, count, "desc")?
+    let out: Vec<XdpDesc> = []
+    let base: u64 = ring.offsets.desc
+    for i in 0..count {
+        let slot: u64 = (start + i) & ring.mask
+        let offset: u64 = base + slot * ring.entry_size
+        let addr: u64 = xrb_read_u64(ring.buffer, offset)
+        let length: u64 = xrb_read_u32(ring.buffer, offset + 8u64)
+        let options: u64 = xrb_read_u32(ring.buffer, offset + 12u64)
+        out.push(XdpDesc { addr: addr, length: length, options: options })
+    }
+    out
+}
+
+pub fn xdp_ring_buffer_read_addrs(
+    mut ring: XdpRingBuffer,
+    start: u64,
+    count: u64,
+) -> Vec<u64> fails { XdpRingError } {
+    let _: bool = xrb_check_read(mut ring, start, count, "addr")?
+    let out: Vec<u64> = []
+    let base: u64 = ring.offsets.desc
+    for i in 0..count {
+        let slot: u64 = (start + i) & ring.mask
+        let offset: u64 = base + slot * ring.entry_size
+        out.push(xrb_read_u64(ring.buffer, offset))
+    }
+    out
+}
+
+pub fn xdp_ring_buffer_release(
+    mut ring: XdpRingBuffer,
+    count: u64,
+) -> bool fails { XdpRingError } {
+    if count >= 4294967296u64 {
+        fail XdpRingError {
+            msg: "count must fit in 32 bits, got ${count}"
+        }
+    }
+    xrb_sync_cached_consumer(mut ring)
+    let consumer: u64 = xrb_read_u32(ring.buffer, ring.offsets.consumer)
+    let pending: u64 = (ring.cached_consumer + 4294967296u64 - consumer) & 4294967295u64
+    if count > pending {
+        fail XdpRingError {
+            msg: "${ring.name}: release ${count} exceeds ${pending} peeked entries"
+        }
+    }
+    let new_consumer: u64 = (consumer + count) & 4294967295u64
+    xrb_write_u32(mut ring, ring.offsets.consumer, new_consumer)
+    ring.entries_consumed = ring.entries_consumed + count
+    true
+}
+
+pub fn xdp_ring_buffer_flags(mut ring: XdpRingBuffer) -> Option<u64> {
+    let out: Option<u64> = .None
+    if ring.offsets.flags is .Some(f) {
+        out = .Some(xrb_read_u32(ring.buffer, f))
+    }
+    out
+}
+
+pub fn xdp_ring_buffer_set_flags(
+    mut ring: XdpRingBuffer,
+    value: u64,
+) -> bool fails { XdpRingError } {
+    if ring.offsets.flags is .None {
+        fail XdpRingError {
+            msg: "${ring.name}: this ring layout has no flags field (XDP_MMAP_OFFSETS v1)"
+        }
+    }
+    if value >= 4294967296u64 {
+        fail XdpRingError {
+            msg: "${ring.name} ring_flags must fit in 32 bits, got ${value}"
+        }
+    }
+    if ring.offsets.flags is .Some(f) {
+        xrb_write_u32(mut ring, f, value)
+    }
+    true
+}
+
+pub fn xdp_ring_buffer_needs_wakeup(mut ring: XdpRingBuffer) -> bool {
+    let flags: Option<u64> = xdp_ring_buffer_flags(mut ring)
+    if flags is .Some(f) {
+        return (f & XDP_RING_NEED_WAKEUP) != 0u64
+    }
+    false
+}
+
+/// Render the `stats()` fields of the Python ring view as one transcript
+/// line (used by the Blood tests against the Python oracle fixture).
+pub fn xdp_ring_buffer_stats_line(
+    mut ring: XdpRingBuffer,
+) -> str fails { XdpRingError } {
+    let producer: u64 = xrb_read_u32(ring.buffer, ring.offsets.producer)
+    let consumer: u64 = xrb_read_u32(ring.buffer, ring.offsets.consumer)
+    let occupied: u64 = xrb_occupancy(mut ring)?
+    let free: u64 = xdp_ring_buffer_free(mut ring)?
+    let available: u64 = xdp_ring_buffer_available(mut ring)?
+    let flags_text: str = "none"
+    if ring.offsets.flags is .Some(f) {
+        let flags: u64 = xrb_read_u32(ring.buffer, f)
+        flags_text = "${flags}"
+    }
+    "stats ${ring.name} ${ring.kind} entries=${ring.entries} producer=${producer} consumer=${consumer} occupied=${occupied} free=${free} available=${available} ring_flags=${flags_text} reserve_failures=${ring.reserve_failures} entries_produced=${ring.entries_produced} entries_consumed=${ring.entries_consumed}"
+}
+
+fn xrb_hex(value: u64) -> str {
+    let digits: str = xdp_hex_u64(value)
+    "0x${digits}"
+}
+
+fn xrb_join(parts: Vec<str>) -> str {
+    let out: str = ""
+    for i in 0..parts.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push(parts[i])
+    }
+    out
+}
+
+fn xrb_bool_text(value: bool) -> str {
+    let out: str = "false"
+    if value {
+        out = "true"
+    }
+    out
+}
+
+/// Encode one `struct pollfd` (8 bytes, little-endian).
+pub fn xdp_poll_pack(fd: u64, events: u64) -> Vec<u8> fails { XdpRingError } {
+    if fd > 2147483647u64 {
+        fail XdpRingError {
+            msg: "fd must be between 0 and 2147483647, got ${fd}"
+        }
+    }
+    if events > 65535u64 {
+        fail XdpRingError {
+            msg: "events must be between 0 and 65535, got ${events}"
+        }
+    }
+    let out: Vec<u8> = []
+    out.push((fd & 255u64).to_u8())
+    out.push(((fd >> 8u64) & 255u64).to_u8())
+    out.push(((fd >> 16u64) & 255u64).to_u8())
+    out.push(((fd >> 24u64) & 255u64).to_u8())
+    out.push((events & 255u64).to_u8())
+    out.push(((events >> 8u64) & 255u64).to_u8())
+    out.push(0u8)
+    out.push(0u8)
+    out
+}
+
+/// Decoded `struct pollfd` fields.
+@derive(Copy, Eq)
+pub struct XdpPollFd {
+    pub fd: u64
+    pub events: u64
+    pub revents: u64
+}
+
+/// Decode `(fd, events, revents)` from one `struct pollfd`.
+pub fn xdp_poll_unpack(data: [u8]) -> XdpPollFd fails { XdpRingError } {
+    let len: u64 = data.len()
+    if len < XDP_POLLFD_SIZE {
+        fail XdpRingError {
+            msg: "struct pollfd needs at least 8 bytes, got ${len}"
+        }
+    }
+    XdpPollFd {
+        fd: xrb_read_u32(data, 0u64),
+        events: xrb_read_u16(data, 4u64),
+        revents: xrb_read_u16(data, 6u64),
+    }
+}
+
+/// Symbolic names for a `poll()` event mask; unknown bits render as `0x..`.
+pub fn xdp_poll_flag_names(bits: u64) -> Vec<str> fails { XdpRingError } {
+    if bits > 65535u64 {
+        fail XdpRingError {
+            msg: "bits must be between 0 and 65535, got ${bits}"
+        }
+    }
+    let names: Vec<str> = []
+    if (bits & POLLIN) != 0u64 {
+        names.push("POLLIN")
+    }
+    if (bits & POLLOUT) != 0u64 {
+        names.push("POLLOUT")
+    }
+    if (bits & POLLERR) != 0u64 {
+        names.push("POLLERR")
+    }
+    if (bits & POLLHUP) != 0u64 {
+        names.push("POLLHUP")
+    }
+    if (bits & POLLNVAL) != 0u64 {
+        names.push("POLLNVAL")
+    }
+    let known: u64 = 61u64
+    let unknown: u64 = bits & (65535u64 ^ known)
+    if unknown != 0u64 {
+        let text: str = xrb_hex(unknown)
+        names.push(text)
+    }
+    names
+}
+
+/// Decoded result of one `poll()` call on the AF_XDP socket.
+@derive(Copy, Eq)
+pub struct XdpPollResult {
+    pub fd: u64
+    pub events: u64
+    pub revents: u64
+    pub timeout_ms: u64
+}
+
+pub fn xdp_poll_result_timed_out(r: XdpPollResult) -> bool {
+    r.revents == 0u64
+}
+
+pub fn xdp_poll_result_ready(r: XdpPollResult) -> bool {
+    r.revents != 0u64
+}
+
+pub fn xdp_poll_result_rx_ready(r: XdpPollResult) -> bool {
+    (r.revents & POLLIN) != 0u64
+}
+
+pub fn xdp_poll_result_tx_ready(r: XdpPollResult) -> bool {
+    (r.revents & POLLOUT) != 0u64
+}
+
+pub fn xdp_poll_result_error(r: XdpPollResult) -> bool {
+    (r.revents & POLLERR) != 0u64
+}
+
+pub fn xdp_poll_result_hangup(r: XdpPollResult) -> bool {
+    (r.revents & POLLHUP) != 0u64
+}
+
+pub fn xdp_poll_result_invalid(r: XdpPollResult) -> bool {
+    (r.revents & POLLNVAL) != 0u64
+}
+
+pub fn xdp_poll_result_flag_names(r: XdpPollResult) -> Vec<str> fails { XdpRingError } {
+    xdp_poll_flag_names(r.revents)?
+}
+
+/// Render one poll result as the transcript line the Python oracle emits.
+pub fn xdp_poll_result_line(r: XdpPollResult) -> str fails { XdpRingError } {
+    let event_parts: Vec<str> = xdp_poll_flag_names(r.events)?
+    let flag_parts: Vec<str> = xdp_poll_flag_names(r.revents)?
+    let event_names: str = xrb_join(event_parts)
+    let flag_names: str = xrb_join(flag_parts)
+    let events_hex: str = xrb_hex(r.events)
+    let revents_hex: str = xrb_hex(r.revents)
+    let timed_out: str = xrb_bool_text(xdp_poll_result_timed_out(r))
+    let ready: str = xrb_bool_text(xdp_poll_result_ready(r))
+    let rx_ready: str = xrb_bool_text(xdp_poll_result_rx_ready(r))
+    let tx_ready: str = xrb_bool_text(xdp_poll_result_tx_ready(r))
+    let err: str = xrb_bool_text(xdp_poll_result_error(r))
+    let hangup: str = xrb_bool_text(xdp_poll_result_hangup(r))
+    let invalid: str = xrb_bool_text(xdp_poll_result_invalid(r))
+    "poll fd=${r.fd} events=${events_hex}[${event_names}] revents=${revents_hex}[${flag_names}] timeout_ms=${r.timeout_ms} timed_out=${timed_out} ready=${ready} rx_ready=${rx_ready} tx_ready=${tx_ready} error=${err} hangup=${hangup} invalid=${invalid}"
+}
