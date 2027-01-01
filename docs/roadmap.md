@@ -317,6 +317,9 @@ follow-ups.
 - [x] `stream-scan --dashboard` / `--otlp-file` telemetry exports
       (`blood/telemetry.blood`, Python-oracle parity fixtures and in-memory
       Blood tests).
+- [x] `scan --engine` / `--batch-size` / `--threads` CLI option surface
+      (CPU parity, `--engine gpu` out-of-scope error) in `blood/main.blood`
+      with `tests/test_blood_scan_gpu_options.py` parity tests.
 - [ ] `scan --engine gpu`, `--serve` / `--otlp-endpoint` exporter modes.
 - [x] `nat --prometheus` / `--dashboard` / `--otlp-file` telemetry exports
       (`blood/telemetry.blood`, Python-oracle parity fixtures and in-memory

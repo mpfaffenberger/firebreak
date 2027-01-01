@@ -1,0 +1,154 @@
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+
+import pytest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+BLOOD_DIR = ROOT / "blood"
+SAMPLE = "blood/fixtures/scan-sample.pcap"
+SIGNATURES = "blood/fixtures/signatures.yaml"
+
+
+def _normalize_newlines(text: str) -> str:
+    return text.replace("\r\n", "\n")
+
+
+def _run_scan(cmd, extra):
+    return subprocess.run(
+        cmd + ["scan"] + extra, cwd=ROOT, capture_output=True
+    )
+
+
+@pytest.fixture(scope="module")
+def blood_bin():
+    blood = os.environ.get("BLOOD_BIN") or shutil.which("blood")
+    if not blood:
+        pytest.skip(
+            "Blood toolchain not installed (set BLOOD_BIN or put blood on PATH)"
+        )
+    return blood
+
+
+@pytest.fixture(scope="module")
+def blood_exe(blood_bin, tmp_path_factory):
+    suffix = ".exe" if os.name == "nt" else ""
+    out = tmp_path_factory.mktemp("blood-scan-options-bin") / (
+        "firebreak-blood" + suffix
+    )
+    result = subprocess.run(
+        [blood_bin, "build", "firebreak.main", "-o", str(out)],
+        cwd=BLOOD_DIR,
+        capture_output=True,
+    )
+    if result.returncode != 0:
+        pytest.fail(
+            "blood build failed:\n"
+            + result.stdout.decode("utf-8", errors="replace")
+            + result.stderr.decode("utf-8", errors="replace")
+        )
+    return out
+
+
+@pytest.fixture(scope="module")
+def signatures_file(tmp_path_factory):
+    if (ROOT / SIGNATURES).exists():
+        return SIGNATURES
+    pytest.skip("signature fixture missing")
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        [
+            "--signatures",
+            SIGNATURES,
+            "--engine",
+            "cpu",
+            "--batch-size",
+            "128",
+            "--threads",
+            "64",
+            SAMPLE,
+        ],
+        [
+            "--signatures",
+            SIGNATURES,
+            "--engine",
+            "cpu",
+            "--json",
+            SAMPLE,
+        ],
+        [
+            "--signatures",
+            SIGNATURES,
+            "--batch-size",
+            "1",
+            "--threads",
+            "1",
+            "--json",
+            SAMPLE,
+        ],
+    ],
+)
+def test_blood_cli_scan_engine_options_match_python(
+    extra, signatures_file, blood_exe
+):
+    outputs = []
+    for cmd in ([sys.executable, "-m", "firebreak"], [str(blood_exe)]):
+        result = _run_scan(cmd, extra)
+        assert result.returncode == 0, result.stderr.decode(
+            "utf-8", errors="replace"
+        )
+        outputs.append(_normalize_newlines(result.stdout.decode("utf-8")))
+    assert outputs[0] == outputs[1]
+
+
+@pytest.mark.parametrize(
+    "flag,value,expected",
+    [
+        ("--batch-size", "0", "argument --batch-size: expected a positive integer"),
+        ("--threads", "abc", "argument --threads: expected a positive integer"),
+        (
+            "--engine",
+            "gpu2",
+            "argument --engine: invalid choice: 'gpu2'",
+        ),
+    ],
+)
+def test_blood_cli_scan_engine_option_errors_match_python(
+    flag, value, expected, blood_exe
+):
+    extra = ["--signatures", SIGNATURES, flag, value, SAMPLE]
+    for cmd in ([sys.executable, "-m", "firebreak"], [str(blood_exe)]):
+        result = _run_scan(cmd, extra)
+        assert result.returncode == 2, result.stderr.decode(
+            "utf-8", errors="replace"
+        )
+        assert result.stdout == b""
+        stderr = _normalize_newlines(result.stderr.decode("utf-8"))
+        assert expected in stderr
+
+
+def test_blood_cli_scan_gpu_engine_reports_out_of_scope(blood_exe):
+    extra = ["--signatures", SIGNATURES, "--engine", "gpu", SAMPLE]
+    result = _run_scan([str(blood_exe)], extra)
+    assert result.returncode == 2
+    assert result.stdout == b""
+    stderr = _normalize_newlines(result.stderr.decode("utf-8"))
+    assert (
+        "GPU engine is not available in the Blood port; use --engine cpu"
+        in stderr
+    )
+
+
+def test_blood_cli_scan_engine_option_missing_value_fails(blood_exe):
+    for flag in ("--engine", "--batch-size", "--threads"):
+        result = _run_scan(
+            [str(blood_exe)], ["--signatures", SIGNATURES, SAMPLE, flag]
+        )
+        assert result.returncode == 2
+        assert result.stdout == b""
+        assert b"usage: firebreak" in result.stderr

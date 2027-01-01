@@ -215,9 +215,9 @@ Parity verification:
 
 Known scope differences for this slice:
 
-- `scan --engine gpu`, `--batch-size`/`--threads` and the `--dashboard`/
-  `--otlp-file`/`--serve` exports remain follow-ups (`--prometheus` landed in
-  Phase 3d)
+- `scan --engine gpu` and the `--serve` export mode remain follow-ups
+  (`--prometheus` landed in Phase 3d; `--dashboard`/`--otlp-file` and the
+  `--engine`/`--batch-size`/`--threads` option surface landed in Phase 4v)
 - JSON strings encode non-ASCII bytes as UTF-8 instead of Python's `\uXXXX` escapes
   (same caveat as the other Blood JSON outputs); usage/error wording differs from
   Python's argparse and OS error messages (exit codes and empty stdout match, and
@@ -1841,6 +1841,25 @@ Known scope differences for the dpdk-mq-replay slice:
   Python-only
 - usage/argparse preamble wording differs from Python while exit codes,
   empty stdout and `error: ...` message bodies match
+
+## Phase 4w - `firebreak scan` `--engine` / `--batch-size` / `--threads` options (done)
+
+Closed the scan option-surface follow-up from Phase 3b:
+
+- `run_scan` in `blood/main.blood` now parses `--engine cpu|gpu`,
+  `--batch-size N` and `--threads N` with the same positive-integer and
+  invalid-choice messages as the other Blood commands
+- `--engine cpu` keeps the CPU signature scanner and its Python-identical
+  text/`--json`/`--alerts`/telemetry output; `--batch-size`/`--threads`
+  are validated and ignored on the CPU path like Python
+- `--engine gpu` reports the standard Blood out-of-scope error
+  (`GPU engine is not available in the Blood port; use --engine cpu`, exit
+  2) instead of Python's numpy/Numba GPU path
+- `tests/test_blood_scan_gpu_options.py` compares `python -m firebreak scan`
+  and the Blood binary for the accepted flags, invalid values and the
+  explicit GPU rejection; missing option values exit 2 with usage
+- `blood check`, `blood test`, `blood lint` and `blood build firebreak.main`
+  pass
 
 ## Next Blood slices
 
