@@ -1662,3 +1662,134 @@ pub fn ingest_metrics(
     }
     samples
 }
+
+/// `(metric name, kind, help text)` specs for the XDP action shim, in the
+/// same order as `firebreak.telemetry.XDP_ACTION_METRIC_SPECS`.
+fn xdp_action_metric_specs() -> Vec<MetricSpec> {
+    let specs: Vec<MetricSpec> = []
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_action_map_slots",
+        kind: .Gauge,
+        help_text: "XDP verdict map slots.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_action_map_occupied",
+        kind: .Gauge,
+        help_text: "XDP verdict map slots currently holding an entry.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_action_map_published_total",
+        kind: .Counter,
+        help_text: "Live decisions published into the XDP verdict map.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_action_map_overwrites_total",
+        kind: .Counter,
+        help_text: "XDP verdict map writes that replaced an occupied slot.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_action_invalid_decisions_total",
+        kind: .Counter,
+        help_text: "Decisions with an unknown enforcement action mapped fail-closed.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_action_applied_total",
+        kind: .Counter,
+        help_text: "Frame actions applied by the XDP action shim.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_action_passed_total",
+        kind: .Counter,
+        help_text: "Frames the XDP action shim returned XDP_PASS for.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_action_dropped_total",
+        kind: .Counter,
+        help_text: "Frames the XDP action shim returned XDP_DROP for.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_action_verdict_drops_total",
+        kind: .Counter,
+        help_text: "XDP_DROP results from explicit drop verdicts.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_action_fail_closed_drops_total",
+        kind: .Counter,
+        help_text: "XDP_DROP results from fail-closed verdict checks.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_action_missing_verdicts_total",
+        kind: .Counter,
+        help_text: "Fail-closed drops for frames with no verdict map entry.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_action_stale_verdicts_total",
+        kind: .Counter,
+        help_text: "Fail-closed drops for entries from another policy generation.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_action_mismatched_verdicts_total",
+        kind: .Counter,
+        help_text: "Fail-closed drops for slots holding another frame's entry.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_action_invalid_actions_total",
+        kind: .Counter,
+        help_text: "Fail-closed drops for entries whose action is not XDP_PASS/XDP_DROP.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_action_logged_total",
+        kind: .Counter,
+        help_text: "Applied actions with the log flag set.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_action_marked_total",
+        kind: .Counter,
+        help_text: "Applied actions with the mark flag set.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_action_mark_ignored_total",
+        kind: .Counter,
+        help_text: "Drop verdicts whose mark flag was ignored.",
+    })
+    specs
+}
+
+/// Build the exporter samples for an `XdpActionMetrics` summary, matching
+/// `firebreak.telemetry.xdp_action_model_metrics` with
+/// `include_build_info=False`: the 17 XDP action family specs carrying an
+/// `engine` label, in spec order.
+pub fn xdp_action_model_metrics(metrics: XdpActionMetrics, engine: str) -> Vec<Metric> {
+    let specs: Vec<MetricSpec> = xdp_action_metric_specs()
+    let values: Vec<u64> = [
+        metrics.map_slots,
+        metrics.map_occupied,
+        metrics.map_published,
+        metrics.map_overwrites,
+        metrics.invalid_decisions,
+        metrics.applied,
+        metrics.passed,
+        metrics.dropped,
+        metrics.verdict_drops,
+        metrics.fail_closed_drops,
+        metrics.missing_verdicts,
+        metrics.stale_verdicts,
+        metrics.mismatched_verdicts,
+        metrics.invalid_actions,
+        metrics.logged,
+        metrics.marked,
+        metrics.mark_ignored,
+    ]
+    let samples: Vec<Metric> = []
+    for i in 0..specs.len() {
+        samples.push(Metric {
+            name: specs[i].name.clone(),
+            kind: specs[i].kind,
+            help_text: specs[i].help_text.clone(),
+            labels: engine_label(engine),
+            value: values[i],
+            float_value: .None,
+        })
+    }
+    samples
+}

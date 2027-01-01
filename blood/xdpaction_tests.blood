@@ -1,0 +1,369 @@
+namespace firebreak
+
+// In-memory parity tests for blood/xdpaction.blood against the Python oracle
+// (tests/test_xdpaction.py, firebreak.xdpaction). CLI output parity lives in
+// tests/test_blood_xdpapply.py and uses blood/fixtures/xdp-apply.* fixtures.
+
+priv fn xat_decision(index: u64, action: u8, log: bool, mark: bool) -> LiveDecision {
+    LiveDecision {
+        index: index,
+        action: action,
+        verdict_action: .None,
+        rule: .None,
+        generation: .None,
+        log: log,
+        mark: mark,
+        reason: 0u8,
+    }
+}
+
+fn xat_packet(index: u64, protocol: u8, dport: Option<u16>, parsed: bool) -> Packet {
+    Packet {
+        index: index,
+        ts_sec: index,
+        ts_frac: 0u64,
+        ts_resolution: TS_RES_MICROS,
+        parsed: parsed,
+        orig_len: 60u64,
+        src_ip: 0x0A00_0001u32,
+        dst_ip: 0x0A00_0002u32,
+        protocol: protocol,
+        src_port: .Some(40000u16),
+        dst_port: dport,
+        tcp_flags: .None,
+        tcp_seq: .None,
+        payload: [],
+    }
+}
+
+fn xat_rules() -> RuleSet fails { RuleError } {
+    parse_rules_text(std.text.join([
+        "default_action: drop",
+        "rules:",
+        "  - name: allow-web",
+        "    action: accept",
+        "    protocol: tcp",
+        "    dst_port: 80",
+        "  - name: dns-mark",
+        "    action: mark",
+        "    protocol: udp",
+        "    dst_port: 53",
+        "  - name: log-icmp",
+        "    action: log",
+        "    protocol: icmp",
+    ], "\n"), "rules.yaml")?
+}
+
+fn xat_new_map_fails(slots: u64) -> str {
+    try {
+        let _map: XdpVerdictMap = XdpVerdictMap.new(slots)?
+        ""
+    } catch {
+        XdpActionError { msg } => msg,
+    }
+}
+
+fn xat_put_bad_flags_fails() -> str {
+    try {
+        let map: XdpVerdictMap = XdpVerdictMap.new(4u64)?
+        let _slot: u64 = map.put(XdpVerdictEntry {
+            action: XDP_ACTION_PASS,
+            frame: 0u64,
+            generation: 1u64,
+            flags: 4u64,
+        })?
+        ""
+    } catch {
+        XdpActionError { msg } => msg,
+    }
+}
+
+fn xat_batch_zero_fails() -> str fails { RuleError, XdpActionError } {
+    let ruleset: RuleSet = xat_rules()?
+    let path: LivePath = new_live_path(move ruleset, 4u64, .None)
+    let map: XdpVerdictMap = XdpVerdictMap.new(4u64)?
+    let sink: VerdictMapSink = VerdictMapSink.new(0u64)
+    let shim: XdpActionShim = XdpActionShim.new()
+    let frames: Vec<Packet> = []
+    try {
+        let _results: Vec<XdpActionResult> = run_xdp_actions(
+            mut path,
+            move frames,
+            0u64,
+            mut map,
+            mut sink,
+            mut shim,
+        )?
+        ""
+    } catch {
+        XdpActionError { msg } => msg,
+    }
+}
+
+test "xdpaction action codes and reason names" {
+    assert XDP_ACTION_ABORTED == 0i64
+    assert XDP_ACTION_DROP == 1i64
+    assert XDP_ACTION_PASS == 2i64
+    assert XDP_ACTION_TX == 3i64
+    assert XDP_ACTION_REDIRECT == 4i64
+    assert xdp_action_label(XDP_ACTION_ABORTED) == "XDP_ABORTED"
+    assert xdp_action_label(XDP_ACTION_DROP) == "XDP_DROP"
+    assert xdp_action_label(XDP_ACTION_PASS) == "XDP_PASS"
+    assert xdp_action_label(XDP_ACTION_TX) == "XDP_TX"
+    assert xdp_action_label(XDP_ACTION_REDIRECT) == "XDP_REDIRECT"
+    assert xdp_action_reason_name(XDP_REASON_PASS) == "pass"
+    assert xdp_action_reason_name(XDP_REASON_DROP) == "drop"
+    assert xdp_action_reason_name(XDP_REASON_MISSING_VERDICT) == "missing-verdict"
+    assert xdp_action_reason_name(XDP_REASON_STALE_VERDICT) == "stale-verdict"
+    assert xdp_action_reason_name(XDP_REASON_MISMATCHED_VERDICT) == "mismatched-verdict"
+    assert xdp_action_reason_name(XDP_REASON_INVALID_ACTION) == "invalid-action"
+    assert DEFAULT_MAP_SLOTS == 256u64
+}
+
+test "xdpaction entry_from_decision maps actions and flags fail-closed" {
+    let pass_entry: XdpVerdictEntry = entry_from_decision(
+        xat_decision(0u64, LIVE_PASS, false, false),
+        3u64,
+    )
+    assert pass_entry.action == XDP_ACTION_PASS
+    assert pass_entry.frame == 0u64
+    assert pass_entry.generation == 3u64
+    assert pass_entry.flags == 0u64
+    assert pass_entry.log() == false
+    assert pass_entry.mark() == false
+
+    let log_entry: XdpVerdictEntry = entry_from_decision(
+        xat_decision(1u64, LIVE_PASS, true, false),
+        2u64,
+    )
+    assert log_entry.action == XDP_ACTION_PASS
+    assert log_entry.flags == VERDICT_FLAG_LOG
+    assert log_entry.log() == true
+    assert log_entry.mark() == false
+
+    let mark_entry: XdpVerdictEntry = entry_from_decision(
+        xat_decision(2u64, LIVE_PASS, false, true),
+        1u64,
+    )
+    assert mark_entry.flags == VERDICT_FLAG_MARK
+    assert mark_entry.mark() == true
+
+    let drop_entry: XdpVerdictEntry = entry_from_decision(
+        xat_decision(3u64, LIVE_DROP, false, false),
+        1u64,
+    )
+    assert drop_entry.action == XDP_ACTION_DROP
+    assert drop_entry.flags == 0u64
+
+    let bogus: XdpVerdictEntry = entry_from_decision(
+        xat_decision(4u64, 7u8, false, true),
+        1u64,
+    )
+    assert bogus.action == XDP_ACTION_DROP
+    assert bogus.flags == VERDICT_FLAG_LOG
+}
+
+test "xdpaction verdict map put get overwrite and reset" {
+    assert xat_new_map_fails(0u64) == "slots must be at least 1, got 0"
+    let map: XdpVerdictMap = XdpVerdictMap.new(4u64)?
+    assert map.slot_for(9u64) == 1u64
+    assert map.get(9u64) is .None
+    let slot: u64 = map.put(XdpVerdictEntry {
+        action: XDP_ACTION_PASS,
+        frame: 0u64,
+        generation: 1u64,
+        flags: VERDICT_FLAG_LOG | VERDICT_FLAG_MARK,
+    })?
+    assert slot == 0u64
+    assert map.occupied == 1u64
+    assert map.published == 1u64
+    assert map.overwrites == 0u64
+    let got: Option<XdpVerdictEntry> = map.get(0u64)
+    if got is .Some(entry) {
+        assert entry.action == XDP_ACTION_PASS
+        assert entry.frame == 0u64
+        assert entry.generation == 1u64
+        assert entry.flags == VERDICT_FLAGS
+    } else {
+        assert false
+    }
+    let _slot2: u64 = map.put(XdpVerdictEntry {
+        action: XDP_ACTION_DROP,
+        frame: 4u64,
+        generation: 2u64,
+        flags: 0u64,
+    })?
+    assert map.occupied == 1u64
+    assert map.published == 2u64
+    assert map.overwrites == 1u64
+    if map.get(4u64) is .Some(entry) {
+        assert entry.action == XDP_ACTION_DROP
+        assert entry.generation == 2u64
+    } else {
+        assert false
+    }
+    map.reset()
+    assert map.occupied == 0u64
+    assert map.get(0u64) is .None
+    assert map.published == 2u64
+    assert xat_put_bad_flags_fails() == "verdict flags must be a subset of 0x3, got 0x4"
+}
+
+test "xdpaction sink publishes with generation and counts invalid decisions" {
+    let map: XdpVerdictMap = XdpVerdictMap.new(4u64)?
+    let sink: VerdictMapSink = VerdictMapSink.new(5u64)
+    let _s0: u64 = sink.emit(mut map, xat_decision(1u64, LIVE_DROP, true, false))?
+    let _s1: u64 = sink.emit(mut map, xat_decision(2u64, 9u8, false, true))?
+    assert sink.invalid_decisions == 1u64
+    assert map.published == 2u64
+    if map.get(1u64) is .Some(entry) {
+        assert entry.action == XDP_ACTION_DROP
+        assert entry.generation == 5u64
+        assert entry.flags == VERDICT_FLAG_LOG
+    } else {
+        assert false
+    }
+    if map.get(2u64) is .Some(entry) {
+        assert entry.action == XDP_ACTION_DROP
+        assert entry.flags == VERDICT_FLAG_LOG
+    } else {
+        assert false
+    }
+}
+
+test "xdpaction shim applies pass drop flags and fails closed" {
+    let map: XdpVerdictMap = XdpVerdictMap.new(4u64)?
+    let sink: VerdictMapSink = VerdictMapSink.new(7u64)
+    let shim: XdpActionShim = XdpActionShim.new()
+    let _s0: u64 = sink.emit(mut map, xat_decision(0u64, LIVE_PASS, true, true))?
+    let _s1: u64 = sink.emit(mut map, xat_decision(1u64, LIVE_DROP, false, true))?
+    let pass: XdpActionResult = shim.apply(map, 0u64, 7u64)
+    assert pass.action == XDP_ACTION_PASS
+    assert pass.flags == VERDICT_FLAGS
+    assert pass.reason == XDP_REASON_PASS
+    assert pass.passed() == true
+    assert pass.log() == true
+    assert pass.mark() == true
+    let drop: XdpActionResult = shim.apply(map, 1u64, 7u64)
+    assert drop.action == XDP_ACTION_DROP
+    assert drop.flags == 0u64
+    assert drop.reason == XDP_REASON_DROP
+    assert drop.mark() == false
+    let missing: XdpActionResult = shim.apply(map, 2u64, 7u64)
+    assert missing.action == XDP_ACTION_DROP
+    assert missing.flags == VERDICT_FLAG_LOG
+    assert missing.reason == XDP_REASON_MISSING_VERDICT
+    let stale: XdpActionResult = shim.apply(map, 0u64, 8u64)
+    assert stale.flags == VERDICT_FLAG_LOG
+    assert stale.reason == XDP_REASON_STALE_VERDICT
+    let _s4: u64 = map.put(XdpVerdictEntry {
+        action: XDP_ACTION_TX,
+        frame: 3u64,
+        generation: 7u64,
+        flags: 0u64,
+    })?
+    let invalid: XdpActionResult = shim.apply(map, 3u64, 7u64)
+    assert invalid.flags == VERDICT_FLAG_LOG
+    assert invalid.reason == XDP_REASON_INVALID_ACTION
+    let _s5: u64 = map.put(XdpVerdictEntry {
+        action: XDP_ACTION_PASS,
+        frame: 8u64,
+        generation: 7u64,
+        flags: 0u64,
+    })?
+    let mismatched: XdpActionResult = shim.apply(map, 4u64, 7u64)
+    assert mismatched.flags == VERDICT_FLAG_LOG
+    assert mismatched.reason == XDP_REASON_MISMATCHED_VERDICT
+    assert shim.applied == 6u64
+    assert shim.passed == 1u64
+    assert shim.dropped == 5u64
+    assert shim.verdict_drops == 1u64
+    assert shim.fail_closed_drops == 4u64
+    assert shim.missing_verdicts == 1u64
+    assert shim.stale_verdicts == 1u64
+    assert shim.mismatched_verdicts == 1u64
+    assert shim.invalid_actions == 1u64
+    assert shim.logged == 5u64
+    assert shim.marked == 1u64
+    assert shim.mark_ignored == 1u64
+    let metrics: XdpActionMetrics = xdp_action_metrics(map, sink, shim)
+    assert metrics.map_slots == 4u64
+    assert metrics.map_occupied == 3u64
+    assert metrics.map_published == 4u64
+    assert metrics.applied == 6u64
+    assert metrics.mark_ignored == 1u64
+}
+
+test "xdpaction run_xdp_actions replays batches and reports slot collisions" {
+    let ruleset: RuleSet = xat_rules()?
+    let path: LivePath = new_live_path(move ruleset, 4u64, .None)
+    let map: XdpVerdictMap = XdpVerdictMap.new(4u64)?
+    let sink: VerdictMapSink = VerdictMapSink.new(0u64)
+    let shim: XdpActionShim = XdpActionShim.new()
+    let frames: Vec<Packet> = [
+        xat_packet(0u64, 6u8, .Some(80u16), true),
+        xat_packet(1u64, 6u8, .Some(23u16), true),
+        xat_packet(2u64, 17u8, .Some(53u16), true),
+        xat_packet(3u64, 1u8, .None, true),
+        xat_packet(4u64, 1u8, .None, false),
+    ]
+    let results: Vec<XdpActionResult> = run_xdp_actions(
+        mut path,
+        move frames,
+        5u64,
+        mut map,
+        mut sink,
+        mut shim,
+    )?
+    assert results.len() == 5u64
+    assert results[0].action == XDP_ACTION_DROP
+    assert results[0].reason == XDP_REASON_MISMATCHED_VERDICT
+    assert results[1].action == XDP_ACTION_DROP
+    assert results[1].reason == XDP_REASON_DROP
+    assert results[2].action == XDP_ACTION_PASS
+    assert results[2].mark() == true
+    assert results[3].action == XDP_ACTION_PASS
+    assert results[3].log() == true
+    assert results[4].action == XDP_ACTION_DROP
+    assert results[4].reason == XDP_REASON_DROP
+    let metrics: XdpActionMetrics = xdp_action_metrics(map, sink, shim)
+    assert metrics.map_slots == 4u64
+    assert metrics.map_occupied == 4u64
+    assert metrics.map_published == 5u64
+    assert metrics.map_overwrites == 1u64
+    assert metrics.applied == 5u64
+    assert metrics.passed == 2u64
+    assert metrics.dropped == 3u64
+    assert metrics.verdict_drops == 2u64
+    assert metrics.fail_closed_drops == 1u64
+    assert metrics.mismatched_verdicts == 1u64
+    assert metrics.logged == 3u64
+    assert metrics.marked == 1u64
+    assert path.batches == 1u64
+    assert path.packets == 5u64
+}
+
+test "xdpaction run_xdp_actions empty frames and zero batch size" {
+    assert xat_batch_zero_fails()? == "batch_size must be at least 1, got 0"
+    let ruleset: RuleSet = xat_rules()?
+    let path: LivePath = new_live_path(move ruleset, 4u64, .None)
+    let map: XdpVerdictMap = XdpVerdictMap.new(8u64)?
+    let sink: VerdictMapSink = VerdictMapSink.new(0u64)
+    let shim: XdpActionShim = XdpActionShim.new()
+    let frames: Vec<Packet> = []
+    let results: Vec<XdpActionResult> = run_xdp_actions(
+        mut path,
+        move frames,
+        2u64,
+        mut map,
+        mut sink,
+        mut shim,
+    )?
+    assert results.len() == 0u64
+    assert path.batches == 0u64
+    let metrics: XdpActionMetrics = xdp_action_metrics(map, sink, shim)
+    assert metrics.map_published == 0u64
+    assert xdp_format_action_summary(metrics) == "XDP actions: 0 applied (0 passed, 0 dropped: 0 verdict, 0 fail-closed; 0 logged, 0 marked, 0 mark ignored on drop)"
+    assert xdp_format_fail_closed_line(metrics) == "XDP fail-closed: 0 missing, 0 stale, 0 mismatched, 0 invalid actions"
+    assert xdp_format_verdict_map_line(metrics) == "Verdict map: 8 slots, 0 occupied, 0 published, 0 overwrites, 0 invalid decisions"
+}

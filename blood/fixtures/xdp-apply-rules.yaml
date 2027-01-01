@@ -1,0 +1,14 @@
+version: 1
+default_action: drop
+rules:
+  - name: allow-web
+    action: accept
+    protocol: tcp
+    dst_port: 80
+  - name: dns-mark
+    action: mark
+    protocol: udp
+    dst_port: 53
+  - name: log-icmp
+    action: log
+    protocol: icmp

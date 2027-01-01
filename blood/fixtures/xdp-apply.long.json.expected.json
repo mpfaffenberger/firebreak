@@ -1,0 +1,176 @@
+{
+  "engine": "cpu-live",
+  "gpu": null,
+  "pcap": "blood/fixtures/xdp-apply-long.pcap",
+  "rules": "blood/fixtures/xdp-apply-rules.yaml",
+  "batch_size": 4,
+  "xdp_action_map_slots": 8,
+  "xdp_action_map_occupied": 8,
+  "xdp_action_map_published": 15,
+  "xdp_action_map_overwrites": 7,
+  "xdp_action_invalid_decisions": 0,
+  "xdp_action_applied": 15,
+  "xdp_action_passed": 9,
+  "xdp_action_dropped": 6,
+  "xdp_action_verdict_drops": 6,
+  "xdp_action_fail_closed_drops": 0,
+  "xdp_action_missing_verdicts": 0,
+  "xdp_action_stale_verdicts": 0,
+  "xdp_action_mismatched_verdicts": 0,
+  "xdp_action_invalid_actions": 0,
+  "xdp_action_logged": 6,
+  "xdp_action_marked": 3,
+  "xdp_action_mark_ignored": 0,
+  "batches": 4,
+  "packets": 15,
+  "passed": 9,
+  "dropped": 6,
+  "logged": 6,
+  "marked": 3,
+  "fault_batches": 0,
+  "fault_packets": 0,
+  "recovered_batches": 0,
+  "consecutive_faults": 0,
+  "max_consecutive_faults": 0,
+  "quarantined": 0,
+  "quarantine_events": 0,
+  "quarantine_batches": 0,
+  "quarantine_packets": 0,
+  "quarantine_resets": 0,
+  "invalid_action_packets": 0,
+  "unparsed_frames": 3,
+  "missing_verdict_packets": 0,
+  "mismatched_verdict_packets": 0,
+  "extra_verdicts": 0,
+  "backpressure_events": 0,
+  "pending_batches": 0,
+  "max_inflight_batches": 4,
+  "policy_generation": 1,
+  "policy_reloads": 0,
+  "policy_rollbacks": 0,
+  "staged_policy": 0,
+  "faults": [],
+  "reloads": [],
+  "actions": [
+    {
+      "index": 0,
+      "action": "XDP_PASS",
+      "action_code": 2,
+      "log": false,
+      "mark": false,
+      "reason": "pass"
+    },
+    {
+      "index": 1,
+      "action": "XDP_DROP",
+      "action_code": 1,
+      "log": false,
+      "mark": false,
+      "reason": "drop"
+    },
+    {
+      "index": 2,
+      "action": "XDP_PASS",
+      "action_code": 2,
+      "log": false,
+      "mark": true,
+      "reason": "pass"
+    },
+    {
+      "index": 3,
+      "action": "XDP_PASS",
+      "action_code": 2,
+      "log": true,
+      "mark": false,
+      "reason": "pass"
+    },
+    {
+      "index": 4,
+      "action": "XDP_DROP",
+      "action_code": 1,
+      "log": true,
+      "mark": false,
+      "reason": "drop"
+    },
+    {
+      "index": 5,
+      "action": "XDP_PASS",
+      "action_code": 2,
+      "log": false,
+      "mark": false,
+      "reason": "pass"
+    },
+    {
+      "index": 6,
+      "action": "XDP_DROP",
+      "action_code": 1,
+      "log": false,
+      "mark": false,
+      "reason": "drop"
+    },
+    {
+      "index": 7,
+      "action": "XDP_PASS",
+      "action_code": 2,
+      "log": false,
+      "mark": true,
+      "reason": "pass"
+    },
+    {
+      "index": 8,
+      "action": "XDP_PASS",
+      "action_code": 2,
+      "log": true,
+      "mark": false,
+      "reason": "pass"
+    },
+    {
+      "index": 9,
+      "action": "XDP_DROP",
+      "action_code": 1,
+      "log": true,
+      "mark": false,
+      "reason": "drop"
+    },
+    {
+      "index": 10,
+      "action": "XDP_PASS",
+      "action_code": 2,
+      "log": false,
+      "mark": false,
+      "reason": "pass"
+    },
+    {
+      "index": 11,
+      "action": "XDP_DROP",
+      "action_code": 1,
+      "log": false,
+      "mark": false,
+      "reason": "drop"
+    },
+    {
+      "index": 12,
+      "action": "XDP_PASS",
+      "action_code": 2,
+      "log": false,
+      "mark": true,
+      "reason": "pass"
+    },
+    {
+      "index": 13,
+      "action": "XDP_PASS",
+      "action_code": 2,
+      "log": true,
+      "mark": false,
+      "reason": "pass"
+    },
+    {
+      "index": 14,
+      "action": "XDP_DROP",
+      "action_code": 1,
+      "log": true,
+      "mark": false,
+      "reason": "drop"
+    }
+  ]
+}

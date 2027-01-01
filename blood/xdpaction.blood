@@ -1,0 +1,765 @@
+namespace firebreak
+
+// Blood port of firebreak.xdpaction: the offline XDP verdict map, the
+// fail-closed kernel action shim, and the `firebreak xdp-apply` replay
+// stack. Parity oracle: firebreak/xdpaction.py and the `xdp-apply` part of
+// firebreak/cli.py (_run_xdp_apply, format_xdp_action_*).
+
+pub const DEFAULT_MAP_SLOTS: u64 = 256u64
+
+pub const VERDICT_FLAG_LOG: u64 = 1u64
+pub const VERDICT_FLAG_MARK: u64 = 2u64
+pub const VERDICT_FLAGS: u64 = 3u64
+
+pub const XDP_ACTION_ABORTED: i64 = 0i64
+pub const XDP_ACTION_DROP: i64 = 1i64
+pub const XDP_ACTION_PASS: i64 = 2i64
+pub const XDP_ACTION_TX: i64 = 3i64
+pub const XDP_ACTION_REDIRECT: i64 = 4i64
+
+pub const XDP_REASON_PASS: u8 = 0u8
+pub const XDP_REASON_DROP: u8 = 1u8
+pub const XDP_REASON_MISSING_VERDICT: u8 = 2u8
+pub const XDP_REASON_STALE_VERDICT: u8 = 3u8
+pub const XDP_REASON_MISMATCHED_VERDICT: u8 = 4u8
+pub const XDP_REASON_INVALID_ACTION: u8 = 5u8
+
+/// Validation failure mirroring the Python `ValueError` paths of xdpaction.
+pub struct XdpActionError {
+    pub msg: str,
+}
+
+/// Linux UAPI action name for an XDP action code (`XDP_PASS`, `XDP_DROP`, ...).
+pub fn xdp_action_label(code: i64) -> str {
+    if code == XDP_ACTION_ABORTED {
+        return "XDP_ABORTED"
+    }
+    if code == XDP_ACTION_DROP {
+        return "XDP_DROP"
+    }
+    if code == XDP_ACTION_PASS {
+        return "XDP_PASS"
+    }
+    if code == XDP_ACTION_TX {
+        return "XDP_TX"
+    }
+    if code == XDP_ACTION_REDIRECT {
+        return "XDP_REDIRECT"
+    }
+    if code < 0i64 {
+        return "XDP_UNKNOWN"
+    }
+    let text = "XDP_"
+    text.push_u64(code.to_u64())
+    text
+}
+
+/// Canonical string label of an `XdpActionResult.reason` code.
+pub fn xdp_action_reason_name(reason: u8) -> str {
+    if reason == XDP_REASON_PASS {
+        return "pass"
+    }
+    if reason == XDP_REASON_DROP {
+        return "drop"
+    }
+    if reason == XDP_REASON_MISSING_VERDICT {
+        return "missing-verdict"
+    }
+    if reason == XDP_REASON_STALE_VERDICT {
+        return "stale-verdict"
+    }
+    if reason == XDP_REASON_MISMATCHED_VERDICT {
+        return "mismatched-verdict"
+    }
+    "invalid-action"
+}
+
+priv fn xa_hex_lower(value: u64) -> str {
+    let digits: str = "0123456789abcdef"
+    let out = "0x"
+    if value == 0u64 {
+        out.push("0")
+        return out
+    }
+    let started: bool = false
+    let k: u64 = 0u64
+    while k < 16u64 {
+        let nibble: u64 = (value >> (60u64 - k * 4u64)) & 15u64
+        if nibble != 0u64 || started {
+            started = true
+            out.push(digits[nibble..nibble + 1u64])
+        }
+        k += 1u64
+    }
+    out
+}
+
+/// One verdict map value published by userspace for the XDP shim.
+/// `action` stays an `i64` so a corrupt or unsupported code can be modelled
+/// and rejected fail-closed; `frame` and `generation` prove the entry was
+/// made for the frame and policy generation being enforced.
+@derive(Copy)
+pub struct XdpVerdictEntry {
+    pub action: i64,
+    pub frame: u64,
+    pub generation: u64,
+    pub flags: u64,
+}
+
+pub fn XdpVerdictEntry.log(entry: XdpVerdictEntry) -> bool {
+    (entry.flags & VERDICT_FLAG_LOG) != 0u64
+}
+
+pub fn XdpVerdictEntry.mark(entry: XdpVerdictEntry) -> bool {
+    (entry.flags & VERDICT_FLAG_MARK) != 0u64
+}
+
+/// Map one live decision to a fail-closed verdict map entry. `pass`
+/// publishes `XDP_PASS` and `drop` publishes `XDP_DROP` with the decision's
+/// log/mark side flags; any other enforcement action fails closed to
+/// `XDP_DROP` with the log flag and without the mark flag.
+pub fn entry_from_decision(decision: LiveDecision, generation: u64) -> XdpVerdictEntry {
+    let flags: u64 = 0u64
+    if decision.log {
+        flags = flags | VERDICT_FLAG_LOG
+    }
+    if decision.mark {
+        flags = flags | VERDICT_FLAG_MARK
+    }
+    if decision.action == LIVE_PASS {
+        return XdpVerdictEntry {
+            action: XDP_ACTION_PASS,
+            frame: decision.index,
+            generation: generation,
+            flags: flags,
+        }
+    }
+    if decision.action == LIVE_DROP {
+        return XdpVerdictEntry {
+            action: XDP_ACTION_DROP,
+            frame: decision.index,
+            generation: generation,
+            flags: flags,
+        }
+    }
+    XdpVerdictEntry {
+        action: XDP_ACTION_DROP,
+        frame: decision.index,
+        generation: generation,
+        flags: VERDICT_FLAG_LOG,
+    }
+}
+
+/// Fixed-size XDP verdict map keyed by `frame_index % slots`. The kernel
+/// side only sees the slot, so each entry also records the frame index and
+/// policy generation it was made for; `XdpActionShim` rejects an entry whose
+/// slot, frame, or generation does not match the frame being enforced.
+/// Writes that land on an occupied slot count in `overwrites`.
+pub struct XdpVerdictMap {
+    pub slots: u64,
+    pub occupied: u64,
+    pub published: u64,
+    pub overwrites: u64,
+    entry_action: Vec<i64>,
+    entry_frame: Vec<u64>,
+    entry_generation: Vec<u64>,
+    entry_flags: Vec<u64>,
+    slot_used: Vec<bool>,
+}
+
+pub fn XdpVerdictMap.new(slots: u64) -> XdpVerdictMap fails { XdpActionError } {
+    if slots < 1u64 {
+        fail XdpActionError {
+            msg: "slots must be at least 1, got ${slots}",
+        }
+    }
+    XdpVerdictMap {
+        slots: slots,
+        occupied: 0u64,
+        published: 0u64,
+        overwrites: 0u64,
+        entry_action: Vec.filled<i64>(slots, 0i64),
+        entry_frame: Vec.filled<u64>(slots, 0u64),
+        entry_generation: Vec.filled<u64>(slots, 0u64),
+        entry_flags: Vec.filled<u64>(slots, 0u64),
+        slot_used: Vec.filled<bool>(slots, false),
+    }
+}
+
+pub fn XdpVerdictMap.slot_for(map: XdpVerdictMap, frame_index: u64) -> u64 {
+    frame_index % map.slots
+}
+
+/// Publish `entry` into its frame's slot and return the slot.
+pub fn XdpVerdictMap.put(
+    mut map: XdpVerdictMap,
+    entry: XdpVerdictEntry,
+) -> u64 fails { XdpActionError } {
+    if entry.flags > VERDICT_FLAGS {
+        fail XdpActionError {
+            msg: "verdict flags must be a subset of 0x3, got ${xa_hex_lower(entry.flags)}",
+        }
+    }
+    let slot: u64 = entry.frame % map.slots
+    if map.slot_used[slot] {
+        map.overwrites += 1u64
+    } else {
+        map.slot_used[slot] = true
+        map.occupied += 1u64
+    }
+    map.entry_action[slot] = entry.action
+    map.entry_frame[slot] = entry.frame
+    map.entry_generation[slot] = entry.generation
+    map.entry_flags[slot] = entry.flags
+    map.published += 1u64
+    slot
+}
+
+/// Return the entry in `frame_index`'s slot, or `.None` if empty.
+pub fn XdpVerdictMap.get(map: XdpVerdictMap, frame_index: u64) -> Option<XdpVerdictEntry> {
+    let slot: u64 = frame_index % map.slots
+    if !map.slot_used[slot] {
+        return .None
+    }
+    .Some(XdpVerdictEntry {
+        action: map.entry_action[slot],
+        frame: map.entry_frame[slot],
+        generation: map.entry_generation[slot],
+        flags: map.entry_flags[slot],
+    })
+}
+
+/// Clear every slot; the published/overwrite counters are kept.
+pub fn XdpVerdictMap.reset(mut map: XdpVerdictMap) {
+    for i in 0..map.slots {
+        map.slot_used[i] = false
+    }
+    map.occupied = 0u64
+}
+
+/// Verdict sink that publishes live decisions into a verdict map.
+/// `generation` is the active policy generation stamped on each entry and is
+/// updated when a policy reload activates a new policy. Decisions with an
+/// enforcement action other than `pass`/`drop` are published fail-closed
+/// (`XDP_DROP` plus log, never mark) and counted in `invalid_decisions`.
+@derive(Copy)
+pub struct VerdictMapSink {
+    pub generation: u64,
+    pub invalid_decisions: u64,
+}
+
+pub fn VerdictMapSink.new(generation: u64) -> VerdictMapSink {
+    VerdictMapSink {
+        generation: generation,
+        invalid_decisions: 0u64,
+    }
+}
+
+pub fn VerdictMapSink.emit(
+    mut sink: VerdictMapSink,
+    mut map: XdpVerdictMap,
+    decision: LiveDecision,
+) -> u64 fails { XdpActionError } {
+    if decision.action != LIVE_PASS && decision.action != LIVE_DROP {
+        sink.invalid_decisions += 1u64
+    }
+    let entry: XdpVerdictEntry = entry_from_decision(decision, sink.generation)
+    map.put(entry)?
+}
+
+/// One action applied by the XDP shim for a frame. `action` is always
+/// `XDP_PASS` or `XDP_DROP`: the shim never returns another action code.
+/// `flags` carries the log/mark side flags as `VERDICT_FLAG_*` bits.
+@derive(Copy)
+pub struct XdpActionResult {
+    pub index: u64,
+    pub action: i64,
+    pub flags: u64,
+    pub reason: u8,
+}
+
+pub fn XdpActionResult.passed(result: XdpActionResult) -> bool {
+    result.action == XDP_ACTION_PASS
+}
+
+pub fn XdpActionResult.dropped(result: XdpActionResult) -> bool {
+    result.action == XDP_ACTION_DROP
+}
+
+pub fn XdpActionResult.log(result: XdpActionResult) -> bool {
+    (result.flags & VERDICT_FLAG_LOG) != 0u64
+}
+
+pub fn XdpActionResult.mark(result: XdpActionResult) -> bool {
+    (result.flags & VERDICT_FLAG_MARK) != 0u64
+}
+
+/// Kernel-side emulation of the XDP action shim over a verdict map.
+/// `apply` and `apply_batch` look up each frame's entry for the active policy
+/// `generation` and return the XDP action the BPF program would return.
+/// Missing entries, slots holding another frame's entry, stale entries from
+/// another policy generation, and action codes other than `XDP_PASS` /
+/// `XDP_DROP` fail closed to `XDP_DROP` with the log flag and without the
+/// mark flag. `mark` never upgrades a drop: a drop entry carrying the mark
+/// flag applies `XDP_DROP` and counts the ignored flag.
+pub struct XdpActionShim {
+    pub applied: u64,
+    pub passed: u64,
+    pub dropped: u64,
+    pub verdict_drops: u64,
+    pub fail_closed_drops: u64,
+    pub missing_verdicts: u64,
+    pub stale_verdicts: u64,
+    pub mismatched_verdicts: u64,
+    pub invalid_actions: u64,
+    pub logged: u64,
+    pub marked: u64,
+    pub mark_ignored: u64,
+}
+
+pub fn XdpActionShim.new() -> XdpActionShim {
+    XdpActionShim {
+        applied: 0u64,
+        passed: 0u64,
+        dropped: 0u64,
+        verdict_drops: 0u64,
+        fail_closed_drops: 0u64,
+        missing_verdicts: 0u64,
+        stale_verdicts: 0u64,
+        mismatched_verdicts: 0u64,
+        invalid_actions: 0u64,
+        logged: 0u64,
+        marked: 0u64,
+        mark_ignored: 0u64,
+    }
+}
+
+priv fn xa_shim_fail_closed(
+    mut shim: XdpActionShim,
+    frame_index: u64,
+    reason: u8,
+) -> XdpActionResult {
+    shim.fail_closed_drops += 1u64
+    shim.dropped += 1u64
+    shim.logged += 1u64
+    XdpActionResult {
+        index: frame_index,
+        action: XDP_ACTION_DROP,
+        flags: VERDICT_FLAG_LOG,
+        reason: reason,
+    }
+}
+
+/// Apply the verdict map entry for one frame to get its XDP action.
+pub fn XdpActionShim.apply(
+    mut shim: XdpActionShim,
+    map: XdpVerdictMap,
+    frame_index: u64,
+    generation: u64,
+) -> XdpActionResult {
+    shim.applied += 1u64
+    let found: Option<XdpVerdictEntry> = map.get(frame_index)
+    let entry: XdpVerdictEntry = match found {
+        .Some(value) => value,
+        .None => {
+            shim.missing_verdicts += 1u64
+            return xa_shim_fail_closed(mut shim, frame_index, XDP_REASON_MISSING_VERDICT)
+        },
+    }
+    if entry.frame != frame_index {
+        shim.mismatched_verdicts += 1u64
+        return xa_shim_fail_closed(mut shim, frame_index, XDP_REASON_MISMATCHED_VERDICT)
+    }
+    if entry.generation != generation {
+        shim.stale_verdicts += 1u64
+        return xa_shim_fail_closed(mut shim, frame_index, XDP_REASON_STALE_VERDICT)
+    }
+    if entry.action == XDP_ACTION_PASS {
+        let flags: u64 = entry.flags & VERDICT_FLAGS
+        shim.passed += 1u64
+        if (flags & VERDICT_FLAG_LOG) != 0u64 {
+            shim.logged += 1u64
+        }
+        if (flags & VERDICT_FLAG_MARK) != 0u64 {
+            shim.marked += 1u64
+        }
+        return XdpActionResult {
+            index: frame_index,
+            action: XDP_ACTION_PASS,
+            flags: flags,
+            reason: XDP_REASON_PASS,
+        }
+    }
+    if entry.action == XDP_ACTION_DROP {
+        if (entry.flags & VERDICT_FLAG_MARK) != 0u64 {
+            shim.mark_ignored += 1u64
+        }
+        let flags: u64 = entry.flags & VERDICT_FLAG_LOG
+        shim.verdict_drops += 1u64
+        shim.dropped += 1u64
+        if (flags & VERDICT_FLAG_LOG) != 0u64 {
+            shim.logged += 1u64
+        }
+        return XdpActionResult {
+            index: frame_index,
+            action: XDP_ACTION_DROP,
+            flags: flags,
+            reason: XDP_REASON_DROP,
+        }
+    }
+    shim.invalid_actions += 1u64
+    xa_shim_fail_closed(mut shim, frame_index, XDP_REASON_INVALID_ACTION)
+}
+
+/// Apply the verdict map for every frame index in order.
+pub fn XdpActionShim.apply_batch(
+    mut shim: XdpActionShim,
+    map: XdpVerdictMap,
+    indexes: Vec<u64>,
+    generation: u64,
+) -> Vec<XdpActionResult> {
+    let results: Vec<XdpActionResult> = []
+    for i in 0..indexes.len() {
+        results.push(shim.apply(map, indexes[i], generation))
+    }
+    results
+}
+
+/// Flattened `xdp_action_metrics()` counters in `xdp_action_model_metrics`
+/// spec order.
+pub struct XdpActionMetrics {
+    pub map_slots: u64,
+    pub map_occupied: u64,
+    pub map_published: u64,
+    pub map_overwrites: u64,
+    pub invalid_decisions: u64,
+    pub applied: u64,
+    pub passed: u64,
+    pub dropped: u64,
+    pub verdict_drops: u64,
+    pub fail_closed_drops: u64,
+    pub missing_verdicts: u64,
+    pub stale_verdicts: u64,
+    pub mismatched_verdicts: u64,
+    pub invalid_actions: u64,
+    pub logged: u64,
+    pub marked: u64,
+    pub mark_ignored: u64,
+}
+
+pub fn xdp_action_metrics(
+    map: XdpVerdictMap,
+    sink: VerdictMapSink,
+    shim: XdpActionShim,
+) -> XdpActionMetrics {
+    XdpActionMetrics {
+        map_slots: map.slots,
+        map_occupied: map.occupied,
+        map_published: map.published,
+        map_overwrites: map.overwrites,
+        invalid_decisions: sink.invalid_decisions,
+        applied: shim.applied,
+        passed: shim.passed,
+        dropped: shim.dropped,
+        verdict_drops: shim.verdict_drops,
+        fail_closed_drops: shim.fail_closed_drops,
+        missing_verdicts: shim.missing_verdicts,
+        stale_verdicts: shim.stale_verdicts,
+        mismatched_verdicts: shim.mismatched_verdicts,
+        invalid_actions: shim.invalid_actions,
+        logged: shim.logged,
+        marked: shim.marked,
+        mark_ignored: shim.mark_ignored,
+    }
+}
+
+/// Replay frames through `LivePath`, the verdict map, and the shim.
+/// Frames are processed in contiguous batches of `batch_size`. For each
+/// batch the live path produces fail-closed decisions, the sink publishes
+/// them into the verdict map stamped with the active policy generation, and
+/// the shim applies that batch before the next batch can overwrite map
+/// slots.
+pub fn run_xdp_actions(
+    mut path: LivePath,
+    move frames: Vec<Packet>,
+    batch_size: u64,
+    mut map: XdpVerdictMap,
+    mut sink: VerdictMapSink,
+    mut shim: XdpActionShim,
+) -> Vec<XdpActionResult> fails { XdpActionError } {
+    if batch_size < 1u64 {
+        fail XdpActionError {
+            msg: "batch_size must be at least 1, got ${batch_size}",
+        }
+    }
+    let results: Vec<XdpActionResult> = []
+    let total: u64 = frames.len()
+    if total == 0u64 {
+        return results
+    }
+    std.Vec.reverse(mut frames)
+    while frames.len() > 0u64 {
+        let batch: Vec<Packet> = []
+        let indexes: Vec<u64> = []
+        while batch.len() < batch_size && frames.len() > 0u64 {
+            let popped: Option<Packet> = std.Vec.try_pop(mut frames)
+            if popped is .Some(packet) {
+                indexes.push(packet.index)
+                batch.push(packet)
+            }
+        }
+        let decisions: Vec<LiveDecision> = live_process_batch(mut path, move batch)
+        let active: u64 = policy_generation(path.engine.policy)
+        sink.generation = active
+        for i in 0..decisions.len() {
+            let _slot: u64 = sink.emit(mut map, decisions[i])?
+        }
+        let applied: Vec<XdpActionResult> = shim.apply_batch(map, indexes, active)
+        std.Vec.append_move(mut results, move applied)
+    }
+    results
+}
+
+/// One text result line of `firebreak xdp-apply`.
+pub fn xdp_format_action_text(result: XdpActionResult) -> str {
+    let line = ""
+    line.push_u64(result.index)
+    line.push(" ")
+    line.push(xdp_action_label(result.action))
+    line.push(" ")
+    line.push(xdp_action_reason_name(result.reason))
+    if result.log() {
+        line.push(" log")
+    }
+    if result.mark() {
+        line.push(" mark")
+    }
+    line
+}
+
+pub fn xdp_format_action_summary(metrics: XdpActionMetrics) -> str {
+    let line = "XDP actions: "
+    line.push_u64(metrics.applied)
+    line.push(" applied (")
+    line.push_u64(metrics.passed)
+    line.push(" passed, ")
+    line.push_u64(metrics.dropped)
+    line.push(" dropped: ")
+    line.push_u64(metrics.verdict_drops)
+    line.push(" verdict, ")
+    line.push_u64(metrics.fail_closed_drops)
+    line.push(" fail-closed; ")
+    line.push_u64(metrics.logged)
+    line.push(" logged, ")
+    line.push_u64(metrics.marked)
+    line.push(" marked, ")
+    line.push_u64(metrics.mark_ignored)
+    line.push(" mark ignored on drop)")
+    line
+}
+
+pub fn xdp_format_fail_closed_line(metrics: XdpActionMetrics) -> str {
+    let line = "XDP fail-closed: "
+    line.push_u64(metrics.missing_verdicts)
+    line.push(" missing, ")
+    line.push_u64(metrics.stale_verdicts)
+    line.push(" stale, ")
+    line.push_u64(metrics.mismatched_verdicts)
+    line.push(" mismatched, ")
+    line.push_u64(metrics.invalid_actions)
+    line.push(" invalid actions")
+    line
+}
+
+pub fn xdp_format_verdict_map_line(metrics: XdpActionMetrics) -> str {
+    let line = "Verdict map: "
+    line.push_u64(metrics.map_slots)
+    line.push(" slots, ")
+    line.push_u64(metrics.map_occupied)
+    line.push(" occupied, ")
+    line.push_u64(metrics.map_published)
+    line.push(" published, ")
+    line.push_u64(metrics.map_overwrites)
+    line.push(" overwrites, ")
+    line.push_u64(metrics.invalid_decisions)
+    line.push(" invalid decisions")
+    line
+}
+
+/// Text output of `firebreak xdp-apply`: action lines, a blank separator when
+/// there are results, the live-path metrics block, then the XDP action
+/// summary, fail-closed line, and verdict map line.
+pub fn render_xdp_apply_text(
+    path: LivePath,
+    results: Vec<XdpActionResult>,
+    metrics: XdpActionMetrics,
+) -> str {
+    let out = ""
+    let count: u64 = results.len()
+    for i in 0..count {
+        out.push(xdp_format_action_text(results[i]))
+        out.push("\n")
+    }
+    if count > 0u64 {
+        out.push("\n")
+    }
+    out.push(live_format_metrics_text(path))
+    out.push(xdp_format_action_summary(metrics))
+    out.push("\n")
+    out.push(xdp_format_fail_closed_line(metrics))
+    out.push("\n")
+    out.push(xdp_format_verdict_map_line(metrics))
+    out.push("\n")
+    out
+}
+
+priv fn xa_push_action_json(mut out: std.bytes.Bytes, result: XdpActionResult) {
+    out.push_str("    {\n      \"index\": ")
+    out.push_u64(result.index)
+    out.push_str(",\n      \"action\": ")
+    push_json_string(mut out, xdp_action_label(result.action))
+    out.push_str(",\n      \"action_code\": ")
+    out.push_i64(result.action)
+    out.push_str(",\n      \"log\": ")
+    if result.log() {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+    out.push_str(",\n      \"mark\": ")
+    if result.mark() {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+    out.push_str(",\n      \"reason\": ")
+    push_json_string(mut out, xdp_action_reason_name(result.reason))
+    out.push_str("\n    }")
+}
+
+priv fn xa_push_action_metric(mut out: std.bytes.Bytes, key: str, value: u64) {
+    out.push_str(",\n  ")
+    push_json_string(mut out, key)
+    out.push_str(": ")
+    out.push_u64(value)
+}
+
+/// Live-path metrics fields of `LivePath.metrics()` in Python dict order
+/// (including `max_inflight_batches` between `pending_batches` and
+/// `policy_generation`).
+priv fn xa_push_live_metrics_json(mut out: std.bytes.Bytes, path: LivePath) {
+    xa_push_action_metric(mut out, "batches", path.batches)
+    xa_push_action_metric(mut out, "packets", path.packets)
+    xa_push_action_metric(mut out, "passed", path.passed)
+    xa_push_action_metric(mut out, "dropped", path.dropped)
+    xa_push_action_metric(mut out, "logged", path.logged)
+    xa_push_action_metric(mut out, "marked", path.marked)
+    xa_push_action_metric(mut out, "fault_batches", path.fault_batches)
+    xa_push_action_metric(mut out, "fault_packets", path.fault_packets)
+    xa_push_action_metric(mut out, "recovered_batches", path.recovered_batches)
+    xa_push_action_metric(mut out, "consecutive_faults", path.consecutive_faults)
+    out.push_str(",\n  \"max_consecutive_faults\": ")
+    if path.max_consecutive_faults is .Some(limit) {
+        out.push_u64(limit)
+    } else {
+        out.push_str("0")
+    }
+    out.push_str(",\n  \"quarantined\": ")
+    if path.quarantined {
+        out.push_str("1")
+    } else {
+        out.push_str("0")
+    }
+    xa_push_action_metric(mut out, "quarantine_events", path.quarantine_events)
+    xa_push_action_metric(mut out, "quarantine_batches", path.quarantine_batches)
+    xa_push_action_metric(mut out, "quarantine_packets", path.quarantine_packets)
+    xa_push_action_metric(mut out, "quarantine_resets", path.quarantine_resets)
+    xa_push_action_metric(mut out, "invalid_action_packets", path.invalid_action_packets)
+    xa_push_action_metric(mut out, "unparsed_frames", path.unparsed_frames)
+    xa_push_action_metric(mut out, "missing_verdict_packets", path.missing_verdict_packets)
+    xa_push_action_metric(mut out, "mismatched_verdict_packets", path.mismatched_verdict_packets)
+    xa_push_action_metric(mut out, "extra_verdicts", path.extra_verdicts)
+    xa_push_action_metric(mut out, "backpressure_events", path.backpressure_events)
+    xa_push_action_metric(mut out, "pending_batches", path.queue.len())
+    xa_push_action_metric(mut out, "max_inflight_batches", path.max_inflight_batches)
+    xa_push_action_metric(mut out, "policy_generation", policy_generation(path.engine.policy))
+    xa_push_action_metric(mut out, "policy_reloads", path.policy_reloads)
+    xa_push_action_metric(mut out, "policy_rollbacks", path.policy_rollbacks)
+    out.push_str(",\n  \"staged_policy\": ")
+    if path.engine.policy.staged is .Some(_) {
+        out.push_str("1")
+    } else {
+        out.push_str("0")
+    }
+    out.push_str(",\n  \"faults\": ")
+    let fault_count: u64 = path.faults.len()
+    if fault_count == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..fault_count {
+            push_json_live_fault(mut out, path.faults[i])
+            if i + 1u64 < fault_count {
+                out.push_str(",")
+            }
+            out.push_byte(10u8)
+        }
+        out.push_str("  ]")
+    }
+    out.push_str(",\n  \"reloads\": ")
+    push_json_reloads(mut out, path.engine.policy.reloads)
+}
+
+/// Pretty `--json` output of `firebreak xdp-apply`, matching the Python
+/// document key order and formatting.
+pub fn render_xdp_apply_json(
+    path: LivePath,
+    pcap_path: str,
+    rules_path: str,
+    batch_size: u64,
+    results: Vec<XdpActionResult>,
+    metrics: XdpActionMetrics,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"engine\": \"cpu-live\",\n  \"gpu\": null,\n  \"pcap\": ")
+    push_json_string(mut out, pcap_path)
+    out.push_str(",\n  \"rules\": ")
+    push_json_string(mut out, rules_path)
+    out.push_str(",\n  \"batch_size\": ")
+    out.push_u64(batch_size)
+    xa_push_action_metric(mut out, "xdp_action_map_slots", metrics.map_slots)
+    xa_push_action_metric(mut out, "xdp_action_map_occupied", metrics.map_occupied)
+    xa_push_action_metric(mut out, "xdp_action_map_published", metrics.map_published)
+    xa_push_action_metric(mut out, "xdp_action_map_overwrites", metrics.map_overwrites)
+    xa_push_action_metric(mut out, "xdp_action_invalid_decisions", metrics.invalid_decisions)
+    xa_push_action_metric(mut out, "xdp_action_applied", metrics.applied)
+    xa_push_action_metric(mut out, "xdp_action_passed", metrics.passed)
+    xa_push_action_metric(mut out, "xdp_action_dropped", metrics.dropped)
+    xa_push_action_metric(mut out, "xdp_action_verdict_drops", metrics.verdict_drops)
+    xa_push_action_metric(mut out, "xdp_action_fail_closed_drops", metrics.fail_closed_drops)
+    xa_push_action_metric(mut out, "xdp_action_missing_verdicts", metrics.missing_verdicts)
+    xa_push_action_metric(mut out, "xdp_action_stale_verdicts", metrics.stale_verdicts)
+    xa_push_action_metric(mut out, "xdp_action_mismatched_verdicts", metrics.mismatched_verdicts)
+    xa_push_action_metric(mut out, "xdp_action_invalid_actions", metrics.invalid_actions)
+    xa_push_action_metric(mut out, "xdp_action_logged", metrics.logged)
+    xa_push_action_metric(mut out, "xdp_action_marked", metrics.marked)
+    xa_push_action_metric(mut out, "xdp_action_mark_ignored", metrics.mark_ignored)
+    xa_push_live_metrics_json(mut out, path)
+    out.push_str(",\n  \"actions\": ")
+    let count: u64 = results.len()
+    if count == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..count {
+            xa_push_action_json(mut out, results[i])
+            if i + 1u64 < count {
+                out.push_str(",")
+            }
+            out.push_byte(10u8)
+        }
+        out.push_str("  ]")
+    }
+    out.push_str("\n}\n")
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}

@@ -1,0 +1,15 @@
+0 XDP_PASS pass
+1 XDP_DROP drop
+2 XDP_PASS pass mark
+3 XDP_PASS pass log
+4 XDP_DROP drop log
+
+Packets: 5 (3 passed, 2 dropped; 2 logged, 1 marked)
+Batches: 2 (queue limit 2, backpressure events 0)
+Faults: 0 batches, 0 packets dropped (0 batches processed after faults)
+Quarantine: clear (threshold 2, consecutive faults 0, events 0, 0 batches / 0 packets dropped, 0 resets)
+Fail-closed: 0 invalid actions, 1 unparsed frames, 0 missing verdicts, 0 mismatched verdicts
+Policy: generation 1 (reloads 0, rollbacks 0, staged no)
+XDP actions: 5 applied (3 passed, 2 dropped: 2 verdict, 0 fail-closed; 2 logged, 1 marked, 0 mark ignored on drop)
+XDP fail-closed: 0 missing, 0 stale, 0 mismatched, 0 invalid actions
+Verdict map: 8 slots, 5 occupied, 5 published, 0 overwrites, 0 invalid decisions

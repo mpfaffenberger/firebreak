@@ -1415,11 +1415,64 @@ Known scope differences for the xdp-load slice:
 - usage/argparse preamble wording differs from Python while exit codes, empty
   stdout and `error: ...` message bodies match
 
+## Phase 4p - `firebreak xdp-apply` verdict map and fail-closed action shim (done)
+
+Ported `firebreak.xdpaction` and the `firebreak xdp-apply` CLI to
+`blood/xdpaction.blood`, `blood/xdpaction_tests.blood` and the telemetry family
+in `blood/telemetry.blood`:
+
+- `XdpVerdictEntry` / `entry_from_decision`: `XDP_PASS`/`XDP_DROP` mapping with
+  `VERDICT_FLAG_LOG`/`VERDICT_FLAG_MARK` side flags; unknown enforcement
+  actions fail closed to `XDP_DROP` with log and never mark
+- `XdpVerdictMap`: fixed-slot array map keyed by `frame_index % slots`,
+  `put` validation (flags subset of `0x3`), `published`/`overwrites`/`occupied`
+  counters, `get`, `reset`
+- `VerdictMapSink`: publishes live decisions stamped with the active policy
+  generation and counts `invalid_decisions`
+- `XdpActionShim`: `apply`/`apply_batch` with the exact fail-closed check order
+  (missing, mismatched frame, stale generation, invalid action) and the
+  pass/drop flag rules (mark ignored on drop)
+- `run_xdp_actions`: contiguous batches through `live_process_batch`, publish
+  each batch into the map, apply that batch before the next batch can overwrite
+  slots
+- `xdp_action_metrics` flattened counters plus the 17-metric
+  `firebreak_xdp_action_*` `engine`-labelled Prometheus/dashboard/OTLP family
+  (`xdp_action_model_metrics`, no build info)
+- `firebreak xdp-apply --rules RULES.yaml [--engine cpu] [--batch-size N]
+  [--map-slots N] [--max-inflight N] [--quarantine-after N] [--threads N]
+  [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAP` in
+  `blood/main.blood`: action lines, blank separator, live-path metrics block,
+  `XDP actions:` / `XDP fail-closed:` / `Verdict map:` lines and the pretty
+  `--json` document with Python key order and `--flag=value` forms
+
+Parity verification:
+
+- `blood/parity/make_xdp_apply_fixtures.py` writes `blood/fixtures/xdp-apply.*`
+  (dedicated rules/pcap fixtures plus 5 cases: default, small map with
+  collisions, `--quarantine-after`, `--flag=value`, long replay) from the
+  Python oracle; `tests/test_blood_xdpapply.py` checks byte-identical
+  (LF-normalized) text and `--json` stdout, the Prometheus fixture, dashboard /
+  OTLP parity modulo timestamps, error exit codes/messages and export failures
+- `blood/xdpaction_tests.blood` covers the entry mapping, map/sink/shim
+  counters and fail-closed reasons, `run_xdp_actions` collisions and renders
+- `blood check`, `blood test`, `blood lint` and `blood build firebreak.main`
+  pass
+
+Known scope differences for the xdp-apply slice:
+
+- `ShardedVerdictMap` / `ShardedActionShim` (DPDK multi-queue slice),
+  `VerdictShimPath` and the AF_XDP/DPDK pump wiring stay Python-only for now
+- `--engine gpu` is not available in the Blood port and fails with exit 2
+  (`--json` and text are CPU-live only); `--serve` / `--otlp-endpoint` live
+  exporter modes stay Python-only
+- usage/argparse preamble wording differs from Python for missing arguments
+  while exit codes and empty stdout match
+
 ## Next Blood slices
 
 1. `scan --engine gpu`, `--serve` / `--otlp-endpoint` exporter modes and the GPU stream path
 2. `live-apply --serve` / `--otlp-endpoint` exporters, `ingest --serve` / `--engine gpu` / threaded pipeline
 3. Executor models and the GPU batch path (`live-apply --engine gpu`, `gpu-parse`, `gpu-classify`, `gpu-bench`, `bench`)
-4. Remaining CPU planner CLIs (`dpdk-exec`, ...) and the AF_XDP ring buffer view (`XdpRingBuffer`)
+4. Remaining pump/executor CLIs (`dpdk-exec`, `dpdk-burst`, `dpdk-adapter`, `xdp-adapter`) and the AF_XDP ring buffer view (`XdpRingBuffer`)
 
 Until parity is reached the Python tests and benchmarks remain the source of truth for the README.
