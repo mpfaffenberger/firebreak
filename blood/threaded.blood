@@ -1,0 +1,475 @@
+namespace firebreak
+
+/// Default wait between empty ring/source polls, matching
+/// `firebreak.threaded.DEFAULT_POLL_INTERVAL` (0.05 s) in nanoseconds.
+pub const DEFAULT_THREADED_POLL_INTERVAL_NS: u64 = 50_000_000u64
+
+/// Shared producer/consumer state guarded by the pipeline mutex. The producer
+/// owns `source` and fills `ring` at most `capacity - occupancy` frames per
+/// pull; the consumer owns `path` and `decisions` and pops a batch when the
+/// ring is ready. Frames move through the ring only while holding the lock,
+/// so the ring stays bounded and FIFO without a separate condition variable.
+struct ThreadedState {
+    pub source: IngestSource
+    pub path: LivePath
+    pub ring: IngestRing
+    pub batch_size: u64
+    pub poll_interval_ns: u64
+    pub source_frames: u64
+    pub batches_submitted: u64
+    pub frames_submitted: u64
+    pub live_backpressure_retries: u64
+    pub producer_waits: u64
+    pub consumer_waits: u64
+    pub idle_polls: u64
+    pub stop_requested: bool
+    pub started: bool
+    pub producer_done: bool
+    pub source_idle: bool
+    pub error_msg: Option<str>
+    pub decisions: Vec<LiveDecision>
+}
+
+/// Producer/consumer ingest pipeline handle, ported from
+/// `firebreak.threaded.ThreadedIngest` (no verdict sink: the ported
+/// `IngestLoop` has none yet). `threaded_ingest_run` consumes the handle, so
+/// a second `run()` is rejected by ownership rather than a runtime flag;
+/// `ThreadedState.started` keeps the guard for the shared state itself.
+pub struct ThreadedIngest {
+    pub shared: std.sync.Shared<std.sync.Mutex<ThreadedState>>,
+}
+
+/// Full `ThreadedIngest.metrics()` snapshot: the `IngestCounters` fields plus
+/// the threaded producer/consumer families, in Python key order.
+@derive(Copy)
+pub struct ThreadedCounters {
+    pub ring_capacity: u64,
+    pub ring_enqueued: u64,
+    pub ring_dequeued: u64,
+    pub ring_occupancy: u64,
+    pub ring_peak_occupancy: u64,
+    pub ring_full_events: u64,
+    pub source_frames: u64,
+    pub batches_submitted: u64,
+    pub frames_submitted: u64,
+    pub live_backpressure_retries: u64,
+    pub producer_waits: u64,
+    pub consumer_waits: u64,
+    pub idle_polls: u64,
+    pub stopped_early: bool,
+    pub remaining_ring: u64,
+}
+
+/// Result of one `threaded_ingest_run` call.
+pub struct ThreadedRun {
+    pub decisions: Vec<LiveDecision>,
+    pub path: LivePath,
+    pub counters: ThreadedCounters,
+}
+
+/// Build a threaded pipeline. Validates `batch_size`, then
+/// `poll_interval_ns`, then the ring capacity, matching the Python
+/// constructor's check order.
+pub fn new_threaded_ingest(
+    move source: IngestSource,
+    move path: LivePath,
+    ring_capacity: u64,
+    batch_size: u64,
+    poll_interval_ns: u64,
+) -> ThreadedIngest fails { IngestError } {
+    if batch_size < 1u64 {
+        fail IngestError {
+            msg: "batch_size must be at least 1, got ${batch_size}",
+        }
+    }
+    if poll_interval_ns < 1u64 {
+        fail IngestError {
+            msg: "poll_interval must be positive, got ${poll_interval_ns} ns",
+        }
+    }
+    let ring: IngestRing = new_ingest_ring(ring_capacity)?
+    let state: ThreadedState = ThreadedState {
+        source: source,
+        path: path,
+        ring: ring,
+        batch_size: batch_size,
+        poll_interval_ns: poll_interval_ns,
+        source_frames: 0u64,
+        batches_submitted: 0u64,
+        frames_submitted: 0u64,
+        live_backpressure_retries: 0u64,
+        producer_waits: 0u64,
+        consumer_waits: 0u64,
+        idle_polls: 0u64,
+        stop_requested: false,
+        started: false,
+        producer_done: false,
+        source_idle: false,
+        error_msg: .None,
+        decisions: [],
+    }
+    ThreadedIngest {
+        shared: std.sync.Shared.new_mutex(state),
+    }
+}
+
+/// Request an early shutdown; frames already in the ring are still drained.
+pub fn threaded_ingest_request_stop(mut ingest: ThreadedIngest) {
+    std.sync.Shared.with_mutex(ingest.shared) { mut st =>
+        st.stop_requested = true
+    }
+}
+
+fn threaded_nap(ns: u64) -> bool needs { std.tasks.Tasks } {
+    std.tasks.sleep(std.time.nanos(ns)) catch {
+        std.tasks.Cancelled => return false,
+    }
+    true
+}
+
+fn threaded_record_error(mut st: ThreadedState, move msg: str) {
+    if st.error_msg is .None {
+        st.error_msg = .Some(msg)
+    }
+}
+
+fn threaded_failed(st: ThreadedState) -> bool {
+    if st.error_msg is .None {
+        false
+    } else {
+        true
+    }
+}
+
+/// One producer step. Returns 0 to stop, 1 to wait for ring space, 2 to loop
+/// immediately after pushing frames, 3 to wait after a momentarily idle pull.
+fn threaded_producer_step(mut st: ThreadedState) -> u8 {
+    if threaded_failed(st) {
+        return 0u8
+    }
+    if st.stop_requested {
+        return 0u8
+    }
+    let occupancy: u64 = st.ring.queue.len()
+    if occupancy >= st.ring.capacity {
+        st.producer_waits += 1u64
+        return 1u8
+    }
+    let free: u64 = st.ring.capacity - occupancy
+    st.source_idle = false
+    let frames: Vec<Packet> = ingest_source_receive(mut st.source, free) catch {
+        IngestError { msg } => {
+            threaded_record_error(mut st, move msg)
+            []
+        },
+    }
+    if threaded_failed(st) {
+        return 0u8
+    }
+    let got: u64 = frames.len()
+    if got > free {
+        let msg: str = "source returned ${got} frames for ${free} free ring slots"
+        threaded_record_error(mut st, move msg)
+        return 0u8
+    }
+    if got > 0u64 {
+        for k in 0..got {
+            let next: Option<Packet> = std.Vec.try_remove(mut frames, 0u64)
+            if next is .Some(frame) {
+                let _pushed: bool = ingest_ring_push(mut st.ring, move frame)
+            }
+        }
+        st.source_frames += got
+        return 2u8
+    }
+    if st.source.exhausted {
+        return 0u8
+    }
+    st.source_idle = true
+    st.idle_polls += 1u64
+    3u8
+}
+
+/// One consumer pop attempt. `action` is 0 (no more work), 1 (wait) or 2
+/// (`batch` holds the popped frames).
+struct ThreadedPop {
+    pub action: u8,
+    pub batch: Vec<Packet>,
+}
+
+fn threaded_consumer_pop(mut st: ThreadedState) -> ThreadedPop {
+    let occupancy: u64 = st.ring.queue.len()
+    if occupancy == 0u64 {
+        if st.producer_done {
+            return ThreadedPop { action: 0u8, batch: [] }
+        }
+        st.consumer_waits += 1u64
+        return ThreadedPop { action: 1u8, batch: [] }
+    }
+    let ring_full: bool = occupancy >= st.ring.capacity
+    let ready: bool = occupancy >= st.batch_size
+        || ring_full
+        || st.producer_done
+        || st.source_idle
+        || st.stop_requested
+    if !ready {
+        st.consumer_waits += 1u64
+        return ThreadedPop { action: 1u8, batch: [] }
+    }
+    let batch: Vec<Packet> = ingest_ring_pop_batch(mut st.ring, st.batch_size) catch {
+        IngestError { msg } => {
+            threaded_record_error(mut st, move msg)
+            []
+        },
+    }
+    if batch.len() > 0u64 {
+        ThreadedPop { action: 2u8, batch: batch }
+    } else {
+        ThreadedPop { action: 0u8, batch: [] }
+    }
+}
+
+fn threaded_stage_batch(mut st: ThreadedState, move batch: Vec<Packet>, batch_len: u64) {
+    let rejected: Option<Vec<Packet>> = live_submit(mut st.path, move batch)
+    if rejected is .Some(returned) {
+        st.live_backpressure_retries += 1u64
+        let flushed: Vec<LiveDecision> = live_drain(mut st.path)
+        std.Vec.append_move(mut st.decisions, move flushed)
+        threaded_stage_batch(mut st, move returned, batch_len)
+    } else {
+        st.batches_submitted += 1u64
+        st.frames_submitted += batch_len
+        if st.path.queue.len() >= st.path.max_inflight_batches {
+            let flushed: Vec<LiveDecision> = live_drain(mut st.path)
+            std.Vec.append_move(mut st.decisions, move flushed)
+        }
+    }
+}
+
+fn threaded_consumer_submit(mut st: ThreadedState, move batch: Vec<Packet>) {
+    let batch_len: u64 = batch.len()
+    threaded_stage_batch(mut st, move batch, batch_len)
+}
+
+fn threaded_consumer_flush(mut st: ThreadedState) {
+    let flushed: Vec<LiveDecision> = live_drain(mut st.path)
+    std.Vec.append_move(mut st.decisions, move flushed)
+}
+
+fn threaded_producer_task(
+    shared: std.sync.Shared<std.sync.Mutex<ThreadedState>>,
+) needs { std.tasks.Tasks } {
+    let poll_ns: u64 = std.sync.Shared.with_mutex(shared) { mut st => st.poll_interval_ns }
+    let action: u8 = 2u8
+    while action != 0u8 {
+        action = std.sync.Shared.with_mutex(shared) { mut st =>
+            threaded_producer_step(mut st)
+        }
+        if action == 1u8 || action == 3u8 {
+            let _ = threaded_nap(poll_ns)
+        }
+    }
+    std.sync.Shared.with_mutex(shared) { mut st =>
+        st.producer_done = true
+    }
+}
+
+fn threaded_consumer_task(
+    shared: std.sync.Shared<std.sync.Mutex<ThreadedState>>,
+) needs { std.tasks.Tasks } {
+    let poll_ns: u64 = std.sync.Shared.with_mutex(shared) { mut st => st.poll_interval_ns }
+    let keep: bool = true
+    while keep {
+        let outcome: ThreadedPop = std.sync.Shared.with_mutex(shared) { mut st =>
+            threaded_consumer_pop(mut st)
+        }
+        let action: u8 = outcome.action
+        if action == 1u8 {
+            let _ = threaded_nap(poll_ns)
+        } else if action == 0u8 {
+            keep = false
+        } else {
+            let batch: Vec<Packet> = outcome.batch
+            std.sync.Shared.with_mutex(shared) { mut st =>
+                threaded_consumer_submit(mut st, move batch)
+            }
+        }
+    }
+    std.sync.Shared.with_mutex(shared) { mut st =>
+        threaded_consumer_flush(mut st)
+    }
+}
+
+/// Run the producer and consumer tasks to completion. Source errors (including
+/// an overfilling source) surface here; decisions already produced before the
+/// error are discarded and the pipeline reports no result.
+pub fn threaded_ingest_run(move ingest: ThreadedIngest) -> ThreadedRun needs { std.tasks.Tasks } fails { IngestError } {
+    let shared: std.sync.Shared<std.sync.Mutex<ThreadedState>> = ingest.shared
+    let newly_started: bool = std.sync.Shared.with_mutex(shared) { mut st =>
+        if st.started {
+            false
+        } else {
+            st.started = true
+            true
+        }
+    }
+    if !newly_started {
+        std.sync.Shared.release_mutex(shared)
+        fail IngestError {
+            msg: "ThreadedIngest.run() can only be called once",
+        }
+    }
+    scope {
+        let producer = fork {
+            threaded_producer_task(shared)
+        }
+        let consumer = fork {
+            threaded_consumer_task(shared)
+        }
+        let _ = producer.join_ok()
+        let _ = consumer.join_ok()
+    }
+    let state: ThreadedState = match std.sync.Shared.try_unwrap_mutex(move shared) {
+        .Ok(value) => value,
+        .Err(still_shared) => {
+            std.sync.Shared.release_mutex(still_shared)
+            fail IngestError {
+                msg: "ThreadedIngest shared state is still referenced",
+            }
+        },
+    }
+    let remaining: u64 = state.ring.queue.len()
+    let stopped_early: bool = state.stop_requested && !state.source.exhausted
+    let counters: ThreadedCounters = ThreadedCounters {
+        ring_capacity: state.ring.capacity,
+        ring_enqueued: state.ring.enqueued,
+        ring_dequeued: state.ring.dequeued,
+        ring_occupancy: remaining,
+        ring_peak_occupancy: state.ring.peak_occupancy,
+        ring_full_events: state.ring.full_events,
+        source_frames: state.source_frames,
+        batches_submitted: state.batches_submitted,
+        frames_submitted: state.frames_submitted,
+        live_backpressure_retries: state.live_backpressure_retries,
+        producer_waits: state.producer_waits,
+        consumer_waits: state.consumer_waits,
+        idle_polls: state.idle_polls,
+        stopped_early: stopped_early,
+        remaining_ring: remaining,
+    }
+    let error: Option<str> = std.mem.replace(mut state.error_msg, .None)
+    if error is .Some(msg) {
+        fail IngestError { msg: msg }
+    }
+    let decisions: Vec<LiveDecision> = std.mem.replace(mut state.decisions, [])
+    let path: LivePath = state.path
+    ThreadedRun {
+        decisions: decisions,
+        path: path,
+        counters: counters,
+    }
+}
+
+/// Release a pipeline handle without running it.
+pub fn threaded_ingest_release(move ingest: ThreadedIngest) {
+    std.sync.Shared.release_mutex(ingest.shared)
+}
+
+/// Convenience wrapper matching `run_threaded_ingest`.
+pub fn run_threaded_ingest(
+    move source: IngestSource,
+    move path: LivePath,
+    ring_capacity: u64,
+    batch_size: u64,
+    poll_interval_ns: u64,
+) -> ThreadedRun needs { std.tasks.Tasks } fails { IngestError } {
+    let ingest: ThreadedIngest = new_threaded_ingest(
+        move source,
+        move path,
+        ring_capacity,
+        batch_size,
+        poll_interval_ns,
+    )?
+    threaded_ingest_run(move ingest)?
+}
+
+/// Base `IngestCounters` view of a threaded snapshot (ring line / telemetry).
+pub fn threaded_base_counters(c: ThreadedCounters) -> IngestCounters {
+    IngestCounters {
+        ring_capacity: c.ring_capacity,
+        ring_enqueued: c.ring_enqueued,
+        ring_dequeued: c.ring_dequeued,
+        ring_occupancy: c.ring_occupancy,
+        ring_peak_occupancy: c.ring_peak_occupancy,
+        ring_full_events: c.ring_full_events,
+        source_frames: c.source_frames,
+        batches_submitted: c.batches_submitted,
+        frames_submitted: c.frames_submitted,
+        live_backpressure_retries: c.live_backpressure_retries,
+    }
+}
+
+/// `Threaded: ...` summary line, matching `firebreak.cli.format_threaded_line`.
+pub fn threaded_format_line(c: ThreadedCounters) -> str {
+    let out = ""
+    out.push("Threaded: producer waited ")
+    out.push_u64(c.producer_waits)
+    out.push(" times, consumer waited ")
+    out.push_u64(c.consumer_waits)
+    out.push(" times, idle polls ")
+    out.push_u64(c.idle_polls)
+    out.push(", stopped early ")
+    if c.stopped_early {
+        out.push("yes")
+    } else {
+        out.push("no")
+    }
+    out.push(", frames left in ring ")
+    out.push_u64(c.remaining_ring)
+    out
+}
+
+/// Text output of `firebreak ingest --pipeline threaded`: decision lines,
+/// live-path metrics block, `Ring:` line, then the `Threaded:` line.
+pub fn render_threaded_text(
+    path: LivePath,
+    counters: ThreadedCounters,
+    decisions: Vec<LiveDecision>,
+) -> str {
+    let out = ""
+    let count: u64 = decisions.len()
+    for i in 0..count {
+        out.push(live_format_decision_text(decisions[i], false))
+        out.push("\n")
+    }
+    if count > 0u64 {
+        out.push("\n")
+    }
+    out.push(live_format_metrics_text(path))
+    out.push(ingest_format_ring_line(threaded_base_counters(counters)))
+    out.push("\n")
+    out.push(threaded_format_line(counters))
+    out.push("\n")
+    out
+}
+
+/// Pretty `--json` output of `firebreak ingest --pipeline threaded`.
+pub fn render_threaded_json(
+    path: LivePath,
+    counters: ThreadedCounters,
+    pcap_path: str,
+    rules_path: str,
+    batch_size: u64,
+    decisions: Vec<LiveDecision>,
+) -> str {
+    render_ingest_json_common(
+        path,
+        threaded_base_counters(counters),
+        "threaded",
+        .Some(counters),
+        pcap_path,
+        rules_path,
+        batch_size,
+        decisions,
+    )
+}

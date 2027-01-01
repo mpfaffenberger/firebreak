@@ -1,0 +1,348 @@
+namespace firebreak
+
+fn thr_packet(index: u64, dport: u16) -> Packet {
+    Packet {
+        index: index,
+        ts_sec: index,
+        ts_frac: 0u64,
+        ts_resolution: TS_RES_MICROS,
+        parsed: true,
+        orig_len: 60u64,
+        src_ip: 0x0A00_0001u32,
+        dst_ip: 0x0A00_0002u32,
+        protocol: 6u8,
+        src_port: .Some(40000u16),
+        dst_port: .Some(dport),
+        tcp_flags: .Some(2u8),
+        tcp_seq: .None,
+        payload: [],
+    }
+}
+
+fn thr_rules() -> RuleSet fails { RuleError } {
+    parse_rules_text(std.text.join([
+        "default_action: drop",
+        "rules:",
+        "  - name: allow-web",
+        "    action: accept",
+        "    protocol: tcp",
+        "    dst_port: 80",
+    ], "\n"), "rules.yaml")?
+}
+
+fn thr_frames(count: u64) -> Vec<Packet> {
+    let frames: Vec<Packet> = []
+    for i in 0..count {
+        let dport: u16 = 80u16
+        if i % 3u64 == 1u64 {
+            dport = 81u16
+        }
+        frames.push(thr_packet(i, dport))
+    }
+    frames
+}
+
+fn thr_index_of(decisions: Vec<LiveDecision>, position: u64) -> u64 {
+    decisions[position].index
+}
+
+fn thr_new_error(ring_capacity: u64, batch_size: u64, poll_ns: u64) -> str {
+    let source: IngestSource = new_ingest_source([])
+    let ruleset: RuleSet = try {
+        thr_rules()?
+    } catch {
+        RuleError { msg } => return msg,
+    }
+    let path: LivePath = new_live_path(move ruleset, 4u64, .None)
+    try {
+        let ingest: ThreadedIngest = new_threaded_ingest(
+            move source,
+            move path,
+            ring_capacity,
+            batch_size,
+            poll_ns,
+        )?
+        threaded_ingest_release(move ingest)
+    } catch {
+        IngestError { msg } => return msg,
+    }
+    ""
+}
+
+fn thr_run_error(move source: IngestSource) -> str needs { std.tasks.Tasks } {
+    let ruleset: RuleSet = try {
+        thr_rules()?
+    } catch {
+        RuleError { msg } => return msg,
+    }
+    let path: LivePath = new_live_path(move ruleset, 4u64, .None)
+    let ingest: ThreadedIngest = try {
+        new_threaded_ingest(move source, move path, 2u64, 2u64, 1_000_000u64)?
+    } catch {
+        IngestError { msg } => return msg,
+    }
+    try {
+        let run: ThreadedRun = threaded_ingest_run(move ingest)?
+        let _ = run.decisions.len()
+    } catch {
+        IngestError { msg } => return msg,
+    }
+    ""
+}
+
+test "threaded ingest validates batch size then poll interval then ring capacity" {
+    assert thr_new_error(0u64, 0u64, 0u64) == "batch_size must be at least 1, got 0"
+    assert thr_new_error(0u64, 2u64, 0u64) == "poll_interval must be positive, got 0 ns"
+    assert thr_new_error(0u64, 2u64, 1_000_000u64) == "capacity must be at least 1, got 0"
+}
+
+test "threaded ingest matches serial decisions and deterministic ring counters" {
+    provide { std.tasks.PoolTasks } {
+        let path: LivePath = new_live_path(move thr_rules()?, 4u64, .None)
+        let source: IngestSource = new_ingest_source(move thr_frames(7u64))
+        let ingest: ThreadedIngest = new_threaded_ingest(
+            move source,
+            move path,
+            3u64,
+            2u64,
+            1_000_000u64,
+        )?
+        let run: ThreadedRun = threaded_ingest_run(move ingest)?
+        let counters: ThreadedCounters = run.counters
+        assert counters.ring_capacity == 3u64
+        assert counters.ring_enqueued == 7u64
+        assert counters.ring_dequeued == 7u64
+        assert counters.ring_occupancy == 0u64
+        assert counters.source_frames == 7u64
+        assert counters.batches_submitted == 4u64
+        assert counters.frames_submitted == 7u64
+        assert counters.live_backpressure_retries == 0u64
+        assert counters.stopped_early == false
+        assert counters.remaining_ring == 0u64
+        assert run.decisions.len() == 7u64
+        assert run.path.packets == 7u64
+        assert run.path.batches == 4u64
+        assert run.path.passed == 5u64
+        assert run.path.dropped == 2u64
+
+        let reference_path: LivePath = new_live_path(move thr_rules()?, 4u64, .None)
+        let reference: Vec<LiveDecision> = live_run(mut reference_path, move thr_frames(7u64), 2u64, move [])
+        assert run.decisions.len() == reference.len()
+        for i in 0..reference.len() {
+            assert thr_index_of(run.decisions, i) == reference[i].index
+            assert run.decisions[i].action == reference[i].action
+            assert run.decisions[i].log == reference[i].log
+            assert run.decisions[i].mark == reference[i].mark
+            assert run.decisions[i].reason == reference[i].reason
+        }
+    }
+}
+
+test "threaded ingest drains live-path batches at the inflight limit" {
+    provide { std.tasks.PoolTasks } {
+        let path: LivePath = new_live_path(move thr_rules()?, 1u64, .None)
+        let source: IngestSource = new_ingest_source(move thr_frames(6u64))
+        let ingest: ThreadedIngest = new_threaded_ingest(
+            move source,
+            move path,
+            3u64,
+            2u64,
+            1_000_000u64,
+        )?
+        let run: ThreadedRun = threaded_ingest_run(move ingest)?
+        let counters: ThreadedCounters = run.counters
+        assert counters.batches_submitted == 3u64
+        assert counters.frames_submitted == 6u64
+        assert counters.live_backpressure_retries == 0u64
+        assert run.path.backpressure_events == 0u64
+        assert run.path.queue.len() == 0u64
+        assert run.path.passed == 4u64
+        assert run.path.dropped == 2u64
+        assert run.decisions.len() == 6u64
+        for i in 0..6u64 {
+            assert thr_index_of(run.decisions, i) == i
+        }
+    }
+}
+
+test "threaded ingest rejects an overfilling source" {
+    provide { std.tasks.PoolTasks } {
+        let source: IngestSource = new_greedy_ingest_source(move thr_frames(3u64))
+        assert thr_run_error(move source) == "source returned 3 frames for 2 free ring slots"
+    }
+}
+
+test "threaded ingest handles a momentarily empty source" {
+    provide { std.tasks.PoolTasks } {
+        let path: LivePath = new_live_path(move thr_rules()?, 4u64, .None)
+        let source: IngestSource = new_stalled_ingest_source(move thr_frames(5u64), 2u64)
+        let ingest: ThreadedIngest = new_threaded_ingest(
+            move source,
+            move path,
+            8u64,
+            4u64,
+            1_000_000u64,
+        )?
+        let run: ThreadedRun = threaded_ingest_run(move ingest)?
+        let counters: ThreadedCounters = run.counters
+        assert counters.idle_polls == 1u64
+        assert counters.source_frames == 5u64
+        assert counters.frames_submitted == 5u64
+        assert counters.batches_submitted == 2u64
+        assert counters.stopped_early == false
+        assert run.decisions.len() == 5u64
+        for i in 0..5u64 {
+            assert thr_index_of(run.decisions, i) == i
+        }
+    }
+}
+
+test "threaded ingest reports an early stop before the source is exhausted" {
+    provide { std.tasks.PoolTasks } {
+        let path: LivePath = new_live_path(move thr_rules()?, 4u64, .None)
+        let source: IngestSource = new_ingest_source(move thr_frames(4u64))
+        let ingest: ThreadedIngest = new_threaded_ingest(
+            move source,
+            move path,
+            4u64,
+            2u64,
+            1_000_000u64,
+        )?
+        threaded_ingest_request_stop(mut ingest)
+        let run: ThreadedRun = threaded_ingest_run(move ingest)?
+        let counters: ThreadedCounters = run.counters
+        assert counters.stopped_early == true
+        assert counters.remaining_ring == 0u64
+        assert counters.source_frames == 0u64
+        assert run.decisions.len() == 0u64
+    }
+}
+
+test "run_threaded_ingest wrapper matches the pipeline handle" {
+    provide { std.tasks.PoolTasks } {
+        let path: LivePath = new_live_path(move thr_rules()?, 4u64, .None)
+        let source: IngestSource = new_ingest_source(move thr_frames(4u64))
+        let run: ThreadedRun = run_threaded_ingest(
+            move source,
+            move path,
+            4u64,
+            2u64,
+            1_000_000u64,
+        )?
+        assert run.decisions.len() == 4u64
+        assert run.counters.frames_submitted == 4u64
+        assert run.counters.stopped_early == false
+    }
+}
+
+test "threaded ingest renderers mirror Python text and JSON layout" {
+    provide { std.tasks.PoolTasks } {
+        let path: LivePath = new_live_path(move thr_rules()?, 4u64, .None)
+        let source: IngestSource = new_ingest_source(move thr_frames(2u64))
+        let ingest: ThreadedIngest = new_threaded_ingest(
+            move source,
+            move path,
+            4u64,
+            2u64,
+            1_000_000u64,
+        )?
+        let run: ThreadedRun = threaded_ingest_run(move ingest)?
+        let counters: ThreadedCounters = run.counters
+
+        let line: str = threaded_format_line(counters)
+        assert std.text.starts_with(line, "Threaded: producer waited ")
+        assert std.text.contains(line, " times, consumer waited ")
+        assert std.text.contains(line, " times, idle polls ")
+        assert std.text.contains(line, ", stopped early no, frames left in ring 0")
+
+        let text: str = render_threaded_text(run.path, counters, run.decisions)
+        assert std.text.contains(text, "Packets: 2 (1 passed, 1 dropped; 0 logged, 0 marked)\n")
+        assert std.text.contains(text, "\nRing: capacity 4, 2 enqueued, 2 dequeued, peak occupancy ")
+        assert std.text.contains(text, "\nThreaded: producer waited ")
+        assert std.text.ends_with(text, "frames left in ring 0\n")
+
+        let json: str = render_threaded_json(
+            run.path,
+            counters,
+            "in.pcap",
+            "rules.yaml",
+            2u64,
+            run.decisions,
+        )
+        assert std.text.contains(json, "\"pipeline\": \"threaded\"")
+        assert std.text.contains(json, "\"batch_size\": 2,\n  \"threaded\": true,\n  \"ring_capacity\": 4")
+        assert std.text.contains(json, "\"live_backpressure_retries\": 0,\n  \"producer_waits\": ")
+        assert std.text.contains(json, "\"stopped_early\": false,\n  \"remaining_ring\": 0,")
+        let rc: u64 = std.text.find(json, "\"ring_capacity\"") ?? json.len()
+        let bp: u64 = std.text.find(json, "\"live_backpressure_retries\"") ?? json.len()
+        let pw: u64 = std.text.find(json, "\"producer_waits\"") ?? json.len()
+        let bat: u64 = std.text.find(json, "\"batches\"") ?? json.len()
+        let dec: u64 = std.text.find(json, "\"decisions\"") ?? json.len()
+        assert rc < bp && bp < pw && pw < bat && bat < dec
+        let last: u64 = json.len() - 1u64
+        assert std.text.byte(json, last) == 10u8
+        assert std.text.byte(json, last - 1u64) == 125u8
+    }
+}
+
+fn thr_expected_metric_names() -> Vec<str> {
+    [
+        "firebreak_ingest_ring_capacity",
+        "firebreak_ingest_ring_enqueued_total",
+        "firebreak_ingest_ring_dequeued_total",
+        "firebreak_ingest_ring_occupancy",
+        "firebreak_ingest_ring_peak_occupancy",
+        "firebreak_ingest_ring_full_events_total",
+        "firebreak_ingest_source_frames_total",
+        "firebreak_ingest_batches_submitted_total",
+        "firebreak_ingest_frames_submitted_total",
+        "firebreak_ingest_live_backpressure_retries_total",
+        "firebreak_ingest_producer_waits_total",
+        "firebreak_ingest_consumer_waits_total",
+        "firebreak_ingest_idle_polls_total",
+        "firebreak_ingest_stopped_early",
+        "firebreak_ingest_remaining_ring",
+    ]
+}
+
+test "threaded ingest metrics follow Python spec order and engine label" {
+    let counters: ThreadedCounters = ThreadedCounters {
+        ring_capacity: 8u64,
+        ring_enqueued: 18u64,
+        ring_dequeued: 18u64,
+        ring_occupancy: 0u64,
+        ring_peak_occupancy: 5u64,
+        ring_full_events: 0u64,
+        source_frames: 18u64,
+        batches_submitted: 5u64,
+        frames_submitted: 18u64,
+        live_backpressure_retries: 1u64,
+        producer_waits: 2u64,
+        consumer_waits: 3u64,
+        idle_polls: 4u64,
+        stopped_early: true,
+        remaining_ring: 6u64,
+    }
+    let samples: Vec<Metric> = threaded_ingest_metrics(counters, INGEST_ENGINE)
+    assert samples.len() == 15u64
+    let expected: Vec<str> = thr_expected_metric_names()
+    assert expected.len() == 15u64
+    for i in 0u64..15u64 {
+        assert samples[i].name == expected[i]
+        assert samples[i].labels.len() == 1u64
+        assert samples[i].labels[0].key == "engine"
+        assert samples[i].labels[0].value == "cpu-live"
+        assert samples[i].float_value is .None
+    }
+    assert samples[10u64].kind == .Counter
+    assert samples[10u64].value == 2u64
+    assert samples[11u64].kind == .Counter
+    assert samples[11u64].value == 3u64
+    assert samples[12u64].kind == .Counter
+    assert samples[12u64].value == 4u64
+    assert samples[13u64].kind == .Gauge
+    assert samples[13u64].value == 1u64
+    assert samples[14u64].kind == .Gauge
+    assert samples[14u64].value == 6u64
+    assert samples[10u64].help_text == "Producer waits for free ingress ring space."
+}
