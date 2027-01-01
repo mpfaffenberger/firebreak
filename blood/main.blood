@@ -274,7 +274,8 @@ fn usage() needs { std.sys.Stdio } {
                            [--mempool-name NAME] [--mbufs N] [--mbuf-cache N] [--data-room N] [--mbuf-priv N] [--mempool-socket ID] [--port N] [--mtu N] [--promiscuous]
                            [--rx-queues N] [--tx-queues N] [--rx-desc N] [--tx-desc N] [--rx-offloads FLAGS] [--tx-offloads FLAGS] [--rss] [--rss-hash FLAGS] [--rss-key HEX] [--port-socket ID]
                            [--dry-run] [--avail-ports N] [--fault OP[:ERRNO]]... [--json]
-       firebreak dpdk-replay --rules RULES.yaml [--engine cpu] [--batch-size N] [--ring-capacity N] [--max-inflight N] [--quarantine-after N] [--verdict-map-slots N] [--mbuf-size N] [--mbuf-segments N] [--pool-size N] [--rx-desc-size N] [--tx-desc-size N] [--tx-free-thresh N] [--threads N] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT] [--serve-seconds N] PCAPFILE"
+       firebreak dpdk-replay --rules RULES.yaml [--engine cpu] [--batch-size N] [--ring-capacity N] [--max-inflight N] [--quarantine-after N] [--verdict-map-slots N] [--mbuf-size N] [--mbuf-segments N] [--pool-size N] [--rx-desc-size N] [--tx-desc-size N] [--tx-free-thresh N] [--threads N] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT] [--serve-seconds N] PCAPFILE
+       firebreak dpdk-adapter --rules RULES.yaml [--engine cpu] [--batch-size N] [--max-polls N] [--max-inflight N] [--quarantine-after N] [--reload INDEX=FILE]... [--verdict-map-slots N] [--mbuf-size N] [--mbuf-segments N] [--pool-size N] [--rx-queues N] [--tx-queues N] [--rx-desc-size N] [--tx-desc-size N] [--tx-free-thresh N] [--threads N] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE"
     )
 }
 
@@ -3138,6 +3139,9 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, s
     }
     if args[0] == "dpdk-mq-replay" {
         return run_dpdk_mq_replay(args)?
+    }
+    if args[0] == "dpdk-adapter" {
+        return run_dpdk_adapter_cli(args)?
     }
     if args[0] == "xdp-replay" {
         return run_xdp_replay(args)?

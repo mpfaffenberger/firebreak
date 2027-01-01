@@ -1,0 +1,11 @@
+0 pass accept allow-web
+1 drop drop -
+
+Packets: 2 (1 passed, 1 dropped; 0 logged, 0 marked)
+Batches: 1 (queue limit 4, backpressure events 0)
+Faults: 0 batches, 0 packets dropped (0 batches processed after faults)
+Quarantine: clear (threshold 0, consecutive faults 0, events 0, 0 batches / 0 packets dropped, 0 resets)
+Fail-closed: 0 invalid actions, 0 unparsed frames, 0 missing verdicts, 0 mismatched verdicts
+Policy: generation 1 (reloads 0, rollbacks 0, staged no)
+Adapter: 2 frames received, 1 receives, 1 batches, 0 backpressure retries, 0 reloads applied, 0 in flight, stopped max_polls
+DPDK-MQ: 2 received, 1 transmitted, 1 dropped, 0 tx-full drops, 2 of 8 x 256-byte mbufs in use, 1 RX / 1 TX queues, 1 RSS fallbacks

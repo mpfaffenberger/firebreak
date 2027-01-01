@@ -1,0 +1,15 @@
+4 drop drop - log reason=unparsed-frame
+0 pass accept allow-web
+1 drop drop -
+2 pass mark dns-mark mark
+3 pass log log-icmp log
+
+Packets: 5 (3 passed, 2 dropped; 2 logged, 1 marked)
+Batches: 2 (queue limit 2, backpressure events 0)
+Faults: 0 batches, 0 packets dropped (0 batches processed after faults)
+Quarantine: clear (threshold 2, consecutive faults 0, events 0, 0 batches / 0 packets dropped, 0 resets)
+Fail-closed: 0 invalid actions, 1 unparsed frames, 0 missing verdicts, 0 mismatched verdicts
+Policy: generation 1 (reloads 0, rollbacks 0, staged no)
+Adapter: 5 frames received, 2 receives, 2 batches, 0 backpressure retries, 0 reloads applied, 0 in flight, stopped exhausted
+DPDK-MQ: 5 received, 3 transmitted, 2 dropped, 0 tx-full drops, 0 of 16 x 1024-byte mbufs in use, 3 RX / 2 TX queues, 1 RSS fallbacks
+Sharded verdict map: 3 shards x 4 slots, 5 published, 0 overwrites, 0 invalid decisions, 0 fail-closed drops (0 missing, 0 stale, 0 mismatched, 0 invalid actions, 0 missing shards)

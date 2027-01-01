@@ -1,0 +1,491 @@
+namespace firebreak
+
+/// `firebreak dpdk-adapter`: pump a pcap through the multi-queue DPDK port
+/// model and the live path, ported from `firebreak.cli._run_dpdk_adapter`.
+fn run_dpdk_adapter_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { CliError } {
+    let rules_path: Option<str> = .None
+    let pcap_path: Option<str> = .None
+    let want_json: bool = false
+    let batch_size: u64 = 256u64
+    let max_polls: Option<u64> = .None
+    let max_inflight: u64 = 4u64
+    let quarantine_after: Option<u64> = .None
+    let verdict_map_slots: Option<u64> = .None
+    let mbuf_size: u64 = DPDK_MQ_DEFAULT_MBUF_SIZE
+    let mbuf_segments: u64 = DPDK_MQ_DEFAULT_MAX_SEGMENTS
+    let pool_size: u64 = DPDK_MQ_DEFAULT_POOL_SIZE
+    let rx_queues: u64 = DPDK_MQ_DEFAULT_RX_QUEUES
+    let tx_queues: u64 = DPDK_MQ_DEFAULT_TX_QUEUES
+    let rx_desc_size: u64 = 64u64
+    let tx_desc_size: u64 = 64u64
+    let tx_free_thresh: u64 = 0u64
+    let _threads: u64 = 256u64
+    let specs: Vec<ReloadSpec> = []
+    let prometheus_path: Option<str> = .None
+    let dashboard_path: Option<str> = .None
+    let otlp_path: Option<str> = .None
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--rules" || arg == "-r" || arg.starts_with("--rules=") || (arg.starts_with("-r") && arg.len() > 2u64) {
+            let value: str = ""
+            if arg.starts_with("--rules=") {
+                value = arg[8u64..arg.len()].clone()
+            } else if arg == "--rules" || arg == "-r" {
+                if i + 1u64 >= args.len() {
+                    usage()
+                    return 2u8
+                }
+                let next_value: str = args[i + 1u64]
+                if next_value.len() > 1u64 && next_value.byte(0) == '-' {
+                    usage()
+                    return 2u8
+                }
+                i += 1u64
+                value = args[i].clone()
+            } else {
+                value = arg[2u64..arg.len()].clone()
+            }
+            rules_path = .Some(value)
+        } else if arg == "--engine" || arg.starts_with("--engine=") {
+            let value: str = mq_flag_value(args, i, arg, "--engine")
+            if value.len() == 0u64 {
+                usage()
+                return 2u8
+            }
+            if arg == "--engine" {
+                i += 1u64
+            }
+            if value == "gpu" {
+                fail CliError {
+                    msg: "GPU engine is not available in the Blood port; use --engine cpu",
+                    code: 2u8,
+                }
+            }
+            if value != "cpu" {
+                fail CliError {
+                    msg: "argument --engine: invalid choice: '${value}' (choose from 'cpu', 'gpu')",
+                    code: 2u8,
+                }
+            }
+        } else if arg == "--reload" || arg.starts_with("--reload=") {
+            let value: str = mq_flag_value(args, i, arg, "--reload")
+            if value.len() == 0u64 {
+                usage()
+                return 2u8
+            }
+            if arg == "--reload" {
+                i += 1u64
+            }
+            let spec: ReloadSpec = parse_reload_spec(value) catch {
+                CliError { msg } => fail CliError {
+                    msg: "argument --reload: ${msg}",
+                    code: 2u8,
+                },
+            }
+            specs.push(spec)
+        } else if arg == "--batch-size" || arg.starts_with("--batch-size=") {
+            let value: str = mq_flag_value(args, i, arg, "--batch-size")
+            if value.len() == 0u64 {
+                usage()
+                return 2u8
+            }
+            if arg == "--batch-size" {
+                i += 1u64
+            }
+            batch_size = parse_live_positive(value, "--batch-size") catch {
+                CliError { msg } => fail CliError { msg: msg, code: 2u8 },
+            }
+        } else if arg == "--max-polls" || arg.starts_with("--max-polls=") {
+            let value: str = mq_flag_value(args, i, arg, "--max-polls")
+            if value.len() == 0u64 {
+                usage()
+                return 2u8
+            }
+            if arg == "--max-polls" {
+                i += 1u64
+            }
+            max_polls = .Some(parse_live_positive(value, "--max-polls") catch {
+                CliError { msg } => fail CliError { msg: msg, code: 2u8 },
+            })
+        } else if arg == "--max-inflight" || arg.starts_with("--max-inflight=") {
+            let value: str = mq_flag_value(args, i, arg, "--max-inflight")
+            if value.len() == 0u64 {
+                usage()
+                return 2u8
+            }
+            if arg == "--max-inflight" {
+                i += 1u64
+            }
+            max_inflight = parse_live_positive(value, "--max-inflight") catch {
+                CliError { msg } => fail CliError { msg: msg, code: 2u8 },
+            }
+        } else if arg == "--quarantine-after" || arg.starts_with("--quarantine-after=") {
+            let value: str = mq_flag_value(args, i, arg, "--quarantine-after")
+            if value.len() == 0u64 {
+                usage()
+                return 2u8
+            }
+            if arg == "--quarantine-after" {
+                i += 1u64
+            }
+            quarantine_after = .Some(parse_live_positive(value, "--quarantine-after") catch {
+                CliError { msg } => fail CliError { msg: msg, code: 2u8 },
+            })
+        } else if arg == "--verdict-map-slots" || arg.starts_with("--verdict-map-slots=") {
+            let value: str = mq_flag_value(args, i, arg, "--verdict-map-slots")
+            if value.len() == 0u64 {
+                usage()
+                return 2u8
+            }
+            if arg == "--verdict-map-slots" {
+                i += 1u64
+            }
+            verdict_map_slots = .Some(parse_live_positive(value, "--verdict-map-slots") catch {
+                CliError { msg } => fail CliError { msg: msg, code: 2u8 },
+            })
+        } else if arg == "--mbuf-size" || arg.starts_with("--mbuf-size=") {
+            let value: str = mq_flag_value(args, i, arg, "--mbuf-size")
+            if value.len() == 0u64 {
+                usage()
+                return 2u8
+            }
+            if arg == "--mbuf-size" {
+                i += 1u64
+            }
+            mbuf_size = parse_live_positive(value, "--mbuf-size") catch {
+                CliError { msg } => fail CliError { msg: msg, code: 2u8 },
+            }
+        } else if arg == "--mbuf-segments" || arg.starts_with("--mbuf-segments=") {
+            let value: str = mq_flag_value(args, i, arg, "--mbuf-segments")
+            if value.len() == 0u64 {
+                usage()
+                return 2u8
+            }
+            if arg == "--mbuf-segments" {
+                i += 1u64
+            }
+            mbuf_segments = parse_live_positive(value, "--mbuf-segments") catch {
+                CliError { msg } => fail CliError { msg: msg, code: 2u8 },
+            }
+        } else if arg == "--pool-size" || arg.starts_with("--pool-size=") {
+            let value: str = mq_flag_value(args, i, arg, "--pool-size")
+            if value.len() == 0u64 {
+                usage()
+                return 2u8
+            }
+            if arg == "--pool-size" {
+                i += 1u64
+            }
+            pool_size = parse_live_positive(value, "--pool-size") catch {
+                CliError { msg } => fail CliError { msg: msg, code: 2u8 },
+            }
+        } else if arg == "--rx-queues" || arg.starts_with("--rx-queues=") {
+            let value: str = mq_flag_value(args, i, arg, "--rx-queues")
+            if value.len() == 0u64 {
+                usage()
+                return 2u8
+            }
+            if arg == "--rx-queues" {
+                i += 1u64
+            }
+            rx_queues = parse_live_positive(value, "--rx-queues") catch {
+                CliError { msg } => fail CliError { msg: msg, code: 2u8 },
+            }
+        } else if arg == "--tx-queues" || arg.starts_with("--tx-queues=") {
+            let value: str = mq_flag_value(args, i, arg, "--tx-queues")
+            if value.len() == 0u64 {
+                usage()
+                return 2u8
+            }
+            if arg == "--tx-queues" {
+                i += 1u64
+            }
+            tx_queues = parse_live_positive(value, "--tx-queues") catch {
+                CliError { msg } => fail CliError { msg: msg, code: 2u8 },
+            }
+        } else if arg == "--rx-desc-size" || arg.starts_with("--rx-desc-size=") {
+            let value: str = mq_flag_value(args, i, arg, "--rx-desc-size")
+            if value.len() == 0u64 {
+                usage()
+                return 2u8
+            }
+            if arg == "--rx-desc-size" {
+                i += 1u64
+            }
+            rx_desc_size = parse_live_positive(value, "--rx-desc-size") catch {
+                CliError { msg } => fail CliError { msg: msg, code: 2u8 },
+            }
+        } else if arg == "--tx-desc-size" || arg.starts_with("--tx-desc-size=") {
+            let value: str = mq_flag_value(args, i, arg, "--tx-desc-size")
+            if value.len() == 0u64 {
+                usage()
+                return 2u8
+            }
+            if arg == "--tx-desc-size" {
+                i += 1u64
+            }
+            tx_desc_size = parse_live_positive(value, "--tx-desc-size") catch {
+                CliError { msg } => fail CliError { msg: msg, code: 2u8 },
+            }
+        } else if arg == "--tx-free-thresh" || arg.starts_with("--tx-free-thresh=") {
+            let value: str = mq_flag_value(args, i, arg, "--tx-free-thresh")
+            if value.len() == 0u64 {
+                usage()
+                return 2u8
+            }
+            if arg == "--tx-free-thresh" {
+                i += 1u64
+            }
+            tx_free_thresh = parse_dpdk_nonneg(value, "--tx-free-thresh") catch {
+                CliError { msg } => fail CliError { msg: msg, code: 2u8 },
+            }
+        } else if arg == "--threads" || arg.starts_with("--threads=") {
+            let value: str = mq_flag_value(args, i, arg, "--threads")
+            if value.len() == 0u64 {
+                usage()
+                return 2u8
+            }
+            if arg == "--threads" {
+                i += 1u64
+            }
+            _threads = parse_live_positive(value, "--threads") catch {
+                CliError { msg } => fail CliError { msg: msg, code: 2u8 },
+            }
+        } else if arg == "--prometheus" || arg.starts_with("--prometheus=") {
+            let value: str = mq_flag_value(args, i, arg, "--prometheus")
+            if value.len() == 0u64 {
+                usage()
+                return 2u8
+            }
+            if arg == "--prometheus" {
+                i += 1u64
+            }
+            prometheus_path = .Some(value)
+        } else if arg == "--dashboard" || arg.starts_with("--dashboard=") {
+            let value: str = mq_flag_value(args, i, arg, "--dashboard")
+            if value.len() == 0u64 {
+                usage()
+                return 2u8
+            }
+            if arg == "--dashboard" {
+                i += 1u64
+            }
+            dashboard_path = .Some(value)
+        } else if arg == "--otlp-file" || arg.starts_with("--otlp-file=") {
+            let value: str = mq_flag_value(args, i, arg, "--otlp-file")
+            if value.len() == 0u64 {
+                usage()
+                return 2u8
+            }
+            if arg == "--otlp-file" {
+                i += 1u64
+            }
+            otlp_path = .Some(value)
+        } else if arg == "--json" {
+            want_json = true
+        } else if arg == "-h" || arg == "--help" {
+            usage()
+            return 0u8
+        } else if arg.starts_with("-") {
+            usage()
+            return 2u8
+        } else {
+            pcap_path = .Some(arg.clone())
+        }
+        i += 1u64
+    }
+    let .Some(rules_file) = rules_path else {
+        usage()
+        return 2u8
+    }
+    let .Some(pcap_file) = pcap_path else {
+        usage()
+        return 2u8
+    }
+    let rules_text: str = std.sys.Fs.read_text(rules_file) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "cannot read rules file ${rules_file}",
+            code: 1u8,
+        },
+        std.Malformed { .. } => fail CliError {
+            msg: "rules file ${rules_file} is not valid UTF-8",
+            code: 1u8,
+        },
+    }
+    let ruleset: RuleSet = parse_rules_text(rules_text, rules_file) catch {
+        RuleError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    sort_reload_specs(mut specs)
+    let reloads: Vec<LiveReload> = []
+    let spec_count: u64 = specs.len()
+    for k in 0..spec_count {
+        let reload_text: str = std.sys.Fs.read_text(specs[k].path) catch {
+            std.sys.IoError { .. } => fail CliError {
+                msg: "cannot read rules file ${specs[k].path}",
+                code: 1u8,
+            },
+            std.Malformed { .. } => fail CliError {
+                msg: "rules file ${specs[k].path} is not valid UTF-8",
+                code: 1u8,
+            },
+        }
+        let reload_ruleset: RuleSet = parse_rules_text(reload_text, specs[k].path) catch {
+            RuleError { msg } => fail CliError { msg: msg, code: 2u8 },
+        }
+        reloads.push(LiveReload {
+            index: specs[k].index,
+            source: .Some(specs[k].path.clone()),
+            ruleset: reload_ruleset,
+        })
+    }
+    let port: DpdkQueuePort = new_dpdk_queue_port(
+        mbuf_size,
+        pool_size,
+        rx_queues,
+        rx_desc_size,
+        tx_queues,
+        tx_desc_size,
+        mbuf_segments,
+    ) catch {
+        DpdkError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    let pcap_bytes: Vec<u8> = std.sys.Fs.read(pcap_file) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "cannot read pcap file ${pcap_file}",
+            code: 1u8,
+        },
+    }
+    let frames: Vec<RawFrame> = parse_pcap_frames(pcap_bytes) catch {
+        PcapError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    let frame_count: u64 = frames.len()
+    for k in 0..specs.len() {
+        if specs[k].index >= frame_count {
+            fail CliError {
+                msg: "reload index ${specs[k].index} is out of range for ${frame_count} packets",
+                code: 2u8,
+            }
+        }
+    }
+    let rss: DpdkRss = dpdk_mq_new_rss(rx_queues) catch {
+        DpdkError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    let peer: DpdkQueuePeer = new_dpdk_queue_peer(port, move frames, move rss, false) catch {
+        DpdkError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    let source: DpdkQueueSource = new_dpdk_queue_source(port)
+    let verdict_enabled: bool = verdict_map_slots is .Some(_)
+    let verdict_slots: u64 = 16u64
+    if verdict_map_slots is .Some(slots) {
+        verdict_slots = slots
+    }
+    let sink: DpdkQueueSink = new_dpdk_queue_sink(
+        port,
+        tx_free_thresh,
+        0u64,
+        verdict_enabled,
+        verdict_slots,
+    ) catch {
+        DpdkError { msg } => fail CliError { msg: msg, code: 2u8 },
+        XdpActionError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    let path: LivePath = new_live_path(move ruleset, max_inflight, quarantine_after)
+    let initial_adapter: DpdkPumpAdapter = new_dpdk_pump_adapter(
+        move port,
+        move peer,
+        move source,
+        move sink,
+        move path,
+        batch_size,
+        max_polls,
+        move reloads,
+    ) catch {
+        DpdkError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    let adapter: DpdkPumpAdapter = run_dpdk_pump_adapter(move initial_adapter) catch {
+        DpdkError { msg } => fail CliError { msg: msg, code: 2u8 },
+        XdpActionError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    let need_export: bool = prometheus_path is .Some(_)
+        || dashboard_path is .Some(_)
+        || otlp_path is .Some(_)
+    if need_export {
+        let samples: Vec<Metric> = live_path_metrics(adapter.path, LIVE_ENGINE, .None)
+        let stats: DpdkAdapterCounters = dpdk_adapter_counters(adapter)
+        let adapter_samples: Vec<Metric> = dpdk_adapter_metrics(stats, LIVE_ENGINE)
+        std.Vec.append_move(mut samples, move adapter_samples)
+        let mq: DpdkQueueModelCounters = dpdk_queue_model_counters(
+            adapter.port,
+            adapter.peer,
+            adapter.source,
+            adapter.sink,
+        )
+        let mq_samples: Vec<Metric> = dpdk_queue_model_metrics(mq, LIVE_ENGINE)
+        std.Vec.append_move(mut samples, move mq_samples)
+        if prometheus_path is .Some(prom_file) {
+            if prom_file.len() > 0u64 {
+                let body: str = render_prometheus(samples)
+                std.sys.write_text(prom_file, body) catch {
+                    std.sys.IoError { .. } => fail CliError {
+                        msg: "cannot write metrics file ${prom_file}",
+                        code: 1u8,
+                    },
+                }
+            }
+        }
+        if dashboard_path is .Some(dash_file) {
+            if dash_file.len() > 0u64 {
+                let now_ns: i64 = std.time.wall_ns()
+                let stamp: std.time.Timestamp = std.time.Timestamp { ns: now_ns }
+                let generated_at: str = std.time.format_civil(
+                    std.time.utc(stamp),
+                    "%Y-%m-%d %H:%M:%S UTC",
+                )
+                let html: str = render_dashboard(
+                    samples,
+                    "Firebreak live path",
+                    .Some(generated_at),
+                )
+                std.sys.write_text(dash_file, html) catch {
+                    std.sys.IoError { .. } => fail CliError {
+                        msg: "cannot write dashboard file ${dash_file}",
+                        code: 1u8,
+                    },
+                }
+            }
+        }
+        if otlp_path is .Some(otlp_out) {
+            if otlp_out.len() > 0u64 {
+                let now_ns: i64 = std.time.wall_ns()
+                let body: str = render_otlp_json(samples, now_ns.to_u64())
+                body.push("\n")
+                std.sys.write_text(otlp_out, body) catch {
+                    std.sys.IoError { .. } => fail CliError {
+                        msg: "cannot write OTLP file ${otlp_out}",
+                        code: 1u8,
+                    },
+                }
+            }
+        }
+    }
+    let show_generation: bool = specs.len() > 0u64
+    if want_json {
+        let document: str = render_dpdk_adapter_json(adapter, pcap_file, rules_file)
+        std.sys.Stdio.write_out(document) catch {
+            std.sys.IoError { .. } => fail CliError {
+                msg: "failed to write output",
+                code: 1u8,
+            },
+        }
+    } else {
+        let text: str = render_dpdk_adapter_text(adapter, show_generation)
+        std.sys.Stdio.write_out(text) catch {
+            std.sys.IoError { .. } => fail CliError {
+                msg: "failed to write output",
+                code: 1u8,
+            },
+        }
+    }
+    0u8
+}

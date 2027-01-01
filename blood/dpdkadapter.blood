@@ -1,0 +1,306 @@
+namespace firebreak
+
+// DPDK multi-queue pump adapter: a direct LivePath pump over a DPDK queue
+// port, ported from `firebreak.dpdkadapter`.
+
+/// Flat `dpdk_adapter_*` counters exported for telemetry, matching
+/// `DpdkPumpAdapter.stats()` in `firebreak.dpdkadapter`.
+@derive(Copy)
+pub struct DpdkAdapterCounters {
+    pub batch_size: u64
+    pub receives: u64
+    pub frames_received: u64
+    pub empty_receives: u64
+    pub batches: u64
+    pub submit_retries: u64
+    pub reloads_applied: u64
+    pub decisions: u64
+    pub tx_drained: u64
+    pub frames_in_flight: u64
+    pub mbufs_in_use: u64
+    pub exhausted: bool
+    pub stalled: bool
+}
+
+/// One batch pump driving a `LivePath` over a multi-queue DPDK port.
+///
+/// `run_dpdk_pump_adapter` receives up to `batch_size` frames per round,
+/// applies due staged reloads at the batch boundary, submits the batch to
+/// `path` (draining and retrying under backpressure) and drains the path
+/// into `sink` so mbufs return to the shared pool after every batch.
+pub struct DpdkPumpAdapter {
+    pub port: DpdkQueuePort
+    pub peer: DpdkQueuePeer
+    pub source: DpdkQueueSource
+    pub sink: DpdkQueueSink
+    pub path: LivePath
+    pub batch_size: u64
+    pub max_polls: Option<u64>
+    pub pending: Vec<LiveReload>
+    pub ran: bool
+    pub receives: u64
+    pub frames_received: u64
+    pub empty_receives: u64
+    pub batches: u64
+    pub submit_retries: u64
+    pub reloads_applied: u64
+    pub drained_decisions: u64
+    pub tx_drained: u64
+    pub applied_reload_indexes: Vec<u64>
+    pub stopped_by: str
+    pub decisions: Vec<LiveDecision>
+}
+
+/// Stable insertion sort of pending reloads by packet index (Python's
+/// `pending.sort(key=lambda item: item[0])`).
+priv fn dpa_sort_reloads(mut items: Vec<LiveReload>) {
+    let n: u64 = items.len()
+    for i in 1..n {
+        let j: u64 = i
+        while j > 0u64 && items[j - 1u64].index > items[j].index {
+            items.swap(j - 1u64, j)
+            j -= 1u64
+        }
+    }
+}
+
+pub fn new_dpdk_pump_adapter(
+    move port: DpdkQueuePort,
+    move peer: DpdkQueuePeer,
+    move source: DpdkQueueSource,
+    move sink: DpdkQueueSink,
+    move path: LivePath,
+    batch_size: u64,
+    max_polls: Option<u64>,
+    move reloads: Vec<LiveReload>,
+) -> DpdkPumpAdapter fails { DpdkError } {
+    dpdk_check_positive("batch_size", batch_size)?
+    if max_polls is .Some(limit) {
+        dpdk_check_positive("max_polls", limit)?
+    }
+    dpa_sort_reloads(mut reloads)
+    DpdkPumpAdapter {
+        port: port,
+        peer: peer,
+        source: source,
+        sink: sink,
+        path: path,
+        batch_size: batch_size,
+        max_polls: max_polls,
+        pending: reloads,
+        ran: false,
+        receives: 0u64,
+        frames_received: 0u64,
+        empty_receives: 0u64,
+        batches: 0u64,
+        submit_retries: 0u64,
+        reloads_applied: 0u64,
+        drained_decisions: 0u64,
+        tx_drained: 0u64,
+        applied_reload_indexes: [],
+        stopped_by: "not-run",
+        decisions: [],
+    }
+}
+
+priv fn dpa_poll_limit_reached(adapter: DpdkPumpAdapter) -> bool {
+    if adapter.max_polls is .Some(limit) {
+        return adapter.receives >= limit
+    }
+    false
+}
+
+priv fn dpa_emit_decisions(
+    mut adapter: DpdkPumpAdapter,
+    move batch: Vec<LiveDecision>,
+) fails { DpdkError, XdpActionError } {
+    let count: u64 = batch.len()
+    for _k in 0..count {
+        let next: Option<LiveDecision> = std.Vec.try_remove(mut batch, 0u64)
+        if next is .Some(decision) {
+            dpdk_queue_sink_emit(
+                mut adapter.sink,
+                mut adapter.source,
+                mut adapter.peer,
+                mut adapter.port,
+                decision,
+            )?
+            adapter.drained_decisions += 1u64
+            adapter.decisions.push(decision)
+        }
+    }
+}
+
+priv fn dpa_apply_reload(mut adapter: DpdkPumpAdapter, move entry: LiveReload) {
+    let index: u64 = entry.index
+    let _staged: u64 = live_stage(
+        mut adapter.path,
+        move entry.ruleset,
+        clone_opt_str(entry.source),
+    )
+    let _activated: Option<u64> = live_activate(mut adapter.path)
+    adapter.reloads_applied += 1u64
+    adapter.applied_reload_indexes.push(index)
+}
+
+priv fn dpa_packets_from_frames(move batch: Vec<RawFrame>) -> Vec<Packet> {
+    let packets: Vec<Packet> = []
+    let count: u64 = batch.len()
+    for _k in 0..count {
+        let next: Option<RawFrame> = std.Vec.try_remove(mut batch, 0u64)
+        if next is .Some(frame) {
+            packets.push(packet_from_raw_frame(frame))
+        }
+    }
+    packets
+}
+
+priv fn dpa_submit_packets(
+    mut adapter: DpdkPumpAdapter,
+    move packets: Vec<Packet>,
+) fails { DpdkError, XdpActionError } {
+    let rejected: Option<Vec<Packet>> = live_submit(mut adapter.path, move packets)
+    if rejected is .Some(returned) {
+        adapter.submit_retries += 1u64
+        let flushed: Vec<LiveDecision> = live_drain(mut adapter.path)
+        dpa_emit_decisions(mut adapter, move flushed)?
+        dpa_submit_packets(mut adapter, move returned)?
+    }
+}
+
+priv fn dpa_process_batch(
+    mut adapter: DpdkPumpAdapter,
+    move frames: Vec<RawFrame>,
+) fails { DpdkError, XdpActionError } {
+    let batch_max: u64 = 0u64
+    for i in 0..frames.len() {
+        if frames[i].index > batch_max {
+            batch_max = frames[i].index
+        }
+    }
+    let due: Vec<LiveReload> = []
+    let taking: bool = true
+    while taking {
+        if adapter.pending.len() > 0u64 && adapter.pending[0u64].index <= batch_max {
+            let next: Option<LiveReload> = std.Vec.try_remove(mut adapter.pending, 0u64)
+            if next is .Some(entry) {
+                due.push(entry)
+            } else {
+                taking = false
+            }
+        } else {
+            taking = false
+        }
+    }
+    if due.len() > 0u64 {
+        let flushed: Vec<LiveDecision> = live_drain(mut adapter.path)
+        dpa_emit_decisions(mut adapter, move flushed)?
+        while due.len() > 0u64 {
+            let next: Option<LiveReload> = std.Vec.try_remove(mut due, 0u64)
+            if next is .Some(entry) {
+                dpa_apply_reload(mut adapter, move entry)
+            }
+        }
+    }
+    let packets: Vec<Packet> = dpa_packets_from_frames(move frames)
+    dpa_submit_packets(mut adapter, move packets)?
+    let flushed: Vec<LiveDecision> = live_drain(mut adapter.path)
+    dpa_emit_decisions(mut adapter, move flushed)?
+}
+
+/// Pump the source through the live path until it stops, matching
+/// `firebreak.dpdkadapter.DpdkPumpAdapter.run`.
+pub fn run_dpdk_pump_adapter(
+    move adapter: DpdkPumpAdapter,
+) -> DpdkPumpAdapter fails { DpdkError, XdpActionError } {
+    if adapter.ran {
+        fail DpdkError {
+            msg: "DpdkPumpAdapter.run() can only be called once",
+        }
+    }
+    adapter.ran = true
+    let stopped_by: str = ""
+    let has_stop: bool = false
+    let running: bool = true
+    while running {
+        if adapter.source.exhausted(adapter.peer, adapter.port) {
+            running = false
+        } else if dpa_poll_limit_reached(adapter) {
+            running = false
+        } else {
+            adapter.receives += 1u64
+            let frames: Vec<RawFrame> = dpdk_queue_source_receive(
+                mut adapter.source,
+                mut adapter.peer,
+                mut adapter.port,
+                adapter.batch_size,
+            )?
+            let got: u64 = frames.len()
+            if got == 0u64 {
+                adapter.empty_receives += 1u64
+                if !adapter.source.exhausted(adapter.peer, adapter.port) {
+                    has_stop = true
+                    if dpa_poll_limit_reached(adapter) {
+                        stopped_by = "max_polls"
+                    } else {
+                        stopped_by = "stalled"
+                    }
+                }
+                running = false
+            } else {
+                adapter.frames_received += got
+                adapter.batches += 1u64
+                dpa_process_batch(mut adapter, move frames)?
+            }
+        }
+    }
+    let final_flush: Vec<LiveDecision> = live_drain(mut adapter.path)
+    dpa_emit_decisions(mut adapter, move final_flush)?
+    if !has_stop {
+        if adapter.source.exhausted(adapter.peer, adapter.port) {
+            stopped_by = "exhausted"
+        } else {
+            stopped_by = "max_polls"
+        }
+    }
+    adapter.stopped_by = stopped_by.clone()
+    let draining: bool = true
+    while draining {
+        let consumed: u64 = dpdk_queue_peer_poll_tx(mut adapter.peer, mut adapter.port, .None)?
+        if consumed == 0u64 {
+            draining = false
+        } else {
+            adapter.tx_drained += consumed
+        }
+    }
+    if adapter.pending.len() > 0u64 {
+        let frame_label: str = "frames"
+        if adapter.frames_received == 1u64 {
+            frame_label = "frame"
+        }
+        fail DpdkError {
+            msg: "reload index ${adapter.pending[0u64].index} is out of range for ${adapter.frames_received} received ${frame_label}",
+        }
+    }
+    adapter
+}
+
+/// Flat `dpdk_adapter_*` counter snapshot, matching `stats()` in
+/// `firebreak.dpdkadapter`.
+pub fn dpdk_adapter_counters(adapter: DpdkPumpAdapter) -> DpdkAdapterCounters {
+    DpdkAdapterCounters {
+        batch_size: adapter.batch_size,
+        receives: adapter.receives,
+        frames_received: adapter.frames_received,
+        empty_receives: adapter.empty_receives,
+        batches: adapter.batches,
+        submit_retries: adapter.submit_retries,
+        reloads_applied: adapter.reloads_applied,
+        decisions: adapter.drained_decisions,
+        tx_drained: adapter.tx_drained,
+        frames_in_flight: adapter.source.in_flight(),
+        mbufs_in_use: adapter.port.pool.in_use,
+        exhausted: adapter.source.exhausted(adapter.peer, adapter.port),
+        stalled: adapter.stopped_by == "stalled",
+    }
+}
