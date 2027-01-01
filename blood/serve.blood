@@ -1,0 +1,497 @@
+namespace firebreak
+
+/// HTTP metrics scrape server for the `--serve [HOST:]PORT` / `--serve-seconds N`
+/// stage CLI flags, mirroring `firebreak.telemetry.MetricsHttpServer` and the
+/// `firebreak.cli._serve_endpoint` / `_url_host` helpers.
+pub const SERVE_DEFAULT_HOST: str = "127.0.0.1"
+pub const SERVE_METRICS_CONTENT_TYPE: str = "text/plain; version=0.0.4; charset=utf-8"
+pub const SERVE_DASHBOARD_CONTENT_TYPE: str = "text/html; charset=utf-8"
+pub const SERVE_TEXT_CONTENT_TYPE: str = "text/plain; charset=utf-8"
+
+/// Resolved `--serve` endpoint.
+pub struct ServeEndpoint {
+    pub host: str
+    pub port: u16
+}
+
+/// Parsed HTTP request line subset the metrics server needs.
+pub struct ServeRequest {
+    pub valid: bool
+    pub method: str
+    pub target: str
+}
+
+/// Route result before HTTP framing.
+pub struct ServeReply {
+    pub status: u16
+    pub reason: str
+    pub content_type: str
+    pub allow_get_head: bool
+    pub body: str
+}
+
+fn serve_hex_digit(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+/// Python `repr(value)` for the endpoint error messages (single quotes unless
+/// the text contains a single quote and no double quote).
+pub fn serve_repr(value: str) -> str {
+    let has_single: bool = false
+    let has_double: bool = false
+    let i: u64 = 0u64
+    while i < value.len() {
+        let c: u8 = value.byte(i)
+        if c == 39u8 { has_single = true }
+        if c == 34u8 { has_double = true }
+        i += 1u64
+    }
+    let quote: u8 = 39u8
+    if has_single && !has_double { quote = 34u8 }
+    let out: str = ""
+    if quote == 39u8 { out.push_byte(39u8) } else { out.push_byte(34u8) }
+    i = 0u64
+    while i < value.len() {
+        let c: u8 = value.byte(i)
+        if c == 92u8 {
+            out.push_byte(92u8)
+            out.push_byte(92u8)
+        } else if c == 39u8 {
+            if quote == 39u8 { out.push_byte(92u8) }
+            out.push_byte(39u8)
+        } else if c == 34u8 {
+            if quote == 34u8 { out.push_byte(92u8) }
+            out.push_byte(34u8)
+        } else if c == 10u8 {
+            out.push("\\n")
+        } else if c == 13u8 {
+            out.push("\\r")
+        } else if c == 9u8 {
+            out.push("\\t")
+        } else if c < 32u8 || c > 126u8 {
+            out.push("\\x")
+            let hi: u8 = serve_hex_digit(c >> 4u8)
+            let lo: u8 = serve_hex_digit(c & 15u8)
+            if hi < 128u8 { out.push_byte(hi) }
+            if lo < 128u8 { out.push_byte(lo) }
+        } else if c < 128u8 {
+            out.push_byte(c)
+        }
+        i += 1u64
+    }
+    if quote == 39u8 { out.push_byte(39u8) } else { out.push_byte(34u8) }
+    out
+}
+
+fn serve_looks_integer(text: str) -> bool {
+    let t: str = text.trim()
+    if t.len() == 0u64 { return false }
+    let i: u64 = 0u64
+    let c0: u8 = t.byte(0u64)
+    if c0 == 45u8 || c0 == 43u8 { i = 1u64 }
+    if i >= t.len() { return false }
+    while i < t.len() {
+        let c: u8 = t.byte(i)
+        if c < 48u8 || c > 57u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn serve_parse_int(text: str) -> Option<i64> {
+    let t: str = text.trim()
+    if t.len() == 0u64 { return .None }
+    let i: u64 = 0u64
+    let neg: bool = false
+    let c0: u8 = t.byte(0u64)
+    if c0 == 45u8 {
+        neg = true
+        i = 1u64
+    } else if c0 == 43u8 {
+        i = 1u64
+    }
+    if i >= t.len() { return .None }
+    let value: i64 = 0i64
+    while i < t.len() {
+        let c: u8 = t.byte(i)
+        if c < 48u8 || c > 57u8 { return .None }
+        if value > 922337203685477579i64 { return .None }
+        value = value * 10i64 + (c - 48u8).to_i64()
+        i += 1u64
+    }
+    if neg { return .Some(0i64 - value) }
+    .Some(value)
+}
+
+/// Parse `--serve` like `firebreak.cli._serve_endpoint`: HOST:PORT, [V6]:PORT or
+/// PORT (host defaults to 127.0.0.1). Port 0 asks the OS for an ephemeral port.
+pub fn parse_serve_endpoint(value: str) -> ServeEndpoint fails { CliError } {
+    let text: str = value.trim()
+    if text.len() == 0u64 {
+        fail CliError {
+            msg: "argument --serve: expected HOST:PORT or PORT, got ${serve_repr(value)}",
+            code: 2u8,
+        }
+    }
+    let host_text: str = SERVE_DEFAULT_HOST.clone()
+    let port_text: str = text.clone()
+    if text.contains(":") {
+        let at: u64 = std.text.rfind(text, ":") ?? text.len()
+        let left: str = text[0u64..at]
+        port_text = text[at + 1u64..text.len()].clone()
+        host_text = left.clone()
+        if host_text.starts_with("[") && host_text.ends_with("]") && host_text.len() >= 2u64 {
+            host_text = host_text[1u64..host_text.len() - 1u64].clone()
+        }
+    }
+    host_text = host_text.trim().clone()
+    if host_text.len() == 0u64 { host_text = SERVE_DEFAULT_HOST.clone() }
+    let parsed: Option<i64> = serve_parse_int(port_text)
+    let port_value: i64 = match parsed {
+        .Some(p) => p,
+        .None => {
+            // Integer-shaped but out of i64 range: Python's int() would parse it
+            // and then report the range error with the full literal.
+            if serve_looks_integer(port_text) {
+                let lit: str = port_text.trim()
+                let shown: str = if lit.starts_with("+") { lit[1u64..lit.len()].clone() } else { lit.clone() }
+                fail CliError {
+                    msg: "argument --serve: port must be between 0 and 65535, got ${shown}",
+                    code: 2u8,
+                }
+            }
+            fail CliError {
+                msg: "argument --serve: expected HOST:PORT or PORT, got ${serve_repr(value)}",
+                code: 2u8,
+            }
+        },
+    }
+    if port_value < 0i64 || port_value > 65535i64 {
+        fail CliError {
+            msg: "argument --serve: port must be between 0 and 65535, got ${port_value}",
+            code: 2u8,
+        }
+    }
+    ServeEndpoint { host: host_text, port: port_value.to_u16() }
+}
+
+/// URL host rendering from `firebreak.telemetry._url_host`.
+pub fn serve_url_host(host: str) -> str {
+    if host == "" || host == "0.0.0.0" { return "127.0.0.1" }
+    if host == "::" || host == "::0" { return "[::1]" }
+    if host.contains(":") && !(host.starts_with("[") && host.ends_with("]")) {
+        return "[${host}]"
+    }
+    host.clone()
+}
+
+/// Request path extraction from `urllib.parse.urlsplit(target).path or "/"`.
+pub fn serve_request_path(target: str) -> str {
+    let path: str = target.clone()
+    if path.starts_with("http://") || path.starts_with("https://") {
+        let after: u64 = 7u64
+        if path.starts_with("https://") { after = 8u64 }
+        let rest: str = path[after..path.len()]
+        let slash: u64 = std.text.find(rest, "/") ?? rest.len()
+        path = rest[slash..rest.len()].clone()
+    }
+    let q: u64 = std.text.find(path, "?") ?? path.len()
+    let cut: str = path[0u64..q]
+    if cut.len() == 0u64 { return "/" }
+    cut.clone()
+}
+
+/// Parse the request line of a raw HTTP request head.
+pub fn serve_parse_request(head: str) -> ServeRequest {
+    let crlf: u64 = std.text.find(head, "\r\n") ?? head.len()
+    let lf: u64 = std.text.find(head, "\n") ?? head.len()
+    let line_end: u64 = if crlf < lf { crlf } else { lf }
+    let line: str = head[0u64..line_end]
+    let trimmed: str = line.trim()
+    if trimmed.len() == 0u64 {
+        return ServeRequest { valid: false, method: "", target: "" }
+    }
+    let sp: u64 = std.text.find(trimmed, " ") ?? trimmed.len()
+    if sp == 0u64 || sp == trimmed.len() {
+        return ServeRequest { valid: false, method: "", target: "" }
+    }
+    let method: str = trimmed[0u64..sp].clone()
+    let rest: str = trimmed[sp + 1u64..trimmed.len()].trim()
+    if rest.len() == 0u64 {
+        return ServeRequest { valid: false, method: "", target: "" }
+    }
+    let sp2: u64 = std.text.find(rest, " ") ?? rest.len()
+    if sp2 == rest.len() {
+        return ServeRequest { valid: false, method: "", target: "" }
+    }
+    let target: str = rest[0u64..sp2].clone()
+    ServeRequest { valid: true, method: method, target: target }
+}
+
+fn serve_utc_stamp() -> str needs { std.sys.Clock } {
+    let now_ns: i64 = std.time.wall_ns()
+    let ts: std.time.Timestamp = std.time.Timestamp { ns: now_ns }
+    std.time.format_civil(std.time.utc(ts), "%Y-%m-%d %H:%M:%S UTC")
+}
+
+/// Route one request against the fixed metric sample snapshot.
+pub fn serve_reply(method: str, target: str, samples: Vec<Metric>) -> ServeReply needs { std.sys.Clock } {
+    if method != "GET" && method != "HEAD" {
+        return ServeReply {
+            status: 405u16,
+            reason: "Method Not Allowed",
+            content_type: SERVE_TEXT_CONTENT_TYPE,
+            allow_get_head: true,
+            body: "method not allowed\n",
+        }
+    }
+    let path: str = serve_request_path(target)
+    if path == "/healthz" {
+        return ServeReply {
+            status: 200u16,
+            reason: "OK",
+            content_type: SERVE_TEXT_CONTENT_TYPE,
+            allow_get_head: false,
+            body: "ok\n",
+        }
+    }
+    if path == "/metrics" {
+        return ServeReply {
+            status: 200u16,
+            reason: "OK",
+            content_type: SERVE_METRICS_CONTENT_TYPE,
+            allow_get_head: false,
+            body: render_prometheus(samples),
+        }
+    }
+    if path == "/" || path == "/dashboard" {
+        let stamp: str = serve_utc_stamp()
+        let html: str = render_dashboard(samples, "Firebreak live path", .Some(stamp))
+        return ServeReply {
+            status: 200u16,
+            reason: "OK",
+            content_type: SERVE_DASHBOARD_CONTENT_TYPE,
+            allow_get_head: false,
+            body: html,
+        }
+    }
+    ServeReply {
+        status: 404u16,
+        reason: "Not Found",
+        content_type: SERVE_TEXT_CONTENT_TYPE,
+        allow_get_head: false,
+        body: "not found\n",
+    }
+}
+
+/// Frame a reply as HTTP/1.1 bytes; `include_body` is false for HEAD.
+pub fn serve_http_bytes(reply: ServeReply, include_body: bool) -> str {
+    let out: str = ""
+    out.push("HTTP/1.1 ")
+    out.push_u64(reply.status.to_u64())
+    out.push(" ")
+    out.push(reply.reason)
+    out.push("\r\nContent-Type: ")
+    out.push(reply.content_type)
+    out.push("\r\nContent-Length: ")
+    out.push_u64(reply.body.len())
+    out.push("\r\n")
+    if reply.allow_get_head {
+        out.push("Allow: GET, HEAD\r\n")
+    }
+    out.push("Connection: close\r\n\r\n")
+    if include_body {
+        out.push(reply.body)
+    }
+    out
+}
+
+pub fn serve_bad_request_bytes() -> str {
+    let body: str = "bad request\n"
+    "HTTP/1.1 400 Bad Request\r\nContent-Type: ${SERVE_TEXT_CONTENT_TYPE}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+}
+
+fn serve_resolve(host: str, port: u16) -> std.sys.SocketAddr fails { CliError } {
+    let parsed: Option<std.sys.SocketAddr> = try {
+        .Some(std.sys.SocketAddr.parse_ip(host, port)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    if parsed is .Some(addr) { return addr }
+    if host == "localhost" { return std.sys.SocketAddr.localhost(port) }
+    let hosts: Vec<str> = []
+    hosts.push(host.clone())
+    let list: Vec<std.sys.SocketAddr> = try {
+        std.sys.SocketAddr.from_dns(hosts, port)?
+    } catch {
+        std.Malformed { .. } => [],
+    }
+    if list.len() > 0u64 { return list[0u64] }
+    fail CliError {
+        msg: "cannot serve metrics on ${host}:${port}: cannot resolve host",
+        code: 1u8,
+    }
+}
+
+/// Bind the metrics listener, print the scrape endpoint URL to stderr and return
+/// the listening socket for `serve_loop`.
+pub fn serve_begin(host: str, port: u16) -> std.os.Fd needs { std.sys.Net, std.sys.Stdio } fails { CliError } {
+    let addr: std.sys.SocketAddr = serve_resolve(host, port)?
+    let listener: std.os.Fd = std.sys.Net.listen(addr, std.sys.ListenOptions {}) catch {
+        std.sys.IoError { kind, path: _ } => fail CliError {
+            msg: "cannot serve metrics on ${host}:${port}: ${kind.message()}",
+            code: 1u8,
+        },
+    }
+    let bound_port: u16 = std.sys.Net.local_port(listener) catch {
+        std.sys.IoError { .. } => port,
+    }
+    std.sys.Stdio.eprintln("metrics scrape endpoint: http://${serve_url_host(host)}:${bound_port}/metrics")
+    listener
+}
+
+fn serve_send(client: std.os.Fd, payload: str) needs { std.sys.Net } {
+    let _ = try {
+        std.sys.Net.send(client, payload)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Half-close the response side, then wait briefly for the peer to finish
+/// reading and close its end before the socket is released. Closing a Windows
+/// TCP socket with the peer still active intermittently resets the response
+/// (client sees WSAECONNABORTED), so drain until EOF (100 ms cap).
+fn serve_graceful_close(client: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
+    let _ = try {
+        std.sys.Net.shutdown_write(client)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = try {
+        std.sys.Net.set_nonblocking(client, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let drain_start: i64 = std.time.wall_ns()
+    let closed: bool = false
+    while !closed && std.time.wall_ns() - drain_start < 100000000i64 {
+        let more: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+        let outcome: u64 = try {
+            std.sys.Net.recv_upto(client, mut more, 256u64)?
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => 999999u64,
+        }
+        if outcome == 0u64 {
+            closed = true
+        } else {
+            std.sys.Clock.sleep(std.time.nanos(1000000u64))
+        }
+    }
+}
+
+fn serve_handle_client(move client: std.os.Fd, samples: Vec<Metric>) needs { std.sys.Net, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(move client)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    let complete: bool = false
+    let read_start: i64 = std.time.wall_ns()
+    while !complete && std.time.wall_ns() - read_start < 200000000i64 {
+        let got: u64 = std.sys.Net.recv_upto(client, mut rx, 4096u64) catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if got > 0u64 {
+            let so_far: str = std.text.from_utf8_lossy(std.bytes.Bytes.view_of(rx))
+            if so_far.contains("\r\n\r\n") || so_far.contains("\n\n") || rx.len() >= 65536u64 {
+                complete = true
+            }
+        } else {
+            // `recv_upto` can return 0 both on peer close and when no bytes are
+            // queued yet, so keep polling briefly instead of treating it as EOF.
+            std.sys.Clock.sleep(std.time.nanos(2000000u64))
+        }
+    }
+    let head: str = std.text.from_utf8_lossy(std.bytes.Bytes.view_of(rx))
+    let req: ServeRequest = serve_parse_request(head)
+    if !req.valid {
+        serve_send(client, serve_bad_request_bytes())
+        serve_graceful_close(client)
+        return ()
+    }
+    let reply: ServeReply = serve_reply(req.method, req.target, samples)
+    let include_body: bool = req.method != "HEAD"
+    serve_send(client, serve_http_bytes(reply, include_body))
+    serve_graceful_close(client)
+    ()
+}
+
+/// Accept and answer requests until `seconds` elapse (or forever when `.None`).
+/// Idle polls sleep 5 ms; the caller closes the listener (see `defer`).
+pub fn serve_loop(listener: std.os.Fd, samples: Vec<Metric>, seconds: Option<u64>) needs { std.sys.Net, std.sys.Clock } {
+    let _ = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let forever: bool = true
+    let deadline: i64 = 0i64
+    if seconds is .Some(raw_seconds) {
+        forever = false
+        let secs: u64 = if raw_seconds > 1000000000u64 { 1000000000u64 } else { raw_seconds }
+        deadline = std.time.wall_ns() + (secs * 1000000000u64).to_i64()
+    }
+    while forever || std.time.wall_ns() < deadline {
+        let accepted: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(listener)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(client) = accepted else {
+            std.sys.Clock.sleep(std.time.nanos(5000000u64))
+            continue
+        }
+        serve_handle_client(move client, samples)
+    }
+    ()
+}
+
+/// Result of reading one `--flag VALUE` / `--flag=VALUE` token.
+pub struct ServeFlagValue {
+    pub value: Option<str>
+    pub next_i: u64
+}
+
+fn serve_looks_negative_number(text: str) -> bool {
+    if !text.starts_with("-") || text.len() < 2u64 { return false }
+    let i: u64 = 1u64
+    while i < text.len() {
+        let c: u8 = text.byte(i)
+        if c < 48u8 || c > 57u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Read the value for `--serve` / `--serve-seconds` like argparse: either the
+/// `--flag=VALUE` form or the next token unless it looks like another option
+/// (a leading `-`, except negative numbers which argparse passes through as values).
+pub fn serve_flag_value(args: Vec<str>, i: u64, arg: str, flag: str) -> ServeFlagValue {
+    if arg.starts_with("${flag}=") {
+        return ServeFlagValue {
+            value: .Some(arg[flag.len() + 1u64..arg.len()].clone()),
+            next_i: i + 1u64,
+        }
+    }
+    if i + 1u64 >= args.len() {
+        return ServeFlagValue { value: .None, next_i: i + 1u64 }
+    }
+    let next: str = args[i + 1u64]
+    if next.starts_with("-") && next.len() > 1u64 && !serve_looks_negative_number(next) {
+        return ServeFlagValue { value: .None, next_i: i + 1u64 }
+    }
+    ServeFlagValue { value: .Some(next.clone()), next_i: i + 2u64 }
+}
+

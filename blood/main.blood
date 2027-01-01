@@ -256,7 +256,7 @@ fn sort_reload_specs(mut specs: Vec<ReloadSpec>) {
 
 fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(
-        "usage: firebreak pcap --rules RULES.yaml [--json] [--reload INDEX=FILE]... PCAPFILE\n       firebreak flows [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak nat --nat NAT.yaml [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak scan --signatures SIG.yaml [--engine cpu] [--batch-size N] [--threads N] [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak stream-scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak rulepack list|show|validate [--packs DIR] [--json] [NAME]\n       firebreak bench-suite --suite SUITE.yaml [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE]\n       firebreak bench --rules RULES.yaml [--repeat N] [--warmup N] [--json] PCAPFILE\n       firebreak live-apply --rules RULES.yaml [--engine cpu] [--batch-size N] [--max-inflight N] [--quarantine-after N] [--reload INDEX=FILE]... [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak ingest --rules RULES.yaml [--engine cpu] [--batch-size N] [--ring-capacity N] [--max-inflight N] [--quarantine-after N] [--pipeline serial|threaded] [--threads N] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak dpdk-rss [--port N] [--rss-key HEX | --key-seed TEXT | --random-key] [--rss-hash FLAGS] [--rss-caps FLAGS] [--json]\n       firebreak dpdk-reta [--port N] [--rx-queues N] [--reta-size N] [--entries Q,Q,... | --weights W,W,...] [--json]
+        "usage: firebreak pcap --rules RULES.yaml [--json] [--reload INDEX=FILE]... PCAPFILE\n       firebreak flows [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT] [--serve-seconds N] PCAPFILE\n       firebreak nat --nat NAT.yaml [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT] [--serve-seconds N] PCAPFILE\n       firebreak scan --signatures SIG.yaml [--engine cpu] [--batch-size N] [--threads N] [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT] [--serve-seconds N] PCAPFILE\n       firebreak stream-scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT] [--serve-seconds N] PCAPFILE\n       firebreak rulepack list|show|validate [--packs DIR] [--json] [NAME]\n       firebreak bench-suite --suite SUITE.yaml [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE]\n       firebreak bench --rules RULES.yaml [--repeat N] [--warmup N] [--json] PCAPFILE\n       firebreak live-apply --rules RULES.yaml [--engine cpu] [--batch-size N] [--max-inflight N] [--quarantine-after N] [--reload INDEX=FILE]... [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT] [--serve-seconds N] PCAPFILE\n       firebreak ingest --rules RULES.yaml [--engine cpu] [--batch-size N] [--ring-capacity N] [--max-inflight N] [--quarantine-after N] [--pipeline serial|threaded] [--threads N] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT] [--serve-seconds N] PCAPFILE\n       firebreak dpdk-rss [--port N] [--rss-key HEX | --key-seed TEXT | --random-key] [--rss-hash FLAGS] [--rss-caps FLAGS] [--json]\n       firebreak dpdk-reta [--port N] [--rx-queues N] [--reta-size N] [--entries Q,Q,... | --weights W,W,...] [--json]
        firebreak dpdk-plan [--lcores L] [--channels N] [--socket-mem MB] [--prefix P] [--iova-mode pa|va] [--hugepage-dir DIR] [--allow-device BDF]... [--block-device BDF]... [--vdev DEV]... [--no-huge] [--log-level LVL]
                             [--mempool-name NAME] [--mbufs N] [--mbuf-cache N] [--data-room N] [--mbuf-priv N] [--mempool-socket ID] [--port N] [--mtu N] [--promiscuous]
                             [--rx-queues N] [--tx-queues N] [--rx-desc N] [--tx-desc N] [--rx-offloads FLAGS] [--tx-offloads FLAGS] [--rss] [--rss-hash FLAGS] [--rss-key HEX] [--port-socket ID] [--json]
@@ -268,13 +268,13 @@ fn usage() needs { std.sys.Stdio } {
        firebreak xdp-exec --dry-run [--ifindex N] [--queue N] [--chunk-size N] [--chunks N] [--headroom N] [--rx-ring-size N] [--tx-ring-size N] [--umem-addr ADDR] [--page-size N] [--bind-flags FLAGS] [--shared-umem-fd FD] [--umem-flags FLAGS] [--tx-metadata-len N] [--umem-reg-version 1|2] [--query-statistics] [--query-options] [--json]
        firebreak xdp-verify [--program FILE] [--map-fd FD] [--map-slots N] [--generation N] [--expect-map-fd FD] [--value-size N] [--max-insns N] [--allow-return LIST] [--json]
        firebreak xdp-load [--ifindex N] [--map-slots N] [--generation N] [--map-flags FLAGS] [--map-name NAME] [--license TEXT] [--prog-name NAME] [--prog-flags FLAGS] [--dry-run] [--verify] [--json]
-       firebreak xdp-apply --rules RULES.yaml [--engine cpu] [--batch-size N] [--map-slots N] [--max-inflight N] [--quarantine-after N] [--threads N] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAP
-       firebreak xdp-replay --rules RULES.yaml [--engine cpu] [--batch-size N] [--ring-capacity N] [--max-inflight N] [--quarantine-after N] [--verdict-map-slots N] [--chunk-size N] [--chunks N] [--rx-ring-size N] [--tx-ring-size N] [--threads N] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAP
+       firebreak xdp-apply --rules RULES.yaml [--engine cpu] [--batch-size N] [--map-slots N] [--max-inflight N] [--quarantine-after N] [--threads N] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT] [--serve-seconds N] PCAP
+       firebreak xdp-replay --rules RULES.yaml [--engine cpu] [--batch-size N] [--ring-capacity N] [--max-inflight N] [--quarantine-after N] [--verdict-map-slots N] [--chunk-size N] [--chunks N] [--rx-ring-size N] [--tx-ring-size N] [--threads N] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT] [--serve-seconds N] PCAP
        firebreak dpdk-exec [--lcores L] [--channels N] [--socket-mem MB] [--prefix P] [--iova-mode pa|va] [--hugepage-dir DIR] [--allow-device BDF]... [--block-device BDF]... [--vdev DEV]... [--no-huge] [--log-level LVL]
                            [--mempool-name NAME] [--mbufs N] [--mbuf-cache N] [--data-room N] [--mbuf-priv N] [--mempool-socket ID] [--port N] [--mtu N] [--promiscuous]
                            [--rx-queues N] [--tx-queues N] [--rx-desc N] [--tx-desc N] [--rx-offloads FLAGS] [--tx-offloads FLAGS] [--rss] [--rss-hash FLAGS] [--rss-key HEX] [--port-socket ID]
                            [--dry-run] [--avail-ports N] [--fault OP[:ERRNO]]... [--json]
-       firebreak dpdk-replay --rules RULES.yaml [--engine cpu] [--batch-size N] [--ring-capacity N] [--max-inflight N] [--quarantine-after N] [--verdict-map-slots N] [--mbuf-size N] [--mbuf-segments N] [--pool-size N] [--rx-desc-size N] [--tx-desc-size N] [--tx-free-thresh N] [--threads N] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE"
+       firebreak dpdk-replay --rules RULES.yaml [--engine cpu] [--batch-size N] [--ring-capacity N] [--max-inflight N] [--quarantine-after N] [--verdict-map-slots N] [--mbuf-size N] [--mbuf-segments N] [--pool-size N] [--rx-desc-size N] [--tx-desc-size N] [--tx-free-thresh N] [--threads N] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT] [--serve-seconds N] PCAPFILE"
     )
 }
 
@@ -621,11 +621,15 @@ pub fn run_flows_json(move packets: Vec<Packet>, pcap_path: str) -> str {
     render_flows_json(flows_run(move packets), pcap_path)
 }
 
-fn run_flows(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { CliError } {
+fn run_flows(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net } fails { CliError } {
     let pcap_path: Option<str> = .None
     let prometheus_path: Option<str> = .None
     let dashboard_path: Option<str> = .None
     let otlp_path: Option<str> = .None
+    let serve_set: bool = false
+    let serve_host: str = SERVE_DEFAULT_HOST.clone()
+    let serve_port: u16 = 0u16
+    let serve_seconds: Option<u64> = .None
     let want_json: bool = false
     let i: u64 = 1u64
     while i < args.len() {
@@ -669,6 +673,31 @@ fn run_flows(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Cl
             }
             otlp_path = .Some(otlp_value.clone())
             i += 2u64
+        } else if arg == "--serve" || arg.starts_with("--serve=") {
+            let flag: ServeFlagValue = serve_flag_value(args, i, arg, "--serve")
+            let value: str = match flag.value {
+                .Some(v) => v,
+                .None => fail CliError {
+                    msg: "argument --serve: expected one argument",
+                    code: 2u8,
+                },
+            }
+            let endpoint: ServeEndpoint = parse_serve_endpoint(value)?
+            serve_host = endpoint.host
+            serve_port = endpoint.port
+            serve_set = true
+            i = flag.next_i
+        } else if arg == "--serve-seconds" || arg.starts_with("--serve-seconds=") {
+            let flag: ServeFlagValue = serve_flag_value(args, i, arg, "--serve-seconds")
+            let value: str = match flag.value {
+                .Some(v) => v,
+                .None => fail CliError {
+                    msg: "argument --serve-seconds: expected one argument",
+                    code: 2u8,
+                },
+            }
+            serve_seconds = .Some(parse_live_positive(value, "--serve-seconds")?)
+            i = flag.next_i
         } else if arg.len() > 1u64 && arg.byte(0) == '-' && arg.byte(1) == '-' {
             usage()
             return 2u8
@@ -684,6 +713,10 @@ fn run_flows(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Cl
         usage()
         return 2u8
     }
+    if serve_seconds is .Some(_) && !serve_set {
+        std.sys.Stdio.eprintln("error: --serve-seconds requires --serve")
+        return 2u8
+    }
     let data: Vec<u8> = std.sys.Fs.read(pcap_file) catch {
         std.sys.IoError { .. } => fail CliError {
             msg: "cannot read pcap file ${pcap_file}",
@@ -695,11 +728,14 @@ fn run_flows(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Cl
     }
     let run: FlowsRun = flows_run(move packets)
     let summary: FlowSummary = run.table.summary()
+    let need_metrics: bool = prometheus_path is .Some(_) || dashboard_path is .Some(_) || otlp_path is .Some(_) || serve_set
+    let samples: Vec<Metric> = []
+    if need_metrics {
+        samples = flow_table_metrics(summary, FLOW_TABLE_ENGINE)
+    }
     if prometheus_path is .Some(path) {
         if path.len() > 0u64 {
-            let metrics: str = render_prometheus(
-                flow_table_metrics(summary, FLOW_TABLE_ENGINE),
-            )
+            let metrics: str = render_prometheus(samples)
             std.sys.write_text(path, metrics) catch {
                 std.sys.IoError { .. } => fail CliError {
                     msg: "cannot write metrics file ${path}",
@@ -710,7 +746,6 @@ fn run_flows(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Cl
     }
     if dashboard_path is .Some(path) {
         if path.len() > 0u64 {
-            let samples: Vec<Metric> = flow_table_metrics(summary, FLOW_TABLE_ENGINE)
             let now_ns: i64 = std.time.wall_ns()
             let stamp: std.time.Timestamp = std.time.Timestamp { ns: now_ns }
             let generated_at: str = std.time.format_civil(
@@ -732,9 +767,8 @@ fn run_flows(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Cl
     }
     if otlp_path is .Some(path) {
         if path.len() > 0u64 {
-            let otlp_samples: Vec<Metric> = flow_table_metrics(summary, FLOW_TABLE_ENGINE)
             let now_ns: i64 = std.time.wall_ns()
-            let body: str = render_otlp_json(otlp_samples, now_ns.to_u64())
+            let body: str = render_otlp_json(samples, now_ns.to_u64())
             body.push("\n")
             std.sys.write_text(path, body) catch {
                 std.sys.IoError { .. } => fail CliError {
@@ -748,6 +782,18 @@ fn run_flows(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Cl
         render_flows_json(run, pcap_file)
     } else {
         render_flows_text(run)
+    }
+    if serve_set {
+        let listener: std.os.Fd = serve_begin(serve_host, serve_port)?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Stdio.write_out(text) catch {
+            std.sys.IoError { .. } => fail CliError {
+                msg: "cannot write output",
+                code: 1u8,
+            },
+        }
+        serve_loop(listener, samples, serve_seconds)
+        return 0u8
     }
     std.sys.Stdio.write_out(text) catch {
         std.sys.IoError { .. } => fail CliError {
@@ -1402,13 +1448,17 @@ pub fn render_stream_scan_json(
     std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
 }
 
-fn run_stream_scan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { CliError } {
+fn run_stream_scan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net } fails { CliError } {
     let signatures_path: Option<str> = .None
     let pcap_path: Option<str> = .None
     let alerts_path: Option<str> = .None
     let prometheus_path: Option<str> = .None
     let dashboard_path: Option<str> = .None
     let otlp_path: Option<str> = .None
+    let serve_set: bool = false
+    let serve_host: str = SERVE_DEFAULT_HOST.clone()
+    let serve_port: u16 = 0u16
+    let serve_seconds: Option<u64> = .None
     let want_json: bool = false
     let i: u64 = 1u64
     while i < args.len() {
@@ -1476,6 +1526,31 @@ fn run_stream_scan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
         } else if arg == "--json" {
             want_json = true
             i += 1u64
+        } else if arg == "--serve" || arg.starts_with("--serve=") {
+            let flag: ServeFlagValue = serve_flag_value(args, i, arg, "--serve")
+            let value: str = match flag.value {
+                .Some(v) => v,
+                .None => fail CliError {
+                    msg: "argument --serve: expected one argument",
+                    code: 2u8,
+                },
+            }
+            let endpoint: ServeEndpoint = parse_serve_endpoint(value)?
+            serve_host = endpoint.host
+            serve_port = endpoint.port
+            serve_set = true
+            i = flag.next_i
+        } else if arg == "--serve-seconds" || arg.starts_with("--serve-seconds=") {
+            let flag: ServeFlagValue = serve_flag_value(args, i, arg, "--serve-seconds")
+            let value: str = match flag.value {
+                .Some(v) => v,
+                .None => fail CliError {
+                    msg: "argument --serve-seconds: expected one argument",
+                    code: 2u8,
+                },
+            }
+            serve_seconds = .Some(parse_live_positive(value, "--serve-seconds")?)
+            i = flag.next_i
         } else if arg.len() > 1u64 && arg.byte(0) == '-' {
             usage()
             return 2u8
@@ -1493,6 +1568,10 @@ fn run_stream_scan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
     }
     let .Some(pcap_file) = pcap_path else {
         usage()
+        return 2u8
+    }
+    if serve_seconds is .Some(_) && !serve_set {
+        std.sys.Stdio.eprintln("error: --serve-seconds requires --serve")
         return 2u8
     }
     let signatures_text: str = std.sys.Fs.read_text(signatures_file) catch {
@@ -1518,6 +1597,11 @@ fn run_stream_scan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
         PcapError { msg } => fail CliError { msg: msg, code: 2u8 },
     }
     let run: StreamScanRun = stream_scan_run(move signatures, move packets)
+    let need_metrics: bool = prometheus_path is .Some(_) || dashboard_path is .Some(_) || otlp_path is .Some(_) || serve_set
+    let samples: Vec<Metric> = []
+    if need_metrics {
+        samples = stream_metrics(run.summary, run.severity_counts, STREAM_ENGINE)
+    }
     if alerts_path is .Some(path) {
         let jsonl: str = format_alerts_jsonl(run.alerts.view_of())
         std.sys.write_text(path, jsonl) catch {
@@ -1529,7 +1613,7 @@ fn run_stream_scan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
     }
     if prometheus_path is .Some(path) {
         if path.len() > 0u64 {
-            let metrics: str = render_stream_scan_prometheus(run, STREAM_ENGINE)
+            let metrics: str = render_prometheus(samples)
             std.sys.write_text(path, metrics) catch {
                 std.sys.IoError { .. } => fail CliError {
                     msg: "cannot write metrics file ${path}",
@@ -1540,11 +1624,6 @@ fn run_stream_scan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
     }
     if dashboard_path is .Some(path) {
         if path.len() > 0u64 {
-            let samples: Vec<Metric> = stream_metrics(
-                run.summary,
-                run.severity_counts,
-                STREAM_ENGINE,
-            )
             let now_ns: i64 = std.time.wall_ns()
             let stamp: std.time.Timestamp = std.time.Timestamp { ns: now_ns }
             let generated_at: str = std.time.format_civil(
@@ -1566,13 +1645,8 @@ fn run_stream_scan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
     }
     if otlp_path is .Some(path) {
         if path.len() > 0u64 {
-            let otlp_samples: Vec<Metric> = stream_metrics(
-                run.summary,
-                run.severity_counts,
-                STREAM_ENGINE,
-            )
             let now_ns: i64 = std.time.wall_ns()
-            let body: str = render_otlp_json(otlp_samples, now_ns.to_u64())
+            let body: str = render_otlp_json(samples, now_ns.to_u64())
             body.push("\n")
             std.sys.write_text(path, body) catch {
                 std.sys.IoError { .. } => fail CliError {
@@ -1587,6 +1661,18 @@ fn run_stream_scan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
     } else {
         render_stream_scan_text(run)
     }
+    if serve_set {
+        let listener: std.os.Fd = serve_begin(serve_host, serve_port)?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Stdio.write_out(text) catch {
+            std.sys.IoError { .. } => fail CliError {
+                msg: "cannot write output",
+                code: 1u8,
+            },
+        }
+        serve_loop(listener, samples, serve_seconds)
+        return 0u8
+    }
     std.sys.Stdio.write_out(text) catch {
         std.sys.IoError { .. } => fail CliError {
             msg: "cannot write output",
@@ -1596,13 +1682,17 @@ fn run_stream_scan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
     0u8
 }
 
-fn run_scan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { CliError } {
+fn run_scan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net } fails { CliError } {
     let signatures_path: Option<str> = .None
     let pcap_path: Option<str> = .None
     let alerts_path: Option<str> = .None
     let prometheus_path: Option<str> = .None
     let dashboard_path: Option<str> = .None
     let otlp_path: Option<str> = .None
+    let serve_set: bool = false
+    let serve_host: str = SERVE_DEFAULT_HOST.clone()
+    let serve_port: u16 = 0u16
+    let serve_seconds: Option<u64> = .None
     let want_json: bool = false
     let i: u64 = 1u64
     while i < args.len() {
@@ -1717,6 +1807,31 @@ fn run_scan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clo
         } else if arg == "--json" {
             want_json = true
             i += 1u64
+        } else if arg == "--serve" || arg.starts_with("--serve=") {
+            let flag: ServeFlagValue = serve_flag_value(args, i, arg, "--serve")
+            let value: str = match flag.value {
+                .Some(v) => v,
+                .None => fail CliError {
+                    msg: "argument --serve: expected one argument",
+                    code: 2u8,
+                },
+            }
+            let endpoint: ServeEndpoint = parse_serve_endpoint(value)?
+            serve_host = endpoint.host
+            serve_port = endpoint.port
+            serve_set = true
+            i = flag.next_i
+        } else if arg == "--serve-seconds" || arg.starts_with("--serve-seconds=") {
+            let flag: ServeFlagValue = serve_flag_value(args, i, arg, "--serve-seconds")
+            let value: str = match flag.value {
+                .Some(v) => v,
+                .None => fail CliError {
+                    msg: "argument --serve-seconds: expected one argument",
+                    code: 2u8,
+                },
+            }
+            serve_seconds = .Some(parse_live_positive(value, "--serve-seconds")?)
+            i = flag.next_i
         } else if arg.len() > 1u64 && arg.byte(0) == '-' {
             usage()
             return 2u8
@@ -1734,6 +1849,10 @@ fn run_scan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clo
     }
     let .Some(pcap_file) = pcap_path else {
         usage()
+        return 2u8
+    }
+    if serve_seconds is .Some(_) && !serve_set {
+        std.sys.Stdio.eprintln("error: --serve-seconds requires --serve")
         return 2u8
     }
     let signatures_text: str = std.sys.Fs.read_text(signatures_file) catch {
@@ -1759,6 +1878,11 @@ fn run_scan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clo
         PcapError { msg } => fail CliError { msg: msg, code: 2u8 },
     }
     let run: ScanRun = scan_run(move signatures, move packets)
+    let need_metrics: bool = prometheus_path is .Some(_) || dashboard_path is .Some(_) || otlp_path is .Some(_) || serve_set
+    let samples: Vec<Metric> = []
+    if need_metrics {
+        samples = signature_metrics(run.summary, run.severity_counts, SIGNATURE_ENGINE)
+    }
     if alerts_path is .Some(path) {
         let jsonl: str = format_alerts_jsonl(run.alerts.view_of())
         std.sys.write_text(path, jsonl) catch {
@@ -1770,7 +1894,7 @@ fn run_scan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clo
     }
     if prometheus_path is .Some(path) {
         if path.len() > 0u64 {
-            let metrics: str = render_scan_prometheus(run, SIGNATURE_ENGINE)
+            let metrics: str = render_prometheus(samples)
             std.sys.write_text(path, metrics) catch {
                 std.sys.IoError { .. } => fail CliError {
                     msg: "cannot write metrics file ${path}",
@@ -1781,11 +1905,6 @@ fn run_scan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clo
     }
     if dashboard_path is .Some(path) {
         if path.len() > 0u64 {
-            let samples: Vec<Metric> = signature_metrics(
-                run.summary,
-                run.severity_counts,
-                SIGNATURE_ENGINE,
-            )
             let now_ns: i64 = std.time.wall_ns()
             let stamp: std.time.Timestamp = std.time.Timestamp { ns: now_ns }
             let generated_at: str = std.time.format_civil(
@@ -1807,13 +1926,8 @@ fn run_scan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clo
     }
     if otlp_path is .Some(path) {
         if path.len() > 0u64 {
-            let otlp_samples: Vec<Metric> = signature_metrics(
-                run.summary,
-                run.severity_counts,
-                SIGNATURE_ENGINE,
-            )
             let now_ns: i64 = std.time.wall_ns()
-            let body: str = render_otlp_json(otlp_samples, now_ns.to_u64())
+            let body: str = render_otlp_json(samples, now_ns.to_u64())
             body.push("\n")
             std.sys.write_text(path, body) catch {
                 std.sys.IoError { .. } => fail CliError {
@@ -1827,6 +1941,18 @@ fn run_scan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clo
         render_scan_json(run, pcap_file, signatures_file)
     } else {
         render_scan_text(run)
+    }
+    if serve_set {
+        let listener: std.os.Fd = serve_begin(serve_host, serve_port)?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Stdio.write_out(text) catch {
+            std.sys.IoError { .. } => fail CliError {
+                msg: "cannot write output",
+                code: 1u8,
+            },
+        }
+        serve_loop(listener, samples, serve_seconds)
+        return 0u8
     }
     std.sys.Stdio.write_out(text) catch {
         std.sys.IoError { .. } => fail CliError {
@@ -2933,7 +3059,7 @@ pub fn run_bpf_exec(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
     }
 }
 
-fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Env, std.tasks.Tasks } fails { CliError } {
+fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Env, std.sys.Net, std.tasks.Tasks } fails { CliError } {
     if args.len() < 1u64 {
         usage()
         return 2u8
@@ -3287,12 +3413,16 @@ fn run_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Cl
     0u8
 }
 
-fn run_nat(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { CliError } {
+fn run_nat(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net } fails { CliError } {
     let nat_path: Option<str> = .None
     let pcap_path: Option<str> = .None
     let prometheus_path: Option<str> = .None
     let dashboard_path: Option<str> = .None
     let otlp_path: Option<str> = .None
+    let serve_set: bool = false
+    let serve_host: str = SERVE_DEFAULT_HOST.clone()
+    let serve_port: u16 = 0u16
+    let serve_seconds: Option<u64> = .None
     let want_json: bool = false
     let i: u64 = 1u64
     while i < args.len() {
@@ -3343,6 +3473,31 @@ fn run_nat(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Cloc
         } else if arg == "--json" {
             want_json = true
             i += 1u64
+        } else if arg == "--serve" || arg.starts_with("--serve=") {
+            let flag: ServeFlagValue = serve_flag_value(args, i, arg, "--serve")
+            let value: str = match flag.value {
+                .Some(v) => v,
+                .None => fail CliError {
+                    msg: "argument --serve: expected one argument",
+                    code: 2u8,
+                },
+            }
+            let endpoint: ServeEndpoint = parse_serve_endpoint(value)?
+            serve_host = endpoint.host
+            serve_port = endpoint.port
+            serve_set = true
+            i = flag.next_i
+        } else if arg == "--serve-seconds" || arg.starts_with("--serve-seconds=") {
+            let flag: ServeFlagValue = serve_flag_value(args, i, arg, "--serve-seconds")
+            let value: str = match flag.value {
+                .Some(v) => v,
+                .None => fail CliError {
+                    msg: "argument --serve-seconds: expected one argument",
+                    code: 2u8,
+                },
+            }
+            serve_seconds = .Some(parse_live_positive(value, "--serve-seconds")?)
+            i = flag.next_i
         } else if arg.len() > 1u64 && arg.byte(0) == '-' && arg.byte(1) == '-' {
             usage()
             return 2u8
@@ -3361,6 +3516,10 @@ fn run_nat(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Cloc
     }
     let .Some(pcap_file) = pcap_path else {
         usage()
+        return 2u8
+    }
+    if serve_seconds is .Some(_) && !serve_set {
+        std.sys.Stdio.eprintln("error: --serve-seconds requires --serve")
         return 2u8
     }
 
@@ -3392,9 +3551,14 @@ fn run_nat(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Cloc
 
     let run: NatRun = nat_run(move nat_rules, move packets)
     let summary: NatSummary = run.table.summary()
+    let need_metrics: bool = prometheus_path is .Some(_) || dashboard_path is .Some(_) || otlp_path is .Some(_) || serve_set
+    let samples: Vec<Metric> = []
+    if need_metrics {
+        samples = nat_metrics(summary, NAT_ENGINE)
+    }
     if prometheus_path is .Some(path) {
         if path.len() > 0u64 {
-            let metrics: str = render_prometheus(nat_metrics(summary, NAT_ENGINE))
+            let metrics: str = render_prometheus(samples)
             std.sys.write_text(path, metrics) catch {
                 std.sys.IoError { .. } => fail CliError {
                     msg: "cannot write metrics file ${path}",
@@ -3405,7 +3569,6 @@ fn run_nat(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Cloc
     }
     if dashboard_path is .Some(path) {
         if path.len() > 0u64 {
-            let samples: Vec<Metric> = nat_metrics(summary, NAT_ENGINE)
             let now_ns: i64 = std.time.wall_ns()
             let stamp: std.time.Timestamp = std.time.Timestamp { ns: now_ns }
             let generated_at: str = std.time.format_civil(
@@ -3427,9 +3590,8 @@ fn run_nat(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Cloc
     }
     if otlp_path is .Some(path) {
         if path.len() > 0u64 {
-            let otlp_samples: Vec<Metric> = nat_metrics(summary, NAT_ENGINE)
             let now_ns: i64 = std.time.wall_ns()
-            let body: str = render_otlp_json(otlp_samples, now_ns.to_u64())
+            let body: str = render_otlp_json(samples, now_ns.to_u64())
             body.push("\n")
             std.sys.write_text(path, body) catch {
                 std.sys.IoError { .. } => fail CliError {
@@ -3444,6 +3606,18 @@ fn run_nat(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Cloc
     } else {
         render_nat_text(run)
     }
+    if serve_set {
+        let listener: std.os.Fd = serve_begin(serve_host, serve_port)?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Stdio.write_out(text) catch {
+            std.sys.IoError { .. } => fail CliError {
+                msg: "cannot write output",
+                code: 1u8,
+            },
+        }
+        serve_loop(listener, samples, serve_seconds)
+        return 0u8
+    }
     std.sys.Stdio.write_out(text) catch {
         std.sys.IoError { .. } => fail CliError {
             msg: "cannot write output",
@@ -3453,7 +3627,7 @@ fn run_nat(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Cloc
     0u8
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Net } {
     provide { std.tasks.PoolTasks } {
         try {
             run(std.os.args())?
@@ -3909,10 +4083,14 @@ fn parse_live_positive(raw: str, flag: str) -> u64 fails { CliError } {
 
 /// CPU fail-closed live path: feed pcap frames through the bounded live path
 /// in batches and print decisions plus metrics, or a `--json` document.
-fn run_live_apply(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { CliError } {
+fn run_live_apply(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net } fails { CliError } {
     let rules_path: Option<str> = .None
     let pcap_path: Option<str> = .None
     let specs: Vec<ReloadSpec> = []
+    let serve_set: bool = false
+    let serve_host: str = SERVE_DEFAULT_HOST.clone()
+    let serve_port: u16 = 0u16
+    let serve_seconds: Option<u64> = .None
     let want_json: bool = false
     let batch_size: u64 = 256u64
     let max_inflight: u64 = 4u64
@@ -4058,6 +4236,31 @@ fn run_live_apply(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
         } else if arg == "--json" {
             want_json = true
             i += 1u64
+        } else if arg == "--serve" || arg.starts_with("--serve=") {
+            let flag: ServeFlagValue = serve_flag_value(args, i, arg, "--serve")
+            let value: str = match flag.value {
+                .Some(v) => v,
+                .None => fail CliError {
+                    msg: "argument --serve: expected one argument",
+                    code: 2u8,
+                },
+            }
+            let endpoint: ServeEndpoint = parse_serve_endpoint(value)?
+            serve_host = endpoint.host
+            serve_port = endpoint.port
+            serve_set = true
+            i = flag.next_i
+        } else if arg == "--serve-seconds" || arg.starts_with("--serve-seconds=") {
+            let flag: ServeFlagValue = serve_flag_value(args, i, arg, "--serve-seconds")
+            let value: str = match flag.value {
+                .Some(v) => v,
+                .None => fail CliError {
+                    msg: "argument --serve-seconds: expected one argument",
+                    code: 2u8,
+                },
+            }
+            serve_seconds = .Some(parse_live_positive(value, "--serve-seconds")?)
+            i = flag.next_i
         } else if arg.len() > 1u64 && arg.byte(0) == '-' {
             usage()
             return 2u8
@@ -4076,6 +4279,10 @@ fn run_live_apply(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
     }
     let .Some(pcap_file) = pcap_path else {
         usage()
+        return 2u8
+    }
+    if serve_seconds is .Some(_) && !serve_set {
+        std.sys.Stdio.eprintln("error: --serve-seconds requires --serve")
         return 2u8
     }
 
@@ -4144,9 +4351,13 @@ fn run_live_apply(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
         batch_size,
         move reloads,
     )
+    let need_metrics: bool = prometheus_path is .Some(_) || dashboard_path is .Some(_) || otlp_path is .Some(_) || serve_set
+    let samples: Vec<Metric> = []
+    if need_metrics {
+        samples = live_path_metrics(path, LIVE_ENGINE, .None)
+    }
     if prometheus_path is .Some(prom_file) {
         if prom_file.len() > 0u64 {
-            let samples: Vec<Metric> = live_path_metrics(path, LIVE_ENGINE, .None)
             let metrics: str = render_prometheus(samples)
             std.sys.write_text(prom_file, metrics) catch {
                 std.sys.IoError { .. } => fail CliError {
@@ -4158,7 +4369,6 @@ fn run_live_apply(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
     }
     if dashboard_path is .Some(dash_file) {
         if dash_file.len() > 0u64 {
-            let samples: Vec<Metric> = live_path_metrics(path, LIVE_ENGINE, .None)
             let now_ns: i64 = std.time.wall_ns()
             let stamp: std.time.Timestamp = std.time.Timestamp { ns: now_ns }
             let generated_at: str = std.time.format_civil(
@@ -4180,7 +4390,6 @@ fn run_live_apply(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
     }
     if otlp_path is .Some(otlp_out) {
         if otlp_out.len() > 0u64 {
-            let samples: Vec<Metric> = live_path_metrics(path, LIVE_ENGINE, .None)
             let now_ns: i64 = std.time.wall_ns()
             let body: str = render_otlp_json(samples, now_ns.to_u64())
             body.push("\n")
@@ -4197,6 +4406,18 @@ fn run_live_apply(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
     } else {
         render_live_text(path, decisions, spec_count > 0u64)
     }
+    if serve_set {
+        let listener: std.os.Fd = serve_begin(serve_host, serve_port)?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Stdio.write_out(text) catch {
+            std.sys.IoError { .. } => fail CliError {
+                msg: "failed to write output",
+                code: 1u8,
+            },
+        }
+        serve_loop(listener, samples, serve_seconds)
+        return 0u8
+    }
     std.sys.Stdio.write_out(text) catch {
         std.sys.IoError { .. } => fail CliError {
             msg: "failed to write output",
@@ -4208,9 +4429,13 @@ fn run_live_apply(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
 
 /// `firebreak xdp-apply`: replay a pcap through the modelled XDP verdict map
 /// and fail-closed action shim, ported from `firebreak.cli._run_xdp_apply`.
-fn run_xdp_apply(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { CliError } {
+fn run_xdp_apply(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net } fails { CliError } {
     let rules_path: Option<str> = .None
     let pcap_path: Option<str> = .None
+    let serve_set: bool = false
+    let serve_host: str = SERVE_DEFAULT_HOST.clone()
+    let serve_port: u16 = 0u16
+    let serve_seconds: Option<u64> = .None
     let want_json: bool = false
     let batch_size: u64 = 256u64
     let map_slots: u64 = DEFAULT_MAP_SLOTS
@@ -4417,6 +4642,31 @@ fn run_xdp_apply(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
             otlp_path = .Some(value)
         } else if arg == "--json" {
             want_json = true
+        } else if arg == "--serve" || arg.starts_with("--serve=") {
+            let flag: ServeFlagValue = serve_flag_value(args, i, arg, "--serve")
+            let value: str = match flag.value {
+                .Some(v) => v,
+                .None => fail CliError {
+                    msg: "argument --serve: expected one argument",
+                    code: 2u8,
+                },
+            }
+            let endpoint: ServeEndpoint = parse_serve_endpoint(value)?
+            serve_host = endpoint.host
+            serve_port = endpoint.port
+            serve_set = true
+            if flag.next_i > i + 1u64 { i += 1u64 }
+        } else if arg == "--serve-seconds" || arg.starts_with("--serve-seconds=") {
+            let flag: ServeFlagValue = serve_flag_value(args, i, arg, "--serve-seconds")
+            let value: str = match flag.value {
+                .Some(v) => v,
+                .None => fail CliError {
+                    msg: "argument --serve-seconds: expected one argument",
+                    code: 2u8,
+                },
+            }
+            serve_seconds = .Some(parse_live_positive(value, "--serve-seconds")?)
+            if flag.next_i > i + 1u64 { i += 1u64 }
         } else if arg.len() > 1u64 && arg.byte(0) == '-' {
             usage()
             return 2u8
@@ -4435,6 +4685,10 @@ fn run_xdp_apply(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
     }
     let .Some(pcap_file) = pcap_path else {
         usage()
+        return 2u8
+    }
+    if serve_seconds is .Some(_) && !serve_set {
+        std.sys.Stdio.eprintln("error: --serve-seconds requires --serve")
         return 2u8
     }
 
@@ -4483,8 +4737,10 @@ fn run_xdp_apply(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
     let need_export: bool = prometheus_path is .Some(_)
         || dashboard_path is .Some(_)
         || otlp_path is .Some(_)
+        || serve_set
+    let samples: Vec<Metric> = []
     if need_export {
-        let samples: Vec<Metric> = live_path_metrics(path, LIVE_ENGINE, .None)
+        samples = live_path_metrics(path, LIVE_ENGINE, .None)
         let action_samples: Vec<Metric> = xdp_action_model_metrics(metrics, LIVE_ENGINE)
         std.Vec.append_move(mut samples, move action_samples)
         if prometheus_path is .Some(prom_file) {
@@ -4539,6 +4795,18 @@ fn run_xdp_apply(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
     } else {
         render_xdp_apply_text(path, results, metrics)
     }
+    if serve_set {
+        let listener: std.os.Fd = serve_begin(serve_host, serve_port)?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Stdio.write_out(text) catch {
+            std.sys.IoError { .. } => fail CliError {
+                msg: "failed to write output",
+                code: 1u8,
+            },
+        }
+        serve_loop(listener, samples, serve_seconds)
+        return 0u8
+    }
     std.sys.Stdio.write_out(text) catch {
         std.sys.IoError { .. } => fail CliError {
             msg: "failed to write output",
@@ -4551,9 +4819,13 @@ fn run_xdp_apply(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
 /// `firebreak dpdk-replay`: pcap frames through the modelled DPDK mbuf pool,
 /// RX/TX rings and verdict sink plus the CPU live path, ported from
 /// `firebreak.cli._run_dpdk_replay`.
-fn run_dpdk_replay(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { CliError } {
+fn run_dpdk_replay(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net } fails { CliError } {
     let rules_path: Option<str> = .None
     let pcap_path: Option<str> = .None
+    let serve_set: bool = false
+    let serve_host: str = SERVE_DEFAULT_HOST.clone()
+    let serve_port: u16 = 0u16
+    let serve_seconds: Option<u64> = .None
     let want_json: bool = false
     let batch_size: u64 = 256u64
     let ring_capacity: u64 = 1024u64
@@ -4930,6 +5202,31 @@ fn run_dpdk_replay(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
                 value = args[i].clone()
             }
             otlp_path = .Some(value)
+        } else if arg == "--serve" || arg.starts_with("--serve=") {
+            let flag: ServeFlagValue = serve_flag_value(args, i, arg, "--serve")
+            let value: str = match flag.value {
+                .Some(v) => v,
+                .None => fail CliError {
+                    msg: "argument --serve: expected one argument",
+                    code: 2u8,
+                },
+            }
+            let endpoint: ServeEndpoint = parse_serve_endpoint(value)?
+            serve_host = endpoint.host
+            serve_port = endpoint.port
+            serve_set = true
+            if flag.next_i > i + 1u64 { i += 1u64 }
+        } else if arg == "--serve-seconds" || arg.starts_with("--serve-seconds=") {
+            let flag: ServeFlagValue = serve_flag_value(args, i, arg, "--serve-seconds")
+            let value: str = match flag.value {
+                .Some(v) => v,
+                .None => fail CliError {
+                    msg: "argument --serve-seconds: expected one argument",
+                    code: 2u8,
+                },
+            }
+            serve_seconds = .Some(parse_live_positive(value, "--serve-seconds")?)
+            if flag.next_i > i + 1u64 { i += 1u64 }
         } else if arg.starts_with("-") && arg != "-" {
             usage()
             return 2u8
@@ -4948,6 +5245,10 @@ fn run_dpdk_replay(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
     }
     let .Some(pcap_file) = pcap_path else {
         usage()
+        return 2u8
+    }
+    if serve_seconds is .Some(_) && !serve_set {
+        std.sys.Stdio.eprintln("error: --serve-seconds requires --serve")
         return 2u8
     }
     let rules_text: str = std.sys.Fs.read_text(rules_file) catch {
@@ -5013,8 +5314,10 @@ fn run_dpdk_replay(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
     let need_export: bool = prometheus_path is .Some(_)
         || dashboard_path is .Some(_)
         || otlp_path is .Some(_)
+        || serve_set
+    let samples: Vec<Metric> = []
     if need_export {
-        let samples: Vec<Metric> = live_path_metrics(pump.path, LIVE_ENGINE, .None)
+        samples = live_path_metrics(pump.path, LIVE_ENGINE, .None)
         let ingest_samples: Vec<Metric> = ingest_metrics(counters, LIVE_ENGINE, false)
         std.Vec.append_move(mut samples, move ingest_samples)
         let dpdk_samples: Vec<Metric> = dpdk_model_metrics(dpdk_counters, LIVE_ENGINE)
@@ -5072,6 +5375,18 @@ fn run_dpdk_replay(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
     } else {
         render_dpdk_replay_text(pump)
     }
+    if serve_set {
+        let listener: std.os.Fd = serve_begin(serve_host, serve_port)?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Stdio.write_out(text) catch {
+            std.sys.IoError { .. } => fail CliError {
+                msg: "failed to write output",
+                code: 1u8,
+            },
+        }
+        serve_loop(listener, samples, serve_seconds)
+        return 0u8
+    }
     std.sys.Stdio.write_out(text) catch {
         std.sys.IoError { .. } => fail CliError {
             msg: "failed to write output",
@@ -5098,9 +5413,13 @@ fn parse_dpdk_nonneg(raw: str, flag: str) -> u64 fails { CliError } {
 
 /// `firebreak ingest`: replay a pcap through the bounded ingress ring and the
 /// CPU live path, ported from `firebreak.cli._run_ingest` (serial pipeline).
-fn run_ingest_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { CliError } {
+fn run_ingest_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.tasks.Tasks } fails { CliError } {
     let rules_path: Option<str> = .None
     let pcap_path: Option<str> = .None
+    let serve_set: bool = false
+    let serve_host: str = SERVE_DEFAULT_HOST.clone()
+    let serve_port: u16 = 0u16
+    let serve_seconds: Option<u64> = .None
     let want_json: bool = false
     let batch_size: u64 = DEFAULT_INGEST_LOOP_BATCH_SIZE
     let ring_capacity: u64 = DEFAULT_INGEST_RING_CAPACITY
@@ -5266,6 +5585,31 @@ fn run_ingest_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
         } else if arg == "--json" {
             want_json = true
             i += 1u64
+        } else if arg == "--serve" || arg.starts_with("--serve=") {
+            let flag: ServeFlagValue = serve_flag_value(args, i, arg, "--serve")
+            let value: str = match flag.value {
+                .Some(v) => v,
+                .None => fail CliError {
+                    msg: "argument --serve: expected one argument",
+                    code: 2u8,
+                },
+            }
+            let endpoint: ServeEndpoint = parse_serve_endpoint(value)?
+            serve_host = endpoint.host
+            serve_port = endpoint.port
+            serve_set = true
+            i = flag.next_i
+        } else if arg == "--serve-seconds" || arg.starts_with("--serve-seconds=") {
+            let flag: ServeFlagValue = serve_flag_value(args, i, arg, "--serve-seconds")
+            let value: str = match flag.value {
+                .Some(v) => v,
+                .None => fail CliError {
+                    msg: "argument --serve-seconds: expected one argument",
+                    code: 2u8,
+                },
+            }
+            serve_seconds = .Some(parse_live_positive(value, "--serve-seconds")?)
+            i = flag.next_i
         } else if arg.len() > 1u64 && arg.byte(0) == '-' {
             usage()
             return 2u8
@@ -5284,6 +5628,10 @@ fn run_ingest_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
     }
     let .Some(pcap_file) = pcap_path else {
         usage()
+        return 2u8
+    }
+    if serve_seconds is .Some(_) && !serve_set {
+        std.sys.Stdio.eprintln("error: --serve-seconds requires --serve")
         return 2u8
     }
 
@@ -5366,15 +5714,19 @@ fn run_ingest_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
         }
     }
 
+    let need_metrics: bool = prometheus_path is .Some(_) || dashboard_path is .Some(_) || otlp_path is .Some(_) || serve_set
+    let samples: Vec<Metric> = []
+    if need_metrics {
+        samples = live_path_metrics(path, INGEST_ENGINE, .None)
+        let stage_samples: Vec<Metric> = if threaded_counters is .Some(tc) {
+            threaded_ingest_metrics(tc, INGEST_ENGINE)
+        } else {
+            ingest_metrics(counters, INGEST_ENGINE, false)
+        }
+        std.Vec.append_move(mut samples, move stage_samples)
+    }
     if prometheus_path is .Some(prom_file) {
         if prom_file.len() > 0u64 {
-            let samples: Vec<Metric> = live_path_metrics(path, INGEST_ENGINE, .None)
-            let stage_samples: Vec<Metric> = if threaded_counters is .Some(tc) {
-                threaded_ingest_metrics(tc, INGEST_ENGINE)
-            } else {
-                ingest_metrics(counters, INGEST_ENGINE, false)
-            }
-            std.Vec.append_move(mut samples, move stage_samples)
             let metrics: str = render_prometheus(samples)
             std.sys.write_text(prom_file, metrics) catch {
                 std.sys.IoError { .. } => fail CliError {
@@ -5386,13 +5738,6 @@ fn run_ingest_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
     }
     if dashboard_path is .Some(dash_file) {
         if dash_file.len() > 0u64 {
-            let samples: Vec<Metric> = live_path_metrics(path, INGEST_ENGINE, .None)
-            let stage_samples: Vec<Metric> = if threaded_counters is .Some(tc) {
-                threaded_ingest_metrics(tc, INGEST_ENGINE)
-            } else {
-                ingest_metrics(counters, INGEST_ENGINE, false)
-            }
-            std.Vec.append_move(mut samples, move stage_samples)
             let now_ns: i64 = std.time.wall_ns()
             let stamp: std.time.Timestamp = std.time.Timestamp { ns: now_ns }
             let generated_at: str = std.time.format_civil(
@@ -5414,13 +5759,6 @@ fn run_ingest_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
     }
     if otlp_path is .Some(otlp_out) {
         if otlp_out.len() > 0u64 {
-            let samples: Vec<Metric> = live_path_metrics(path, INGEST_ENGINE, .None)
-            let stage_samples: Vec<Metric> = if threaded_counters is .Some(tc) {
-                threaded_ingest_metrics(tc, INGEST_ENGINE)
-            } else {
-                ingest_metrics(counters, INGEST_ENGINE, false)
-            }
-            std.Vec.append_move(mut samples, move stage_samples)
             let now_ns: i64 = std.time.wall_ns()
             let body: str = render_otlp_json(samples, now_ns.to_u64())
             body.push("\n")
@@ -5445,6 +5783,18 @@ fn run_ingest_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
         } else {
             render_ingest_text(path, counters, decisions)
         }
+    }
+    if serve_set {
+        let listener: std.os.Fd = serve_begin(serve_host, serve_port)?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Stdio.write_out(text) catch {
+            std.sys.IoError { .. } => fail CliError {
+                msg: "failed to write output",
+                code: 1u8,
+            },
+        }
+        serve_loop(listener, samples, serve_seconds)
+        return 0u8
     }
     std.sys.Stdio.write_out(text) catch {
         std.sys.IoError { .. } => fail CliError {
@@ -5934,9 +6284,13 @@ fn xr_long_value(args: Vec<str>, i: u64, arg: str, flag: str) -> XrFlagValue {
 /// `firebreak xdp-replay`: replay a pcap through the modelled AF_XDP
 /// UMEM/ring path, ported from `firebreak.cli._run_xdp_replay` (CPU engine;
 /// the `--serve`/`--otlp-endpoint` exporter modes are not ported yet).
-fn run_xdp_replay(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { CliError } {
+fn run_xdp_replay(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net } fails { CliError } {
     let rules_path: Option<str> = .None
     let pcap_path: Option<str> = .None
+    let serve_set: bool = false
+    let serve_host: str = SERVE_DEFAULT_HOST.clone()
+    let serve_port: u16 = 0u16
+    let serve_seconds: Option<u64> = .None
     let want_json: bool = false
     let batch_size: u64 = 256u64
     let ring_capacity: u64 = 1024u64
@@ -6143,6 +6497,31 @@ fn run_xdp_replay(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
             }
             otlp_path = .Some(value)
             i = f.next_i
+        } else if arg == "--serve" || arg.starts_with("--serve=") {
+            let flag: ServeFlagValue = serve_flag_value(args, i, arg, "--serve")
+            let value: str = match flag.value {
+                .Some(v) => v,
+                .None => fail CliError {
+                    msg: "argument --serve: expected one argument",
+                    code: 2u8,
+                },
+            }
+            let endpoint: ServeEndpoint = parse_serve_endpoint(value)?
+            serve_host = endpoint.host
+            serve_port = endpoint.port
+            serve_set = true
+            i = flag.next_i
+        } else if arg == "--serve-seconds" || arg.starts_with("--serve-seconds=") {
+            let flag: ServeFlagValue = serve_flag_value(args, i, arg, "--serve-seconds")
+            let value: str = match flag.value {
+                .Some(v) => v,
+                .None => fail CliError {
+                    msg: "argument --serve-seconds: expected one argument",
+                    code: 2u8,
+                },
+            }
+            serve_seconds = .Some(parse_live_positive(value, "--serve-seconds")?)
+            i = flag.next_i
         } else if arg.len() > 1u64 && arg.byte(0) == '-' {
             usage()
             return 2u8
@@ -6161,6 +6540,10 @@ fn run_xdp_replay(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
     }
     let .Some(pcap_file) = pcap_path else {
         usage()
+        return 2u8
+    }
+    if serve_seconds is .Some(_) && !serve_set {
+        std.sys.Stdio.eprintln("error: --serve-seconds requires --serve")
         return 2u8
     }
 
@@ -6223,8 +6606,10 @@ fn run_xdp_replay(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
     let need_export: bool = prometheus_path is .Some(_)
         || dashboard_path is .Some(_)
         || otlp_path is .Some(_)
+        || serve_set
+    let samples: Vec<Metric> = []
     if need_export {
-        let samples: Vec<Metric> = live_path_metrics(run.pump.path, LIVE_ENGINE, .None)
+        samples = live_path_metrics(run.pump.path, LIVE_ENGINE, .None)
         let ingest_samples: Vec<Metric> = ingest_metrics(counters, LIVE_ENGINE, false)
         let model_samples: Vec<Metric> = xdp_model_metrics(metrics, LIVE_ENGINE)
         std.Vec.append_move(mut samples, move ingest_samples)
@@ -6288,6 +6673,18 @@ fn run_xdp_replay(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
         )
     } else {
         render_xdp_replay_text(run.pump, counters, run.decisions, metrics, show_verdict)
+    }
+    if serve_set {
+        let listener: std.os.Fd = serve_begin(serve_host, serve_port)?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Stdio.write_out(text) catch {
+            std.sys.IoError { .. } => fail CliError {
+                msg: "failed to write output",
+                code: 1u8,
+            },
+        }
+        serve_loop(listener, samples, serve_seconds)
+        return 0u8
     }
     std.sys.Stdio.write_out(text) catch {
         std.sys.IoError { .. } => fail CliError {

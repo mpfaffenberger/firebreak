@@ -1,0 +1,211 @@
+namespace firebreak
+
+fn serve_err_text(value: str) -> str {
+    try {
+        let _e = parse_serve_endpoint(value)?
+        "<ok>"
+    } catch {
+        CliError { msg, .. } => msg.clone(),
+    }
+}
+
+fn serve_sample_metrics() -> Vec<Metric> {
+    let samples: Vec<Metric> = []
+    let labels: Vec<MetricLabel> = []
+    samples.push(Metric {
+        name: "firebreak_serve_test_total",
+        kind: .Counter,
+        help_text: "Serve test counter.",
+        labels: labels,
+        value: 7u64,
+        float_value: .None,
+    })
+    samples
+}
+
+test "serve endpoint parsing matches firebreak.cli._serve_endpoint" {
+    let ep = parse_serve_endpoint("127.0.0.1:9105")?
+    assert ep.host == "127.0.0.1"
+    assert ep.port == 9105u16
+
+    let port_only = parse_serve_endpoint("9105")?
+    assert port_only.host == "127.0.0.1"
+    assert port_only.port == 9105u16
+
+    let empty_host = parse_serve_endpoint(":9105")?
+    assert empty_host.host == "127.0.0.1"
+    assert empty_host.port == 9105u16
+
+    let v6 = parse_serve_endpoint("[::1]:9105")?
+    assert v6.host == "::1"
+    assert v6.port == 9105u16
+
+    let v6_wild = parse_serve_endpoint("[::]:80")?
+    assert v6_wild.host == "::"
+    assert v6_wild.port == 80u16
+
+    let padded = parse_serve_endpoint(" 127.0.0.1:80 ")?
+    assert padded.host == "127.0.0.1"
+    assert padded.port == 80u16
+
+    let plus = parse_serve_endpoint("+80")?
+    assert plus.port == 80u16
+
+    let zero = parse_serve_endpoint("0")?
+    assert zero.port == 0u16
+
+    assert serve_err_text("") == "argument --serve: expected HOST:PORT or PORT, got ''"
+    assert serve_err_text("abc") == "argument --serve: expected HOST:PORT or PORT, got 'abc'"
+    assert serve_err_text("127.0.0.1:x") == "argument --serve: expected HOST:PORT or PORT, got '127.0.0.1:x'"
+    assert serve_err_text("127.0.0.1:65536") == "argument --serve: port must be between 0 and 65535, got 65536"
+    assert serve_err_text("-5") == "argument --serve: port must be between 0 and 65535, got -5"
+    assert serve_err_text("127.0.0.1:-5") == "argument --serve: port must be between 0 and 65535, got -5"
+    assert serve_err_text("127.0.0.1:99999999999999999999") == "argument --serve: port must be between 0 and 65535, got 99999999999999999999"
+    assert serve_err_text("a'b") == "argument --serve: expected HOST:PORT or PORT, got \"a'b\""
+}
+
+test "serve url host rendering matches firebreak.telemetry._url_host" {
+    assert serve_url_host("") == "127.0.0.1"
+    assert serve_url_host("0.0.0.0") == "127.0.0.1"
+    assert serve_url_host("::") == "[::1]"
+    assert serve_url_host("::0") == "[::1]"
+    assert serve_url_host("::1") == "[::1]"
+    assert serve_url_host("[::1]") == "[::1]"
+    assert serve_url_host("127.0.0.1") == "127.0.0.1"
+    assert serve_url_host("localhost") == "localhost"
+}
+
+test "serve request line parsing" {
+    let r1 = serve_parse_request("GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n")
+    assert r1.valid
+    assert r1.method == "GET"
+    assert r1.target == "/metrics"
+
+    let r2 = serve_parse_request("HEAD / HTTP/1.0\r\n")
+    assert r2.valid
+    assert r2.method == "HEAD"
+    assert r2.target == "/"
+
+    let r3 = serve_parse_request("POST /healthz?a=1 HTTP/1.1\r\n\r\n")
+    assert r3.valid
+    assert r3.method == "POST"
+    assert r3.target == "/healthz?a=1"
+
+    assert !serve_parse_request("").valid
+    assert !serve_parse_request("GET").valid
+    assert !serve_parse_request("GET /metrics").valid
+}
+
+test "serve request path extraction matches urlsplit" {
+    assert serve_request_path("/metrics") == "/metrics"
+    assert serve_request_path("/metrics?x=1") == "/metrics"
+    assert serve_request_path("/") == "/"
+    assert serve_request_path("") == "/"
+    assert serve_request_path("?x=1") == "/"
+    assert serve_request_path("http://h/metrics") == "/metrics"
+    assert serve_request_path("https://h/x/y?z") == "/x/y"
+    assert serve_request_path("https://h") == "/"
+    assert serve_request_path("/dashboard") == "/dashboard"
+}
+
+test "serve flag value parsing mirrors argparse" {
+    let args: Vec<str> = ["flows", "--serve", "127.0.0.1:0"]
+    let f1 = serve_flag_value(args, 1u64, "--serve", "--serve")
+    assert f1.value is .Some
+    if f1.value is .Some(v) { assert v == "127.0.0.1:0" }
+    assert f1.next_i == 3u64
+
+    let eq_args: Vec<str> = ["flows", "--serve=1.2.3.4:80"]
+    let f2 = serve_flag_value(eq_args, 1u64, "--serve=1.2.3.4:80", "--serve")
+    assert f2.value is .Some
+    if f2.value is .Some(v) { assert v == "1.2.3.4:80" }
+    assert f2.next_i == 2u64
+
+    let neg_args: Vec<str> = ["flows", "--serve-seconds", "-1"]
+    let f3 = serve_flag_value(neg_args, 1u64, "--serve-seconds", "--serve-seconds")
+    assert f3.value is .Some
+    if f3.value is .Some(v) { assert v == "-1" }
+    assert f3.next_i == 3u64
+
+    let opt_args: Vec<str> = ["flows", "--serve", "--json"]
+    let f4 = serve_flag_value(opt_args, 1u64, "--serve", "--serve")
+    assert f4.value is .None
+    assert f4.next_i == 2u64
+
+    let short_args: Vec<str> = ["flows", "--serve", "-h"]
+    let f5 = serve_flag_value(short_args, 1u64, "--serve", "--serve")
+    assert f5.value is .None
+
+    let tail_args: Vec<str> = ["flows", "--serve"]
+    let f6 = serve_flag_value(tail_args, 1u64, "--serve", "--serve")
+    assert f6.value is .None
+    assert f6.next_i == 2u64
+}
+
+test "serve http framing" {
+    let ok = ServeReply {
+        status: 200u16,
+        reason: "OK",
+        content_type: SERVE_TEXT_CONTENT_TYPE,
+        allow_get_head: false,
+        body: "ok\n",
+    }
+    let get_bytes: str = serve_http_bytes(ok, true)
+    assert get_bytes == "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 3\r\nConnection: close\r\n\r\nok\n"
+    let head_bytes: str = serve_http_bytes(ok, false)
+    assert head_bytes == "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 3\r\nConnection: close\r\n\r\n"
+
+    let denied = ServeReply {
+        status: 405u16,
+        reason: "Method Not Allowed",
+        content_type: SERVE_TEXT_CONTENT_TYPE,
+        allow_get_head: true,
+        body: "method not allowed\n",
+    }
+    let denied_bytes: str = serve_http_bytes(denied, true)
+    assert denied_bytes == "HTTP/1.1 405 Method Not Allowed\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 19\r\nAllow: GET, HEAD\r\nConnection: close\r\n\r\nmethod not allowed\n"
+    assert serve_bad_request_bytes() == "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 12\r\nConnection: close\r\n\r\nbad request\n"
+}
+
+test "serve routes match MetricsHttpServer" {
+    provide { std.sim.SimClockStore, std.sim.SimClock } {
+        let samples: Vec<Metric> = serve_sample_metrics()
+
+        let health = serve_reply("GET", "/healthz", samples)
+        assert health.status == 200u16
+        assert health.reason == "OK"
+        assert health.content_type == "text/plain; charset=utf-8"
+        assert health.body == "ok\n"
+
+        let metrics = serve_reply("GET", "/metrics?x=1", samples)
+        assert metrics.status == 200u16
+        assert metrics.content_type == "text/plain; version=0.0.4; charset=utf-8"
+        assert metrics.body == render_prometheus(samples)
+        assert std.text.contains(metrics.body, "firebreak_serve_test_total 7")
+
+        let dash = serve_reply("GET", "/dashboard", samples)
+        assert dash.status == 200u16
+        assert dash.content_type == "text/html; charset=utf-8"
+        assert std.text.contains(dash.body, "<title>Firebreak live path</title>")
+        assert std.text.contains(dash.body, "firebreak_serve_test_total")
+
+        let root = serve_reply("GET", "/", samples)
+        assert root.status == 200u16
+        assert root.content_type == "text/html; charset=utf-8"
+
+        let missing = serve_reply("GET", "/nope", samples)
+        assert missing.status == 404u16
+        assert missing.reason == "Not Found"
+        assert missing.body == "not found\n"
+
+        let denied = serve_reply("POST", "/metrics", samples)
+        assert denied.status == 405u16
+        assert denied.reason == "Method Not Allowed"
+        assert denied.allow_get_head
+        assert denied.body == "method not allowed\n"
+
+        let head = serve_reply("HEAD", "/metrics", samples)
+        assert head.status == 200u16
+        assert head.content_type == "text/plain; version=0.0.4; charset=utf-8"
+    }
+}

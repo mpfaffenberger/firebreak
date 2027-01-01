@@ -1861,10 +1861,61 @@ Closed the scan option-surface follow-up from Phase 3b:
 - `blood check`, `blood test`, `blood lint` and `blood build firebreak.main`
   pass
 
+## Phase 4x — `--serve` HTTP metrics endpoint for the ported stage CLIs (done)
+
+Closed the `--serve` follow-up for the nine ported stage commands (`flows`,
+`nat`, `scan`, `stream-scan`, `live-apply`, `ingest`, `xdp-apply`,
+`dpdk-replay`, `xdp-replay`):
+
+- `blood/serve.blood`: `parse_serve_endpoint` / `serve_url_host` matching
+  `firebreak.cli._serve_endpoint` and `firebreak.telemetry._url_host`
+  (`HOST:PORT`, `[::1]:PORT`, `PORT`, port 0 ephemeral, Python argparse
+  error text for bad values, range and integer-overflow errors),
+  `serve_parse_request` / `serve_request_path` (request-line parsing and
+  query/absolute-form path extraction), the `MetricsHttpServer` route table
+  (`/healthz`, `/metrics`, `/` alias `/dashboard`, 404, `405 Method Not
+  Allowed` with `Allow: GET, HEAD`, `HEAD` without a body), `serve_http_bytes`
+  framing (`HTTP/1.1`, `Content-Type`, `Content-Length`, `Connection: close`)
+  and `serve_begin` / `serve_loop`: a single-threaded accept loop over
+  `std.sys.Net` that binds the endpoint, prints
+  `metrics scrape endpoint: http://HOST:PORT/metrics` to stderr, polls with a
+  5 ms sleep and half-closes each response side before releasing the socket
+- `blood/main.blood`: `--serve [HOST:]PORT` and `--serve-seconds N` (both
+  `--flag value` and `--flag=value` forms) on `flows`, `nat`, `scan`,
+  `stream-scan`, `live-apply`, `ingest`, `xdp-apply`, `dpdk-replay` and
+  `xdp-replay`, sharing one metric sample snapshot between `--prometheus`,
+  `--dashboard`, `--otlp-file` and the served `/metrics` / dashboard pages;
+  `--serve-seconds` without `--serve` exits 2 with the Python message after
+  positional validation, and bind failures exit 1 with the Python error
+  prefix
+- `tests/test_blood_serve.py` builds the Blood binary and compares it
+  against `python -m firebreak` for endpoint/seconds validation, missing
+  values, bind failure, the full route matrix (metrics, healthz, query
+  string, HEAD, 404, 405, `/` and `/dashboard` with the UTC stamp
+  normalized), the served `/metrics` body and dashboard HTML for all nine
+  commands, and equality with the `--prometheus` export fixture
+- `blood/serve_tests.blood` covers endpoint parsing and error strings, URL
+  host rendering, request/path parsing, `--flag=value` and negative-number
+  value handling, HTTP framing and every route
+- `blood check`, `blood test`, `blood lint` and `blood build firebreak.main`
+  pass
+
+Known scope differences for the serve slice:
+
+- the Blood server answers one request per connection (`Connection: close`
+  on every response) sequentially and omits the `Server`/`Date` headers that
+  Python's `BaseHTTPRequestHandler` adds; status codes, `Content-Type`,
+  `Content-Length`, `Allow` and bodies match
+- bind failures report Blood's error-kind text after the shared
+  `cannot serve metrics on HOST:PORT:` prefix instead of Python's OSError
+  text (exit code 1 and empty stdout match)
+- `--otlp-endpoint` / `--otlp-header`, `--serve` on the not-yet-ported CLIs
+  and `--serve` with the GPU engine stay Python-only
+
 ## Next Blood slices
 
-1. `scan --engine gpu`, `--serve` / `--otlp-endpoint` exporter modes and the GPU stream path
-2. `live-apply --serve` / `--otlp-endpoint` exporters, `ingest --serve` / `--engine gpu`
+1. `scan --engine gpu`, `--otlp-endpoint` / `--otlp-header` exporter modes and the GPU stream path
+2. `--otlp-endpoint` exporters and `ingest --engine gpu`
 3. Executor models and the GPU batch path (`live-apply --engine gpu`, `gpu-parse`, `gpu-classify`, `gpu-bench`, `bench`)
 4. Remaining pump/executor/replay CLIs (`dpdk-burst`, `dpdk-adapter`,
    `xdp-adapter`)
