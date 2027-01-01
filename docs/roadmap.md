@@ -388,6 +388,11 @@ follow-ups.
       codecs, hex parsers, fail-closed verdict identity checks, pin path
       validation, ordered pin/get call plan, text/`--json` output) with
       Python differential fixtures and in-memory Blood tests.
+- [x] `firebreak xdp-exec --dry-run` AF_XDP socket setup description in
+      `blood/xdpexec.blood` (`describe_xdp_socket` sequence, ring mmaps,
+      `XDP_STATISTICS`/`XDP_OPTIONS` queries, text and `--json` output) with
+      Python differential fixtures and in-memory Blood tests; real AF_XDP
+      syscalls stay Python-only.
 - [ ] Live-path telemetry exports (`--prometheus`/`--dashboard`/`--otlp-file`/
       `--serve`), `ingest --serve` / `--engine gpu` / threaded pipeline,
       executor models and the GPU batch path.

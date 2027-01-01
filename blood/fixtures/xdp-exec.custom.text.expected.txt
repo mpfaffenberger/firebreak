@@ -1,0 +1,20 @@
+AF_XDP exec (dry run): ifindex 1, queue 1, page size 8192, bind flags copy (0x2)
+UMEM: 512 x 4096-byte chunks = 2097152 bytes (allocation 2097152), addr 0x0 (allocated page-aligned at run time)
+Setup sequence:
+  1. socket(AF_XDP, SOCK_RAW, 0) -> xdp_fd
+  2. setsockopt(XDP_UMEM_REG, 32 bytes) -> ok (xdp_umem_reg.addr patched with the allocated 2097152-byte page-aligned UMEM buffer)
+  3. setsockopt(XDP_UMEM_FILL_RING, 4 bytes) -> ok
+  4. setsockopt(XDP_UMEM_COMPLETION_RING, 4 bytes) -> ok
+  5. setsockopt(XDP_RX_RING, 4 bytes) -> ok
+  6. setsockopt(XDP_TX_RING, 4 bytes) -> ok
+  7. getsockopt(XDP_MMAP_OFFSETS, 128 bytes) -> ring offsets
+  8. mmap(rx, offset 0x0, 8192 bytes) -> rx_addr
+  9. mmap(tx, offset 0x80000000, 8192 bytes) -> tx_addr
+  10. mmap(fill, offset 0x100000000, 8192 bytes) -> fill_addr
+  11. mmap(completion, offset 0x180000000, 8192 bytes) -> completion_addr
+  12. bind(sockaddr_xdp, ifindex 1, queue 1) -> ok
+Ring mmaps (reference-v2 offsets):
+  rx: offset 0x0 (pgoff 0x0), 8192 bytes
+  tx: offset 0x80000000 (pgoff 0x40000), 8192 bytes
+  fill: offset 0x100000000 (pgoff 0x80000), 8192 bytes
+  completion: offset 0x180000000 (pgoff 0xc0000), 8192 bytes

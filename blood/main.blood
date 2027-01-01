@@ -264,7 +264,8 @@ fn usage() needs { std.sys.Stdio } {
        firebreak bpf-plan [--ifindex N] [--map-slots N] [--value-size N] [--map-flags FLAGS] [--map-name NAME] [--program FILE] [--insn-count N] [--license TEXT] [--prog-name NAME] [--prog-flags FLAGS] [--insns-addr ADDR] [--license-addr ADDR] [--json]
        firebreak bpf-info [--map-info-hex HEX] [--prog-info-hex HEX] [--pin-map PATH] [--pin-prog PATH] [--get-path PATH] [--ifindex N] [--map-slots N] [--value-size N] [--map-name NAME] [--prog-name NAME] [--insn-count N] [--json]
        firebreak xdp-config [--ifindex N] [--queue N] [--chunk-size N] [--chunks N] [--headroom N] [--rx-ring-size N] [--tx-ring-size N] [--umem-addr ADDR] [--page-size N] [--bind-flags FLAGS] [--shared-umem-fd FD] [--umem-flags FLAGS] [--tx-metadata-len N] [--umem-reg-version 1|2] [--json]
-       firebreak xdp-program [--map-fd FD] [--map-slots N] [--generation N] [--output FILE] [--json]"
+       firebreak xdp-program [--map-fd FD] [--map-slots N] [--generation N] [--output FILE] [--json]
+       firebreak xdp-exec --dry-run [--ifindex N] [--queue N] [--chunk-size N] [--chunks N] [--headroom N] [--rx-ring-size N] [--tx-ring-size N] [--umem-addr ADDR] [--page-size N] [--bind-flags FLAGS] [--shared-umem-fd FD] [--umem-flags FLAGS] [--tx-metadata-len N] [--umem-reg-version 1|2] [--query-statistics] [--query-options] [--json]"
     )
 }
 
@@ -2934,6 +2935,9 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, s
     }
     if args[0] == "xdp-program" {
         return run_xdp_program(args)?
+    }
+    if args[0] == "xdp-exec" {
+        return run_xdp_exec(args)?
     }
     if args[0] != "pcap" {
         usage()

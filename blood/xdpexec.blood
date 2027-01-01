@@ -1,0 +1,421 @@
+namespace firebreak
+
+/// AF_XDP socket setup executor dry-run description (parity with
+/// `firebreak.xdpexec.describe_xdp_socket` / `firebreak xdp-exec --dry-run`).
+/// One `getsockopt` query appended to the setup sequence.
+pub struct XdpExecQuery {
+    pub option: u32
+    pub name: str
+    pub length: u64
+}
+
+/// Which optional `getsockopt` queries follow the setup calls.
+@derive(Copy)
+pub struct XdpExecQueries {
+    pub statistics: bool
+    pub options: bool
+}
+
+/// The `describe_xdp_socket` document: plan JSON plus the `umem.allocated`
+/// flag, ordered call `sequence`, and optional statistics/options queries.
+pub struct XdpExecDoc {
+    pub config: XdpConfigDoc
+    pub allocated: bool
+    pub queries: Vec<XdpExecQuery>
+    pub sequence: Vec<str>
+}
+
+/// Describe the socket calls for a validated plan without touching the kernel.
+pub fn describe_xdp_socket(
+    plan: XdpSocketPlan,
+    offsets: Option<XdpMmapOffsets>,
+    umem_reg_version: u64,
+    offsets_source: Option<str>,
+    queries_requested: XdpExecQueries,
+) -> XdpExecDoc fails { XdpAbiError } {
+    let resolved_offsets: Option<XdpMmapOffsets> = offsets
+    let resolved_source: Option<str> = .None
+    if offsets is .None {
+        let ref_offsets: XdpMmapOffsets = xdp_reference_mmap_offsets(2u64)?
+        resolved_offsets = .Some(ref_offsets)
+        let chosen: str = "reference-v2"
+        if offsets_source is .Some(s) {
+            if s.len() > 0u64 {
+                chosen = s.clone()
+            }
+        }
+        resolved_source = .Some(chosen)
+    } else {
+        let chosen: str = "provided"
+        if offsets_source is .Some(s) {
+            if s.len() > 0u64 {
+                chosen = s.clone()
+            }
+        }
+        resolved_source = .Some(chosen)
+    }
+    let config: XdpConfigDoc = xdp_plan_document(
+        plan,
+        resolved_offsets,
+        umem_reg_version,
+        resolved_source,
+    )?
+    let calls: Vec<XdpSockoptCall> = xdp_plan_setsockopt_calls(plan, umem_reg_version)?
+    let regions: Vec<XdpMmapRegion> = []
+    if resolved_offsets is .Some(o) {
+        regions = xdp_plan_mmap_regions(plan, o)?
+    }
+    let allocated: bool = plan.umem_addr == 0u64
+    let sequence: Vec<str> = []
+    sequence.push("socket(AF_XDP, SOCK_RAW, 0) -> xdp_fd")
+    for i in 0..calls.len() {
+        let step: str = "setsockopt("
+        step.push(calls[i].name.clone())
+        step.push(", ")
+        step.push_u64(calls[i].payload.len())
+        step.push(" bytes) -> ok")
+        if i == 0u64 && allocated {
+            step.push(" (xdp_umem_reg.addr patched with the allocated ")
+            step.push_u64(xdp_plan_umem_allocation_length(plan))
+            step.push("-byte page-aligned UMEM buffer)")
+        }
+        sequence.push(step)
+    }
+    let rstep: str = "getsockopt(XDP_MMAP_OFFSETS, "
+    rstep.push_u64(xdp_plan_getsockopt_length(resolved_offsets))
+    rstep.push(" bytes) -> ring offsets")
+    sequence.push(rstep)
+    for i in 0..regions.len() {
+        let rname: str = regions[i].name.clone()
+        let mstep: str = "mmap("
+        mstep.push(rname)
+        mstep.push(", offset 0x")
+        mstep.push(xdp_hex_u64(regions[i].offset))
+        mstep.push(", ")
+        mstep.push_u64(regions[i].length)
+        mstep.push(" bytes) -> ")
+        mstep.push(rname)
+        mstep.push("_addr")
+        sequence.push(mstep)
+    }
+    let bstep: str = "bind(sockaddr_xdp, ifindex "
+    bstep.push_u64(plan.ifindex)
+    bstep.push(", queue ")
+    bstep.push_u64(plan.queue_id)
+    bstep.push(") -> ok")
+    sequence.push(bstep)
+    let queries: Vec<XdpExecQuery> = []
+    if queries_requested.statistics {
+        queries.push(XdpExecQuery {
+            option: XDP_STATISTICS,
+            name: xdp_option_name(XDP_STATISTICS),
+            length: XDP_STATISTICS_SIZE,
+        })
+    }
+    if queries_requested.options {
+        queries.push(XdpExecQuery {
+            option: XDP_OPTIONS,
+            name: xdp_option_name(XDP_OPTIONS),
+            length: XDP_OPTIONS_SIZE,
+        })
+    }
+    for i in 0..queries.len() {
+        let qopt: u32 = queries[i].option
+        let qname: str = queries[i].name.clone()
+        let qlen: u64 = queries[i].length
+        let result: str = "xdp_options flags"
+        if qopt == XDP_STATISTICS {
+            result = "xdp_statistics counters"
+        }
+        let qstep: str = "getsockopt("
+        qstep.push(qname)
+        qstep.push(", ")
+        qstep.push_u64(qlen)
+        qstep.push(" bytes) -> ")
+        qstep.push(result)
+        sequence.push(qstep)
+    }
+    XdpExecDoc {
+        config: config,
+        allocated: allocated,
+        queries: queries,
+        sequence: sequence,
+    }
+}fn xe_render_tail(queries: Vec<XdpExecQuery>, sequence: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("  \"queries\": ")
+    if queries.len() == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..queries.len() {
+            out.push_str("    {\n      \"option\": ")
+            out.push_u64(queries[i].option.to_u64())
+            out.push_str(",\n      \"name\": ")
+            xa_push_json_string(mut out, queries[i].name.clone())
+            out.push_str(",\n      \"length\": ")
+            out.push_u64(queries[i].length)
+            out.push_str("\n    }")
+            if i + 1u64 < queries.len() {
+                out.push_str(",")
+            }
+            out.push_str("\n")
+        }
+        out.push_str("  ]")
+    }
+    out.push_str(",\n  \"sequence\": ")
+    if sequence.len() == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..sequence.len() {
+            out.push_str("    ")
+            xa_push_json_string(mut out, sequence[i].clone())
+            if i + 1u64 < sequence.len() {
+                out.push_str(",")
+            }
+            out.push_str("\n")
+        }
+        out.push_str("  ]")
+    }
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}
+
+/// Pretty-printed `describe_xdp_socket` JSON document (trailing newline).
+pub fn render_xdp_exec_json(doc: XdpExecDoc) -> str fails { XdpAbiError } {
+    let config: XdpConfigDoc = doc.config
+    let allocated: bool = doc.allocated
+    let queries: Vec<XdpExecQuery> = doc.queries
+    let sequence: Vec<str> = doc.sequence
+    let tail: str = xe_render_tail(queries, sequence)
+    xdp_doc_json_ext(config, .Some(allocated), tail)?
+}
+
+fn xe_join_lines(lines: Vec<str>) -> str {
+    let out = ""
+    for i in 0..lines.len() {
+        if i > 0u64 {
+            out.push("\n")
+        }
+        out.push(lines[i].clone())
+    }
+    out
+}
+
+/// Human-readable dry-run description of an AF_XDP socket setup.
+pub fn format_xdp_exec_lines(doc: XdpExecDoc) -> str fails { XdpAbiError } {
+    let config: XdpConfigDoc = doc.config
+    let allocated: bool = doc.allocated
+    let sequence: Vec<str> = doc.sequence
+    let plan: XdpSocketPlan = config.plan
+    let offsets: Option<XdpMmapOffsets> = config.offsets
+    let offsets_source: Option<str> = config.offsets_source
+    let lines: Vec<str> = []
+    let bind_join: str = xa_join_comma(xdp_plan_bind_flag_names(plan))
+    let bind_names: str = "none"
+    if bind_join.len() > 0u64 {
+        bind_names = bind_join
+    }
+    let l1: str = "AF_XDP exec (dry run): ifindex "
+    l1.push_u64(plan.ifindex)
+    l1.push(", queue ")
+    l1.push_u64(plan.queue_id)
+    l1.push(", page size ")
+    l1.push_u64(plan.page_size)
+    l1.push(", bind flags ")
+    l1.push(bind_names)
+    l1.push(" (0x")
+    l1.push(xdp_hex_u64(plan.bind_flags))
+    l1.push(")")
+    lines.push(l1)
+    let l2: str = "UMEM: "
+    l2.push_u64(plan.chunk_count)
+    l2.push(" x ")
+    l2.push_u64(plan.chunk_size)
+    l2.push("-byte chunks = ")
+    l2.push_u64(xdp_plan_umem_length(plan))
+    l2.push(" bytes (allocation ")
+    l2.push_u64(xdp_plan_umem_allocation_length(plan))
+    l2.push("), addr 0x")
+    l2.push(xdp_hex_u64(plan.umem_addr))
+    if allocated {
+        l2.push(" (allocated page-aligned at run time)")
+    }
+    lines.push(l2)
+    lines.push("Setup sequence:")
+    for i in 0..sequence.len() {
+        let step: str = "  "
+        step.push_u64(i + 1u64)
+        step.push(". ")
+        step.push(sequence[i].clone())
+        lines.push(step)
+    }
+    let source: str = "kernel"
+    if offsets_source is .Some(s) {
+        if s.len() > 0u64 {
+            source = s.clone()
+        }
+    }
+    let rline: str = "Ring mmaps ("
+    rline.push(source)
+    rline.push(" offsets):")
+    lines.push(rline)
+    if offsets is .Some(o) {
+        let regions: Vec<XdpMmapRegion> = xdp_plan_mmap_regions(plan, o)?
+        for i in 0..regions.len() {
+            let mline: str = "  "
+            mline.push(regions[i].name.clone())
+            mline.push(": offset 0x")
+            mline.push(xdp_hex_u64(regions[i].offset))
+            mline.push(" (pgoff 0x")
+            mline.push(xdp_hex_u64(regions[i].pgoff))
+            mline.push("), ")
+            mline.push_u64(regions[i].length)
+            mline.push(" bytes")
+            lines.push(mline)
+        }
+    }
+    xe_join_lines(lines)
+}
+/// `firebreak xdp-exec` CLI (dry-run setup description ported from Python).
+pub fn run_xdp_exec(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { CliError } {
+    let nargs: Vec<str> = xa_normalize_args(args)
+    let ifindex: u64 = 1u64
+    let queue_id: u64 = 0u64
+    let chunk_size: u64 = 2048u64
+    let chunk_count: u64 = 256u64
+    let rx_ring_size: u64 = 64u64
+    let tx_ring_size: u64 = 64u64
+    let headroom: u64 = 0u64
+    let umem_addr: u64 = 0u64
+    let bind_flags: u64 = XDP_COPY
+    let shared_umem_fd: u64 = 0u64
+    let umem_flags: u64 = 0u64
+    let tx_metadata_len: u64 = 0u64
+    let page_size: u64 = DEFAULT_PAGE_SIZE
+    let umem_reg_version: u64 = 2u64
+    let dry_run: bool = false
+    let query_statistics: bool = false
+    let query_options: bool = false
+    let want_json: bool = false
+    let i: u64 = 1u64
+    while i < nargs.len() {
+        let arg: str = nargs[i]
+        if arg == "--json" {
+            want_json = true
+            i += 1u64
+        } else if arg == "--dry-run" {
+            dry_run = true
+            i += 1u64
+        } else if arg == "--query-statistics" {
+            query_statistics = true
+            i += 1u64
+        } else if arg == "--query-options" {
+            query_options = true
+            i += 1u64
+        } else if xa_is_uint_option(arg) {
+            if i + 1u64 >= nargs.len() {
+                fail CliError { msg: "argument ${arg}: expected one argument", code: 2u8 }
+            }
+            let value: str = nargs[i + 1u64]
+            if arg == "--ifindex" {
+                ifindex = xa_parse_or_fail(arg, value, true)?
+            } else if arg == "--queue" {
+                queue_id = xa_parse_or_fail(arg, value, false)?
+            } else if arg == "--chunk-size" {
+                chunk_size = xa_parse_or_fail(arg, value, true)?
+            } else if arg == "--chunks" {
+                chunk_count = xa_parse_or_fail(arg, value, true)?
+            } else if arg == "--headroom" {
+                headroom = xa_parse_or_fail(arg, value, false)?
+            } else if arg == "--rx-ring-size" {
+                rx_ring_size = xa_parse_or_fail(arg, value, true)?
+            } else if arg == "--tx-ring-size" {
+                tx_ring_size = xa_parse_or_fail(arg, value, true)?
+            } else if arg == "--umem-addr" {
+                umem_addr = xa_parse_or_fail(arg, value, false)?
+            } else if arg == "--page-size" {
+                page_size = xa_parse_or_fail(arg, value, true)?
+            } else if arg == "--shared-umem-fd" {
+                shared_umem_fd = xa_parse_or_fail(arg, value, false)?
+            } else if arg == "--tx-metadata-len" {
+                tx_metadata_len = xa_parse_or_fail(arg, value, false)?
+            } else if arg == "--umem-reg-version" {
+                let version: u64 = xa_parse_or_fail(arg, value, true)?
+                if version != 1u64 && version != 2u64 {
+                    fail CliError {
+                        msg: "argument --umem-reg-version: invalid choice: ${version} (choose from 1, 2)",
+                        code: 2u8,
+                    }
+                }
+                umem_reg_version = version
+            }
+            i += 2u64
+        } else if arg == "--bind-flags" {
+            if i + 1u64 >= nargs.len() {
+                fail CliError { msg: "argument ${arg}: expected one argument", code: 2u8 }
+            }
+            bind_flags = xdp_parse_bind_flags(nargs[i + 1u64]) catch {
+                XdpAbiError { msg } => fail CliError { msg: msg, code: 2u8 },
+            }
+            i += 2u64
+        } else if arg == "--umem-flags" {
+            if i + 1u64 >= nargs.len() {
+                fail CliError { msg: "argument ${arg}: expected one argument", code: 2u8 }
+            }
+            umem_flags = xdp_parse_umem_flags(nargs[i + 1u64]) catch {
+                XdpAbiError { msg } => fail CliError { msg: msg, code: 2u8 },
+            }
+            i += 2u64
+        } else {
+            fail CliError {
+                msg: "unrecognized arguments: ${arg}",
+                code: 2u8,
+            }
+        }
+    }
+    let plan: XdpSocketPlan = xdp_socket_plan(
+        ifindex,
+        queue_id,
+        chunk_size,
+        chunk_count,
+        rx_ring_size,
+        tx_ring_size,
+        headroom,
+        umem_addr,
+        bind_flags,
+        shared_umem_fd,
+        umem_flags,
+        tx_metadata_len,
+        page_size,
+    ) catch {
+        XdpAbiError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    if !dry_run {
+        fail CliError {
+            msg: "live AF_XDP socket execution is not ported to Blood yet; use --dry-run",
+            code: 2u8,
+        }
+    }
+    let doc: XdpExecDoc = describe_xdp_socket(
+        plan,
+        .None,
+        umem_reg_version,
+        .None,
+        XdpExecQueries { statistics: query_statistics, options: query_options },
+    ) catch {
+        XdpAbiError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    if want_json {
+        let text: str = render_xdp_exec_json(doc) catch {
+            XdpAbiError { msg } => fail CliError { msg: msg, code: 2u8 },
+        }
+        write_stdout(text)?
+    } else {
+        let text: str = format_xdp_exec_lines(doc) catch {
+            XdpAbiError { msg } => fail CliError { msg: msg, code: 2u8 },
+        }
+        write_stdout("${text}\n")?
+    }
+    0u8
+}

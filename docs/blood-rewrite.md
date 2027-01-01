@@ -1304,11 +1304,19 @@ Known scope differences for the bpf-info slice:
   missing flag value prints the Blood usage text instead of argparse's
   `expected one argument`
 
+## Phase 4m - `firebreak xdp-exec --dry-run` AF_XDP setup description (done)
+
+Ported the offline `describe_xdp_socket` setup description and the `firebreak xdp-exec` dry-run CLI to `blood/xdpexec.blood` and `blood/xdpexec_tests.blood`. `describe_xdp_socket` returns the plan document with `umem.allocated`, the ordered setup `sequence` (socket, patched `xdp_umem_reg.addr`, ring sizes, `XDP_MMAP_OFFSETS`, four ring mmaps, bind and optional `XDP_STATISTICS`/`XDP_OPTIONS` queries) and uses the reference v2 offsets when none are supplied. `xdp_doc_json_ext` in `blood/xdpabi.blood` reuses the `xdp-config` JSON renderer for the `allocated` flag and the `queries`/`sequence` tail. `firebreak xdp-exec --dry-run` accepts the `xdp-config` flags plus `--query-statistics`, `--query-options` and `--json`.
+
+Parity: `blood/parity/make_xdp_exec_fixtures.py` writes `blood/fixtures/xdp-exec.*` from the Python oracle; `tests/test_blood_xdpexec.py` checks byte-identical (LF-normalized) stdout, `--flag=value` variants and error exit codes, while `blood/xdpexec_tests.blood` covers sequence, patching, queries, JSON tail and text lines in memory. `blood check`, `blood test`, `blood lint` and `blood build firebreak.main` pass.
+
+Scope differences: usage/error wording differs from Python's argparse preamble while exit codes, empty stdout and validation messages match; live AF_XDP syscall execution (non-`--dry-run`) stays Python-only (`execute_xdp_socket`, `XdpSocketSession`, `LinuxXdpSocketSyscall`, simulated-kernel tests and session statistics/options output remain follow-ups), and the Blood CLI reports that the live path is not ported and exits 2.
+
 ## Next Blood slices
 
 1. `scan --engine gpu`, `--serve` / `--otlp-endpoint` exporter modes and the GPU stream path
 2. `live-apply --serve` / `--otlp-endpoint` exporters, `ingest --serve` / `--engine gpu` / threaded pipeline
 3. Executor models and the GPU batch path (`live-apply --engine gpu`, `gpu-parse`, `gpu-classify`, `gpu-bench`, `bench`)
-4. Remaining CPU planner CLIs (`dpdk-exec`, `xdp-verify`, `xdp-exec`, ...) and the AF_XDP ring buffer view (`XdpRingBuffer`)
+4. Remaining CPU planner CLIs (`dpdk-exec`, `xdp-verify`, `xdp-load`, ...) and the AF_XDP ring buffer view (`XdpRingBuffer`)
 
 Until parity is reached the Python tests and benchmarks remain the source of truth for the README.
