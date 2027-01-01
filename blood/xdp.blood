@@ -1,0 +1,1382 @@
+namespace firebreak
+
+// Blood port of firebreak.xdp: the AF_XDP UMEM, descriptor-ring, socket,
+// kernel-peer, frame-source, and verdict-sink reference model, plus the
+// `firebreak xdp-replay` pump. Parity oracle: firebreak/xdp.py and the
+// `xdp-replay` part of firebreak/cli.py (_run_xdp_replay, format_xdp_line,
+// format_verdict_shim_line).
+
+pub struct XdpError {
+    pub msg: str
+}
+
+pub const XDP_DEFAULT_CHUNK_SIZE: u64 = 2048u64
+pub const XDP_DEFAULT_CHUNK_COUNT: u64 = 256u64
+pub const XDP_DEFAULT_RX_RING_SIZE: u64 = 64u64
+pub const XDP_DEFAULT_TX_RING_SIZE: u64 = 64u64
+
+priv fn xdp_model_check_positive(name: str, value: u64) -> u64 fails { XdpError } {
+    if value < 1u64 {
+        fail XdpError {
+            msg: "${name} must be at least 1, got ${value}",
+        }
+    }
+    value
+}
+
+priv fn xdp_model_check_power_of_two(name: str, value: u64) -> u64 fails { XdpError } {
+    let _checked: u64 = xdp_model_check_positive(name, value)?
+    if (value & (value - 1u64)) != 0u64 {
+        fail XdpError {
+            msg: "${name} must be a power of two, got ${value}",
+        }
+    }
+    value
+}
+
+/// One `struct xdp_desc`: a UMEM chunk address, length, and options.
+@derive(Copy)
+pub struct XdpDescriptor {
+    pub addr: u64
+    pub length: u64
+    pub options: u64
+}
+
+pub fn new_xdp_descriptor(addr: u64, length: u64, options: u64) -> XdpDescriptor {
+    XdpDescriptor { addr: addr, length: length, options: options }
+}
+
+/// Free-running producer/consumer peek result.
+@derive(Copy)
+pub struct XdpModelRingPeek {
+    pub start: u64
+    pub count: u64
+}
+
+/// Single-producer/single-consumer descriptor ring (AF_XDP ring model).
+pub struct XdpRing {
+    pub name: str
+    pub size: u64
+    pub producer: u64
+    pub consumer: u64
+    cached_producer: u64
+    cached_consumer: u64
+    slots: Vec<XdpDescriptor>
+    pub reserve_failures: u64
+    pub entries_produced: u64
+    pub entries_consumed: u64
+}
+
+pub fn XdpRing.new(size: u64, name: str) -> XdpRing fails { XdpError } {
+    let _ok: u64 = xdp_model_check_power_of_two("${name} size", size)?
+    XdpRing {
+        name: name.clone(),
+        size: size,
+        producer: 0u64,
+        consumer: 0u64,
+        cached_producer: 0u64,
+        cached_consumer: 0u64,
+        slots: Vec.filled<XdpDescriptor>(size, XdpDescriptor { addr: 0u64, length: 0u64, options: 0u64 }),
+        reserve_failures: 0u64,
+        entries_produced: 0u64,
+        entries_consumed: 0u64,
+    }
+}
+
+pub fn XdpRing.free_count(ring: XdpRing) -> u64 {
+    ring.size - (ring.cached_producer - ring.cached_consumer)
+}
+
+pub fn XdpRing.available(ring: XdpRing) -> u64 {
+    ring.producer - ring.cached_consumer
+}
+
+/// Reserve `count` slots; return the start index or `.None` when full.
+pub fn XdpRing.reserve(mut ring: XdpRing, count: u64) -> Option<u64> fails { XdpError } {
+    let _ok: u64 = xdp_model_check_positive("count", count)?
+    if ring.cached_producer != ring.producer {
+        fail XdpError {
+            msg: "${ring.name}: publish the outstanding reservation before reserving again",
+        }
+    }
+    if count > ring.free_count() {
+        ring.reserve_failures += 1u64
+        return .None
+    }
+    let start: u64 = ring.cached_producer
+    ring.cached_producer += count
+    .Some(start)
+}
+
+/// Write entries into the outstanding reservation starting at `index`.
+pub fn XdpRing.write(
+    mut ring: XdpRing,
+    index: u64,
+    move entries: Vec<XdpDescriptor>,
+) -> u64 fails { XdpError } {
+    let pending: u64 = ring.cached_producer - ring.producer
+    if index != ring.producer {
+        fail XdpError {
+            msg: "${ring.name}: write must start at the outstanding reservation ${ring.producer}, got ${index}",
+        }
+    }
+    if entries.len() != pending {
+        fail XdpError {
+            msg: "${ring.name}: reservation holds ${pending} slots, got ${entries.len()} entries",
+        }
+    }
+    let mask: u64 = ring.size - 1u64
+    for offset in 0..entries.len() {
+        ring.slots[(index + offset) & mask] = entries[offset]
+    }
+    entries.len()
+}
+
+/// Publish the whole outstanding reservation.
+pub fn XdpRing.submit(mut ring: XdpRing, count: u64) -> u64 fails { XdpError } {
+    let pending: u64 = ring.cached_producer - ring.producer
+    if count != pending {
+        fail XdpError {
+            msg: "${ring.name}: submit must publish the ${pending} reserved entries, got ${count}",
+        }
+    }
+    ring.producer += count
+    ring.entries_produced += count
+    count
+}
+
+/// Reserve up to `max_count` published entries for reading.
+pub fn XdpRing.peek(mut ring: XdpRing, max_count: u64) -> XdpModelRingPeek fails { XdpError } {
+    let _ok: u64 = xdp_model_check_positive("max_count", max_count)?
+    let start: u64 = ring.cached_consumer
+    let count: u64 = max_count
+    if ring.producer - start < count {
+        count = ring.producer - start
+    }
+    ring.cached_consumer += count
+    XdpModelRingPeek { start: start, count: count }
+}
+
+/// Read `count` peeked entries starting at `start`.
+pub fn XdpRing.read(ring: XdpRing, start: u64, count: u64) -> Vec<XdpDescriptor> fails { XdpError } {
+    if start < ring.consumer || start + count > ring.cached_consumer {
+        fail XdpError {
+            msg: "${ring.name}: read [${start}, ${start + count}) is outside the peeked entries",
+        }
+    }
+    let mask: u64 = ring.size - 1u64
+    let out: Vec<XdpDescriptor> = []
+    for offset in 0..count {
+        out.push(ring.slots[(start + offset) & mask])
+    }
+    out
+}
+
+/// Release `count` peeked slots back to the producer.
+pub fn XdpRing.release(mut ring: XdpRing, count: u64) -> u64 fails { XdpError } {
+    let pending: u64 = ring.cached_consumer - ring.consumer
+    if count > pending {
+        fail XdpError {
+            msg: "${ring.name}: release ${count} exceeds ${pending} peeked entries",
+        }
+    }
+    ring.consumer += count
+    ring.entries_consumed += count
+    count
+}
+
+/// Reserve, write and submit `entries` at once; false when full.
+pub fn XdpRing.push(mut ring: XdpRing, move entries: Vec<XdpDescriptor>) -> bool fails { XdpError } {
+    let count: u64 = entries.len()
+    if count == 0u64 {
+        return true
+    }
+    let borrowed: Option<u64> = ring.reserve(count)?
+    let result: bool = match borrowed {
+        .Some(start) => {
+            let _written: u64 = ring.write(start, move entries)?
+            let _submitted: u64 = ring.submit(count)?
+            true
+        },
+        .None => false,
+    }
+    result
+}
+
+/// Peek, read and release up to `max_count` published entries.
+pub fn XdpRing.pop(mut ring: XdpRing, max_count: u64) -> Vec<XdpDescriptor> fails { XdpError } {
+    let peeked: XdpModelRingPeek = ring.peek(max_count)?
+    if peeked.count == 0u64 {
+        return []
+    }
+    let entries: Vec<XdpDescriptor> = ring.read(peeked.start, peeked.count)?
+    let _released: u64 = ring.release(peeked.count)?
+    entries
+}
+
+/// Push chunk addresses onto an address-valued ring (fill/completion).
+pub fn XdpRing.push_addrs(mut ring: XdpRing, move addrs: Vec<u64>) -> bool fails { XdpError } {
+    let descriptors: Vec<XdpDescriptor> = []
+    for i in 0..addrs.len() {
+        descriptors.push(XdpDescriptor { addr: addrs[i], length: 0u64, options: 0u64 })
+    }
+    ring.push(move descriptors)?
+}
+
+/// Pop up to `max_count` entries from an address-valued ring.
+pub fn XdpRing.pop_addrs(mut ring: XdpRing, max_count: u64) -> Vec<u64> fails { XdpError } {
+    let descriptors: Vec<XdpDescriptor> = ring.pop(max_count)?
+    let out: Vec<u64> = []
+    for i in 0..descriptors.len() {
+        out.push(descriptors[i].addr)
+    }
+    out
+}
+
+/// Fixed-size UMEM chunks addressed by byte offset (`firebreak.xdp.Umem`).
+pub struct XdpUmem {
+    pub chunk_size: u64
+    pub chunk_count: u64
+    data: Vec<u8>
+    free_chunks: Vec<u64>
+    in_use_flags: Vec<bool>
+    pub in_use: u64
+    pub allocated: u64
+    pub freed: u64
+    pub alloc_failures: u64
+}
+
+pub fn XdpUmem.new(chunk_size: u64, chunk_count: u64) -> XdpUmem fails { XdpError } {
+    let _cs: u64 = xdp_model_check_positive("chunk_size", chunk_size)?
+    let _cc: u64 = xdp_model_check_positive("chunk_count", chunk_count)?
+    let pool: Vec<u64> = []
+    for i in 0..chunk_count {
+        pool.push(i)
+    }
+    XdpUmem {
+        chunk_size: chunk_size,
+        chunk_count: chunk_count,
+        data: Vec.filled<u8>(chunk_size * chunk_count, 0u8),
+        free_chunks: pool,
+        in_use_flags: Vec.filled<bool>(chunk_count, false),
+        in_use: 0u64,
+        allocated: 0u64,
+        freed: 0u64,
+        alloc_failures: 0u64,
+    }
+}
+
+pub fn XdpUmem.free_chunk_count(umem: XdpUmem) -> u64 {
+    umem.free_chunks.len()
+}
+
+pub fn XdpUmem.total_bytes(umem: XdpUmem) -> u64 {
+    umem.chunk_size * umem.chunk_count
+}
+
+pub fn XdpUmem.addr(umem: XdpUmem, chunk_index: u64) -> u64 fails { XdpError } {
+    if chunk_index >= umem.chunk_count {
+        fail XdpError {
+            msg: "chunk index ${chunk_index} out of range",
+        }
+    }
+    chunk_index * umem.chunk_size
+}
+
+pub fn XdpUmem.chunk_of(umem: XdpUmem, addr: u64) -> u64 fails { XdpError } {
+    if addr >= umem.total_bytes() || addr % umem.chunk_size != 0u64 {
+        fail XdpError {
+            msg: "address ${addr} is not a UMEM chunk boundary",
+        }
+    }
+    addr / umem.chunk_size
+}
+
+/// Allocate one chunk; return its address or `.None` when exhausted.
+pub fn XdpUmem.alloc(mut umem: XdpUmem) -> Option<u64> {
+    if umem.free_chunks.len() == 0u64 {
+        umem.alloc_failures += 1u64
+        return .None
+    }
+    let next: Option<u64> = std.Vec.try_remove(mut umem.free_chunks, 0u64)
+    match next {
+        .Some(chunk) => {
+            umem.in_use_flags[chunk] = true
+            umem.in_use += 1u64
+            umem.allocated += 1u64
+            .Some(chunk * umem.chunk_size)
+        },
+        .None => .None,
+    }
+}
+
+pub fn XdpUmem.free_chunk(mut umem: XdpUmem, addr: u64) -> u64 fails { XdpError } {
+    let chunk: u64 = umem.chunk_of(addr)?
+    if !umem.in_use_flags[chunk] {
+        fail XdpError {
+            msg: "UMEM chunk at ${addr} is not allocated",
+        }
+    }
+    umem.in_use_flags[chunk] = false
+    umem.free_chunks.push(chunk)
+    umem.in_use -= 1u64
+    umem.freed += 1u64
+    addr
+}
+
+pub fn XdpUmem.write(mut umem: XdpUmem, addr: u64, payload: [u8]) -> u64 fails { XdpError } {
+    let chunk: u64 = umem.chunk_of(addr)?
+    if !umem.in_use_flags[chunk] {
+        fail XdpError {
+            msg: "UMEM chunk at ${addr} is not allocated",
+        }
+    }
+    let n: u64 = payload.len()
+    if n > umem.chunk_size {
+        fail XdpError {
+            msg: "payload of ${n} bytes does not fit in a ${umem.chunk_size}-byte UMEM chunk",
+        }
+    }
+    for k in 0..n {
+        umem.data[addr + k] = payload[k]
+    }
+    n
+}
+
+pub fn XdpUmem.read(umem: XdpUmem, addr: u64, length: u64) -> Vec<u8> fails { XdpError } {
+    let chunk: u64 = umem.chunk_of(addr)?
+    if !umem.in_use_flags[chunk] {
+        fail XdpError {
+            msg: "UMEM chunk at ${addr} is not allocated",
+        }
+    }
+    if length > umem.chunk_size {
+        fail XdpError {
+            msg: "read length ${length} outside chunk size ${umem.chunk_size}",
+        }
+    }
+    umem.data[addr..addr + length].to_vec()
+}
+
+/// AF_XDP socket model: a UMEM plus FILL, RX, TX, and COMPLETION rings.
+pub struct XdpSocket {
+    pub umem: XdpUmem
+    pub fill: XdpRing
+    pub rx: XdpRing
+    pub tx: XdpRing
+    pub completion: XdpRing
+    pub fill_posted: u64
+    pub rx_consumed: u64
+    pub tx_submitted: u64
+    pub completions_recycled: u64
+}
+
+pub fn XdpSocket.new(
+    chunk_size: u64,
+    chunk_count: u64,
+    rx_ring_size: u64,
+    tx_ring_size: u64,
+) -> XdpSocket fails { XdpError } {
+    let umem: XdpUmem = XdpUmem.new(chunk_size, chunk_count)?
+    let fill: XdpRing = XdpRing.new(rx_ring_size, "fill")?
+    let rx: XdpRing = XdpRing.new(rx_ring_size, "rx")?
+    let tx: XdpRing = XdpRing.new(tx_ring_size, "tx")?
+    let completion: XdpRing = XdpRing.new(tx_ring_size, "completion")?
+    XdpSocket {
+        umem: umem,
+        fill: fill,
+        rx: rx,
+        tx: tx,
+        completion: completion,
+        fill_posted: 0u64,
+        rx_consumed: 0u64,
+        tx_submitted: 0u64,
+        completions_recycled: 0u64,
+    }
+}
+
+/// Allocate free chunks and post their addresses on the FILL ring.
+pub fn XdpSocket.provide_fill(mut socket: XdpSocket, count: u64) -> u64 fails { XdpError } {
+    let _ok: u64 = xdp_model_check_positive("count", count)?
+    let available: u64 = count
+    let fill_free: u64 = socket.fill.free_count()
+    if fill_free < available {
+        available = fill_free
+    }
+    let chunks_free: u64 = socket.umem.free_chunk_count()
+    if chunks_free < available {
+        available = chunks_free
+    }
+    if available == 0u64 {
+        return 0u64
+    }
+    let addresses: Vec<u64> = []
+    for _ in 0..available {
+        let maybe_addr: Option<u64> = socket.umem.alloc()
+        if maybe_addr is .Some(addr) {
+            addresses.push(addr)
+        }
+    }
+    let posted: u64 = addresses.len()
+    if posted == 0u64 {
+        return 0u64
+    }
+    let pushed: bool = socket.fill.push_addrs(move addresses)?
+    if !pushed {
+        fail XdpError { msg: "FILL ring unexpectedly full" }
+    }
+    socket.fill_posted += posted
+    posted
+}
+
+/// Peek, read, and release up to `max_frames` RX descriptors.
+pub fn XdpSocket.consume_rx(mut socket: XdpSocket, max_frames: u64) -> Vec<XdpDescriptor> fails { XdpError } {
+    let _ok: u64 = xdp_model_check_positive("max_frames", max_frames)?
+    let descriptors: Vec<XdpDescriptor> = socket.rx.pop(max_frames)?
+    socket.rx_consumed += descriptors.len()
+    descriptors
+}
+
+/// Queue one TX descriptor; return false when the TX ring is full.
+pub fn XdpSocket.transmit(
+    mut socket: XdpSocket,
+    addr: u64,
+    length: u64,
+    options: u64,
+) -> bool fails { XdpError } {
+    let _chunk: u64 = socket.umem.chunk_of(addr)?
+    if length < 1u64 || length > socket.umem.chunk_size {
+        fail XdpError {
+            msg: "TX length ${length} outside chunk size ${socket.umem.chunk_size}",
+        }
+    }
+    let descriptors: Vec<XdpDescriptor> = []
+    descriptors.push(XdpDescriptor { addr: addr, length: length, options: options })
+    let pushed: bool = socket.tx.push(move descriptors)?
+    if !pushed {
+        return false
+    }
+    socket.tx_submitted += 1u64
+    true
+}
+
+/// Free UMEM chunks listed on the COMPLETION ring back to the pool.
+pub fn XdpSocket.recycle_completions(mut socket: XdpSocket) -> u64 fails { XdpError } {
+    let addresses: Vec<u64> = socket.completion.pop_addrs(socket.completion.size)?
+    for i in 0..addresses.len() {
+        let _freed: u64 = socket.umem.free_chunk(addresses[i])?
+    }
+    socket.completions_recycled += addresses.len()
+    addresses.len()
+}
+
+/// Consume up to `max_count` FILL addresses (kernel side).
+pub fn XdpSocket.kernel_take_fill(mut socket: XdpSocket, max_count: u64) -> Vec<u64> fails { XdpError } {
+    let _ok: u64 = xdp_model_check_positive("max_count", max_count)?
+    socket.fill.pop_addrs(max_count)?
+}
+
+/// Post one RX descriptor; return false when the RX ring is full.
+pub fn XdpSocket.kernel_push_rx(
+    mut socket: XdpSocket,
+    addr: u64,
+    length: u64,
+    options: u64,
+) -> bool fails { XdpError } {
+    let descriptors: Vec<XdpDescriptor> = []
+    descriptors.push(XdpDescriptor { addr: addr, length: length, options: options })
+    socket.rx.push(move descriptors)?
+}
+
+/// Consume up to `max_count` TX descriptors (kernel side).
+pub fn XdpSocket.kernel_take_tx(mut socket: XdpSocket, max_count: u64) -> Vec<XdpDescriptor> fails { XdpError } {
+    let _ok: u64 = xdp_model_check_positive("max_count", max_count)?
+    socket.tx.pop(max_count)?
+}
+
+/// Post one completed TX chunk address; false when COMPLETION is full.
+pub fn XdpSocket.kernel_push_completion(mut socket: XdpSocket, addr: u64) -> bool fails { XdpError } {
+    let addresses: Vec<u64> = []
+    addresses.push(addr)
+    socket.completion.push_addrs(move addresses)?
+}
+
+/// Replay metadata kept per RX chunk so `XdpSource`can rebuild the frame.
+@derive(Copy)
+pub struct XdpFrameMeta {
+    pub index: u64
+    pub ts_sec: u64
+    pub ts_frac: u64
+    pub ts_resolution: u64
+    pub orig_len: u64
+}
+
+/// Simulated kernel/NIC side of an AF_XDP socket.
+pub struct XdpPeer {
+    pub capture_tx: bool
+    pub captured_tx: Vec<Vec<u8>>
+    pending: Vec<RawFrame>
+    rx_meta: Vec<XdpFrameMeta>
+    rx_meta_used: Vec<bool>
+    pending_completions: Vec<u64>
+    pub offered: u64
+    pub delivered: u64
+    pub tx_consumed: u64
+    pub transmitted_bytes: u64
+    pub completed: u64
+}
+
+pub fn XdpPeer.new(chunk_count: u64, capture_tx: bool) -> XdpPeer {
+    XdpPeer {
+        capture_tx: capture_tx,
+        captured_tx: [],
+        pending: [],
+        rx_meta: Vec.filled<XdpFrameMeta>(chunk_count, XdpFrameMeta { index: 0u64, ts_sec: 0u64, ts_frac: 0u64, ts_resolution: 0u64, orig_len: 0u64 }),
+        rx_meta_used: Vec.filled<bool>(chunk_count, false),
+        pending_completions: [],
+        offered: 0u64,
+        delivered: 0u64,
+        tx_consumed: 0u64,
+        transmitted_bytes: 0u64,
+        completed: 0u64,
+    }
+}
+
+/// Queue one frame for delivery into the RX ring.
+pub fn XdpPeer.offer(
+    mut peer: XdpPeer,
+    chunk_size: u64,
+    move frame: RawFrame,
+) -> u64 fails { XdpError } {
+    if frame.data.len() > chunk_size {
+        fail XdpError {
+            msg: "frame ${frame.index} is ${frame.data.len()} bytes, larger than the ${chunk_size}-byte UMEM chunk",
+        }
+    }
+    peer.pending.push(frame)
+    peer.offered += 1u64
+    peer.offered
+}
+
+pub fn XdpPeer.frames_pending(peer: XdpPeer) -> u64 {
+    peer.pending.len()
+}
+
+pub fn XdpPeer.pending_completions(peer: XdpPeer) -> u64 {
+    peer.pending_completions.len()
+}
+
+/// Move pending frames into UMEM chunks and post RX descriptors.
+pub fn XdpPeer.deliver(
+    mut peer: XdpPeer,
+    mut socket: XdpSocket,
+    max_frames: Option<u64>,
+) -> u64 fails { XdpError } {
+    if max_frames is .Some(limit) {
+        let _ok: u64 = xdp_model_check_positive("max_frames", limit)?
+    }
+    let delivered: u64 = 0u64
+    let more: bool = true
+    while more {
+        let within_limit: bool = true
+        if max_frames is .Some(limit) {
+            if delivered >= limit {
+                within_limit = false
+            }
+        }
+        if !within_limit || peer.pending.len() == 0u64 {
+            more = false
+        } else if socket.rx.free_count() <= 0u64 || socket.fill.available() <= 0u64 {
+            more = false
+        } else {
+            let addresses: Vec<u64> = socket.kernel_take_fill(1u64)?
+            if addresses.len() == 0u64 {
+                more = false
+            } else {
+                let addr: u64 = addresses[0]
+                let next: Option<RawFrame> = std.Vec.try_remove(mut peer.pending, 0u64)
+                if next is .Some(frame) {
+                    let length: u64 = socket.umem.write(addr, frame.data.view_of())?
+                    let chunk: u64 = socket.umem.chunk_of(addr)?
+                    peer.rx_meta[chunk] = XdpFrameMeta {
+                        index: frame.index,
+                        ts_sec: frame.ts_sec,
+                        ts_frac: frame.ts_frac,
+                        ts_resolution: frame.ts_resolution,
+                        orig_len: frame.orig_len,
+                    }
+                    peer.rx_meta_used[chunk] = true
+                    let pushed: bool = socket.kernel_push_rx(addr, length, 0u64)?
+                    if !pushed {
+                        fail XdpError { msg: "RX ring filled while delivering a frame" }
+                    }
+                    peer.delivered += 1u64
+                    delivered += 1u64
+                } else {
+                    more = false
+                }
+            }
+        }
+    }
+    delivered
+}
+
+/// Return and remove the replay metadata stored for an RX chunk.
+pub fn XdpPeer.take_rx_metadata(
+    mut peer: XdpPeer,
+    chunk_size: u64,
+    addr: u64,
+) -> Option<XdpFrameMeta> {
+    if chunk_size == 0u64 || addr % chunk_size != 0u64 {
+        return .None
+    }
+    let chunk: u64 = addr / chunk_size
+    if chunk >= peer.rx_meta_used.len() || !peer.rx_meta_used[chunk] {
+        return .None
+    }
+    peer.rx_meta_used[chunk] = false
+    .Some(peer.rx_meta[chunk])
+}
+
+/// Post pending completion addresses until the COMPLETION ring is full.
+priv fn xp_flush_completions(mut peer: XdpPeer, mut socket: XdpSocket) -> u64 fails { XdpError } {
+    let posted: u64 = 0u64
+    let more: bool = true
+    while more {
+        if peer.pending_completions.len() == 0u64 {
+            more = false
+        } else {
+            let addr: u64 = peer.pending_completions[0]
+            let pushed: bool = socket.kernel_push_completion(addr)?
+            if pushed {
+                let _gone: Option<u64> = std.Vec.try_remove(mut peer.pending_completions, 0u64)
+                peer.completed += 1u64
+                posted += 1u64
+            } else {
+                more = false
+            }
+        }
+    }
+    posted
+}
+
+/// Consume TX descriptors and post chunk completions.
+pub fn XdpPeer.poll_tx(
+    mut peer: XdpPeer,
+    mut socket: XdpSocket,
+    max_frames: Option<u64>,
+) -> u64 fails { XdpError } {
+    if max_frames is .Some(limit) {
+        let _ok: u64 = xdp_model_check_positive("max_frames", limit)?
+    }
+    let _flushed: u64 = xp_flush_completions(mut peer, mut socket)?
+    let consumed: u64 = 0u64
+    let more: bool = true
+    while more {
+        let within_limit: bool = true
+        if max_frames is .Some(limit) {
+            if consumed >= limit {
+                within_limit = false
+            }
+        }
+        if !within_limit || socket.completion.free_count() <= 0u64 {
+            more = false
+        } else {
+            let descriptors: Vec<XdpDescriptor> = socket.kernel_take_tx(1u64)?
+            if descriptors.len() == 0u64 {
+                more = false
+            } else {
+                let desc: XdpDescriptor = descriptors[0]
+                let payload: Vec<u8> = socket.umem.read(desc.addr, desc.length)?
+                let plen: u64 = payload.len()
+                if peer.capture_tx {
+                    peer.captured_tx.push(payload)
+                }
+                peer.transmitted_bytes += plen
+                peer.tx_consumed += 1u64
+                peer.pending_completions.push(desc.addr)
+                let _posted: u64 = xp_flush_completions(mut peer, mut socket)?
+                consumed += 1u64
+            }
+        }
+    }
+    consumed
+}
+
+/// Consume queued TX descriptors and recycle their completions.
+pub fn drain_tx(mut socket: XdpSocket, mut peer: XdpPeer) -> u64 fails { XdpError } {
+    let looping: bool = true
+    while looping {
+        let consumed: u64 = peer.poll_tx(mut socket, .None)?
+        let recycled: u64 = socket.recycle_completions()?
+        if consumed == 0u64 && recycled == 0u64 {
+            looping = false
+        }
+    }
+    0u64
+}
+
+/// One classified frame's in-flight chunk ownership.
+@derive(Copy)
+pub struct XdpOwnership {
+    pub addr: u64
+    pub length: u64
+}
+
+/// Frame source that receives frames from an AF_XDP socket's RX ring.
+pub struct XdpSource {
+    pub socket: XdpSocket
+    pub peer: XdpPeer
+    in_flight_index: Vec<u64>
+    in_flight_addr: Vec<u64>
+    in_flight_length: Vec<u64>
+    synthetic_index: u64
+    pub frames_received: u64
+    pub synthetic_metadata: u64
+}
+
+pub fn new_xdp_source(move socket: XdpSocket, move peer: XdpPeer) -> XdpSource {
+    XdpSource {
+        socket: socket,
+        peer: peer,
+        in_flight_index: [],
+        in_flight_addr: [],
+        in_flight_length: [],
+        synthetic_index: 0u64,
+        frames_received: 0u64,
+        synthetic_metadata: 0u64,
+    }
+}
+
+pub fn XdpSource.in_flight(source: XdpSource) -> u64 {
+    source.in_flight_index.len()
+}
+
+pub fn XdpSource.exhausted(source: XdpSource) -> bool {
+    source.peer.frames_pending() == 0u64 && source.socket.rx.available() == 0u64
+}
+
+priv fn xs_pump(mut source: XdpSource) -> u64 fails { XdpError } {
+    let _r1: u64 = source.socket.recycle_completions()?
+    let _tx: u64 = source.peer.poll_tx(mut source.socket, .None)?
+    let _r2: u64 = source.socket.recycle_completions()?
+    let fill_size: u64 = source.socket.fill.size
+    let _fill: u64 = source.socket.provide_fill(fill_size)?
+    let _delivered: u64 = source.peer.deliver(mut source.socket, .None)?
+    0u64
+}
+
+pub fn XdpSource.receive(mut source: XdpSource, max_frames: u64) -> Vec<RawFrame> fails { XdpError } {
+    let _ok: u64 = xdp_model_check_positive("max_frames", max_frames)?
+    let _pumped: u64 = xs_pump(mut source)?
+    let descriptors: Vec<XdpDescriptor> = source.socket.consume_rx(max_frames)?
+    let frames: Vec<RawFrame> = []
+    for i in 0..descriptors.len() {
+        let desc: XdpDescriptor = descriptors[i]
+        let payload: Vec<u8> = source.socket.umem.read(desc.addr, desc.length)?
+        let meta: Option<XdpFrameMeta> = source.peer.take_rx_metadata(source.socket.umem.chunk_size, desc.addr)
+        let frame: RawFrame = match meta {
+            .Some(m) => RawFrame {
+                index: m.index,
+                ts_sec: m.ts_sec,
+                ts_frac: m.ts_frac,
+                ts_resolution: m.ts_resolution,
+                orig_len: m.orig_len,
+                data: payload,
+            },
+            .None => {
+                source.synthetic_metadata += 1u64
+                let index: u64 = source.synthetic_index
+                source.synthetic_index += 1u64
+                RawFrame {
+                    index: index,
+                    ts_sec: 0u64,
+                    ts_frac: 0u64,
+                    ts_resolution: TS_RES_MICROS,
+                    orig_len: desc.length,
+                    data: payload,
+                }
+            },
+        }
+        for k in 0..source.in_flight_index.len() {
+            if source.in_flight_index[k] == frame.index {
+                fail XdpError {
+                    msg: "frame index ${frame.index} is already in flight; frame indexes must be unique while queued",
+                }
+            }
+        }
+        source.in_flight_index.push(frame.index)
+        source.in_flight_addr.push(desc.addr)
+        source.in_flight_length.push(desc.length)
+        frames.push(frame)
+    }
+    source.frames_received += frames.len()
+    frames
+}
+
+/// Remove and return `(addr, length)` for one classified frame.
+pub fn XdpSource.take_in_flight(mut source: XdpSource, index: u64) -> Option<XdpOwnership> {
+    let found_at: u64 = 0u64
+    let found: bool = false
+    for k in 0..source.in_flight_index.len() {
+        if !found && source.in_flight_index[k] == index {
+            found = true
+            found_at = k
+        }
+    }
+    if !found {
+        return .None
+    }
+    let addr: u64 = source.in_flight_addr[found_at]
+    let length: u64 = source.in_flight_length[found_at]
+    let _ri: Option<u64> = std.Vec.try_remove(mut source.in_flight_index, found_at)
+    let _ra: Option<u64> = std.Vec.try_remove(mut source.in_flight_addr, found_at)
+    let _rl: Option<u64> = std.Vec.try_remove(mut source.in_flight_length, found_at)
+    .Some(XdpOwnership { addr: addr, length: length })
+}
+
+/// Verdict sink that applies live decisions to AF_XDP ring ownership.
+pub struct XdpVerdictSink {
+    pub use_verdict: bool
+    pub verdict_path: VerdictShimPath
+    pub transmitted: u64
+    pub dropped_freed: u64
+    pub tx_full_drops: u64
+    pub unmatched_decisions: u64
+    pub logged: u64
+    pub marked: u64
+}
+
+pub fn new_xdp_verdict_sink() -> XdpVerdictSink {
+    XdpVerdictSink {
+        use_verdict: false,
+        verdict_path: empty_verdict_shim_path(),
+        transmitted: 0u64,
+        dropped_freed: 0u64,
+        tx_full_drops: 0u64,
+        unmatched_decisions: 0u64,
+        logged: 0u64,
+        marked: 0u64,
+    }
+}
+
+pub fn new_xdp_verdict_sink_with_path(move path: VerdictShimPath) -> XdpVerdictSink {
+    XdpVerdictSink {
+        use_verdict: true,
+        verdict_path: path,
+        transmitted: 0u64,
+        dropped_freed: 0u64,
+        tx_full_drops: 0u64,
+        unmatched_decisions: 0u64,
+        logged: 0u64,
+        marked: 0u64,
+    }
+}
+
+pub fn XdpVerdictSink.emit(
+    mut sink: XdpVerdictSink,
+    mut source: XdpSource,
+    decision: LiveDecision,
+) -> u64 fails { XdpError } {
+    let maybe_entry: Option<XdpOwnership> = source.take_in_flight(decision.index)
+    let entry: XdpOwnership = match maybe_entry {
+        .Some(value) => value,
+        .None => {
+            sink.unmatched_decisions += 1u64
+            return 0u64
+        },
+    }
+    let addr: u64 = entry.addr
+    let length: u64 = entry.length
+    let passed: bool = decision.action == LIVE_PASS
+    let log: bool = decision.log
+    let mark: bool = decision.mark
+    if sink.use_verdict {
+        let result: XdpActionResult = sink.verdict_path.apply(decision) catch {
+            XdpActionError { msg } => fail XdpError { msg: msg },
+        }
+        passed = result.passed()
+        log = result.log()
+        mark = result.mark()
+    }
+    if passed {
+        let sent: bool = source.socket.transmit(addr, length, 0u64)?
+        let admitted: bool = sent
+        if !admitted {
+            let _drained: u64 = drain_tx(mut source.socket, mut source.peer)?
+            admitted = source.socket.transmit(addr, length, 0u64)?
+        }
+        if admitted {
+            sink.transmitted += 1u64
+        } else {
+            sink.tx_full_drops += 1u64
+            let _freed: u64 = source.socket.umem.free_chunk(addr)?
+        }
+    } else {
+        sink.dropped_freed += 1u64
+        let _freed: u64 = source.socket.umem.free_chunk(addr)?
+    }
+    if log {
+        sink.logged += 1u64
+    }
+    if mark {
+        sink.marked += 1u64
+    }
+    0u64
+}
+
+/// Flattened `firebreak.xdp.xdp_metrics()` counters in Python dict order.
+pub struct XdpMetrics {
+    pub chunk_size: u64
+    pub chunk_count: u64
+    pub fill_ring_size: u64
+    pub rx_ring_size: u64
+    pub tx_ring_size: u64
+    pub completion_ring_size: u64
+    pub frames_received: u64
+    pub frames_in_flight: u64
+    pub synthetic_metadata: u64
+    pub umem_chunks_in_use: u64
+    pub umem_free_chunks: u64
+    pub umem_allocated: u64
+    pub umem_freed: u64
+    pub umem_alloc_failures: u64
+    pub fill_posted: u64
+    pub rx_consumed: u64
+    pub tx_submitted: u64
+    pub completions_recycled: u64
+    pub fill_reserve_failures: u64
+    pub rx_reserve_failures: u64
+    pub tx_reserve_failures: u64
+    pub completion_reserve_failures: u64
+    pub peer_offered: u64
+    pub peer_delivered: u64
+    pub peer_pending: u64
+    pub peer_tx_consumed: u64
+    pub peer_tx_bytes: u64
+    pub peer_completions_posted: u64
+    pub peer_pending_completions: u64
+    pub enforced_passed: u64
+    pub enforced_dropped: u64
+    pub tx_full_drops: u64
+    pub unmatched_decisions: u64
+    pub logged: u64
+    pub marked: u64
+    pub verdict_map_slots: u64
+    pub verdict_map_overwrites: u64
+    pub verdict_published: u64
+    pub verdict_invalid_decisions: u64
+    pub verdict_fail_closed_drops: u64
+    pub verdict_missing_verdicts: u64
+    pub verdict_stale_verdicts: u64
+    pub verdict_mismatched_verdicts: u64
+    pub verdict_invalid_actions: u64
+}
+
+pub fn xdp_metrics(pump: XdpLoop) -> XdpMetrics {
+    let socket: XdpSocket = pump.source.socket
+    let peer: XdpPeer = pump.source.peer
+    let source: XdpSource = pump.source
+    let sink: XdpVerdictSink = pump.sink
+    let stats: VerdictShimStats = if sink.use_verdict {
+        sink.verdict_path.stats()
+    } else {
+        VerdictShimStats {
+            map_slots: 0u64,
+            map_overwrites: 0u64,
+            published: 0u64,
+            invalid_decisions: 0u64,
+            fail_closed_drops: 0u64,
+            missing_verdicts: 0u64,
+            stale_verdicts: 0u64,
+            mismatched_verdicts: 0u64,
+            invalid_actions: 0u64,
+        }
+    }
+    XdpMetrics {
+        chunk_size: socket.umem.chunk_size,
+        chunk_count: socket.umem.chunk_count,
+        fill_ring_size: socket.fill.size,
+        rx_ring_size: socket.rx.size,
+        tx_ring_size: socket.tx.size,
+        completion_ring_size: socket.completion.size,
+        frames_received: source.frames_received,
+        frames_in_flight: source.in_flight(),
+        synthetic_metadata: source.synthetic_metadata,
+        umem_chunks_in_use: socket.umem.in_use,
+        umem_free_chunks: socket.umem.free_chunk_count(),
+        umem_allocated: socket.umem.allocated,
+        umem_freed: socket.umem.freed,
+        umem_alloc_failures: socket.umem.alloc_failures,
+        fill_posted: socket.fill_posted,
+        rx_consumed: socket.rx_consumed,
+        tx_submitted: socket.tx_submitted,
+        completions_recycled: socket.completions_recycled,
+        fill_reserve_failures: socket.fill.reserve_failures,
+        rx_reserve_failures: socket.rx.reserve_failures,
+        tx_reserve_failures: socket.tx.reserve_failures,
+        completion_reserve_failures: socket.completion.reserve_failures,
+        peer_offered: peer.offered,
+        peer_delivered: peer.delivered,
+        peer_pending: peer.frames_pending(),
+        peer_tx_consumed: peer.tx_consumed,
+        peer_tx_bytes: peer.transmitted_bytes,
+        peer_completions_posted: peer.completed,
+        peer_pending_completions: peer.pending_completions(),
+        enforced_passed: sink.transmitted,
+        enforced_dropped: sink.dropped_freed,
+        tx_full_drops: sink.tx_full_drops,
+        unmatched_decisions: sink.unmatched_decisions,
+        logged: sink.logged,
+        marked: sink.marked,
+        verdict_map_slots: stats.map_slots,
+        verdict_map_overwrites: stats.map_overwrites,
+        verdict_published: stats.published,
+        verdict_invalid_decisions: stats.invalid_decisions,
+        verdict_fail_closed_drops: stats.fail_closed_drops,
+        verdict_missing_verdicts: stats.missing_verdicts,
+        verdict_stale_verdicts: stats.stale_verdicts,
+        verdict_mismatched_verdicts: stats.mismatched_verdicts,
+        verdict_invalid_actions: stats.invalid_actions,
+    }
+}
+
+pub fn xdp_format_line(metrics: XdpMetrics) -> str {
+    let out = ""
+    out.push("XDP: ")
+    out.push_u64(metrics.frames_received)
+    out.push(" received, ")
+    out.push_u64(metrics.enforced_passed)
+    out.push(" transmitted, ")
+    out.push_u64(metrics.enforced_dropped)
+    out.push(" dropped, ")
+    out.push_u64(metrics.tx_full_drops)
+    out.push(" tx-full drops, ")
+    out.push_u64(metrics.completions_recycled)
+    out.push(" completions recycled, ")
+    out.push_u64(metrics.umem_chunks_in_use)
+    out.push(" of ")
+    out.push_u64(metrics.chunk_count)
+    out.push(" x ")
+    out.push_u64(metrics.chunk_size)
+    out.push("-byte chunks in use")
+    out
+}
+
+pub fn xdp_format_verdict_shim_line(metrics: XdpMetrics) -> str {
+    let out = ""
+    out.push("Verdict shim: ")
+    out.push_u64(metrics.verdict_map_slots)
+    out.push(" slots, ")
+    out.push_u64(metrics.verdict_published)
+    out.push(" published, ")
+    out.push_u64(metrics.verdict_map_overwrites)
+    out.push(" overwrites, ")
+    out.push_u64(metrics.verdict_invalid_decisions)
+    out.push(" invalid decisions, ")
+    out.push_u64(metrics.verdict_fail_closed_drops)
+    out.push(" fail-closed drops (")
+    out.push_u64(metrics.verdict_missing_verdicts)
+    out.push(" missing, ")
+    out.push_u64(metrics.verdict_stale_verdicts)
+    out.push(" stale, ")
+    out.push_u64(metrics.verdict_mismatched_verdicts)
+    out.push(" mismatched, ")
+    out.push_u64(metrics.verdict_invalid_actions)
+    out.push(" invalid actions)")
+    out
+}
+
+/// The XDP replay pump: pulls frames from `XdpSource` through the same
+/// bounded ingest ring and `LivePath` as `IngestLoop`, and hands each
+/// decision to `XdpVerdictSink` as it is produced.
+pub struct XdpLoop {
+    pub source: XdpSource
+    pub path: LivePath
+    pub sink: XdpVerdictSink
+    pub ring: IngestRing
+    pub batch_size: u64
+    pub source_frames: u64
+    pub batches_submitted: u64
+    pub frames_submitted: u64
+    pub live_backpressure_retries: u64
+    pub decisions: Vec<LiveDecision>
+}
+
+pub struct XdpPumpRun {
+    pub decisions: Vec<LiveDecision>
+    pub pump: XdpLoop
+}
+
+pub fn new_xdp_loop(
+    move source: XdpSource,
+    move path: LivePath,
+    move sink: XdpVerdictSink,
+    ring_capacity: u64,
+    batch_size: u64,
+) -> XdpLoop fails { XdpError } {
+    let _bs: u64 = xdp_model_check_positive("batch_size", batch_size)?
+    let ring: IngestRing = new_ingest_ring(ring_capacity) catch {
+        IngestError { msg } => fail XdpError { msg: msg },
+    }
+    XdpLoop {
+        source: source,
+        path: path,
+        sink: sink,
+        ring: ring,
+        batch_size: batch_size,
+        source_frames: 0u64,
+        batches_submitted: 0u64,
+        frames_submitted: 0u64,
+        live_backpressure_retries: 0u64,
+        decisions: [],
+    }
+}
+
+pub fn xdp_loop_counters(pump: XdpLoop) -> IngestCounters {
+    IngestCounters {
+        ring_capacity: pump.ring.capacity,
+        ring_enqueued: pump.ring.enqueued,
+        ring_dequeued: pump.ring.dequeued,
+        ring_occupancy: pump.ring.queue.len(),
+        ring_peak_occupancy: pump.ring.peak_occupancy,
+        ring_full_events: pump.ring.full_events,
+        source_frames: pump.source_frames,
+        batches_submitted: pump.batches_submitted,
+        frames_submitted: pump.frames_submitted,
+        live_backpressure_retries: pump.live_backpressure_retries,
+    }
+}
+
+priv fn xdp_loop_emit(mut pump: XdpLoop, move flushed: Vec<LiveDecision>) -> u64 fails { XdpError } {
+    let count: u64 = flushed.len()
+    for i in 0..count {
+        let _e: u64 = pump.sink.emit(mut pump.source, flushed[i])?
+    }
+    std.Vec.append_move(mut pump.decisions, move flushed)
+    count
+}
+
+priv fn xdp_loop_submit(mut pump: XdpLoop, move batch: Vec<Packet>) -> bool fails { XdpError } {
+    let batch_len: u64 = batch.len()
+    let rejected: Option<Vec<Packet>> = live_submit(mut pump.path, move batch)
+    if rejected is .Some(returned) {
+        pump.live_backpressure_retries += 1u64
+        let flushed: Vec<LiveDecision> = live_drain(mut pump.path)
+        let _emitted: u64 = xdp_loop_emit(mut pump, move flushed)?
+        return xdp_loop_submit(mut pump, move returned)?
+    }
+    pump.batches_submitted += 1u64
+    pump.frames_submitted += batch_len
+    true
+}
+
+priv fn xdp_fill_ring(mut pump: XdpLoop) -> u64 fails { XdpError } {
+    let added: u64 = 0u64
+    let more: bool = true
+    while more {
+        if pump.source.exhausted() || pump.ring.queue.len() >= pump.ring.capacity {
+            more = false
+        } else {
+            let free: u64 = pump.ring.capacity - pump.ring.queue.len()
+            let raw_frames: Vec<RawFrame> = pump.source.receive(free)?
+            let got: u64 = raw_frames.len()
+            if got > free {
+                fail XdpError {
+                    msg: "source returned ${got} frames for ${free} free ring slots",
+                }
+            }
+            if got == 0u64 {
+                more = false
+            } else {
+                for k in 0..got {
+                    let next: Option<RawFrame> = std.Vec.try_remove(mut raw_frames, 0u64)
+                    if next is .Some(frame) {
+                        let packet: Packet = packet_from_raw_frame(frame)
+                        let _pushed: bool = ingest_ring_push(mut pump.ring, move packet)
+                    }
+                }
+                pump.source_frames += got
+                added += got
+            }
+        }
+    }
+    added
+}
+
+/// One `IngestLoop.run()` pass over the XDP source, emitting decisions.
+pub fn xdp_loop_run(mut pump: XdpLoop) -> u64 fails { XdpError } {
+    let running: bool = true
+    while running {
+        let pulled: u64 = xdp_fill_ring(mut pump)?
+        let draining: bool = pump.ring.queue.len() > 0u64
+        while draining {
+            let occupancy: u64 = pump.ring.queue.len()
+            let keep_filling: bool = pulled > 0u64
+                && !pump.source.exhausted()
+                && occupancy < pump.ring.capacity
+                && occupancy < pump.batch_size
+            if keep_filling {
+                draining = false
+            } else {
+                let batch: Vec<Packet> = ingest_ring_pop_batch(mut pump.ring, pump.batch_size) catch {
+                    IngestError { msg } => fail XdpError { msg: msg },
+                }
+                let _ok: bool = xdp_loop_submit(mut pump, move batch)?
+                if pump.ring.queue.len() == 0u64 {
+                    draining = false
+                }
+            }
+        }
+        if pump.ring.queue.len() == 0u64 && (pump.source.exhausted() || pulled == 0u64) {
+            running = false
+        }
+    }
+    let final_flush: Vec<LiveDecision> = live_drain(mut pump.path)
+    let _emitted: u64 = xdp_loop_emit(mut pump, move final_flush)?
+    0u64
+}
+
+/// Pump the source until exhausted, then drain queued TX descriptors.
+pub fn pump_xdp(move pump: XdpLoop) -> XdpPumpRun fails { XdpError } {
+    let looping: bool = true
+    while looping {
+        let _ran: u64 = xdp_loop_run(mut pump)?
+        if pump.source.exhausted() {
+            looping = false
+        }
+    }
+    let _drained: u64 = drain_tx(mut pump.source.socket, mut pump.source.peer)?
+    let decisions: Vec<LiveDecision> = std.mem.replace(mut pump.decisions, [])
+    XdpPumpRun { decisions: decisions, pump: pump }
+}
+
+/// Text output of `firebreak xdp-replay`: decision lines, live-path metrics,
+/// the `Ring:` line, the `XDP:` line, and optionally the `Verdict shim:` line.
+pub fn render_xdp_replay_text(
+    pump: XdpLoop,
+    counters: IngestCounters,
+    decisions: Vec<LiveDecision>,
+    metrics: XdpMetrics,
+    show_verdict: bool,
+) -> str {
+    let out = ""
+    let count: u64 = decisions.len()
+    for i in 0..count {
+        out.push(live_format_decision_text(decisions[i], false))
+        out.push("\n")
+    }
+    if count > 0u64 {
+        out.push("\n")
+    }
+    out.push(live_format_metrics_text(pump.path))
+    out.push(ingest_format_ring_line(counters))
+    out.push("\n")
+    out.push(xdp_format_line(metrics))
+    out.push("\n")
+    if show_verdict {
+        out.push(xdp_format_verdict_shim_line(metrics))
+        out.push("\n")
+    }
+    out
+}
+
+priv fn xp_push_metric(mut out: std.bytes.Bytes, key: str, value: u64) {
+    out.push_str(",\n  ")
+    push_json_string(mut out, key)
+    out.push_str(": ")
+    out.push_u64(value)
+}
+
+/// Pretty `--json` output of `firebreak xdp-replay`, matching the Python
+/// document key order: header, xdp/socket/peer/sink/verdict metrics, ingest
+/// ring counters, live-path metrics, then decisions.
+pub fn render_xdp_replay_json(
+    pump: XdpLoop,
+    counters: IngestCounters,
+    pcap_path: str,
+    rules_path: str,
+    batch_size: u64,
+    decisions: Vec<LiveDecision>,
+    metrics: XdpMetrics,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"engine\": \"cpu-live\",\n  \"gpu\": null,\n  \"pcap\": ")
+    push_json_string(mut out, pcap_path)
+    out.push_str(",\n  \"rules\": ")
+    push_json_string(mut out, rules_path)
+    out.push_str(",\n  \"batch_size\": ")
+    out.push_u64(batch_size)
+    xp_push_metric(mut out, "xdp_chunk_size", metrics.chunk_size)
+    xp_push_metric(mut out, "xdp_chunk_count", metrics.chunk_count)
+    xp_push_metric(mut out, "xdp_fill_ring_size", metrics.fill_ring_size)
+    xp_push_metric(mut out, "xdp_rx_ring_size", metrics.rx_ring_size)
+    xp_push_metric(mut out, "xdp_tx_ring_size", metrics.tx_ring_size)
+    xp_push_metric(mut out, "xdp_completion_ring_size", metrics.completion_ring_size)
+    xp_push_metric(mut out, "xdp_frames_received", metrics.frames_received)
+    xp_push_metric(mut out, "xdp_frames_in_flight", metrics.frames_in_flight)
+    xp_push_metric(mut out, "xdp_synthetic_metadata", metrics.synthetic_metadata)
+    xp_push_metric(mut out, "xdp_umem_chunks_in_use", metrics.umem_chunks_in_use)
+    xp_push_metric(mut out, "xdp_umem_free_chunks", metrics.umem_free_chunks)
+    xp_push_metric(mut out, "xdp_umem_allocated", metrics.umem_allocated)
+    xp_push_metric(mut out, "xdp_umem_freed", metrics.umem_freed)
+    xp_push_metric(mut out, "xdp_umem_alloc_failures", metrics.umem_alloc_failures)
+    xp_push_metric(mut out, "xdp_fill_posted", metrics.fill_posted)
+    xp_push_metric(mut out, "xdp_rx_consumed", metrics.rx_consumed)
+    xp_push_metric(mut out, "xdp_tx_submitted", metrics.tx_submitted)
+    xp_push_metric(mut out, "xdp_completions_recycled", metrics.completions_recycled)
+    xp_push_metric(mut out, "xdp_fill_reserve_failures", metrics.fill_reserve_failures)
+    xp_push_metric(mut out, "xdp_rx_reserve_failures", metrics.rx_reserve_failures)
+    xp_push_metric(mut out, "xdp_tx_reserve_failures", metrics.tx_reserve_failures)
+    xp_push_metric(mut out, "xdp_completion_reserve_failures", metrics.completion_reserve_failures)
+    xp_push_metric(mut out, "xdp_peer_offered", metrics.peer_offered)
+    xp_push_metric(mut out, "xdp_peer_delivered", metrics.peer_delivered)
+    xp_push_metric(mut out, "xdp_peer_pending", metrics.peer_pending)
+    xp_push_metric(mut out, "xdp_peer_tx_consumed", metrics.peer_tx_consumed)
+    xp_push_metric(mut out, "xdp_peer_tx_bytes", metrics.peer_tx_bytes)
+    xp_push_metric(mut out, "xdp_peer_completions_posted", metrics.peer_completions_posted)
+    xp_push_metric(mut out, "xdp_peer_pending_completions", metrics.peer_pending_completions)
+    xp_push_metric(mut out, "xdp_enforced_passed", metrics.enforced_passed)
+    xp_push_metric(mut out, "xdp_enforced_dropped", metrics.enforced_dropped)
+    xp_push_metric(mut out, "xdp_tx_full_drops", metrics.tx_full_drops)
+    xp_push_metric(mut out, "xdp_unmatched_decisions", metrics.unmatched_decisions)
+    xp_push_metric(mut out, "xdp_logged", metrics.logged)
+    xp_push_metric(mut out, "xdp_marked", metrics.marked)
+    xp_push_metric(mut out, "xdp_verdict_map_slots", metrics.verdict_map_slots)
+    xp_push_metric(mut out, "xdp_verdict_map_overwrites", metrics.verdict_map_overwrites)
+    xp_push_metric(mut out, "xdp_verdict_published", metrics.verdict_published)
+    xp_push_metric(mut out, "xdp_verdict_invalid_decisions", metrics.verdict_invalid_decisions)
+    xp_push_metric(mut out, "xdp_verdict_fail_closed_drops", metrics.verdict_fail_closed_drops)
+    xp_push_metric(mut out, "xdp_verdict_missing_verdicts", metrics.verdict_missing_verdicts)
+    xp_push_metric(mut out, "xdp_verdict_stale_verdicts", metrics.verdict_stale_verdicts)
+    xp_push_metric(mut out, "xdp_verdict_mismatched_verdicts", metrics.verdict_mismatched_verdicts)
+    xp_push_metric(mut out, "xdp_verdict_invalid_actions", metrics.verdict_invalid_actions)
+    xp_push_metric(mut out, "ring_capacity", counters.ring_capacity)
+    xp_push_metric(mut out, "ring_enqueued", counters.ring_enqueued)
+    xp_push_metric(mut out, "ring_dequeued", counters.ring_dequeued)
+    xp_push_metric(mut out, "ring_occupancy", counters.ring_occupancy)
+    xp_push_metric(mut out, "ring_peak_occupancy", counters.ring_peak_occupancy)
+    xp_push_metric(mut out, "ring_full_events", counters.ring_full_events)
+    xp_push_metric(mut out, "source_frames", counters.source_frames)
+    xp_push_metric(mut out, "batches_submitted", counters.batches_submitted)
+    xp_push_metric(mut out, "frames_submitted", counters.frames_submitted)
+    xp_push_metric(mut out, "live_backpressure_retries", counters.live_backpressure_retries)
+    xa_push_live_metrics_json(mut out, pump.path)
+    out.push_str(",\n  \"decisions\": ")
+    let count: u64 = decisions.len()
+    if count == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..count {
+            push_json_live_decision(mut out, decisions[i])
+            if i + 1u64 < count {
+                out.push_str(",")
+            }
+            out.push_byte(10u8)
+        }
+        out.push_str("  ]")
+    }
+    out.push_str("\n}\n")
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}

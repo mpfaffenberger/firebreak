@@ -1698,10 +1698,70 @@ Known scope differences for the dpdk-replay slice:
   `--serve` and `--otlp-endpoint` stay Python-only
 - usage/argparse preamble wording differs from Python while exit codes, empty
   stdout and `error: ...` message bodies match
+
+## Phase 4r - `firebreak.xdp` AF_XDP model and `firebreak xdp-replay` (done)
+
+Ported the AF_XDP UMEM/ring/socket/kernel-peer/source/verdict-sink
+reference model and the `firebreak xdp-replay` CPU replay CLI to
+`blood/xdp.blood` and `blood/xdp_tests.blood`, reusing `VerdictShimPath`
+(`blood/xdpaction.blood`, plus a disabled-path placeholder) and the
+raw-frame pcap reader (`RawFrame`, `parse_pcap_frames` in
+`blood/pcap.blood`, with parse error wording aligned to the Python
+reference):
+
+- `XdpDescriptor`, power-of-two `XdpRing` (reserve/write/submit/peek/read/
+  release, push/pop, address-ring helpers, `reserve_failures`), `XdpUmem`
+  chunk pool (alloc/free/write/read with chunk validation) and `XdpSocket`
+  (FILL/RX/TX/COMPLETION rings, `provide_fill`, `consume_rx`, `transmit`,
+  `recycle_completions`, kernel-side ring helpers)
+- `XdpPeer` (offer/deliver/poll_tx, RX metadata, TX capture and completion
+  posting, bounded `max_frames`), `drain_tx`, `XdpSource` (receive, unique
+  in-flight frame ids, synthetic metadata when RX metadata is missing,
+  `take_in_flight`) and `XdpVerdictSink` (pass/drop enforcement, TX-full
+  drain-and-retry, deliver-once TX full drops, unmatched decisions,
+  log/mark flags and optional `VerdictShimPath` apply)
+- `XdpLoop` mirroring `IngestLoop` over the modelled socket (bounded ring,
+  backpressure drain-then-retry, live-path submit/drain, sink emission as
+  decisions are produced) plus `pump_xdp`, `xdp_metrics`,
+  `xdp_format_line`, `xdp_format_verdict_shim_line` and the text/`--json`
+  renderers
+- `firebreak xdp-replay` in `blood/main.blood`: `--rules`, `--engine cpu`,
+  `--batch-size`, `--ring-capacity`, `--max-inflight`, `--quarantine-after`,
+  `--verdict-map-slots`, `--chunk-size`, `--chunks`, `--rx-ring-size`,
+  `--tx-ring-size`, `--threads`, `--json` with the Python argument forms
+  (including `--flag=value` and `-r`), exit codes and error messages
+
+Parity verification:
+
+- `tests/test_blood_xdp.py` builds the Blood binary and compares it
+  byte-for-byte against `python -m firebreak xdp-replay` on the shared
+  fixtures for text and `--json` output, several flag combinations
+  (including `--verdict-map-slots`), validation errors and the explicit
+  Blood-only `--engine gpu` rejection
+- `blood/xdp_tests.blood` covers ring/UMEM/socket validation and
+  accounting, peer delivery/TX capture/polling, source metadata and
+  in-flight ownership, verdict-sink enforcement, `VerdictShimPath`
+  publish/overwrite stats, an end-to-end pcap replay through the loop and
+  the text/`--json` renderers
+- `blood check`, `blood test`, `blood lint` and `blood build firebreak.main`
+  pass
+
+Known scope differences for the xdp-replay slice:
+
+- `--engine gpu` stays Python-only; the Blood CLI rejects it with a clear
+  error instead of running the numpy/Numba GPU path
+- the `--serve` / `--serve-seconds` / `--otlp-endpoint` / `--otlp-header`
+  exporter modes and the `--prometheus` / `--dashboard` / `--otlp-file`
+  telemetry exports stay follow-ups (the JSON still carries the full
+  `xdp_*` metric and `xdp_verdict_*` family)
+- `XdpSocketIo` / `SimulatedXdpKernel` live-fd integration stays
+  Python-only; the Blood model replays in memory
+
 ## Next Blood slices
 
 1. `scan --engine gpu`, `--serve` / `--otlp-endpoint` exporter modes and the GPU stream path
 2. `live-apply --serve` / `--otlp-endpoint` exporters, `ingest --serve` / `--engine gpu`
 3. Executor models and the GPU batch path (`live-apply --engine gpu`, `gpu-parse`, `gpu-classify`, `gpu-bench`, `bench`)
-4. Remaining pump/executor/replay CLIs (`dpdk-mq-replay`, `dpdk-burst`, `dpdk-adapter`, `xdp-adapter`, `xdp-replay`)
+4. Remaining pump/executor/replay CLIs (`dpdk-mq-replay`, `dpdk-burst`,
+   `dpdk-adapter`, `xdp-adapter`)
 Until parity is reached the Python tests and benchmarks remain the source of truth for the README.

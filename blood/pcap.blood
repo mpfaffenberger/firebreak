@@ -225,100 +225,6 @@ fn parse_ipv4(
     parse_l4(move packet, l4, proto)
 }
 
-/// One captured frame before protocol parsing, mirroring
-/// `firebreak.pcap.RawFrame`: the link-layer bytes plus capture metadata.
-pub struct RawFrame {
-    pub index: u64
-    pub ts_sec: u64
-    pub ts_frac: u64
-    pub ts_resolution: u64
-    pub orig_len: u64
-    pub data: Vec<u8>
-}
-
-/// Parses a classic pcap buffer into raw frames (link type Ethernet).
-///
-/// Mirrors `firebreak.pcap.iter_pcap_frames_file`: pcapng, non-Ethernet link
-/// types and truncated records are rejected with the same message scope as
-/// `parse_pcap_bytes`.
-pub fn parse_pcap_frames(data: [u8]) -> Vec<RawFrame> fails { PcapError } {
-    let frames: Vec<RawFrame> = []
-    if data.len() < 24u64 {
-        fail PcapError { msg: "truncated pcap global header" }
-    }
-
-    let big: bool = false
-    let resolution: u64 = TS_RES_MICROS
-    let m0: u8 = data[0]
-    let m1: u8 = data[1]
-    let m2: u8 = data[2]
-    let m3: u8 = data[3]
-    if m0 == 0xD4u8 && m1 == 0xC3u8 && m2 == 0xB2u8 && m3 == 0xA1u8 {
-        big = false
-        resolution = TS_RES_MICROS
-    } else if m0 == 0xA1u8 && m1 == 0xB2u8 && m2 == 0xC3u8 && m3 == 0xD4u8 {
-        big = true
-        resolution = TS_RES_MICROS
-    } else if m0 == 0x4Du8 && m1 == 0x3Cu8 && m2 == 0xB2u8 && m3 == 0xA1u8 {
-        big = false
-        resolution = TS_RES_NANOS
-    } else if m0 == 0xA1u8 && m1 == 0xB2u8 && m2 == 0x3Cu8 && m3 == 0x4Du8 {
-        big = true
-        resolution = TS_RES_NANOS
-    } else {
-        fail PcapError {
-            msg: "not a classic pcap file (unknown magic); pcapng is not supported"
-        }
-    }
-
-    let version_major: u16 = read_u16(data, 4u64, big)
-    if version_major != 2u16 {
-        fail PcapError {
-            msg: "unsupported pcap version ${version_major}.x; only 2.x is supported"
-        }
-    }
-    let linktype: u32 = read_u32(data, 20u64, big)
-    if linktype != DLT_EN10MB {
-        fail PcapError {
-            msg: "unsupported pcap link type ${linktype}; only Ethernet (1) is supported"
-        }
-    }
-
-    let offset: u64 = 24u64
-    let index: u64 = 0u64
-    while offset < data.len() {
-        let remaining: u64 = data.len() - offset
-        if remaining < 16u64 {
-            fail PcapError {
-                msg: "truncated pcap record header at packet ${index}"
-            }
-        }
-        let ts_sec: u64 = read_u32(data, offset, big).to_u64()
-        let ts_frac: u64 = read_u32(data, offset + 4u64, big).to_u64()
-        let incl_len: u64 = read_u32(data, offset + 8u64, big).to_u64()
-        let orig_len: u64 = read_u32(data, offset + 12u64, big).to_u64()
-        offset += 16u64
-        let available: u64 = data.len() - offset
-        if available < incl_len {
-            fail PcapError {
-                msg: "truncated pcap packet data at packet ${index}: expected ${incl_len} bytes, got ${available}"
-            }
-        }
-        let frame: [u8] = data[offset..offset + incl_len]
-        offset += incl_len
-        frames.push(RawFrame {
-            index: index,
-            ts_sec: ts_sec,
-            ts_frac: ts_frac,
-            ts_resolution: resolution,
-            orig_len: orig_len,
-            data: frame.to_vec(),
-        })
-        index += 1u64
-    }
-    frames
-}
-
 /// Parses a classic pcap buffer into packets.
 ///
 /// Pcapng and link types other than Ethernet are rejected with a message,
@@ -379,4 +285,146 @@ pub fn timestamp_text(packet: Packet) -> str {
     s.push(".")
     s.push_u64_pad_start(packet.ts_frac, digits, std.text.Char(48))
     s
+}
+
+/// One raw pcap frame record (metadata plus captured Ethernet bytes).
+/// Mirrors `firebreak.pcap.RawFrame`; the AF_XDP model needs the original
+/// frame bytes and replay metadata that `Packet` does not carry.
+pub struct RawFrame {
+    pub index: u64
+    pub ts_sec: u64
+    pub ts_frac: u64
+    pub ts_resolution: u64
+    pub orig_len: u64
+    pub data: Vec<u8>
+}
+
+pub fn clone_raw_frame(frame: RawFrame) -> RawFrame {
+    let data: Vec<u8> = []
+    for i in 0..frame.data.len() {
+        data.push(frame.data[i])
+    }
+    RawFrame {
+        index: frame.index,
+        ts_sec: frame.ts_sec,
+        ts_frac: frame.ts_frac,
+        ts_resolution: frame.ts_resolution,
+        orig_len: frame.orig_len,
+        data: data,
+    }
+}
+
+/// Timestamp text with 6 fractional digits for us pcaps and 9 for ns pcaps.
+pub fn raw_frame_timestamp_text(frame: RawFrame) -> str {
+    let digits: u64 = if frame.ts_resolution == TS_RES_NANOS { 9u64 } else { 6u64 }
+    let s = ""
+    s.push_u64(frame.ts_sec)
+    s.push(".")
+    s.push_u64_pad_start(frame.ts_frac, digits, std.text.Char(48))
+    s
+}
+
+priv fn pcap_hex_u8(value: u8) -> str {
+    let digits: str = "0123456789abcdef"
+    let hi: u64 = (value >> 4u8).to_u64()
+    let lo: u64 = (value & 15u8).to_u64()
+    let out = ""
+    out.push(digits[hi..hi + 1u64])
+    out.push(digits[lo..lo + 1u64])
+    out
+}
+
+/// Parse a classic pcap buffer into raw frame records, mirroring
+/// `firebreak.pcap.iter_pcap_frames` (including its error messages).
+pub fn parse_pcap_frames(data: [u8]) -> Vec<RawFrame> fails { PcapError } {
+    let frames: Vec<RawFrame> = []
+    if data.len() < 24u64 {
+        fail PcapError { msg: "truncated pcap global header" }
+    }
+    let big: bool = false
+    let resolution: u64 = TS_RES_MICROS
+    let m0: u8 = data[0]
+    let m1: u8 = data[1]
+    let m2: u8 = data[2]
+    let m3: u8 = data[3]
+    if m0 == 0xD4u8 && m1 == 0xC3u8 && m2 == 0xB2u8 && m3 == 0xA1u8 {
+        big = false
+        resolution = TS_RES_MICROS
+    } else if m0 == 0xA1u8 && m1 == 0xB2u8 && m2 == 0xC3u8 && m3 == 0xD4u8 {
+        big = true
+        resolution = TS_RES_MICROS
+    } else if m0 == 0x4Du8 && m1 == 0x3Cu8 && m2 == 0xB2u8 && m3 == 0xA1u8 {
+        big = false
+        resolution = TS_RES_NANOS
+    } else if m0 == 0xA1u8 && m1 == 0xB2u8 && m2 == 0x3Cu8 && m3 == 0x4Du8 {
+        big = true
+        resolution = TS_RES_NANOS
+    } else {
+        let magic = ""
+        magic.push(pcap_hex_u8(m0))
+        magic.push(pcap_hex_u8(m1))
+        magic.push(pcap_hex_u8(m2))
+        magic.push(pcap_hex_u8(m3))
+        fail PcapError {
+            msg: "not a classic pcap file (magic ${magic}); pcapng is not supported"
+        }
+    }
+    let version_major: u16 = read_u16(data, 4u64, big)
+    let version_minor: u16 = read_u16(data, 6u64, big)
+    if version_major != 2u16 {
+        fail PcapError {
+            msg: "unsupported pcap version ${version_major}.${version_minor} (expected 2.x)"
+        }
+    }
+    let linktype: u32 = read_u32(data, 20u64, big)
+    if linktype != DLT_EN10MB {
+        fail PcapError {
+            msg: "unsupported pcap linktype ${linktype}; only Ethernet (DLT_EN10MB=1) is supported"
+        }
+    }
+    let offset: u64 = 24u64
+    let index: u64 = 0u64
+    while offset < data.len() {
+        let remaining: u64 = data.len() - offset
+        if remaining < 16u64 {
+            fail PcapError {
+                msg: "truncated pcap record header at packet ${index}"
+            }
+        }
+        let ts_sec: u64 = read_u32(data, offset, big).to_u64()
+        let ts_frac: u64 = read_u32(data, offset + 4u64, big).to_u64()
+        let incl_len: u64 = read_u32(data, offset + 8u64, big).to_u64()
+        let orig_len: u64 = read_u32(data, offset + 12u64, big).to_u64()
+        offset += 16u64
+        let available: u64 = data.len() - offset
+        if available < incl_len {
+            fail PcapError {
+                msg: "truncated pcap packet data at packet ${index}: expected ${incl_len} bytes, got ${available}"
+            }
+        }
+        let frame_bytes: [u8] = data[offset..offset + incl_len]
+        offset += incl_len
+        frames.push(RawFrame {
+            index: index,
+            ts_sec: ts_sec,
+            ts_frac: ts_frac,
+            ts_resolution: resolution,
+            orig_len: orig_len,
+            data: frame_bytes.to_vec(),
+        })
+        index += 1u64
+    }
+    frames
+}
+
+/// Parse a raw frame's captured bytes into the CPU classifier's `Packet`.
+pub fn packet_from_raw_frame(frame: RawFrame) -> Packet {
+    parse_frame(
+        frame.data.view_of(),
+        frame.index,
+        frame.ts_sec,
+        frame.ts_frac,
+        frame.ts_resolution,
+        frame.orig_len,
+    )
 }

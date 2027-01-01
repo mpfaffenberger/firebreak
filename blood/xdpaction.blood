@@ -800,6 +800,27 @@ pub fn VerdictShimPath.new(slots: u64) -> VerdictShimPath fails { XdpActionError
     }
 }
 
+/// One-slot placeholder map used when no verdict shim path is configured.
+pub fn empty_verdict_shim_path() -> VerdictShimPath {
+    let map: XdpVerdictMap = XdpVerdictMap {
+        slots: 1u64,
+        occupied: 0u64,
+        published: 0u64,
+        overwrites: 0u64,
+        entry_action: Vec.filled<i64>(1u64, 0i64),
+        entry_frame: Vec.filled<u64>(1u64, 0u64),
+        entry_generation: Vec.filled<u64>(1u64, 0u64),
+        entry_flags: Vec.filled<u64>(1u64, 0u64),
+        slot_used: Vec.filled<bool>(1u64, false),
+    }
+    VerdictShimPath {
+        map: map,
+        shim: XdpActionShim.new(),
+        publisher: VerdictMapSink.new(0u64),
+        generation: 0u64,
+    }
+}
+
 /// Publish `decision` stamped with `generation` and apply its entry through
 /// the shim, matching `VerdictShimPath.apply(decision, generation)`.
 pub fn VerdictShimPath.apply_generation(
@@ -835,3 +856,4 @@ pub fn VerdictShimPath.stats(path: VerdictShimPath) -> VerdictShimStats {
         invalid_actions: path.shim.invalid_actions,
     }
 }
+

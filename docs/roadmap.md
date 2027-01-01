@@ -430,8 +430,15 @@ follow-ups.
       `XdpPollResult`) with a Python oracle transcript fixture and
       in-memory Blood tests; `XdpSocketIo`/`SimulatedXdpKernel` stay
       Python-only.
-- [x] `firebreak dpdk-replay` modelled DPDK data plane in `blood/dpdkport.blood` (`MbufPool`, `DpdkRxRing`, `DpdkTxRing`, `DpdkPort`, `DpdkPeer`, `DpdkSource`, `DpdkVerdictSink`, `DpdkLoop` and `dpdk_pump`, `dpdk_model_counters` text and `--json` output, `firebreak_dpdk_*` Prometheus/dashboard/OTLP family, `VerdictShimPath` in `blood/xdpaction.blood`, `RawFrame` / `parse_pcap_frames` in `blood/pcap.blood`) with Python differential fixtures and in-memory Blood tests; `dpdk-mq-replay`, `dpdk-burst`, `dpdk-adapter` and live `dpdk-exec` stay Python-only for now.- [ ] Live-path telemetry exports (`--prometheus`/`--dashboard`/`--otlp-file`/
-      `--serve`), `ingest --serve` / `--engine gpu`,
+- [x] `firebreak dpdk-replay` modelled DPDK data plane in `blood/dpdkport.blood` (`MbufPool`, `DpdkRxRing`, `DpdkTxRing`, `DpdkPort`, `DpdkPeer`, `DpdkSource`, `DpdkVerdictSink`, `DpdkLoop` and `dpdk_pump`, `dpdk_model_counters` text and `--json` output, `firebreak_dpdk_*` Prometheus/dashboard/OTLP family, `VerdictShimPath` in `blood/xdpaction.blood`, `RawFrame` / `parse_pcap_frames` in `blood/pcap.blood`) with Python differential fixtures and in-memory Blood tests; `dpdk-mq-replay`, `dpdk-burst`, `dpdk-adapter` and live `dpdk-exec` stay Python-only for now.
+- [x] `firebreak xdp-replay` AF_XDP UMEM/ring/socket peer replay in
+      `blood/xdp.blood` (`XdpRing`, `XdpUmem`, `XdpSocket`, `XdpPeer`,
+      `XdpSource`, `XdpVerdictSink`, `VerdictShimPath`, `XdpLoop`,
+      `pump_xdp`, xdp metrics/formatting and text/`--json` CLI); the GPU
+      engine, `--serve`/`--otlp-endpoint` exporters and
+      Prometheus/dashboard/OTLP exports stay Python-only/follow-ups.
+- [ ] Live-path telemetry exports (`--prometheus`/`--dashboard`/`--otlp-file`/
+      `--serve`), `ingest --serve` / `--engine gpu` / threaded pipeline,
       executor models and the GPU batch path.
 - [ ] `live-apply --serve` / `--otlp-endpoint` exporters, executor models and
       the GPU batch path.
