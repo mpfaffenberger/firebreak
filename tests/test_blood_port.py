@@ -4782,3 +4782,121 @@ def test_blood_cli_ingest_empty_export_paths_are_skipped_like_python(blood_exe):
         assert _normalize_newlines(result.stdout.decode("utf-8")) == (
             _ingest_expected("sample-us.ingest", False)
         )
+
+
+XDP_VERIFY_MANIFEST = FIXTURES / "xdp-verify-cases.json"
+
+
+def _xdp_verify_cases():
+    return json.loads(XDP_VERIFY_MANIFEST.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize(
+    "case",
+    _xdp_verify_cases(),
+    ids=[case["name"] for case in _xdp_verify_cases()],
+)
+def test_blood_cli_xdp_verify_matches_python_reference(case, blood_exe):
+    args = case["args"]
+    result = subprocess.run([str(blood_exe)] + args, cwd=ROOT, capture_output=True)
+    reference = subprocess.run(
+        [sys.executable, "-m", "firebreak"] + args, cwd=ROOT, capture_output=True
+    )
+    assert result.returncode == case["rc"] == reference.returncode, (
+        args,
+        result.stderr.decode("utf-8", errors="replace"),
+    )
+    blood_out = _normalize_newlines(result.stdout.decode("utf-8", errors="replace"))
+    blood_err = _normalize_newlines(result.stderr.decode("utf-8", errors="replace"))
+    ref_out = _normalize_newlines(reference.stdout.decode("utf-8", errors="replace"))
+    ref_err = _normalize_newlines(reference.stderr.decode("utf-8", errors="replace"))
+    assert blood_out == ref_out, args
+    assert blood_err == ref_err, args
+    if "stdout" in case:
+        golden = _normalize_newlines(
+            (FIXTURES / case["stdout"]).read_text(encoding="utf-8")
+        )
+        assert blood_out == golden
+        assert blood_err == ""
+    else:
+        golden = _normalize_newlines(
+            (FIXTURES / case["stderr"]).read_text(encoding="utf-8")
+        )
+        assert blood_err == golden
+        assert blood_out == ""
+
+
+def test_blood_cli_xdp_verify_equals_form_matches_python(blood_exe):
+    args = [
+        "xdp-verify",
+        "--map-fd=7",
+        "--map-slots=64",
+        "--generation=9",
+        "--allow-return=pass,drop",
+        "--json",
+    ]
+    blood_result = subprocess.run(
+        [str(blood_exe)] + args, cwd=ROOT, capture_output=True
+    )
+    reference = subprocess.run(
+        [sys.executable, "-m", "firebreak"] + args, cwd=ROOT, capture_output=True
+    )
+    assert blood_result.returncode == reference.returncode == 0
+    assert _normalize_newlines(blood_result.stdout.decode("utf-8")) == (
+        _normalize_newlines(reference.stdout.decode("utf-8"))
+    )
+
+
+def test_blood_cli_xdp_verify_missing_program_matches_python(blood_exe):
+    args = ["xdp-verify", "--program", "blood/fixtures/does-not-exist.bpf"]
+    blood_result = subprocess.run(
+        [str(blood_exe)] + args, cwd=ROOT, capture_output=True
+    )
+    reference = subprocess.run(
+        [sys.executable, "-m", "firebreak"] + args, cwd=ROOT, capture_output=True
+    )
+    assert blood_result.returncode == reference.returncode == 1
+    assert blood_result.stdout == reference.stdout == b""
+    assert "cannot read program file" in blood_result.stderr.decode(
+        "utf-8", errors="replace"
+    )
+    assert "cannot read program file" in reference.stderr.decode(
+        "utf-8", errors="replace"
+    )
+
+
+def test_blood_cli_xdp_verify_argument_errors_match_python(blood_exe):
+    cases = [
+        ["--map-fd", "abc"],
+        ["--map-fd", "-1"],
+        ["--map-slots", "0"],
+        ["--value-size", "0"],
+        ["--max-insns", "0"],
+        ["--expect-map-fd", "-2"],
+        ["--map-fd"],
+        ["--program"],
+        ["--allow-return"],
+        ["--bogus"],
+    ]
+    for case in cases:
+        args = ["xdp-verify"] + case
+        blood_result = subprocess.run(
+            [str(blood_exe)] + args, cwd=ROOT, capture_output=True
+        )
+        reference = subprocess.run(
+            [sys.executable, "-m", "firebreak"] + args, cwd=ROOT, capture_output=True
+        )
+        assert blood_result.returncode == reference.returncode == 2, case
+        assert blood_result.stdout == reference.stdout == b"", case
+        assert blood_result.stderr != b"", case
+        ref_lines = (
+            reference.stderr.decode("utf-8", errors="replace").strip().splitlines()
+        )
+        reason = ref_lines[-1].split("error: ", 1)[-1]
+        if reason.startswith("argument "):
+            reason = reason.split(": ", 1)[1]
+        if "unrecognized arguments" in reason or "expected one argument" in reason:
+            continue
+        assert reason in blood_result.stderr.decode(
+            "utf-8", errors="replace"
+        ), (case, reason)

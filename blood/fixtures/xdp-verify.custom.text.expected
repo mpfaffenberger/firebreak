@@ -1,0 +1,9 @@
+XDP program verified: 23 instructions (184 bytes), map value 16 bytes
+  source: generated standard verdict program
+  reachable instructions: 23 of 23
+  exits: 2
+    pc 0020 -> XDP_DROP (1)
+    pc 0022 -> XDP_PASS (2)
+  helper calls: map_lookup at pc 0010
+  map fds: 7
+  stack bytes initialized: 4

@@ -1,0 +1,28 @@
+{
+  "verified": true,
+  "insn_count": 2,
+  "program_size": 16,
+  "value_size": 16,
+  "max_insns": 1000000,
+  "reachable_insn_count": 2,
+  "reachable_insns": [
+    0,
+    1
+  ],
+  "unreachable_insn_count": 0,
+  "unreachable_insns": [],
+  "exit_count": 1,
+  "exit_pcs": [
+    1
+  ],
+  "exit_actions": [
+    3
+  ],
+  "exit_action_names": [
+    "XDP_TX"
+  ],
+  "helper_calls": [],
+  "map_fds": [],
+  "stack_bytes": 0,
+  "source": "blood/fixtures/xdp-verify-tx.bpf"
+}
