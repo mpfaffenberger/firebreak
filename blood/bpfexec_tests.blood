@@ -1,0 +1,166 @@
+namespace firebreak
+
+priv fn bpx_program(length: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(length)
+    for i in 0..length {
+        out.push((i % 256u64).to_u8())
+    }
+    out
+}
+
+priv fn bpx_default_plan(program: [u8]) -> BpfXdpLoadPlan fails { BpfAbiError } {
+    bpf_xdp_load_plan(
+        256u64,
+        16u64,
+        0u64,
+        "firebreak_vmap",
+        true,
+        program,
+        .None,
+        "GPL",
+        "firebreak_xdp",
+        0u64,
+        0u64,
+        0u64,
+        1u64,
+    )?
+}
+
+priv fn bpx_describe_error(plan: BpfXdpLoadPlan, program: [u8]) -> str {
+    try {
+        let _doc = describe_bpf_load(plan, program)?
+        "<no error>"
+    } catch {
+        BpfExecError { msg } => msg.clone(),
+    }
+}
+
+priv fn bpx_plan_error(program: [u8]) -> str {
+    try {
+        let _plan = bpx_default_plan(program)?
+        "<no error>"
+    } catch {
+        BpfAbiError { msg } => msg.clone(),
+    }
+}
+
+test "bpfexec dry run document matches golden" {
+    let program: Vec<u8> = bpx_program(16u64)
+    let plan: BpfXdpLoadPlan = bpx_default_plan(std.Vec.view_of(program))?
+    let doc: BpfExecDoc = describe_bpf_load(plan, std.Vec.view_of(program))?
+    assert doc.ifindex == 1u64
+    assert doc.map_name == "firebreak_vmap"
+    assert doc.map_type == 2u64
+    assert doc.map_type_name == "BPF_MAP_TYPE_ARRAY"
+    assert doc.map_slots == 256u64
+    assert doc.slot_mask == 255u64
+    assert doc.key_size == 4u64
+    assert doc.value_size == 16u64
+    assert doc.map_attr_size == 72u64
+    assert doc.prog_name == "firebreak_xdp"
+    assert doc.prog_type == 6u64
+    assert doc.prog_type_name == "BPF_PROG_TYPE_XDP"
+    assert doc.insn_count == 2u64
+    assert doc.program_size == 16u64
+    assert doc.license == "GPL"
+    assert doc.license_size == 4u64
+    assert doc.prog_attr_size == 72u64
+    assert doc.target_ifindex == 1u64
+    assert doc.attach_type == 37u64
+    assert doc.attach_type_name == "BPF_XDP"
+    assert doc.link_attr_size == 16u64
+    assert doc.insns_size == 16u64
+    assert doc.fd_flow.len() == 3u64
+    assert doc.fd_flow[0] == "BPF_MAP_CREATE -> map_fd"
+    assert doc.fd_flow[1] == "BPF_PROG_LOAD(insns, license) -> prog_fd"
+    assert doc.fd_flow[2] == "BPF_LINK_CREATE(prog_fd, ifindex) -> link_fd"
+    assert doc.syscalls.len() == 3u64
+    assert doc.syscalls[0].command == 0u64
+    assert doc.syscalls[0].name == "BPF_MAP_CREATE"
+    assert doc.syscalls[0].length == 72u64
+    assert doc.syscalls[0].result == "map_fd"
+    assert doc.syscalls[1].command == 5u64
+    assert doc.syscalls[1].name == "BPF_PROG_LOAD"
+    assert doc.syscalls[1].length == 72u64
+    assert doc.syscalls[1].result == "prog_fd"
+    assert doc.syscalls[2].command == 28u64
+    assert doc.syscalls[2].name == "BPF_LINK_CREATE"
+    assert doc.syscalls[2].length == 16u64
+    assert doc.syscalls[2].result == "link_fd"
+    let text: str = format_bpf_exec_lines(doc)
+    assert text == "BPF exec (dry run): ifindex 1, map slots 256 (slot mask 0xff), key size 4, value size 16\nMap: firebreak_vmap, type BPF_MAP_TYPE_ARRAY (2), max entries 256, bpf_attr 72 bytes\nProgram: firebreak_xdp, type BPF_PROG_TYPE_XDP (6), 2 instructions (16 bytes), license GPL, bpf_attr 72 bytes\nLink: ifindex 1, attach type BPF_XDP (37), bpf_attr 16 bytes\nBuffers: instructions 16 bytes, license 4 bytes (NUL-terminated)\nSyscalls:\n  1. BPF_MAP_CREATE (0): 72 bytes -> map_fd\n  2. BPF_PROG_LOAD (5): 72 bytes -> prog_fd\n  3. BPF_LINK_CREATE (28): 16 bytes -> link_fd"
+    let json: str = render_bpf_exec_json(doc)
+    assert json.starts_with("{\n  \"ifindex\": 1,\n  \"map\": {\n    \"name\": \"firebreak_vmap\",\n")
+    assert json.contains("\"slot_mask\": 255,\n")
+    assert json.contains("\"fd_flow\": [\n    \"BPF_MAP_CREATE -> map_fd\",\n    \"BPF_PROG_LOAD(insns, license) -> prog_fd\",\n    \"BPF_LINK_CREATE(prog_fd, ifindex) -> link_fd\"\n  ],\n")
+    assert json.contains("\"syscalls\": [\n    {\n      \"command\": 0,\n      \"name\": \"BPF_MAP_CREATE\",\n      \"length\": 72,\n      \"result\": \"map_fd\"\n    },\n")
+    assert json.ends_with("\n  ]\n}")
+}
+
+test "bpfexec doc reflects plan flags and sizes" {
+    let program: Vec<u8> = bpx_program(24u64)
+    let plan: BpfXdpLoadPlan = bpf_xdp_load_plan(
+        1024u64,
+        24u64,
+        bpf_parse_map_flags("no-prealloc,rdonly")?,
+        "mymap.1",
+        true,
+        std.Vec.view_of(program),
+        .None,
+        "MIT",
+        "myprog",
+        bpf_parse_prog_flags("strict-alignment")?,
+        0u64,
+        0u64,
+        7u64,
+    )?
+    let doc: BpfExecDoc = describe_bpf_load(plan, std.Vec.view_of(program))?
+    assert doc.ifindex == 7u64
+    assert doc.map_name == "mymap.1"
+    assert doc.map_slots == 1024u64
+    assert doc.slot_mask == 1023u64
+    assert doc.value_size == 24u64
+    assert doc.insn_count == 3u64
+    assert doc.program_size == 24u64
+    assert doc.license == "MIT"
+    assert doc.license_size == 4u64
+    assert doc.target_ifindex == 7u64
+    assert doc.insns_size == 24u64
+    let text: str = format_bpf_exec_lines(doc)
+    assert text.contains("map slots 1024 (slot mask 0x3ff)")
+    assert text.contains("Program: myprog, type BPF_PROG_TYPE_XDP (6), 3 instructions (24 bytes), license MIT")
+    assert text.contains("Link: ifindex 7, attach type BPF_XDP (37)")
+    assert text.contains("Buffers: instructions 24 bytes, license 4 bytes (NUL-terminated)")
+    let long_license: Vec<u8> = bpx_program(8u64)
+    let long_plan: BpfXdpLoadPlan = bpf_xdp_load_plan(
+        4u64,
+        8u64,
+        0u64,
+        "m",
+        true,
+        std.Vec.view_of(long_license),
+        .None,
+        "Dual MIT/GPL",
+        "p",
+        0u64,
+        0u64,
+        0u64,
+        1u64,
+    )?
+    let long_doc: BpfExecDoc = describe_bpf_load(long_plan, std.Vec.view_of(long_license))?
+    assert long_doc.license_size == 13u64
+    assert long_doc.slot_mask == 3u64
+    assert format_bpf_exec_lines(long_doc).contains("map slots 4 (slot mask 0x3)")
+}
+
+test "bpfexec describe and plan validation errors" {
+    let program: Vec<u8> = bpx_program(16u64)
+    let plan: BpfXdpLoadPlan = bpx_default_plan(std.Vec.view_of(program))?
+    let short_program: Vec<u8> = bpx_program(8u64)
+    assert bpx_describe_error(plan, std.Vec.view_of(short_program)).contains("program is 8 bytes but the plan expects 16 bytes (2 instructions)")
+    assert bpx_describe_error(plan, std.Vec.view_of(program)) == "<no error>"
+    let four: Vec<u8> = bpx_program(4u64)
+    assert bpx_plan_error(std.Vec.view_of(four)).contains("program length 4 is not a multiple of 8 bytes per instruction")
+    let empty: Vec<u8> = bpx_program(0u64)
+    assert bpx_plan_error(std.Vec.view_of(empty)).contains("program must contain at least one instruction")
+}
