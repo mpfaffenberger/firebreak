@@ -1,5 +1,6 @@
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -146,15 +147,145 @@ def test_blood_cli_dpdk_mq_replay_gpu_engine_unavailable(blood_exe):
     assert b"GPU engine is not available in the Blood port" in result.stderr
 
 
-def test_blood_cli_dpdk_mq_replay_exports_unavailable(blood_exe, tmp_path):
-    out = tmp_path / "metrics.prom"
-    result = _run_dpdk_mq(
-        [str(blood_exe)],
-        ["--rules", RULES, "--prometheus", str(out), SAMPLE],
-    )
-    assert result.returncode == 2
-    assert result.stdout == b""
-    assert b"metric exports are not available" in result.stderr
+def test_blood_cli_dpdk_mq_replay_prometheus_matches_python(tmp_path, blood_exe):
+    outputs = []
+    for index, cmd in enumerate(
+        ([sys.executable, "-m", "firebreak"], [str(blood_exe)])
+    ):
+        prom_out = tmp_path / ("metrics-%d.prom" % index)
+        result = _run_dpdk_mq(
+            cmd,
+            [
+                "--rules",
+                RULES,
+                "--verdict-map-slots",
+                "8",
+                "--prometheus",
+                str(prom_out),
+                SAMPLE,
+            ],
+        )
+        assert result.returncode == 0, result.stderr.decode(
+            "utf-8", errors="replace"
+        )
+        outputs.append(_normalize_newlines(prom_out.read_text(encoding="utf-8")))
+    assert outputs[0] == outputs[1]
+    assert "firebreak_dpdk_mq_frames_received_total" in outputs[0]
+    assert "firebreak_live_passed_total" in outputs[0]
+    assert "firebreak_ingest_ring_enqueued_total" in outputs[0]
+    assert "firebreak_dpdk_mq_tx_dequeued_total" in outputs[0]
+    assert 'engine="cpu-live"' in outputs[0]
+
+
+def test_blood_cli_dpdk_mq_replay_dashboard_and_otlp_match_python(
+    tmp_path, blood_exe
+):
+    timestamp = re.compile(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC")
+    nano = re.compile(r'"(start)?[Tt]imeUnixNano":"[0-9]+"')
+    dashboard = []
+    otlp = []
+    for index, cmd in enumerate(
+        ([sys.executable, "-m", "firebreak"], [str(blood_exe)])
+    ):
+        html_out = tmp_path / ("dash-%d.html" % index)
+        otlp_out = tmp_path / ("otlp-%d.json" % index)
+        result = _run_dpdk_mq(
+            cmd,
+            [
+                "--rules",
+                RULES,
+                "--batch-size",
+                "2",
+                "--ring-capacity",
+                "4",
+                "--dashboard",
+                str(html_out),
+                "--otlp-file",
+                str(otlp_out),
+                SAMPLE,
+            ],
+        )
+        assert result.returncode == 0, result.stderr.decode(
+            "utf-8", errors="replace"
+        )
+        dashboard.append(
+            timestamp.sub(
+                "<ts>", _normalize_newlines(html_out.read_text(encoding="utf-8"))
+            )
+        )
+        otlp.append(
+            nano.sub(
+                lambda match: '"startTimeUnixNano":"<ts>"'
+                if match.group(1)
+                else '"timeUnixNano":"<ts>"',
+                _normalize_newlines(otlp_out.read_text(encoding="utf-8")),
+            )
+        )
+    assert dashboard[0] == dashboard[1]
+    assert otlp[0] == otlp[1]
+    assert "firebreak_dpdk_mq_frames_received_total" in dashboard[0]
+    assert "firebreak_live_passed_total" in otlp[0]
+
+
+def test_blood_cli_dpdk_mq_replay_exports_leave_stdout_unchanged(
+    tmp_path, blood_exe
+):
+    outputs = []
+    for index, cmd in enumerate(
+        ([sys.executable, "-m", "firebreak"], [str(blood_exe)])
+    ):
+        prom_out = tmp_path / ("both-%d.prom" % index)
+        dash_out = tmp_path / ("both-%d.html" % index)
+        otlp_out = tmp_path / ("both-%d.json" % index)
+        result = _run_dpdk_mq(
+            cmd,
+            [
+                "--rules",
+                RULES,
+                "--json",
+                "--prometheus",
+                str(prom_out),
+                "--dashboard",
+                str(dash_out),
+                "--otlp-file",
+                str(otlp_out),
+                SAMPLE,
+            ],
+        )
+        assert result.returncode == 0, result.stderr.decode(
+            "utf-8", errors="replace"
+        )
+        assert prom_out.exists()
+        assert dash_out.exists()
+        assert otlp_out.exists()
+        outputs.append(_normalize_newlines(result.stdout.decode("utf-8")))
+    assert outputs[0] == outputs[1]
+
+
+def test_blood_cli_dpdk_mq_replay_skips_empty_export_path(tmp_path, blood_exe):
+    for cmd in ([sys.executable, "-m", "firebreak"], [str(blood_exe)]):
+        result = _run_dpdk_mq(
+            cmd,
+            ["--rules", RULES, "--prometheus", "", SAMPLE],
+        )
+        assert result.returncode == 0, result.stderr.decode(
+            "utf-8", errors="replace"
+        )
+        assert result.stdout != b""
+
+
+def test_blood_cli_dpdk_mq_replay_export_write_errors(blood_exe, tmp_path):
+    for extra, fragment in (
+        (["--prometheus", str(tmp_path)], "cannot write metrics file"),
+        (["--dashboard", str(tmp_path)], "cannot write dashboard file"),
+        (["--otlp-file", str(tmp_path)], "cannot write OTLP file"),
+    ):
+        result = _run_dpdk_mq(
+            [str(blood_exe)], ["--rules", RULES] + extra + [SAMPLE]
+        )
+        assert result.returncode == 1, result.stderr
+        assert result.stdout == b""
+        assert fragment.encode("utf-8") in result.stderr
 
 
 DPDK_MQ_ERRORS = [
