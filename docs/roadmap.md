@@ -373,6 +373,13 @@ follow-ups.
 - [x] `live-apply` Prometheus/dashboard/OTLP telemetry exports in
       `blood/telemetry.blood` (`live_path_metrics`) and `blood/main.blood` with
       Python-oracle parity fixtures and in-memory Blood tests.
+- [x] `firebreak xdp-program` eBPF XDP verdict program builder in
+      `blood/xdpprogram.blood` (8-byte instruction codecs, label-resolving
+      assembler and disassembler, `XdpVerdictProgram` validation and
+      deterministic builder, text/`--json`/`--output` output) with Python
+      differential fixtures and in-memory Blood tests.
+- [ ] Live-path telemetry exports (`--prometheus`/`--dashboard`/`--otlp-file`/
+      `--serve`), `ingest` ingress ring, executor models and the GPU batch path.
 - [ ] `live-apply --serve` / `--otlp-endpoint` exporters,
       `ingest` ingress ring, executor models and the GPU batch path.
 

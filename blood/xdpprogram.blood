@@ -1,0 +1,1633 @@
+namespace firebreak
+
+// eBPF XDP verdict program model, assembler/disassembler and the verdict
+// program builder, ported from the Python reference firebreak/xdpprogram.py.
+// Pure data: no syscalls, no kernel. See docs/xdp-program.md.
+
+// eBPF instruction classes (code & 0x07).
+pub const XP_BPF_LD: u64 = 0x00u64
+pub const XP_BPF_LDX: u64 = 0x01u64
+pub const XP_BPF_ST: u64 = 0x02u64
+pub const XP_BPF_STX: u64 = 0x03u64
+pub const XP_BPF_ALU: u64 = 0x04u64
+pub const XP_BPF_JMP: u64 = 0x05u64
+pub const XP_BPF_JMP32: u64 = 0x06u64
+pub const XP_BPF_ALU64: u64 = 0x07u64
+
+// Source operand (code & 0x08).
+pub const XP_BPF_K: u64 = 0x00u64
+pub const XP_BPF_X: u64 = 0x08u64
+
+// Load/store size (code & 0x18) and mode (code & 0xE0).
+pub const XP_BPF_W: u64 = 0x00u64
+pub const XP_BPF_H: u64 = 0x08u64
+pub const XP_BPF_B: u64 = 0x10u64
+pub const XP_BPF_DW: u64 = 0x18u64
+pub const XP_BPF_IMM: u64 = 0x00u64
+pub const XP_BPF_MEM: u64 = 0x60u64
+
+// ALU operations (code & 0xF0).
+pub const XP_BPF_ADD: u64 = 0x00u64
+pub const XP_BPF_SUB: u64 = 0x10u64
+pub const XP_BPF_MUL: u64 = 0x20u64
+pub const XP_BPF_DIV: u64 = 0x30u64
+pub const XP_BPF_OR: u64 = 0x40u64
+pub const XP_BPF_AND: u64 = 0x50u64
+pub const XP_BPF_LSH: u64 = 0x60u64
+pub const XP_BPF_RSH: u64 = 0x70u64
+pub const XP_BPF_NEG: u64 = 0x80u64
+pub const XP_BPF_MOD: u64 = 0x90u64
+pub const XP_BPF_XOR: u64 = 0xA0u64
+pub const XP_BPF_MOV: u64 = 0xB0u64
+pub const XP_BPF_ARSH: u64 = 0xC0u64
+
+// Jump operations (code & 0xF0).
+pub const XP_BPF_JA: u64 = 0x00u64
+pub const XP_BPF_JEQ: u64 = 0x10u64
+pub const XP_BPF_JGT: u64 = 0x20u64
+pub const XP_BPF_JGE: u64 = 0x30u64
+pub const XP_BPF_JSET: u64 = 0x40u64
+pub const XP_BPF_JNE: u64 = 0x50u64
+pub const XP_BPF_JSGT: u64 = 0x60u64
+pub const XP_BPF_JSGE: u64 = 0x70u64
+pub const XP_BPF_CALL: u64 = 0x80u64
+pub const XP_BPF_EXIT: u64 = 0x90u64
+pub const XP_BPF_JLT: u64 = 0xA0u64
+pub const XP_BPF_JLE: u64 = 0xB0u64
+pub const XP_BPF_JSLT: u64 = 0xC0u64
+pub const XP_BPF_JSLE: u64 = 0xD0u64
+
+// Pseudo instruction source and helper ids used by the verdict program.
+pub const XP_BPF_PSEUDO_MAP_FD: u64 = 1u64
+pub const XP_BPF_FUNC_MAP_LOOKUP_ELEM: u64 = 1u64
+
+pub const XP_OPCODE_LD_IMM64: u64 = 0x18u64
+pub const XP_OPCODE_LDX_W: u64 = 0x61u64
+pub const XP_OPCODE_STX_W: u64 = 0x63u64
+pub const XP_OPCODE_ST_W: u64 = 0x62u64
+pub const XP_OPCODE_MOV64_IMM: u64 = 0xB7u64
+pub const XP_OPCODE_MOV64_REG: u64 = 0xBFu64
+pub const XP_OPCODE_AND64_IMM: u64 = 0x57u64
+pub const XP_OPCODE_ADD64_IMM: u64 = 0x07u64
+pub const XP_OPCODE_JEQ_IMM: u64 = 0x15u64
+pub const XP_OPCODE_JNE_IMM: u64 = 0x55u64
+pub const XP_OPCODE_JNE_REG: u64 = 0x5Du64
+pub const XP_OPCODE_CALL: u64 = 0x85u64
+pub const XP_OPCODE_EXIT: u64 = 0x95u64
+
+// Verdict map value layout: action u32, frame u32, generation u32, flags u32.
+pub const XP_VERDICT_ACTION_OFFSET: u64 = 0u64
+pub const XP_VERDICT_FRAME_OFFSET: u64 = 4u64
+pub const XP_VERDICT_GENERATION_OFFSET: u64 = 8u64
+pub const XP_VERDICT_FLAGS_OFFSET: u64 = 12u64
+pub const XP_VERDICT_VALUE_SIZE: u64 = DEFAULT_MAP_VALUE_SIZE
+
+// Modelled struct xdp_md layout (six little-endian u32 fields).
+pub const XP_XDP_MD_DATA_META_OFFSET: u64 = 8u64
+
+// Verdict actions from firebreak.xdpaction.XdpAction.
+pub const XP_XDP_ACTION_DROP: u64 = 1u64
+pub const XP_XDP_ACTION_PASS: u64 = 2u64
+
+pub struct XdpProgramError { pub msg: str }
+
+/// One 8-byte eBPF instruction; fields mirror the kernel encoding.
+@derive(Copy)
+pub struct BpfInstruction {
+    pub code: u64
+    pub dst: u64
+    pub src: u64
+    pub off: i64
+    pub imm: i64
+}
+
+/// Assembled XDP verdict program plus its build parameters.
+pub struct XdpVerdictProgram {
+    pub map_fd: u64
+    pub map_slots: u64
+    pub generation: u64
+    pub instructions: Vec<BpfInstruction>
+    pub value_size: u64
+}
+
+/// Validate and build one instruction, matching BpfInstruction.__post_init__.
+pub fn xp_insn(
+    code: i64,
+    dst: i64,
+    src: i64,
+    off: i64,
+    imm: i64,
+) -> BpfInstruction fails { XdpProgramError } {
+    if code < 0i64 || code > 255i64 {
+        fail XdpProgramError { msg: "code must be a byte, got ${code}" }
+    }
+    if dst < 0i64 || dst > 15i64 {
+        fail XdpProgramError { msg: "dst must be a register 0..15, got ${dst}" }
+    }
+    if src < 0i64 || src > 15i64 {
+        fail XdpProgramError { msg: "src must be a register 0..15, got ${src}" }
+    }
+    if off < -32768i64 || off > 32767i64 {
+        fail XdpProgramError {
+            msg: "off must fit in a signed 16-bit field, got ${off}",
+        }
+    }
+    if imm < -2147483648i64 || imm > 2147483647i64 {
+        fail XdpProgramError {
+            msg: "imm must fit in a signed 32-bit field, got ${imm}",
+        }
+    }
+    BpfInstruction {
+        code: code.to_u64(),
+        dst: dst.to_u64(),
+        src: src.to_u64(),
+        off: off,
+        imm: imm,
+    }
+}
+
+/// Encode one instruction as its 8 little-endian bytes.
+pub fn pack_instruction(insn: BpfInstruction) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let regs: u64 = ((insn.src & 0x0Fu64) << 4u64) | (insn.dst & 0x0Fu64)
+    out.push_byte((insn.code & 0xFFu64).to_u8())
+    out.push_byte(regs.to_u8())
+    out.push_u16_le(insn.off.to_u16())
+    out.push_u32_le(insn.imm.to_u32())
+    std.bytes.Bytes.into_vec(out)
+}
+
+/// Decode exactly 8 little-endian bytes into one instruction.
+pub fn unpack_instruction(data: [u8]) -> BpfInstruction fails { XdpProgramError } {
+    if data.len() != BPF_INSN_SIZE {
+        fail XdpProgramError {
+            msg: "instruction must be ${BPF_INSN_SIZE} bytes, got ${data.len()}",
+        }
+    }
+    let code: u64 = data[0u64].to_u64()
+    let regs: u64 = data[1u64].to_u64()
+    let off_raw: u64 = data[2u64].to_u64() | (data[3u64].to_u64() << 8u64)
+    let off: i64 = if off_raw >= 32768u64 {
+        off_raw.to_i64() - 65536i64
+    } else {
+        off_raw.to_i64()
+    }
+    let imm_raw: u64 = data[4u64].to_u64()
+        | (data[5u64].to_u64() << 8u64)
+        | (data[6u64].to_u64() << 16u64)
+        | (data[7u64].to_u64() << 24u64)
+    let imm: i64 = if imm_raw >= 2147483648u64 {
+        imm_raw.to_i64() - 4294967296i64
+    } else {
+        imm_raw.to_i64()
+    }
+    xp_insn(
+        code.to_i64(),
+        (regs & 0x0Fu64).to_i64(),
+        (regs >> 4u64).to_i64(),
+        off,
+        imm,
+    )?
+}
+
+/// Encode an instruction sequence into raw program bytes.
+pub fn pack_program(instructions: Vec<BpfInstruction>) -> Vec<u8> fails { XdpProgramError } {
+    if instructions.len() == 0u64 {
+        fail XdpProgramError { msg: "program must contain at least one instruction" }
+    }
+    if instructions.len() > BPF_MAXINSNS {
+        fail XdpProgramError {
+            msg: "program has ${instructions.len()} instructions, max ${BPF_MAXINSNS}",
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..instructions.len() {
+        let packed: Vec<u8> = pack_instruction(instructions[i])
+        out.push_bytes(packed.view_of())
+    }
+    std.bytes.Bytes.into_vec(out)
+}
+
+/// Decode raw eBPF instruction bytes into instruction objects.
+pub fn unpack_program(data: [u8]) -> Vec<BpfInstruction> fails { XdpProgramError } {
+    if data.len() == 0u64 {
+        fail XdpProgramError { msg: "program must contain at least one instruction" }
+    }
+    if data.len() % BPF_INSN_SIZE != 0u64 {
+        fail XdpProgramError {
+            msg: "program length ${data.len()} is not a multiple of ${BPF_INSN_SIZE} bytes per instruction",
+        }
+    }
+    let count: u64 = data.len() / BPF_INSN_SIZE
+    if count > BPF_MAXINSNS {
+        fail XdpProgramError {
+            msg: "program has ${count} instructions, max ${BPF_MAXINSNS}",
+        }
+    }
+    let insns: Vec<BpfInstruction> = []
+    for i in 0..count {
+        let start: u64 = i * BPF_INSN_SIZE
+        let chunk: [u8] = data[start..start + BPF_INSN_SIZE]
+        let insn: BpfInstruction = unpack_instruction(chunk)?
+        insns.push(insn)
+    }
+    insns
+}
+
+@derive(Copy)
+pub struct XpAluOp {
+    pub class: u64
+    pub op: u64
+}
+
+@derive(Copy)
+pub struct XpMemRef {
+    pub base: u64
+    pub off: i64
+}
+
+pub struct XpFixup {
+    pub pc: u64
+    pub to_imm: bool
+    pub label: str
+}
+
+fn xp_is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11u8 || b == 12u8
+}
+
+fn xp_is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+fn xp_is_ident_char(b: u8) -> bool {
+    xp_is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+fn xp_digit_value(b: u8) -> Option<u64> {
+    if b >= '0' && b <= '9' {
+        return .Some((b - '0').to_u64())
+    }
+    if b >= 'a' && b <= 'f' {
+        return .Some((b - 'a').to_u64() + 10u64)
+    }
+    if b >= 'A' && b <= 'F' {
+        return .Some((b - 'A').to_u64() + 10u64)
+    }
+    .None
+}
+
+/// Cut a line at the first ';' or '#' comment marker.
+fn xp_comment_cut(line: str) -> str {
+    for i in 0..line.len() {
+        let b: u8 = line.byte(i)
+        if b == ';' || b == '#' {
+            return line[0u64..i].clone()
+        }
+    }
+    line.clone()
+}
+
+/// Match `label: rest` at the start of a line, like the Python regex.
+fn xp_label_line(line: str) -> Option<(str, str)> {
+    if line.len() == 0u64 {
+        return .None
+    }
+    if !xp_is_ident_start(line.byte(0u64)) {
+        return .None
+    }
+    let i: u64 = 1u64
+    while i < line.len() && xp_is_ident_char(line.byte(i)) {
+        i += 1u64
+    }
+    if i >= line.len() || line.byte(i) != ':' {
+        return .None
+    }
+    let label: str = line[0u64..i].clone()
+    let rest: str = std.text.trim(line[i + 1u64..line.len()])
+    .Some((label, rest))
+}
+
+/// Split a non-empty line into its mnemonic and operand text.
+fn xp_split_mnemonic(line: str) -> (str, str) {
+    let i: u64 = 0u64
+    while i < line.len() && !xp_is_space(line.byte(i)) {
+        i += 1u64
+    }
+    let head: str = line[0u64..i].clone()
+    let rest: str = std.text.trim(line[i..line.len()])
+    (head, rest)
+}
+
+/// Split comma-separated operands; empty operand text means no operands.
+fn xp_split_operands(operand_text: str) -> Vec<str> {
+    if operand_text.len() == 0u64 {
+        let none: Vec<str> = []
+        return none
+    }
+    let parts: Vec<str> = std.text.split(operand_text, ",")
+    let out: Vec<str> = []
+    for i in 0..parts.len() {
+        out.push(std.text.trim(parts[i]).clone())
+    }
+    out
+}
+
+fn xp_is_label_name(label: str) -> bool {
+    if label.len() == 0u64 {
+        return false
+    }
+    if !xp_is_ident_start(label.byte(0u64)) {
+        return false
+    }
+    for i in 1..label.len() {
+        if !xp_is_ident_char(label.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Return the register index for an exact `r0`..`r10` operand.
+fn xp_register_opt(text: str) -> Option<u64> {
+    let s: str = std.text.trim(text)
+    if s.len() == 2u64 && s.byte(0u64) == 'r' && s.byte(1u64) >= '0' && s.byte(1u64) <= '9' {
+        return .Some((s.byte(1u64) - '0').to_u64())
+    }
+    if s == "r10" {
+        return .Some(10u64)
+    }
+    .None
+}
+
+fn xp_parse_register(text: str, line_number: u64) -> u64 fails { XdpProgramError } {
+    let parsed: Option<u64> = xp_register_opt(text)
+    if parsed is .Some(v) {
+        return v
+    }
+    fail XdpProgramError {
+        msg: "line ${line_number}: invalid register ${py_repr(text)}",
+    }
+}
+
+/// Parse an integer literal the way Python `int(text, 0)` does for ASCII text.
+fn xp_parse_int_auto(text: str) -> Option<i64> {
+    let s: str = std.text.trim(text)
+    if s.len() == 0u64 {
+        return .None
+    }
+    let negative: bool = false
+    let start: u64 = 0u64
+    if s.byte(0u64) == '+' {
+        start = 1u64
+    } else if s.byte(0u64) == '-' {
+        negative = true
+        start = 1u64
+    }
+    if start >= s.len() {
+        return .None
+    }
+    let body: str = s[start..s.len()]
+    let radix: u64 = 10u64
+    let digits: str = body
+    if body.len() >= 2u64 && body.byte(0u64) == '0' {
+        let c1: u8 = body.byte(1u64)
+        if c1 == 'x' || c1 == 'X' {
+            radix = 16u64
+            digits = body[2u64..body.len()]
+        } else if c1 == 'o' || c1 == 'O' {
+            radix = 8u64
+            digits = body[2u64..body.len()]
+        } else if c1 == 'b' || c1 == 'B' {
+            radix = 2u64
+            digits = body[2u64..body.len()]
+        } else if body.len() > 1u64 {
+            return .None
+        }
+    }
+    if digits.len() == 0u64 {
+        return .None
+    }
+    let magnitude: u64 = 0u64
+    for i in 0..digits.len() {
+        let dv_opt: Option<u64> = xp_digit_value(digits.byte(i))
+        if dv_opt is .Some(dv) {
+            if dv >= radix {
+                return .None
+            }
+            if magnitude > (std.u64.MAX - dv) / radix {
+                return .None
+            }
+            magnitude = magnitude * radix + dv
+        } else {
+            return .None
+        }
+    }
+    if negative {
+        if magnitude > 9223372036854775808u64 {
+            return .None
+        }
+        if magnitude == 9223372036854775808u64 {
+            return .Some(-9223372036854775808i64)
+        }
+        return .Some(0i64 - magnitude.to_i64())
+    }
+    if magnitude > 9223372036854775807u64 {
+        return .None
+    }
+    .Some(magnitude.to_i64())
+}
+
+fn xp_parse_immediate(text: str, line_number: u64) -> i64 fails { XdpProgramError } {
+    let parsed: Option<i64> = xp_parse_int_auto(text)
+    if parsed is .Some(v) {
+        return v
+    }
+    fail XdpProgramError {
+        msg: "line ${line_number}: invalid immediate ${py_repr(text)}",
+    }
+}
+
+fn xp_memory_error(text: str, line_number: u64) -> XdpProgramError {
+    XdpProgramError {
+        msg: "line ${line_number}: invalid memory operand ${py_repr(text)}",
+    }
+}
+
+/// Parse `[r10-4]` / `[r1 + 0x10]` memory operands.
+fn xp_parse_memory(text: str, line_number: u64) -> XpMemRef fails { XdpProgramError } {
+    let s: str = std.text.trim(text)
+    if s.len() == 0u64 || s.byte(0u64) != '[' {
+        fail xp_memory_error(text, line_number)
+    }
+    let i: u64 = 1u64
+    while i < s.len() && xp_is_space(s.byte(i)) {
+        i += 1u64
+    }
+    if i >= s.len() || s.byte(i) != 'r' {
+        fail xp_memory_error(text, line_number)
+    }
+    i += 1u64
+    let base: u64 = 0u64
+    let base_ok: bool = false
+    if i + 1u64 < s.len() && s.byte(i) == '1' && s.byte(i + 1u64) == '0' {
+        base = 10u64
+        base_ok = true
+        i += 2u64
+    } else if i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' {
+        base = (s.byte(i) - '0').to_u64()
+        base_ok = true
+        i += 1u64
+    }
+    if !base_ok {
+        fail xp_memory_error(text, line_number)
+    }
+    while i < s.len() && xp_is_space(s.byte(i)) {
+        i += 1u64
+    }
+    if i < s.len() && s.byte(i) == ']' {
+        i += 1u64
+        if i != s.len() {
+            fail xp_memory_error(text, line_number)
+        }
+        return XpMemRef { base: base, off: 0i64 }
+    }
+    let negative: bool = false
+    if i < s.len() && s.byte(i) == '+' {
+        i += 1u64
+    } else if i < s.len() && s.byte(i) == '-' {
+        negative = true
+        i += 1u64
+    } else {
+        fail xp_memory_error(text, line_number)
+    }
+    while i < s.len() && xp_is_space(s.byte(i)) {
+        i += 1u64
+    }
+    if i >= s.len() {
+        fail xp_memory_error(text, line_number)
+    }
+    let radix: u64 = 10u64
+    if s.byte(i) == '0'
+        && i + 1u64 < s.len()
+        && (s.byte(i + 1u64) == 'x' || s.byte(i + 1u64) == 'X')
+    {
+        radix = 16u64
+        i += 2u64
+    }
+    let start: u64 = i
+    let magnitude: u64 = 0u64
+    let overflow: bool = false
+    while i < s.len() {
+        let dv_opt: Option<u64> = xp_digit_value(s.byte(i))
+        if dv_opt is .Some(dv) {
+            if dv < radix {
+                if magnitude > (std.u64.MAX - dv) / radix {
+                    overflow = true
+                } else {
+                    magnitude = magnitude * radix + dv
+                }
+                i += 1u64
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    if i == start || overflow || magnitude > 9223372036854775807u64 {
+        fail xp_memory_error(text, line_number)
+    }
+    while i < s.len() && xp_is_space(s.byte(i)) {
+        i += 1u64
+    }
+    if i >= s.len() || s.byte(i) != ']' {
+        fail xp_memory_error(text, line_number)
+    }
+    i += 1u64
+    if i != s.len() {
+        fail xp_memory_error(text, line_number)
+    }
+    let offset: i64 = if negative {
+        0i64 - magnitude.to_i64()
+    } else {
+        magnitude.to_i64()
+    }
+    XpMemRef { base: base, off: offset }
+}
+
+fn xp_alu_op_by_name(base: str) -> Option<u64> {
+    if base == "add" {
+        return .Some(XP_BPF_ADD)
+    }
+    if base == "sub" {
+        return .Some(XP_BPF_SUB)
+    }
+    if base == "mul" {
+        return .Some(XP_BPF_MUL)
+    }
+    if base == "div" {
+        return .Some(XP_BPF_DIV)
+    }
+    if base == "or" {
+        return .Some(XP_BPF_OR)
+    }
+    if base == "and" {
+        return .Some(XP_BPF_AND)
+    }
+    if base == "lsh" {
+        return .Some(XP_BPF_LSH)
+    }
+    if base == "rsh" {
+        return .Some(XP_BPF_RSH)
+    }
+    if base == "neg" {
+        return .Some(XP_BPF_NEG)
+    }
+    if base == "mod" {
+        return .Some(XP_BPF_MOD)
+    }
+    if base == "xor" {
+        return .Some(XP_BPF_XOR)
+    }
+    if base == "mov" {
+        return .Some(XP_BPF_MOV)
+    }
+    if base == "arsh" {
+        return .Some(XP_BPF_ARSH)
+    }
+    .None
+}
+
+fn xp_alu_lookup(mnemonic: str) -> Option<XpAluOp> {
+    if mnemonic.len() < 3u64 {
+        return .None
+    }
+    let suffix: str = mnemonic[mnemonic.len() - 2u64..mnemonic.len()]
+    let cls: u64 = 0u64
+    if suffix == "64" {
+        cls = XP_BPF_ALU64
+    } else if suffix == "32" {
+        cls = XP_BPF_ALU
+    } else {
+        return .None
+    }
+    let base: str = mnemonic[0u64..mnemonic.len() - 2u64]
+    let op_opt: Option<u64> = xp_alu_op_by_name(base)
+    if op_opt is .Some(op) {
+        return .Some(XpAluOp { class: cls, op: op })
+    }
+    .None
+}
+
+fn xp_jump_lookup(mnemonic: str) -> Option<u64> {
+    if mnemonic == "jeq" {
+        return .Some(XP_BPF_JEQ)
+    }
+    if mnemonic == "jne" {
+        return .Some(XP_BPF_JNE)
+    }
+    if mnemonic == "jgt" {
+        return .Some(XP_BPF_JGT)
+    }
+    if mnemonic == "jge" {
+        return .Some(XP_BPF_JGE)
+    }
+    if mnemonic == "jlt" {
+        return .Some(XP_BPF_JLT)
+    }
+    if mnemonic == "jle" {
+        return .Some(XP_BPF_JLE)
+    }
+    if mnemonic == "jset" {
+        return .Some(XP_BPF_JSET)
+    }
+    if mnemonic == "jsgt" {
+        return .Some(XP_BPF_JSGT)
+    }
+    if mnemonic == "jsge" {
+        return .Some(XP_BPF_JSGE)
+    }
+    if mnemonic == "jslt" {
+        return .Some(XP_BPF_JSLT)
+    }
+    if mnemonic == "jsle" {
+        return .Some(XP_BPF_JSLE)
+    }
+    .None
+}
+
+fn xp_load_size(mnemonic: str) -> Option<u64> {
+    if mnemonic == "ldxb" {
+        return .Some(XP_BPF_B)
+    }
+    if mnemonic == "ldxh" {
+        return .Some(XP_BPF_H)
+    }
+    if mnemonic == "ldxw" {
+        return .Some(XP_BPF_W)
+    }
+    if mnemonic == "ldxdw" {
+        return .Some(XP_BPF_DW)
+    }
+    .None
+}
+
+fn xp_store_size(mnemonic: str) -> Option<u64> {
+    if mnemonic == "stxb" {
+        return .Some(XP_BPF_B)
+    }
+    if mnemonic == "stxh" {
+        return .Some(XP_BPF_H)
+    }
+    if mnemonic == "stxw" {
+        return .Some(XP_BPF_W)
+    }
+    if mnemonic == "stxdw" {
+        return .Some(XP_BPF_DW)
+    }
+    .None
+}
+
+fn xp_store_imm_size(mnemonic: str) -> Option<u64> {
+    if mnemonic == "stb" {
+        return .Some(XP_BPF_B)
+    }
+    if mnemonic == "sth" {
+        return .Some(XP_BPF_H)
+    }
+    if mnemonic == "stw" {
+        return .Some(XP_BPF_W)
+    }
+    .None
+}
+
+fn xp_need_operands(
+    mnemonic: str,
+    got: u64,
+    want: u64,
+    line_number: u64,
+) fails { XdpProgramError } {
+    if got != want {
+        fail XdpProgramError {
+            msg: "line ${line_number}: ${mnemonic} expects ${want} operand(s), got ${got}",
+        }
+    }
+}
+
+fn xp_checked_insn(
+    line_number: u64,
+    code: u64,
+    dst: u64,
+    src: u64,
+    off: i64,
+    imm: i64,
+) -> BpfInstruction fails { XdpProgramError } {
+    let built: BpfInstruction = xp_insn(
+        code.to_i64(),
+        dst.to_i64(),
+        src.to_i64(),
+        off,
+        imm,
+    ) catch {
+        XdpProgramError { msg } => fail XdpProgramError {
+            msg: "line ${line_number}: ${msg}",
+        },
+    }
+    built
+}
+
+/// Assemble textual eBPF assembly into instruction objects.
+pub fn assemble_bpf(source: str) -> Vec<BpfInstruction> fails { XdpProgramError } {
+    let instructions: Vec<BpfInstruction> = []
+    let labels: Map<str, u64> = Map.new()
+    let fixups: Vec<XpFixup> = []
+    let raw_lines: Vec<str> = std.text.split(source, "\n")
+    for idx in 0..raw_lines.len() {
+        let line_number: u64 = idx + 1u64
+        let line: str = std.text.trim(xp_comment_cut(raw_lines[idx]))
+        let scanning: bool = true
+        while scanning {
+            let lm: Option<(str, str)> = xp_label_line(line)
+            if lm is .Some(pair) {
+                let label: str = pair.0
+                let rest: str = pair.1
+                if labels.lookup(label) is .Some(_) {
+                    fail XdpProgramError {
+                        msg: "line ${line_number}: duplicate label ${py_repr(label)}",
+                    }
+                }
+                labels.insert(label, instructions.len())
+                line = rest
+                if line.len() == 0u64 {
+                    scanning = false
+                }
+            } else {
+                scanning = false
+            }
+        }
+        if line.len() > 0u64 {
+            let split: (str, str) = xp_split_mnemonic(line)
+            let head: str = split.0
+            let operand_text: str = split.1
+            let mnemonic: str = std.text.lower(head)
+            let operands: Vec<str> = xp_split_operands(operand_text)
+            let alu_opt: Option<XpAluOp> = xp_alu_lookup(mnemonic)
+            let jump_opt: Option<u64> = xp_jump_lookup(mnemonic)
+            let load_size: Option<u64> = xp_load_size(mnemonic)
+            let store_size: Option<u64> = xp_store_size(mnemonic)
+            let store_imm_size: Option<u64> = xp_store_imm_size(mnemonic)
+            if alu_opt is .Some(alu) {
+                if alu.op == XP_BPF_NEG {
+                    xp_need_operands(mnemonic, operands.len(), 1u64, line_number)?
+                    let dst: u64 = xp_parse_register(operands[0u64], line_number)?
+                    let insn: BpfInstruction = xp_checked_insn(
+                        line_number,
+                        alu.class | alu.op,
+                        dst,
+                        0u64,
+                        0i64,
+                        0i64,
+                    )?
+                    instructions.push(insn)
+                } else {
+                    xp_need_operands(mnemonic, operands.len(), 2u64, line_number)?
+                    let dst: u64 = xp_parse_register(operands[0u64], line_number)?
+                    let second: str = operands[1u64]
+                    let src_opt: Option<u64> = xp_register_opt(second)
+                    if src_opt is .Some(src_reg) {
+                        let insn: BpfInstruction = xp_checked_insn(
+                            line_number,
+                            alu.class | alu.op | XP_BPF_X,
+                            dst,
+                            src_reg,
+                            0i64,
+                            0i64,
+                        )?
+                        instructions.push(insn)
+                    } else {
+                        let imm: i64 = xp_parse_immediate(second, line_number)?
+                        let insn: BpfInstruction = xp_checked_insn(
+                            line_number,
+                            alu.class | alu.op | XP_BPF_K,
+                            dst,
+                            0u64,
+                            0i64,
+                            imm,
+                        )?
+                        instructions.push(insn)
+                    }
+                }
+            } else if jump_opt is .Some(jop) {
+                xp_need_operands(mnemonic, operands.len(), 3u64, line_number)?
+                let dst: u64 = xp_parse_register(operands[0u64], line_number)?
+                let second: str = operands[1u64]
+                let src_reg: u64 = 0u64
+                let source_bits: u64 = XP_BPF_K
+                let imm: i64 = 0i64
+                let src_opt: Option<u64> = xp_register_opt(second)
+                if src_opt is .Some(reg) {
+                    src_reg = reg
+                    source_bits = XP_BPF_X
+                } else {
+                    imm = xp_parse_immediate(second, line_number)?
+                }
+                let label: str = operands[2u64].clone()
+                if !xp_is_label_name(label) {
+                    fail XdpProgramError {
+                        msg: "line ${line_number}: invalid jump label ${py_repr(label)}",
+                    }
+                }
+                let pc: u64 = instructions.len()
+                let insn: BpfInstruction = xp_checked_insn(
+                    line_number,
+                    XP_BPF_JMP | jop | source_bits,
+                    dst,
+                    src_reg,
+                    0i64,
+                    imm,
+                )?
+                instructions.push(insn)
+                fixups.push(XpFixup {
+                    pc: pc,
+                    to_imm: false,
+                    label: label,
+                })
+            } else if mnemonic == "ja" {
+                xp_need_operands(mnemonic, operands.len(), 1u64, line_number)?
+                let label: str = operands[0u64].clone()
+                if !xp_is_label_name(label) {
+                    fail XdpProgramError {
+                        msg: "line ${line_number}: invalid jump label ${py_repr(label)}",
+                    }
+                }
+                let pc: u64 = instructions.len()
+                let insn: BpfInstruction = xp_checked_insn(
+                    line_number,
+                    XP_BPF_JMP | XP_BPF_JA,
+                    0u64,
+                    0u64,
+                    0i64,
+                    0i64,
+                )?
+                instructions.push(insn)
+                fixups.push(XpFixup {
+                    pc: pc,
+                    to_imm: true,
+                    label: label,
+                })
+            } else if mnemonic == "call" {
+                xp_need_operands(mnemonic, operands.len(), 1u64, line_number)?
+                let target: str = operands[0u64]
+                let helper: i64 = 0i64
+                if target == "map_lookup" {
+                    helper = XP_BPF_FUNC_MAP_LOOKUP_ELEM.to_i64()
+                } else {
+                    helper = xp_parse_immediate(target, line_number)?
+                }
+                let insn: BpfInstruction = xp_checked_insn(
+                    line_number,
+                    XP_BPF_JMP | XP_BPF_CALL,
+                    0u64,
+                    0u64,
+                    0i64,
+                    helper,
+                )?
+                instructions.push(insn)
+            } else if mnemonic == "exit" {
+                xp_need_operands(mnemonic, operands.len(), 0u64, line_number)?
+                let insn: BpfInstruction = xp_checked_insn(
+                    line_number,
+                    XP_BPF_JMP | XP_BPF_EXIT,
+                    0u64,
+                    0u64,
+                    0i64,
+                    0i64,
+                )?
+                instructions.push(insn)
+            } else if load_size is .Some(size) {
+                xp_need_operands(mnemonic, operands.len(), 2u64, line_number)?
+                let dst: u64 = xp_parse_register(operands[0u64], line_number)?
+                let mem: XpMemRef = xp_parse_memory(operands[1u64], line_number)?
+                let insn: BpfInstruction = xp_checked_insn(
+                    line_number,
+                    XP_BPF_LDX | XP_BPF_MEM | size,
+                    dst,
+                    mem.base,
+                    mem.off,
+                    0i64,
+                )?
+                instructions.push(insn)
+            } else if store_size is .Some(size) {
+                xp_need_operands(mnemonic, operands.len(), 2u64, line_number)?
+                let mem: XpMemRef = xp_parse_memory(operands[0u64], line_number)?
+                let src: u64 = xp_parse_register(operands[1u64], line_number)?
+                let insn: BpfInstruction = xp_checked_insn(
+                    line_number,
+                    XP_BPF_STX | XP_BPF_MEM | size,
+                    mem.base,
+                    src,
+                    mem.off,
+                    0i64,
+                )?
+                instructions.push(insn)
+            } else if store_imm_size is .Some(size) {
+                xp_need_operands(mnemonic, operands.len(), 2u64, line_number)?
+                let mem: XpMemRef = xp_parse_memory(operands[0u64], line_number)?
+                let imm: i64 = xp_parse_immediate(operands[1u64], line_number)?
+                let insn: BpfInstruction = xp_checked_insn(
+                    line_number,
+                    XP_BPF_ST | XP_BPF_MEM | size,
+                    mem.base,
+                    0u64,
+                    mem.off,
+                    imm,
+                )?
+                instructions.push(insn)
+            } else if mnemonic == "ld_map" {
+                xp_need_operands(mnemonic, operands.len(), 2u64, line_number)?
+                let dst: u64 = xp_parse_register(operands[0u64], line_number)?
+                let map_fd: i64 = xp_parse_immediate(operands[1u64], line_number)?
+                if map_fd < 0i64 {
+                    fail XdpProgramError {
+                        msg: "line ${line_number}: map_fd must be non-negative, got ${map_fd}",
+                    }
+                }
+                let first: BpfInstruction = xp_checked_insn(
+                    line_number,
+                    XP_OPCODE_LD_IMM64,
+                    dst,
+                    XP_BPF_PSEUDO_MAP_FD,
+                    0i64,
+                    map_fd,
+                )?
+                let second: BpfInstruction = xp_checked_insn(
+                    line_number,
+                    0u64,
+                    0u64,
+                    0u64,
+                    0i64,
+                    0i64,
+                )?
+                instructions.push(first)
+                instructions.push(second)
+            } else {
+                fail XdpProgramError {
+                    msg: "line ${line_number}: unknown mnemonic ${py_repr(mnemonic)}",
+                }
+            }
+        }
+    }
+    if instructions.len() == 0u64 {
+        fail XdpProgramError { msg: "program must contain at least one instruction" }
+    }
+    if instructions.len() > BPF_MAXINSNS {
+        fail XdpProgramError {
+            msg: "program has ${instructions.len()} instructions, max ${BPF_MAXINSNS}",
+        }
+    }
+    for i in 0..fixups.len() {
+        let pc: u64 = fixups[i].pc
+        let label: str = fixups[i].label.clone()
+        let target_opt: Option<u64> = labels.lookup(label)
+        if target_opt is .Some(target) {
+            let delta: i64 = target.to_i64() - (pc + 1u64).to_i64()
+            let cur: BpfInstruction = instructions[pc]
+            if fixups[i].to_imm {
+                if delta < -2147483648i64 || delta > 2147483647i64 {
+                    fail XdpProgramError {
+                        msg: "jump to label ${py_repr(label)} is out of 32-bit range",
+                    }
+                }
+                instructions[pc] = BpfInstruction {
+                    code: cur.code,
+                    dst: cur.dst,
+                    src: cur.src,
+                    off: cur.off,
+                    imm: delta,
+                }
+            } else {
+                if delta < -32768i64 || delta > 32767i64 {
+                    fail XdpProgramError {
+                        msg: "jump to label ${py_repr(label)} is out of 16-bit range",
+                    }
+                }
+                instructions[pc] = BpfInstruction {
+                    code: cur.code,
+                    dst: cur.dst,
+                    src: cur.src,
+                    off: delta,
+                    imm: cur.imm,
+                }
+            }
+        } else {
+            fail XdpProgramError {
+                msg: "unknown label ${py_repr(label)}",
+            }
+        }
+    }
+    instructions
+}
+
+fn xp_alu_op_name(op: u64) -> Option<str> {
+    if op == XP_BPF_ADD {
+        return .Some("add")
+    }
+    if op == XP_BPF_SUB {
+        return .Some("sub")
+    }
+    if op == XP_BPF_MUL {
+        return .Some("mul")
+    }
+    if op == XP_BPF_DIV {
+        return .Some("div")
+    }
+    if op == XP_BPF_OR {
+        return .Some("or")
+    }
+    if op == XP_BPF_AND {
+        return .Some("and")
+    }
+    if op == XP_BPF_LSH {
+        return .Some("lsh")
+    }
+    if op == XP_BPF_RSH {
+        return .Some("rsh")
+    }
+    if op == XP_BPF_MOD {
+        return .Some("mod")
+    }
+    if op == XP_BPF_XOR {
+        return .Some("xor")
+    }
+    if op == XP_BPF_MOV {
+        return .Some("mov")
+    }
+    if op == XP_BPF_ARSH {
+        return .Some("arsh")
+    }
+    .None
+}
+
+fn xp_jump_op_name(op: u64) -> Option<str> {
+    if op == XP_BPF_JEQ {
+        return .Some("jeq")
+    }
+    if op == XP_BPF_JNE {
+        return .Some("jne")
+    }
+    if op == XP_BPF_JGT {
+        return .Some("jgt")
+    }
+    if op == XP_BPF_JGE {
+        return .Some("jge")
+    }
+    if op == XP_BPF_JLT {
+        return .Some("jlt")
+    }
+    if op == XP_BPF_JLE {
+        return .Some("jle")
+    }
+    if op == XP_BPF_JSET {
+        return .Some("jset")
+    }
+    if op == XP_BPF_JSGT {
+        return .Some("jsgt")
+    }
+    if op == XP_BPF_JSGE {
+        return .Some("jsge")
+    }
+    if op == XP_BPF_JSLT {
+        return .Some("jslt")
+    }
+    if op == XP_BPF_JSLE {
+        return .Some("jsle")
+    }
+    .None
+}
+
+fn xp_size_suffix(size: u64) -> Option<str> {
+    if size == XP_BPF_W {
+        return .Some("w")
+    }
+    if size == XP_BPF_H {
+        return .Some("h")
+    }
+    if size == XP_BPF_B {
+        return .Some("b")
+    }
+    if size == XP_BPF_DW {
+        return .Some("dw")
+    }
+    .None
+}
+
+fn xp_format_memory(base: u64, offset: i64) -> str {
+    let s: str = "[r"
+    s.push_u64(base)
+    if offset > 0i64 {
+        s.push("+")
+        std.text.push_i64(mut s, offset)
+    } else if offset < 0i64 {
+        std.text.push_i64(mut s, offset)
+    }
+    s.push("]")
+    s
+}
+
+/// Zero-padded decimal like Python's `{value:04d}`.
+fn xp_pad4(value: i64) -> str {
+    let out: str = ""
+    if value < 0i64 {
+        out.push("-")
+        let mag: u64 = value.to_u64() & 0x7FFFFFFFFFFFFFFFu64
+        out.push_u64_pad_start(mag, 3u64, std.text.Char(48))
+    } else {
+        out.push_u64_pad_start(value.to_u64(), 4u64, std.text.Char(48))
+    }
+    out
+}
+
+fn xp_unknown_text(insn: BpfInstruction) -> str {
+    let u: str = "unknown 0x"
+    std.text.push_hex_u64(mut u, insn.code, 2u64)
+    u.push(" dst=")
+    u.push_u64(insn.dst)
+    u.push(" src=")
+    u.push_u64(insn.src)
+    u.push(" off=")
+    std.text.push_i64(mut u, insn.off)
+    u.push(" imm=")
+    std.text.push_i64(mut u, insn.imm)
+    u
+}
+
+/// Render instructions as `pc: mnemonic` text lines.
+pub fn disassemble_bpf(instructions: Vec<BpfInstruction>) -> Vec<str> fails { XdpProgramError } {
+    if instructions.len() == 0u64 {
+        fail XdpProgramError { msg: "program must contain at least one instruction" }
+    }
+    let lines: Vec<str> = []
+    let count: u64 = instructions.len()
+    let pc: u64 = 0u64
+    while pc < count {
+        let insn: BpfInstruction = instructions[pc]
+        let code: u64 = insn.code
+        let dst: u64 = insn.dst
+        let src: u64 = insn.src
+        let text: Option<str> = .None
+        let slots: u64 = 1u64
+        if code == XP_OPCODE_LD_IMM64 {
+            slots = 2u64
+            if pc + 1u64 >= count {
+                text = .Some("unknown 0x18 (truncated ldimm64)")
+            } else {
+                let high: BpfInstruction = instructions[pc + 1u64]
+                if src == XP_BPF_PSEUDO_MAP_FD {
+                    let t: str = "ld_map r"
+                    t.push_u64(dst)
+                    t.push(", ")
+                    std.text.push_i64(mut t, insn.imm)
+                    text = .Some(t)
+                } else {
+                    let low_bits: u64 = insn.imm.to_u64() & 4294967295u64
+                    let high_bits: u64 = (high.imm.to_u64() & 4294967295u64) << 32u64
+                    let value: u64 = high_bits | low_bits
+                    let t: str = "lddw r"
+                    t.push_u64(dst)
+                    t.push(", ")
+                    t.push_u64(value)
+                    text = .Some(t)
+                }
+            }
+        } else {
+            let cls: u64 = code & 0x07u64
+            if cls == XP_BPF_ALU64 || cls == XP_BPF_ALU {
+                let size_tag: str = if cls == XP_BPF_ALU64 { "64" } else { "32" }
+                let op: u64 = code & 0xF0u64
+                let source_bits: u64 = code & 0x08u64
+                if op == XP_BPF_NEG {
+                    let t: str = "neg"
+                    t.push(size_tag)
+                    t.push(" r")
+                    t.push_u64(dst)
+                    text = .Some(t)
+                } else {
+                    let name_opt: Option<str> = xp_alu_op_name(op)
+                    if name_opt is .Some(name) {
+                        let t: str = name.clone()
+                        t.push(size_tag)
+                        t.push(" r")
+                        t.push_u64(dst)
+                        t.push(", ")
+                        if source_bits == XP_BPF_X {
+                            t.push("r")
+                            t.push_u64(src)
+                        } else {
+                            std.text.push_i64(mut t, insn.imm)
+                        }
+                        text = .Some(t)
+                    }
+                }
+            } else if cls == XP_BPF_JMP {
+                let op: u64 = code & 0xF0u64
+                let source_bits: u64 = code & 0x08u64
+                if op == XP_BPF_EXIT {
+                    text = .Some("exit")
+                } else if op == XP_BPF_CALL {
+                    let helper: u64 = insn.imm.to_u64() & 4294967295u64
+                    let t: str = "call "
+                    if helper == XP_BPF_FUNC_MAP_LOOKUP_ELEM {
+                        t.push("map_lookup")
+                    } else {
+                        t.push_u64(helper)
+                    }
+                    text = .Some(t)
+                } else if op == XP_BPF_JA {
+                    let t: str = "ja "
+                    t.push(xp_pad4(pc.to_i64() + 1i64 + insn.imm))
+                    text = .Some(t)
+                } else {
+                    let name_opt: Option<str> = xp_jump_op_name(op)
+                    if name_opt is .Some(name) {
+                        let t: str = name.clone()
+                        t.push(" r")
+                        t.push_u64(dst)
+                        t.push(", ")
+                        if source_bits == XP_BPF_X {
+                            t.push("r")
+                            t.push_u64(src)
+                        } else {
+                            std.text.push_i64(mut t, insn.imm)
+                        }
+                        t.push(", ")
+                        t.push(xp_pad4(pc.to_i64() + 1i64 + insn.off))
+                        text = .Some(t)
+                    }
+                }
+            } else if cls == XP_BPF_LDX || cls == XP_BPF_STX || cls == XP_BPF_ST {
+                let mode: u64 = code & 0xE0u64
+                let size: u64 = code & 0x18u64
+                let suffix_opt: Option<str> = xp_size_suffix(size)
+                if mode == XP_BPF_MEM {
+                    if suffix_opt is .Some(suffix) {
+                        if cls == XP_BPF_LDX {
+                            let t: str = "ldx"
+                            t.push(suffix)
+                            t.push(" r")
+                            t.push_u64(dst)
+                            t.push(", ")
+                            t.push(xp_format_memory(src, insn.off))
+                            text = .Some(t)
+                        } else if cls == XP_BPF_STX {
+                            let t: str = "stx"
+                            t.push(suffix)
+                            t.push(" ")
+                            t.push(xp_format_memory(dst, insn.off))
+                            t.push(", r")
+                            t.push_u64(src)
+                            text = .Some(t)
+                        } else {
+                            let t: str = "st"
+                            t.push(suffix)
+                            t.push(" ")
+                            t.push(xp_format_memory(dst, insn.off))
+                            t.push(", ")
+                            std.text.push_i64(mut t, insn.imm)
+                            text = .Some(t)
+                        }
+                    }
+                }
+            }
+        }
+        let out_text: str = ""
+        if text is .Some(t) {
+            out_text = t
+        } else {
+            out_text = xp_unknown_text(insn)
+        }
+        let full: str = ""
+        full.push_u64_pad_start(pc, 4u64, std.text.Char(48))
+        full.push(": ")
+        full.push(out_text)
+        lines.push(full)
+        pc += slots
+    }
+    lines
+}
+
+fn xp_verdict_source(map_fd: u64, slot_mask: u64, generation: u64) -> str {
+    let s: str = "\n        ; r1 = null metadata pointer -> fail closed"
+    s.push("\n        jeq r1, 0, drop")
+    s.push("\n        ; frame key lives in xdp_md.data_meta (model offset 8)")
+    s.push("\n        ldxw r6, [r1+")
+    s.push_u64(XP_XDP_MD_DATA_META_OFFSET)
+    s.push("]")
+    s.push("\n        mov64 r7, ")
+    s.push_u64(generation)
+    s.push("\n        ; key = frame & slot_mask, stored on the stack for the lookup")
+    s.push("\n        mov64 r2, r6")
+    s.push("\n        and64 r2, ")
+    s.push_u64(slot_mask)
+    s.push("\n        stxw [r10-4], r2")
+    s.push("\n        ld_map r1, ")
+    s.push_u64(map_fd)
+    s.push("\n        mov64 r2, r10")
+    s.push("\n        add64 r2, -4")
+    s.push("\n        call map_lookup")
+    s.push("\n        jeq r0, 0, drop")
+    s.push("\n        mov64 r9, r0")
+    s.push("\n        ; verify entry.frame and entry.generation")
+    s.push("\n        ldxw r3, [r9+")
+    s.push_u64(XP_VERDICT_FRAME_OFFSET)
+    s.push("]")
+    s.push("\n        jne r3, r6, drop")
+    s.push("\n        ldxw r3, [r9+")
+    s.push_u64(XP_VERDICT_GENERATION_OFFSET)
+    s.push("]")
+    s.push("\n        jne r3, r7, drop")
+    s.push("\n        ; allow only XDP_PASS; XDP_DROP and everything else drop")
+    s.push("\n        ldxw r3, [r9+")
+    s.push_u64(XP_VERDICT_ACTION_OFFSET)
+    s.push("]")
+    s.push("\n        jeq r3, ")
+    s.push_u64(XP_XDP_ACTION_PASS)
+    s.push(", pass")
+    s.push("\n    drop:")
+    s.push("\n        mov64 r0, ")
+    s.push_u64(XP_XDP_ACTION_DROP)
+    s.push("\n        exit")
+    s.push("\n    pass:")
+    s.push("\n        mov64 r0, ")
+    s.push_u64(XP_XDP_ACTION_PASS)
+    s.push("\n        exit")
+    s.push("\n    ")
+    s
+}
+
+/// Emit the XDP verdict program mirroring the Python reference builder.
+pub fn build_verdict_program(
+    map_fd: u64,
+    map_slots: u64,
+    generation: u64,
+) -> XdpVerdictProgram fails { XdpProgramError } {
+    if map_fd > 2147483647u64 {
+        fail XdpProgramError {
+            msg: "map_fd must fit in the signed 32-bit map-fd immediate, got ${map_fd}",
+        }
+    }
+    if map_slots < 1u64 || (map_slots & (map_slots - 1u64)) != 0u64 {
+        fail XdpProgramError {
+            msg: "map_slots must be a power of two, got ${map_slots}",
+        }
+    }
+    if generation > 2147483647u64 {
+        fail XdpProgramError {
+            msg: "generation must fit in the signed 32-bit mov immediate, got ${generation}",
+        }
+    }
+    let slot_mask: u64 = map_slots - 1u64
+    let source: str = xp_verdict_source(map_fd, slot_mask, generation)
+    let instructions: Vec<BpfInstruction> = assemble_bpf(source)?
+    XdpVerdictProgram {
+        map_fd: map_fd,
+        map_slots: map_slots,
+        generation: generation,
+        instructions: instructions,
+        value_size: XP_VERDICT_VALUE_SIZE,
+    }
+}
+
+pub fn xp_slot_mask(program: XdpVerdictProgram) -> u64 {
+    program.map_slots - 1u64
+}
+
+pub fn xp_program_bytes(program: XdpVerdictProgram) -> Vec<u8> fails { XdpProgramError } {
+    pack_program(program.instructions)?
+}
+
+pub fn xp_program_size(program: XdpVerdictProgram) -> u64 {
+    program.instructions.len() * BPF_INSN_SIZE
+}
+
+/// Text report for `firebreak xdp-program`, matching format_xdp_program_lines.
+pub fn format_xdp_program_text(
+    program: XdpVerdictProgram,
+    output: Option<str>,
+) -> str fails { XdpProgramError } {
+    let program_size: u64 = program.instructions.len() * BPF_INSN_SIZE
+    let lines: Vec<str> = disassemble_bpf(program.instructions)?
+    let s: str = "XDP verdict program: "
+    s.push_u64(program.instructions.len())
+    s.push(" instructions, ")
+    s.push_u64(program_size)
+    s.push(" bytes")
+    s.push("\n  map_fd: ")
+    s.push_u64(program.map_fd)
+    s.push("\n  map_slots: ")
+    s.push_u64(program.map_slots)
+    s.push(" (slot mask 0x")
+    std.text.push_hex_u64(mut s, program.map_slots - 1u64, 1u64)
+    s.push(")")
+    s.push("\n  generation: ")
+    s.push_u64(program.generation)
+    s.push("\n  value_size: ")
+    s.push_u64(program.value_size)
+    s.push(" bytes")
+    s.push("\nDisassembly:")
+    for i in 0..lines.len() {
+        s.push("\n  ")
+        s.push(lines[i])
+    }
+    if output is .Some(path) {
+        s.push("\nProgram written to ")
+        s.push(path)
+        s.push(" (")
+        s.push_u64(program_size)
+        s.push(" bytes)")
+    }
+    s.push("\n")
+    s
+}
+
+/// Pretty JSON document for `xdp-program --json`, matching to_dict + json.dump.
+pub fn render_xdp_program_json(
+    program: XdpVerdictProgram,
+    output: Option<str>,
+) -> str fails { XdpProgramError } {
+    let program_bytes: Vec<u8> = pack_program(program.instructions)?
+    let lines: Vec<str> = disassemble_bpf(program.instructions)?
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"map_fd\": ")
+    bpf_push_u64(mut out, program.map_fd)
+    out.push_str(",\n  \"map_slots\": ")
+    bpf_push_u64(mut out, program.map_slots)
+    out.push_str(",\n  \"slot_mask\": ")
+    bpf_push_u64(mut out, program.map_slots - 1u64)
+    out.push_str(",\n  \"generation\": ")
+    bpf_push_u64(mut out, program.generation)
+    out.push_str(",\n  \"value_size\": ")
+    bpf_push_u64(mut out, program.value_size)
+    out.push_str(",\n  \"insn_count\": ")
+    bpf_push_u64(mut out, program.instructions.len())
+    out.push_str(",\n  \"program_size\": ")
+    bpf_push_u64(mut out, program_bytes.len())
+    out.push_str(",\n  \"program_hex\": \"")
+    out.push_str(std.enc.hex_str(program_bytes.view_of()))
+    out.push_str("\",\n  \"disassembly\": [")
+    if lines.len() == 0u64 {
+        out.push_str("]")
+    } else {
+        out.push_str("\n")
+        for i in 0..lines.len() {
+            out.push_str("    ")
+            bpf_push_json_string(mut out, lines[i])
+            if i + 1u64 < lines.len() {
+                out.push_str(",\n")
+            } else {
+                out.push_str("\n")
+            }
+        }
+        out.push_str("  ]")
+    }
+    if output is .Some(path) {
+        out.push_str(",\n  \"output\": ")
+        bpf_push_json_string(mut out, path)
+    }
+    out.push_str("\n}\n")
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}
+
+fn xp_find_byte(s: str, ch: u8) -> Option<u64> {
+    for i in 0..s.len() {
+        if s.byte(i) == ch {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn xp_normalize_args(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    if args.len() > 0u64 {
+        out.push(args[0u64].clone())
+    }
+    for i in 1..args.len() {
+        let arg: str = args[i]
+        if arg.len() >= 2u64 && arg.byte(0u64) == '-' && arg.byte(1u64) == '-' {
+            let eq: Option<u64> = xp_find_byte(arg, '=')
+            if eq is .Some(pos) {
+                if pos > 2u64 {
+                    out.push(arg[0u64..pos].clone())
+                    out.push(arg[pos + 1u64..arg.len()].clone())
+                } else {
+                    out.push(arg.clone())
+                }
+            } else {
+                out.push(arg.clone())
+            }
+        } else {
+            out.push(arg.clone())
+        }
+    }
+    out
+}
+
+fn xp_cli_uint(text: str, flag: str, positive: bool) -> u64 fails { CliError } {
+    let trimmed: str = std.text.trim(text)
+    let parsed: Option<u64> = parse_bench_uint(trimmed, positive)
+    if parsed is .Some(value) {
+        return value
+    }
+    let kind: str = if positive { "positive" } else { "non-negative" }
+    fail CliError {
+        msg: "argument ${flag}: expected a ${kind} integer, got ${py_repr(text)}",
+        code: 2u8,
+    }
+}
+
+/// `firebreak xdp-program` command entry point.
+pub fn run_xdp_program(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let map_fd: u64 = 0u64
+    let map_slots: u64 = 256u64
+    let generation: u64 = 0u64
+    let output: Option<str> = .None
+    let want_json: bool = false
+    let argv: Vec<str> = xp_normalize_args(args)
+    let i: u64 = 1u64
+    while i < argv.len() {
+        let arg: str = argv[i]
+        if arg == "--json" {
+            want_json = true
+            i += 1u64
+        } else if arg == "--map-fd" {
+            if i + 1u64 >= argv.len() {
+                fail CliError {
+                    msg: "argument --map-fd: expected one argument",
+                    code: 2u8,
+                }
+            }
+            map_fd = xp_cli_uint(argv[i + 1u64], "--map-fd", false)?
+            i += 2u64
+        } else if arg == "--map-slots" {
+            if i + 1u64 >= argv.len() {
+                fail CliError {
+                    msg: "argument --map-slots: expected one argument",
+                    code: 2u8,
+                }
+            }
+            map_slots = xp_cli_uint(argv[i + 1u64], "--map-slots", true)?
+            i += 2u64
+        } else if arg == "--generation" {
+            if i + 1u64 >= argv.len() {
+                fail CliError {
+                    msg: "argument --generation: expected one argument",
+                    code: 2u8,
+                }
+            }
+            generation = xp_cli_uint(argv[i + 1u64], "--generation", false)?
+            i += 2u64
+        } else if arg == "--output" {
+            if i + 1u64 >= argv.len() {
+                fail CliError {
+                    msg: "argument --output: expected one argument",
+                    code: 2u8,
+                }
+            }
+            output = .Some(argv[i + 1u64].clone())
+            i += 2u64
+        } else {
+            fail CliError { msg: "unrecognized arguments: ${arg}", code: 2u8 }
+        }
+    }
+    let program: XdpVerdictProgram = build_verdict_program(
+        map_fd,
+        map_slots,
+        generation,
+    ) catch {
+        XdpProgramError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    if output is .Some(path) {
+        let program_bytes: Vec<u8> = pack_program(program.instructions) catch {
+            XdpProgramError { msg } => fail CliError { msg: msg, code: 2u8 },
+        }
+        std.sys.Fs.write(path, program_bytes) catch {
+            std.sys.IoError { .. } => fail CliError {
+                msg: "cannot write program file: ${path}",
+                code: 1u8,
+            },
+        }
+    }
+    if want_json {
+        let document: str = render_xdp_program_json(program, output) catch {
+            XdpProgramError { msg } => fail CliError { msg: msg, code: 2u8 },
+        }
+        write_stdout(document)?
+    } else {
+        let text: str = format_xdp_program_text(program, output) catch {
+            XdpProgramError { msg } => fail CliError { msg: msg, code: 2u8 },
+        }
+        write_stdout(text)?
+    }
+    0u8
+}
