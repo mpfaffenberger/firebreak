@@ -1,0 +1,149 @@
+namespace firebreak
+
+fn ltm_packet(index: u64, dport: u16) -> Packet {
+    Packet {
+        index: index,
+        ts_sec: index,
+        ts_frac: 0u64,
+        ts_resolution: TS_RES_MICROS,
+        parsed: true,
+        orig_len: 60u64,
+        src_ip: 0x0A00_0001u32,
+        dst_ip: 0x0A00_0002u32,
+        protocol: 6u8,
+        src_port: .Some(40000u16),
+        dst_port: .Some(dport),
+        tcp_flags: .Some(2u8),
+        tcp_seq: .None,
+        payload: [],
+    }
+}
+
+fn ltm_rules_allow_web() -> RuleSet fails { RuleError } {
+    parse_rules_text(std.text.join([
+        "default_action: drop",
+        "rules:",
+        "  - name: allow-web",
+        "    action: accept",
+        "    protocol: tcp",
+        "    dst_port: 80",
+    ], "\n"), "rules.yaml")?
+}
+
+fn ltm_rules_staged() -> RuleSet fails { RuleError } {
+    parse_rules_text(std.text.join([
+        "default_action: log",
+        "rules:",
+        "  - name: mark-dns",
+        "    action: mark",
+        "    protocol: udp",
+        "    dst_port: 53",
+    ], "\n"), "staged.yaml")?
+}
+
+fn ltm_expected_names() -> Vec<str> {
+    [
+        "firebreak_live_batches_total",
+        "firebreak_live_packets_total",
+        "firebreak_live_passed_total",
+        "firebreak_live_dropped_total",
+        "firebreak_live_logged_total",
+        "firebreak_live_marked_total",
+        "firebreak_live_fault_batches_total",
+        "firebreak_live_fault_packets_total",
+        "firebreak_live_recovered_batches_total",
+        "firebreak_live_consecutive_faults",
+        "firebreak_live_max_consecutive_faults",
+        "firebreak_live_quarantined",
+        "firebreak_live_quarantine_events_total",
+        "firebreak_live_quarantine_batches_total",
+        "firebreak_live_quarantine_packets_total",
+        "firebreak_live_quarantine_resets_total",
+        "firebreak_live_invalid_action_packets_total",
+        "firebreak_live_unparsed_frames_total",
+        "firebreak_live_missing_verdict_packets_total",
+        "firebreak_live_mismatched_verdict_packets_total",
+        "firebreak_live_extra_verdicts_total",
+        "firebreak_live_backpressure_events_total",
+        "firebreak_live_pending_batches",
+        "firebreak_live_max_inflight_batches",
+        "firebreak_live_policy_generation",
+        "firebreak_live_policy_reloads_total",
+        "firebreak_live_policy_rollbacks_total",
+        "firebreak_live_staged_policy",
+    ]
+}
+
+test "livepath metrics follow Python spec order and engine label" {
+    let path: LivePath = new_live_path(move ltm_rules_allow_web()?, 4u64, .None)
+    let samples: Vec<Metric> = live_path_metrics(path, LIVE_ENGINE, .None)
+    assert samples.len() == 29u64
+    let expected: Vec<str> = ltm_expected_names()
+    assert expected.len() == 28u64
+    for i in 0u64..28u64 {
+        assert samples[i].name == expected[i]
+        assert samples[i].labels.len() == 1u64
+        assert samples[i].labels[0].key == "engine"
+        assert samples[i].labels[0].value == "cpu-live"
+        assert samples[i].float_value is .None
+    }
+    assert samples[0u64].kind == .Counter
+    assert samples[0u64].help_text == "Batches processed by the live path."
+    assert samples[10u64].kind == .Gauge
+    assert samples[10u64].value == 0u64
+    assert samples[11u64].kind == .Gauge
+    assert samples[11u64].value == 0u64
+    assert samples[23u64].kind == .Gauge
+    assert samples[23u64].value == 4u64
+    assert samples[24u64].value == 1u64
+    assert samples[27u64].kind == .Gauge
+    assert samples[27u64].value == 0u64
+    let build: Metric = samples[28u64]
+    assert build.name == "firebreak_build_info"
+    assert build.kind == .Gauge
+    assert build.value == 1u64
+    assert build.labels.len() == 1u64
+    assert build.labels[0].key == "version"
+    assert build.labels[0].value == FIREBREAK_VERSION.clone()
+}
+
+test "livepath metrics reflect live counters and optional gpu info" {
+    let path: LivePath = new_live_path(
+        move ltm_rules_allow_web()?,
+        2u64,
+        .Some(3u64),
+    )
+    let frames: Vec<Packet> = [
+        ltm_packet(0u64, 80u16),
+        ltm_packet(1u64, 53u16),
+    ]
+    let decisions: Vec<LiveDecision> = live_run(mut path, move frames, 2u64, [])
+    assert decisions.len() == 2u64
+    let staged: u64 = live_stage(mut path, move ltm_rules_staged()?, .Some("staged.yaml"))
+    assert staged == 2u64
+    let samples: Vec<Metric> = live_path_metrics(
+        path,
+        LIVE_ENGINE,
+        .Some("Test GPU"),
+    )
+    assert samples.len() == 30u64
+    assert samples[0u64].value == 1u64
+    assert samples[1u64].value == 2u64
+    assert samples[2u64].value == 1u64
+    assert samples[3u64].value == 1u64
+    assert samples[10u64].value == 3u64
+    assert samples[22u64].value == 0u64
+    assert samples[23u64].value == 2u64
+    assert samples[24u64].value == 1u64
+    assert samples[27u64].value == 1u64
+    let gpu: Metric = samples[29u64]
+    assert gpu.name == "firebreak_live_gpu_info"
+    assert gpu.kind == .Gauge
+    assert gpu.help_text == "GPU device backing the live path."
+    assert gpu.value == 1u64
+    assert gpu.labels.len() == 2u64
+    assert gpu.labels[0u64].key == "engine"
+    assert gpu.labels[0u64].value == "cpu-live"
+    assert gpu.labels[1u64].key == "gpu"
+    assert gpu.labels[1u64].value == "Test GPU"
+}

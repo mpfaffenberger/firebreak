@@ -1300,3 +1300,253 @@ pub fn bench_suite_metrics(result: BenchSuiteResult) -> Vec<Metric> {
     })
     samples
 }
+
+
+/// Builder engine label value for the CPU live path.
+pub const LIVE_ENGINE: str = "cpu-live"
+
+/// Optional GPU device info gauge for the live-path exporter.
+pub const GPU_INFO_NAME: str = "firebreak_live_gpu_info"
+pub const GPU_INFO_HELP: str = "GPU device backing the live path."
+
+/// `(metric name, kind, help text)` specs for the live path, in the same
+/// order as `firebreak.telemetry.LIVE_PATH_METRIC_SPECS`.
+fn live_path_metric_specs() -> Vec<MetricSpec> {
+    let specs: Vec<MetricSpec> = []
+    specs.push(MetricSpec {
+        name: "firebreak_live_batches_total",
+        kind: .Counter,
+        help_text: "Batches processed by the live path.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_live_packets_total",
+        kind: .Counter,
+        help_text: "Frames submitted to the live path.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_live_passed_total",
+        kind: .Counter,
+        help_text: "Decisions that passed the frame.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_live_dropped_total",
+        kind: .Counter,
+        help_text: "Decisions that dropped the frame, including fail-closed drops.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_live_logged_total",
+        kind: .Counter,
+        help_text: "Decisions with the log flag set, including fail-closed drops.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_live_marked_total",
+        kind: .Counter,
+        help_text: "Decisions with the mark flag set.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_live_fault_batches_total",
+        kind: .Counter,
+        help_text: "Batches dropped because the classifier raised.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_live_fault_packets_total",
+        kind: .Counter,
+        help_text: "Frames dropped because the classifier raised.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_live_recovered_batches_total",
+        kind: .Counter,
+        help_text: "Successful batches processed after the first classifier fault.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_live_consecutive_faults",
+        kind: .Gauge,
+        help_text: "Consecutive classifier faults since the last successful batch.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_live_max_consecutive_faults",
+        kind: .Gauge,
+        help_text: "Consecutive classifier faults that trigger quarantine (0 = disabled).",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_live_quarantined",
+        kind: .Gauge,
+        help_text: "Whether the live path is latched in fail-closed quarantine (1 = yes, 0 = no).",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_live_quarantine_events_total",
+        kind: .Counter,
+        help_text: "Times the live path latched into classifier-fault quarantine.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_live_quarantine_batches_total",
+        kind: .Counter,
+        help_text: "Batches dropped because the live path was quarantined.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_live_quarantine_packets_total",
+        kind: .Counter,
+        help_text: "Frames dropped because the live path was quarantined.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_live_quarantine_resets_total",
+        kind: .Counter,
+        help_text: "Times the live path quarantine latch was cleared.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_live_invalid_action_packets_total",
+        kind: .Counter,
+        help_text: "Fail-closed drops from unknown or missing verdict actions.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_live_unparsed_frames_total",
+        kind: .Counter,
+        help_text: "Fail-closed drops from frames that did not parse as IPv4.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_live_missing_verdict_packets_total",
+        kind: .Counter,
+        help_text: "Fail-closed drops from frames with no verdict.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_live_mismatched_verdict_packets_total",
+        kind: .Counter,
+        help_text: "Fail-closed drops from verdicts whose index did not match the frame.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_live_extra_verdicts_total",
+        kind: .Counter,
+        help_text: "Verdicts beyond the frame count (counted and ignored).",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_live_backpressure_events_total",
+        kind: .Counter,
+        help_text: "Submit calls rejected because the queue was full.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_live_pending_batches",
+        kind: .Gauge,
+        help_text: "Batches currently queued in the live path.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_live_max_inflight_batches",
+        kind: .Gauge,
+        help_text: "Maximum queued batches before backpressure.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_live_policy_generation",
+        kind: .Gauge,
+        help_text: "Active rule policy generation (0 = not reported).",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_live_policy_reloads_total",
+        kind: .Counter,
+        help_text: "Rule policy activations performed through the live path.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_live_policy_rollbacks_total",
+        kind: .Counter,
+        help_text: "Rule policy rollbacks to the previous generation.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_live_staged_policy",
+        kind: .Gauge,
+        help_text: "Whether a staged rule policy is waiting for activation (1 = yes, 0 = no).",
+    })
+    specs
+}
+
+/// Build the exporter samples for a `LivePath`, matching
+/// `firebreak.telemetry.live_path_metrics` in sample order: the 28 live-path
+/// counter/gauge specs carrying an `engine` label, then
+/// `firebreak_build_info{version=...}`, then `firebreak_live_gpu_info` when a
+/// GPU device name is given.
+pub fn live_path_metrics(
+    path: LivePath,
+    engine: str,
+    gpu: Option<str>,
+) -> Vec<Metric> {
+    let specs: Vec<MetricSpec> = live_path_metric_specs()
+    let max_faults: u64 = 0u64
+    if path.max_consecutive_faults is .Some(limit) {
+        max_faults = limit
+    }
+    let quarantined: u64 = 0u64
+    if path.quarantined {
+        quarantined = 1u64
+    }
+    let staged: u64 = 0u64
+    if path.engine.policy.staged is .Some(_) {
+        staged = 1u64
+    }
+    let values: Vec<u64> = [
+        path.batches,
+        path.packets,
+        path.passed,
+        path.dropped,
+        path.logged,
+        path.marked,
+        path.fault_batches,
+        path.fault_packets,
+        path.recovered_batches,
+        path.consecutive_faults,
+        max_faults,
+        quarantined,
+        path.quarantine_events,
+        path.quarantine_batches,
+        path.quarantine_packets,
+        path.quarantine_resets,
+        path.invalid_action_packets,
+        path.unparsed_frames,
+        path.missing_verdict_packets,
+        path.mismatched_verdict_packets,
+        path.extra_verdicts,
+        path.backpressure_events,
+        path.queue.len(),
+        path.max_inflight_batches,
+        policy_generation(path.engine.policy),
+        path.policy_reloads,
+        path.policy_rollbacks,
+        staged,
+    ]
+    let samples: Vec<Metric> = []
+    for i in 0..specs.len() {
+        samples.push(Metric {
+            name: specs[i].name.clone(),
+            kind: specs[i].kind,
+            help_text: specs[i].help_text.clone(),
+            labels: engine_label(engine),
+            value: values[i],
+            float_value: .None,
+        })
+    }
+    let build_labels: Vec<MetricLabel> = []
+    build_labels.push(MetricLabel {
+        key: "version",
+        value: FIREBREAK_VERSION.clone(),
+    })
+    samples.push(Metric {
+        name: BUILD_INFO_NAME.clone(),
+        kind: .Gauge,
+        help_text: BUILD_INFO_HELP.clone(),
+        labels: build_labels,
+        value: 1u64,
+        float_value: .None,
+    })
+    if gpu is .Some(device) {
+        let gpu_labels: Vec<MetricLabel> = engine_label(engine)
+        gpu_labels.push(MetricLabel {
+            key: "gpu",
+            value: device.clone(),
+        })
+        samples.push(Metric {
+            name: GPU_INFO_NAME.clone(),
+            kind: .Gauge,
+            help_text: GPU_INFO_HELP.clone(),
+            labels: gpu_labels,
+            value: 1u64,
+            float_value: .None,
+        })
+    }
+    samples
+}
