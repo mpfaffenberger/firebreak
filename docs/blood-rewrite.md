@@ -1751,11 +1751,32 @@ Known scope differences for the xdp-replay slice:
 - `--engine gpu` stays Python-only; the Blood CLI rejects it with a clear
   error instead of running the numpy/Numba GPU path
 - the `--serve` / `--serve-seconds` / `--otlp-endpoint` / `--otlp-header`
-  exporter modes and the `--prometheus` / `--dashboard` / `--otlp-file`
-  telemetry exports stay follow-ups (the JSON still carries the full
-  `xdp_*` metric and `xdp_verdict_*` family)
+  exporter modes stay Python-only; the `--prometheus` / `--dashboard` /
+  `--otlp-file` telemetry exports are ported in Phase 4u below
 - `XdpSocketIo` / `SimulatedXdpKernel` live-fd integration stays
   Python-only; the Blood model replays in memory
+
+## Phase 4u - `xdp-replay` Prometheus/dashboard/OTLP telemetry exports (done)
+
+Closed the xdp-replay telemetry follow-up from the `firebreak.xdp` / `xdp-replay`
+slice:
+
+- `xdp_model_metric_specs` / `xdp_model_metrics` in `blood/telemetry.blood`:
+  the 44 `firebreak_xdp_*` series in `XDP_METRIC_SPECS` order (gauges for
+  sizing, counters for the `_total` families) carrying the `engine` label,
+  matching `firebreak.telemetry.xdp_model_metrics(...,
+  include_build_info=False)`
+- `firebreak xdp-replay` in `blood/main.blood` now accepts `--prometheus`,
+  `--dashboard` and `--otlp-file` (plain and `--flag=value` forms), writing
+  the same live-path + ingest + `xdp_*` sample set as the Python CLI
+- `tests/test_blood_xdp.py` compares the Prometheus bytes and the
+  timestamp-normalized dashboard/OTLP outputs between Python and Blood,
+  covers `--flag=value` forms and unwritable export paths (exit 1 with the
+  matching error fragment), and checks missing option values exit 2
+- `blood/xdp_tests.blood` checks the 44 spec names/kinds/order and the
+  `engine="cpu-live"` label on the emitted samples
+- `blood check`, `blood test`, `blood lint` and `blood build firebreak.main`
+  pass
 
 ## Next Blood slices
 

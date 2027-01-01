@@ -1977,3 +1977,295 @@ pub fn dpdk_model_metrics(counters: DpdkModelCounters, engine: str) -> Vec<Metri
     }
     samples
 }
+
+/// Metric specs for the 44 `firebreak_xdp_*` series, in
+/// `firebreak.telemetry.XDP_METRIC_SPECS` order.
+pub fn xdp_model_metric_specs() -> Vec<MetricSpec> {
+    let specs: Vec<MetricSpec> = []
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_chunk_size",
+        kind: .Gauge,
+        help_text: "UMEM chunk size in bytes.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_chunk_count",
+        kind: .Gauge,
+        help_text: "UMEM chunk count.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_fill_ring_size",
+        kind: .Gauge,
+        help_text: "FILL ring size in descriptors.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_rx_ring_size",
+        kind: .Gauge,
+        help_text: "RX ring size in descriptors.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_tx_ring_size",
+        kind: .Gauge,
+        help_text: "TX ring size in descriptors.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_completion_ring_size",
+        kind: .Gauge,
+        help_text: "COMPLETION ring size in descriptors.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_frames_received_total",
+        kind: .Counter,
+        help_text: "Frames received from the AF_XDP RX ring.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_frames_in_flight",
+        kind: .Gauge,
+        help_text: "Frames classified but not yet enforced.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_synthetic_metadata_total",
+        kind: .Counter,
+        help_text: "Frames given synthetic metadata because no RX metadata matched.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_umem_chunks_in_use",
+        kind: .Gauge,
+        help_text: "UMEM chunks currently in use.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_umem_free_chunks",
+        kind: .Gauge,
+        help_text: "UMEM chunks currently free.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_umem_allocated_total",
+        kind: .Counter,
+        help_text: "UMEM chunks allocated.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_umem_freed_total",
+        kind: .Counter,
+        help_text: "UMEM chunks freed.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_umem_alloc_failures_total",
+        kind: .Counter,
+        help_text: "UMEM chunk allocation failures.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_fill_posted_total",
+        kind: .Counter,
+        help_text: "Descriptors posted to the FILL ring.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_rx_consumed_total",
+        kind: .Counter,
+        help_text: "Descriptors consumed from the RX ring.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_tx_submitted_total",
+        kind: .Counter,
+        help_text: "Descriptors submitted to the TX ring.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_completions_recycled_total",
+        kind: .Counter,
+        help_text: "TX completions recycled back into the UMEM pool.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_fill_reserve_failures_total",
+        kind: .Counter,
+        help_text: "FILL ring reserve failures.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_rx_reserve_failures_total",
+        kind: .Counter,
+        help_text: "RX ring reserve failures.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_tx_reserve_failures_total",
+        kind: .Counter,
+        help_text: "TX ring reserve failures.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_completion_reserve_failures_total",
+        kind: .Counter,
+        help_text: "COMPLETION ring reserve failures.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_peer_offered_total",
+        kind: .Counter,
+        help_text: "Frames offered to the simulated AF_XDP peer.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_peer_delivered_total",
+        kind: .Counter,
+        help_text: "Frames delivered into the RX ring.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_peer_pending",
+        kind: .Gauge,
+        help_text: "Frames the peer still holds.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_peer_tx_consumed_total",
+        kind: .Counter,
+        help_text: "TX descriptors consumed by the peer.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_peer_tx_bytes_total",
+        kind: .Counter,
+        help_text: "Bytes transmitted through the TX ring.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_peer_completions_posted_total",
+        kind: .Counter,
+        help_text: "TX completions posted by the peer.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_peer_pending_completions",
+        kind: .Gauge,
+        help_text: "TX completions not yet recycled.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_enforced_passed_total",
+        kind: .Counter,
+        help_text: "Passed frames queued for TX reinjection.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_enforced_dropped_total",
+        kind: .Counter,
+        help_text: "Dropped frames whose UMEM chunk was freed.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_tx_full_drops_total",
+        kind: .Counter,
+        help_text: "Fail-closed drops caused by a full TX ring.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_unmatched_decisions_total",
+        kind: .Counter,
+        help_text: "Decisions with no in-flight frame to enforce.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_logged_total",
+        kind: .Counter,
+        help_text: "Enforced decisions with the log flag set.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_marked_total",
+        kind: .Counter,
+        help_text: "Enforced decisions with the mark flag set.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_verdict_map_slots",
+        kind: .Gauge,
+        help_text: "XDP verdict map slots used by the pump kernel-shim path (0 when disabled).",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_verdict_published_total",
+        kind: .Counter,
+        help_text: "Decisions published into the verdict map by the verdict sink.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_verdict_map_overwrites_total",
+        kind: .Counter,
+        help_text: "Verdict map writes that replaced an occupied slot.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_verdict_invalid_decisions_total",
+        kind: .Counter,
+        help_text: "Decisions with an unknown enforcement action mapped fail-closed.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_verdict_fail_closed_drops_total",
+        kind: .Counter,
+        help_text: "Frames the verdict shim dropped fail-closed.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_verdict_missing_verdicts_total",
+        kind: .Counter,
+        help_text: "Fail-closed drops for frames with no verdict map entry.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_verdict_stale_verdicts_total",
+        kind: .Counter,
+        help_text: "Fail-closed drops for entries from another policy generation.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_verdict_mismatched_verdicts_total",
+        kind: .Counter,
+        help_text: "Fail-closed drops for slots holding another frame's entry.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_xdp_verdict_invalid_actions_total",
+        kind: .Counter,
+        help_text: "Fail-closed drops for entries whose action is not XDP_PASS/XDP_DROP.",
+    })
+    specs
+}
+
+/// Build the exporter samples for an `XdpMetrics` summary, matching
+/// `firebreak.telemetry.xdp_model_metrics` with `include_build_info=False`:
+/// the 44 XDP model family specs carrying an `engine` label, in spec order.
+pub fn xdp_model_metrics(metrics: XdpMetrics, engine: str) -> Vec<Metric> {
+    let specs: Vec<MetricSpec> = xdp_model_metric_specs()
+    let values: Vec<u64> = [
+        metrics.chunk_size,
+        metrics.chunk_count,
+        metrics.fill_ring_size,
+        metrics.rx_ring_size,
+        metrics.tx_ring_size,
+        metrics.completion_ring_size,
+        metrics.frames_received,
+        metrics.frames_in_flight,
+        metrics.synthetic_metadata,
+        metrics.umem_chunks_in_use,
+        metrics.umem_free_chunks,
+        metrics.umem_allocated,
+        metrics.umem_freed,
+        metrics.umem_alloc_failures,
+        metrics.fill_posted,
+        metrics.rx_consumed,
+        metrics.tx_submitted,
+        metrics.completions_recycled,
+        metrics.fill_reserve_failures,
+        metrics.rx_reserve_failures,
+        metrics.tx_reserve_failures,
+        metrics.completion_reserve_failures,
+        metrics.peer_offered,
+        metrics.peer_delivered,
+        metrics.peer_pending,
+        metrics.peer_tx_consumed,
+        metrics.peer_tx_bytes,
+        metrics.peer_completions_posted,
+        metrics.peer_pending_completions,
+        metrics.enforced_passed,
+        metrics.enforced_dropped,
+        metrics.tx_full_drops,
+        metrics.unmatched_decisions,
+        metrics.logged,
+        metrics.marked,
+        metrics.verdict_map_slots,
+        metrics.verdict_published,
+        metrics.verdict_map_overwrites,
+        metrics.verdict_invalid_decisions,
+        metrics.verdict_fail_closed_drops,
+        metrics.verdict_missing_verdicts,
+        metrics.verdict_stale_verdicts,
+        metrics.verdict_mismatched_verdicts,
+        metrics.verdict_invalid_actions,
+    ]
+    let samples: Vec<Metric> = []
+    for i in 0..specs.len() {
+        samples.push(Metric {
+            name: specs[i].name.clone(),
+            kind: specs[i].kind,
+            help_text: specs[i].help_text.clone(),
+            labels: engine_label(engine),
+            value: values[i],
+            float_value: .None,
+        })
+    }
+    samples
+}

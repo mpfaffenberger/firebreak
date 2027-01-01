@@ -1,5 +1,6 @@
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -167,3 +168,118 @@ def test_blood_cli_xdp_replay_rejects_gpu_engine(blood_exe):
     )
     assert result.returncode == 2
     assert "Blood port" in _error_text(result.stderr)
+
+
+def test_blood_cli_xdp_replay_prometheus_matches_python(tmp_path, blood_exe):
+    outputs = []
+    for index, cmd in enumerate(
+        ([sys.executable, "-m", "firebreak"], [str(blood_exe)])
+    ):
+        out = tmp_path / ("metrics-%d.prom" % index)
+        result = _run_xdp_replay(
+            cmd, ["--rules", RULES, "--prometheus", str(out), SAMPLE]
+        )
+        assert result.returncode == 0, result.stderr.decode(
+            "utf-8", errors="replace"
+        )
+        outputs.append(_normalize_newlines(out.read_text(encoding="utf-8")))
+    assert outputs[0] == outputs[1]
+    assert "firebreak_xdp_chunk_size" in outputs[0]
+    assert "firebreak_xdp_peer_delivered_total" in outputs[0]
+    assert "firebreak_xdp_verdict_invalid_actions_total" in outputs[0]
+    assert 'engine="cpu-live"' in outputs[0]
+
+
+def test_blood_cli_xdp_replay_dashboard_and_otlp_match_python(
+    tmp_path, blood_exe
+):
+    timestamp = re.compile(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC")
+    nano = re.compile(r'"(start)?[Tt]imeUnixNano":"[0-9]+"')
+    dashboard = []
+    otlp = []
+    for index, cmd in enumerate(
+        ([sys.executable, "-m", "firebreak"], [str(blood_exe)])
+    ):
+        html_out = tmp_path / ("dash-%d.html" % index)
+        otlp_out = tmp_path / ("otlp-%d.json" % index)
+        result = _run_xdp_replay(
+            cmd,
+            [
+                "--rules",
+                RULES,
+                "--verdict-map-slots",
+                "4",
+                "--dashboard",
+                str(html_out),
+                "--otlp-file",
+                str(otlp_out),
+                SAMPLE,
+            ],
+        )
+        assert result.returncode == 0, result.stderr.decode(
+            "utf-8", errors="replace"
+        )
+        dashboard.append(
+            timestamp.sub(
+                "<ts>",
+                _normalize_newlines(html_out.read_text(encoding="utf-8")),
+            )
+        )
+        otlp.append(
+            nano.sub(
+                lambda match: '"startTimeUnixNano":"<ts>"'
+                if match.group(1)
+                else '"timeUnixNano":"<ts>"',
+                _normalize_newlines(otlp_out.read_text(encoding="utf-8")),
+            )
+        )
+    assert dashboard[0] == dashboard[1]
+    assert otlp[0] == otlp[1]
+    assert "firebreak_xdp_peer_delivered" in dashboard[0]
+    assert "firebreak_xdp_verdict_published" in otlp[0]
+
+
+def test_blood_cli_xdp_replay_export_errors_and_equals_forms(
+    tmp_path, blood_exe
+):
+    prom = tmp_path / "equals.prom"
+    results = []
+    for cmd in ([sys.executable, "-m", "firebreak"], [str(blood_exe)]):
+        result = _run_xdp_replay(
+            cmd,
+            [
+                "--rules",
+                RULES,
+                "--prometheus=%s" % prom,
+                "--verdict-map-slots=4",
+                SAMPLE,
+            ],
+        )
+        assert result.returncode == 0, result.stderr.decode(
+            "utf-8", errors="replace"
+        )
+        results.append(_normalize_newlines(result.stdout.decode("utf-8")))
+    assert results[0] == results[1]
+    assert prom.stat().st_size > 0
+
+    missing = tmp_path / "no" / "such" / "dir" / "metrics.prom"
+    for flag, fragment in (
+        ("--prometheus", "cannot write metrics file"),
+        ("--dashboard", "cannot write dashboard file"),
+        ("--otlp-file", "cannot write OTLP file"),
+    ):
+        for cmd in ([sys.executable, "-m", "firebreak"], [str(blood_exe)]):
+            result = _run_xdp_replay(
+                cmd, ["--rules", RULES, flag, str(missing), SAMPLE]
+            )
+            assert result.returncode == 1, (flag, result.stderr)
+            assert result.stdout == b""
+            assert fragment.encode("utf-8") in result.stderr
+
+
+def test_blood_cli_xdp_replay_export_flag_missing_value(blood_exe):
+    result = _run_xdp_replay(
+        [str(blood_exe)], ["--rules", RULES, "--prometheus"]
+    )
+    assert result.returncode == 2
+    assert result.stdout == b""
