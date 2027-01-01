@@ -1,0 +1,57 @@
+== kick ==
+stats-fresh {"fd":11,"closed":false,"kicks":0,"polls":0,"timed_out_polls":0,"error_polls":0,"rings":[],"last_kick":null,"last_poll":null}
+kick-default {"fd":11,"flags":64,"bytes_sent":0,"reason":"wakeup"}
+stats-after-kick {"fd":11,"closed":false,"kicks":1,"polls":0,"timed_out_polls":0,"error_polls":0,"rings":[],"last_kick":{"fd":11,"flags":64,"bytes_sent":0,"reason":"wakeup"},"last_poll":null}
+kick-custom {"fd":11,"flags":64,"bytes_sent":4,"reason":"tx ring"}
+stats-after-custom {"fd":11,"closed":false,"kicks":2,"polls":0,"timed_out_polls":0,"error_polls":0,"rings":[],"last_kick":{"fd":11,"flags":64,"bytes_sent":4,"reason":"tx ring"},"last_poll":null}
+kick-empty-reason error reason must be a non-empty string
+kick-negative-rc error sendto(AF_XDP kick) returned -2, expected a non-negative byte count
+kick-errno error sendto(AF_XDP kick) failed: errno 11 (EAGAIN)
+== poll ==
+poll-default {"fd":11,"events":5,"event_names":["POLLIN","POLLOUT"],"revents":0,"flag_names":[],"timeout_ms":0,"timed_out":true,"ready":false,"rx_ready":false,"tx_ready":false,"error":false,"hangup":false,"invalid":false}
+stats-after-poll-default {"fd":11,"closed":false,"kicks":0,"polls":1,"timed_out_polls":1,"error_polls":0,"rings":[],"last_kick":null,"last_poll":{"fd":11,"events":5,"event_names":["POLLIN","POLLOUT"],"revents":0,"flag_names":[],"timeout_ms":0,"timed_out":true,"ready":false,"rx_ready":false,"tx_ready":false,"error":false,"hangup":false,"invalid":false}}
+poll-ready {"fd":11,"events":5,"event_names":["POLLIN","POLLOUT"],"revents":5,"flag_names":["POLLIN","POLLOUT"],"timeout_ms":10,"timed_out":false,"ready":true,"rx_ready":true,"tx_ready":true,"error":false,"hangup":false,"invalid":false}
+poll-missed {"fd":11,"events":4,"event_names":["POLLOUT"],"revents":0,"flag_names":[],"timeout_ms":0,"timed_out":true,"ready":false,"rx_ready":false,"tx_ready":false,"error":false,"hangup":false,"invalid":false}
+poll-error {"fd":11,"events":1,"event_names":["POLLIN"],"revents":24,"flag_names":["POLLERR","POLLHUP"],"timeout_ms":-1,"timed_out":false,"ready":true,"rx_ready":false,"tx_ready":false,"error":true,"hangup":true,"invalid":false}
+stats-after-polls {"fd":11,"closed":false,"kicks":0,"polls":4,"timed_out_polls":2,"error_polls":1,"rings":[],"last_kick":null,"last_poll":{"fd":11,"events":1,"event_names":["POLLIN"],"revents":24,"flag_names":["POLLERR","POLLHUP"],"timeout_ms":-1,"timed_out":false,"ready":true,"rx_ready":false,"tx_ready":false,"error":true,"hangup":true,"invalid":false}}
+poll-bad-events error events may only request POLLIN and POLLOUT, got 0x2
+poll-timeout-low error timeout_ms must be -1 (block) or 0..2147483647, got -2
+poll-timeout-high error timeout_ms must be -1 (block) or 0..2147483647, got 2147483648
+poll-errno error poll(AF_XDP) failed: errno 22 (EINVAL)
+poll-revents-range error poll(AF_XDP) returned out-of-range revents 0x11170
+== rings ==
+ring-rx-stats {"name":"rx","kind":"desc","entries":64,"producer":0,"consumer":0,"occupied":0,"free":64,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":0,"entries_consumed":0}
+ring-tx-stats {"name":"tx","kind":"desc","entries":64,"producer":0,"consumer":0,"occupied":0,"free":64,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":0,"entries_consumed":0}
+ring-tx-reserve 0
+ring-tx-peek start=0 count=2
+desc addr=4096 length=60 options=0
+desc addr=8192 length=61 options=0
+ring-tx-stats-after {"name":"tx","kind":"desc","entries":64,"producer":2,"consumer":2,"occupied":0,"free":64,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":2,"entries_consumed":2}
+ring-tx-reserve-zero error count must be at least 1, got 0
+ring-fill-stats {"name":"fill","kind":"addr","entries":64,"producer":0,"consumer":0,"occupied":0,"free":64,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":0,"entries_consumed":0}
+ring-fill-reserve 0
+ring-fill-peek start=0 count=1
+addr=16384
+ring-fill-stats-after {"name":"fill","kind":"addr","entries":64,"producer":1,"consumer":1,"occupied":0,"free":64,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":1,"entries_consumed":1}
+ring-completion-stats {"name":"completion","kind":"addr","entries":64,"producer":0,"consumer":0,"occupied":0,"free":64,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":0,"entries_consumed":0}
+stats-after-rings {"fd":11,"closed":false,"kicks":0,"polls":0,"timed_out_polls":0,"error_polls":0,"rings":["rx","tx","fill","completion"],"last_kick":null,"last_poll":null}
+ring-unknown error unknown ring 'other'; known rx, tx, fill, completion
+== wakeup ==
+fill-needs-wakeup-before false
+kick-if-needed-none none
+fill-needs-wakeup-after true
+kick-if-needed-default {"fd":11,"flags":64,"bytes_sent":0,"reason":"fill ring"}
+kick-if-needed-custom {"fd":11,"flags":64,"bytes_sent":0,"reason":"custom wakeup"}
+stats-after-wakeup {"fd":11,"closed":false,"kicks":2,"polls":0,"timed_out_polls":0,"error_polls":0,"rings":["fill"],"last_kick":{"fd":11,"flags":64,"bytes_sent":0,"reason":"custom wakeup"},"last_poll":null}
+== v1 ==
+v1-tx-flags none
+v1-tx-needs-wakeup false
+v1-kick-if-needed none
+v1-set-flags error tx: this ring layout has no flags field (XDP_MMAP_OFFSETS v1)
+v1-stats {"fd":11,"closed":false,"kicks":0,"polls":0,"timed_out_polls":0,"error_polls":0,"rings":["tx"],"last_kick":null,"last_poll":null}
+== closed ==
+closed-kick error kick requires an open AF_XDP socket; the session is closed
+closed-poll error poll requires an open AF_XDP socket; the session is closed
+closed-ring error ring('tx') requires an open AF_XDP socket; the session is closed
+closed-kick-if-needed error ring('tx') requires an open AF_XDP socket; the session is closed
+closed-stats {"fd":11,"closed":true,"kicks":1,"polls":1,"timed_out_polls":1,"error_polls":0,"rings":["rx"],"last_kick":{"fd":11,"flags":64,"bytes_sent":0,"reason":"wakeup"},"last_poll":{"fd":11,"events":5,"event_names":["POLLIN","POLLOUT"],"revents":0,"flag_names":[],"timeout_ms":0,"timed_out":true,"ready":false,"rx_ready":false,"tx_ready":false,"error":false,"hangup":false,"invalid":false}}
