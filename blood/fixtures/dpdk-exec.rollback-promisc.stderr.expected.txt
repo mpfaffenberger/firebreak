@@ -1,0 +1,1 @@
+error: rte_eth_promiscuous_enable failed: EIO (-5): injected failure

@@ -1,0 +1,1 @@
+error: rte_eth_dev_start failed: ENODEV (-19): injected failure

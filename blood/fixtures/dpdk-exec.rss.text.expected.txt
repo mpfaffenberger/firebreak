@@ -1,0 +1,16 @@
+DPDK bring-up executed: 10 calls, 1 mempool(s), 1 configured port(s), 1 started port(s)
+Pools: firebreak_mbufs
+Port 0: rx queues [0, 1], tx queues [0] (rss, promiscuous)
+Calls:
+  1. rte_eal_init(argc=12, argv=["firebreak", "-l", "0", "-n", "4", "--socket-mem", "512", "--file-prefix", "firebreak", "--iova-mode", "va", "--no-huge"]) -> eal_initialized
+  2. rte_eth_dev_count_avail(expected_ports=[0]) -> nb_ports=1
+  3. rte_pktmbuf_pool_create(name="firebreak_mbufs", n=511, cache_size=128, priv_size=0, data_room_size=2304, socket_id=0) -> pool:firebreak_mbufs
+  4. rte_eth_dev_configure(port_id=0, nb_rx_queue=2, nb_tx_queue=1, port_conf={"rxmode": {"offloads": 8192, "offload_names": ["rss-hash"]}, "txmode": {"offloads": 0, "offload_names": []}, "rx_adv_conf": {"rss_conf": {"rss_key_hex": "6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a", "rss_key_len": 40, "rss_hf": 16, "rss_hash_names": ["tcp-ipv4"]}}}) -> ok
+  5. rte_eth_dev_set_mtu(port_id=0, mtu=1500) -> ok
+  6. rte_eth_rx_queue_setup(port_id=0, queue_id=0, nb_rx_desc=64, socket_id=0, mbuf_pool="firebreak_mbufs") -> rxq:0:0
+  7. rte_eth_rx_queue_setup(port_id=0, queue_id=1, nb_rx_desc=64, socket_id=0, mbuf_pool="firebreak_mbufs") -> rxq:0:1
+  8. rte_eth_tx_queue_setup(port_id=0, queue_id=0, nb_tx_desc=64, socket_id=0, tx_conf={"offloads": 0}) -> txq:0:0
+  9. rte_eth_dev_start(port_id=0) -> ok
+  10. rte_eth_promiscuous_enable(port_id=0) -> ok
+Teardown: port 0 stop, port 0 close, mempool firebreak_mbufs free
+Closed: yes

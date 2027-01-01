@@ -364,6 +364,11 @@ follow-ups.
       `blood/dpdkinit.blood` (EAL argv and validation, mempool sizing,
       offload/RSS flag parse/format, ordered bring-up steps, text/`--json`
       output) with Python differential fixtures and in-memory Blood tests.
+- [x] `firebreak dpdk-exec` DPDK bring-up executor in `blood/dpdkexec.blood`
+      (simulated ethdev runtime with capability checks and per-operation
+      fault injection, rollback/teardown session with aggregated errors,
+      ordered call log, text/`--json` output) with Python differential
+      fixtures and in-memory Blood tests.
 - [x] `firebreak bpf-exec --dry-run` XDP load description in
       `blood/bpfexec.blood` (`describe_bpf_load`: `bpf_attr` sizes,
       slot mask, license/instruction buffer sizes, `fd_flow`, ordered

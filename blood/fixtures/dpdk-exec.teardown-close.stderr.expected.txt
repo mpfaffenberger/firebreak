@@ -1,0 +1,1 @@
+error: failed to tear down DPDK session: port 0 close: rte_eth_dev_close failed: EBUSY (-16): injected failure

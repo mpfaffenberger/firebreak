@@ -1,0 +1,236 @@
+{
+  "eal": {
+    "lcores": "0",
+    "channels": 4,
+    "memory_mb": 512,
+    "prefix": "firebreak",
+    "iova_mode": "va",
+    "hugepage_dir": null,
+    "allow_devices": [],
+    "block_devices": [],
+    "vdevs": [],
+    "no_huge": false,
+    "log_level": null,
+    "argc": 11,
+    "argv": [
+      "firebreak",
+      "-l",
+      "0",
+      "-n",
+      "4",
+      "--socket-mem",
+      "512",
+      "--file-prefix",
+      "firebreak",
+      "--iova-mode",
+      "va"
+    ]
+  },
+  "mempools": [
+    {
+      "name": "firebreak_mbufs",
+      "num_mbufs": 4095,
+      "cache_size": 256,
+      "data_room_size": 2304,
+      "priv_size": 0,
+      "socket_id": 0,
+      "elt_size": 2432,
+      "estimated_bytes": 9959040
+    }
+  ],
+  "ports": [
+    {
+      "port_id": 0,
+      "mtu": 1500,
+      "promiscuous": false,
+      "rx_offloads": 0,
+      "rx_offload_names": [],
+      "tx_offloads": 0,
+      "tx_offload_names": [],
+      "rss": false,
+      "rss_hash_flags": 0,
+      "rss_hash_names": [],
+      "rss_key_hex": "6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a",
+      "rx_queues": 1,
+      "tx_queues": 1,
+      "rx_desc": 64,
+      "tx_desc": 64,
+      "mempool": "firebreak_mbufs",
+      "socket_id": 0
+    }
+  ],
+  "steps": [
+    {
+      "function": "rte_eal_init",
+      "arguments": {
+        "argc": 11,
+        "argv": [
+          "firebreak",
+          "-l",
+          "0",
+          "-n",
+          "4",
+          "--socket-mem",
+          "512",
+          "--file-prefix",
+          "firebreak",
+          "--iova-mode",
+          "va"
+        ]
+      },
+      "description": "initialize EAL (11 args) on lcores 0"
+    },
+    {
+      "function": "rte_eth_dev_count_avail",
+      "arguments": {
+        "expected_ports": [
+          0
+        ]
+      },
+      "description": "verify the requested ports are probed"
+    },
+    {
+      "function": "rte_pktmbuf_pool_create",
+      "arguments": {
+        "name": "firebreak_mbufs",
+        "n": 4095,
+        "cache_size": 256,
+        "priv_size": 0,
+        "data_room_size": 2304,
+        "socket_id": 0
+      },
+      "description": "create mempool firebreak_mbufs (~9959040 bytes)"
+    },
+    {
+      "function": "rte_eth_dev_configure",
+      "arguments": {
+        "port_id": 0,
+        "nb_rx_queue": 1,
+        "nb_tx_queue": 1,
+        "port_conf": {
+          "rxmode": {
+            "offloads": 0,
+            "offload_names": []
+          },
+          "txmode": {
+            "offloads": 0,
+            "offload_names": []
+          }
+        }
+      },
+      "description": "configure port 0 with 1 RX and 1 TX queues"
+    },
+    {
+      "function": "rte_eth_dev_set_mtu",
+      "arguments": {
+        "port_id": 0,
+        "mtu": 1500
+      },
+      "description": "set port 0 MTU to 1500"
+    },
+    {
+      "function": "rte_eth_rx_queue_setup",
+      "arguments": {
+        "port_id": 0,
+        "queue_id": 0,
+        "nb_rx_desc": 64,
+        "socket_id": 0,
+        "mbuf_pool": "firebreak_mbufs"
+      },
+      "description": "set up RX queue 0 on port 0"
+    },
+    {
+      "function": "rte_eth_tx_queue_setup",
+      "arguments": {
+        "port_id": 0,
+        "queue_id": 0,
+        "nb_tx_desc": 64,
+        "socket_id": 0,
+        "tx_conf": {
+          "offloads": 0
+        }
+      },
+      "description": "set up TX queue 0 on port 0"
+    },
+    {
+      "function": "rte_eth_dev_start",
+      "arguments": {
+        "port_id": 0
+      },
+      "description": "start port 0"
+    }
+  ],
+  "summary": {
+    "mempools": 1,
+    "ports": 1,
+    "steps": 8,
+    "eal_argc": 11
+  },
+  "execution": {
+    "calls": [
+      {
+        "step": 1,
+        "call": "rte_eal_init",
+        "result": "eal_initialized"
+      },
+      {
+        "step": 2,
+        "call": "rte_eth_dev_count_avail",
+        "result": "nb_ports=1"
+      },
+      {
+        "step": 3,
+        "call": "rte_pktmbuf_pool_create",
+        "result": "pool:firebreak_mbufs"
+      },
+      {
+        "step": 4,
+        "call": "rte_eth_dev_configure",
+        "result": "ok"
+      },
+      {
+        "step": 5,
+        "call": "rte_eth_dev_set_mtu",
+        "result": "ok"
+      },
+      {
+        "step": 6,
+        "call": "rte_eth_rx_queue_setup",
+        "result": "rxq:0:0"
+      },
+      {
+        "step": 7,
+        "call": "rte_eth_tx_queue_setup",
+        "result": "txq:0:0"
+      }
+    ],
+    "pools": [
+      "firebreak_mbufs"
+    ],
+    "configured_ports": [
+      0
+    ],
+    "started_ports": [],
+    "rx_queues": {
+      "0": [
+        0
+      ]
+    },
+    "tx_queues": {
+      "0": [
+        0
+      ]
+    },
+    "promiscuous_ports": [],
+    "rss_ports": [],
+    "closed": true,
+    "stopped_ports": [],
+    "closed_ports": [
+      0
+    ],
+    "freed_pools": [
+      "firebreak_mbufs"
+    ],
+    "rollback_errors": []
+  }
+}

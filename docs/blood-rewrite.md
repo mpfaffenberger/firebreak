@@ -1516,11 +1516,62 @@ Known scope differences for the ring buffer slice:
   `--serve`/`--otlp-endpoint` exporters and the `xdp-replay`/`xdp-adapter`
   CLI wiring that consumes the ring view stay Python-only for now
 
+## Phase 4q - `firebreak dpdk-exec` DPDK bring-up executor (done)
+
+Ported the DPDK bring-up executor, rollback/teardown session and the
+`firebreak dpdk-exec` CLI to `blood/dpdkexec.blood` and
+`blood/dpdkexec_tests.blood`:
+
+- `DpdkExecError` / `new_dpdk_runtime_error` with the DPDK errno name table,
+  `dpx_exec_error`, and `<operation> failed: <ERRNO> (-<value>)[: detail]`
+  messages
+- `SimulatedDpdkRuntime`: in-process ethdev model with capability masks
+  (RX/TX offloads, RSS hash flags), ordered `events` log, `fail_on` fault
+  injection, mempool sizing/duplicate checks, port configure (queue counts,
+  offload/RSS caps, 40-byte RSS key hex parsing), MTU 68-9600, RX/TX queue
+  setup (queue range, power-of-two descriptors, mempool presence, TX
+  offloads), start/stop, promiscuous, close and mempool free
+- `DpdkInitSession` tracking calls, pools, ports, queues, RSS/promiscuous
+  ports, rollback errors and idempotent close; `execute_dpdk_plan` runs the
+  `dpdk-plan` steps against the runtime and rolls back on failure
+  (`dpx_session_rollback` records cleanup errors in `rollback_errors`)
+- `format_dpdk_exec_lines` and `render_dpdk_exec_json` (the `dpdk-plan`
+  document plus the `execution` block)
+- `firebreak dpdk-exec` in `blood/main.blood`: same bring-up flags as
+  `dpdk-plan`, plus `--dry-run`, `--avail-ports N`, repeatable
+  `--fault OP[:ERRNO]` and `--json`; exit 2 on validation errors, exit 1 with
+  `error: ...` and (with `--json`) the failed session document on runtime or
+  teardown failures
+
+Parity verification:
+
+- `blood/parity/make_dpdk_exec_fixtures.py` writes `blood/fixtures/dpdk-exec.*`
+  from the Python oracle; `tests/test_blood_dpdk_exec.py` checks byte-identical
+  (LF-normalized) success text/`--json` stdout, failure JSON stdout and
+  stderr, runtime failure text stderr, flag forms and validation error exit
+  codes and message fragments
+- `blood/dpdkexec_tests.blood` covers runtime validation errors, full default
+  and multi-port RSS/promiscuous execution, rollback after failures, cleanup
+  failure aggregation, idempotent close, renderers and `--fault` parsing
+- `blood check`, `blood test`, `blood lint` and `blood build firebreak.main`
+  pass
+
+Known scope differences for the dpdk-exec slice:
+
+- the `dpdkqueue`-backed burst data plane (`eth_rx_burst` / `eth_tx_burst` /
+  burst state from `firebreak.dpdkqueue`) and the real libdpdk ctypes runtime
+  stay Python-only; the Blood port executes the bring-up slice against the
+  simulated ethdev runtime
+- Python exception type checks (e.g. `ValueError` for non-negative errno
+  codes, malformed `port_conf` dicts) are modelled as typed arguments in
+  Blood; usage/argparse preamble wording differs while exit codes, empty
+  stdout and `error: ...` message bodies match
+
 ## Next Blood slices
 
 1. `scan --engine gpu`, `--serve` / `--otlp-endpoint` exporter modes and the GPU stream path
 2. `live-apply --serve` / `--otlp-endpoint` exporters, `ingest --serve` / `--engine gpu` / threaded pipeline
 3. Executor models and the GPU batch path (`live-apply --engine gpu`, `gpu-parse`, `gpu-classify`, `gpu-bench`, `bench`)
-4. Remaining pump/executor/replay CLIs (`dpdk-exec`, `dpdk-burst`, `dpdk-adapter`, `xdp-adapter`, `xdp-replay`)
+4. Remaining pump/executor/replay CLIs (`dpdk-burst`, `dpdk-adapter`, `xdp-adapter`, `xdp-replay`)
 
 Until parity is reached the Python tests and benchmarks remain the source of truth for the README.

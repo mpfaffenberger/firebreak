@@ -1,0 +1,1 @@
+error: rte_eth_dev_count_avail failed: ENODEV (-19): reported 2 port(s), plan needs 4
