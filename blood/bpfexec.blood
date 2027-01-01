@@ -1,0 +1,318 @@
+namespace firebreak
+
+/// Raised when a BPF load description or dry-run cannot be produced.
+pub struct BpfExecError {
+    pub msg: str,
+}
+
+/// One planned `bpf()` syscall in the load sequence.
+pub struct BpfExecSyscall {
+    pub command: u64,
+    pub name: str,
+    pub length: u64,
+    pub result: str,
+}
+
+/// Dry-run description of the three `bpf()` calls an XDP load performs.
+pub struct BpfExecDoc {
+    pub ifindex: u64,
+    pub map_name: str,
+    pub map_type: u64,
+    pub map_type_name: str,
+    pub map_slots: u64,
+    pub slot_mask: u64,
+    pub key_size: u64,
+    pub value_size: u64,
+    pub map_attr_size: u64,
+    pub prog_name: str,
+    pub prog_type: u64,
+    pub prog_type_name: str,
+    pub insn_count: u64,
+    pub program_size: u64,
+    pub license: str,
+    pub license_size: u64,
+    pub prog_attr_size: u64,
+    pub target_ifindex: u64,
+    pub attach_type: u64,
+    pub attach_type_name: str,
+    pub link_attr_size: u64,
+    pub insns_size: u64,
+    pub fd_flow: Vec<str>,
+    pub syscalls: Vec<BpfExecSyscall>,
+}
+
+priv fn bpfexec_attach_type_name(attach_type: u64) -> str {
+    if attach_type == BPF_XDP {
+        "BPF_XDP"
+    } else {
+        "UNKNOWN(${attach_type})"
+    }
+}
+
+/// Plan the `bpf()` calls of an XDP load without executing them (`--dry-run`).
+pub fn describe_bpf_load(
+    plan: BpfXdpLoadPlan,
+    program: [u8],
+) -> BpfExecDoc fails { BpfExecError } {
+    if program.len() != plan.program_size {
+        fail BpfExecError {
+            msg: "program is ${program.len()} bytes but the plan expects ${plan.program_size} bytes (${plan.insn_count} instructions)",
+        }
+    }
+    let map_attr: BpfMapCreateAttr = bpf_plan_map_create_attr(plan)
+    let map_name: str = map_attr.map_name.clone()
+    let map_type: u64 = map_attr.map_type
+    let map_slots: u64 = map_attr.max_entries
+    let key_size: u64 = map_attr.key_size
+    let value_size: u64 = map_attr.value_size
+    let prog_attr: BpfProgLoadAttr = bpf_plan_prog_load_attr(plan)
+    let prog_name: str = prog_attr.prog_name.clone()
+    let prog_type: u64 = prog_attr.prog_type
+    let insn_count: u64 = prog_attr.insn_cnt
+    let link_attr: BpfLinkCreateAttr = bpf_plan_link_create_attr(plan, 0u64) catch {
+        BpfAbiError { msg } => fail BpfExecError { msg: msg },
+    }
+    let target_ifindex: u64 = link_attr.target_ifindex
+    let attach_type: u64 = link_attr.attach_type
+    let map_payload: Vec<u8> = bpf_pack_map_create(map_attr) catch {
+        BpfAbiError { msg } => fail BpfExecError { msg: msg },
+    }
+    let prog_payload: Vec<u8> = bpf_pack_prog_load(prog_attr) catch {
+        BpfAbiError { msg } => fail BpfExecError { msg: msg },
+    }
+    let link_payload: Vec<u8> = bpf_pack_link_create(link_attr) catch {
+        BpfAbiError { msg } => fail BpfExecError { msg: msg },
+    }
+    let map_call: BpfSyscallCall = bpf_syscall_call(BPF_MAP_CREATE, std.Vec.view_of(map_payload)) catch {
+        BpfAbiError { msg } => fail BpfExecError { msg: msg },
+    }
+    let prog_call: BpfSyscallCall = bpf_syscall_call(BPF_PROG_LOAD, std.Vec.view_of(prog_payload)) catch {
+        BpfAbiError { msg } => fail BpfExecError { msg: msg },
+    }
+    let link_call: BpfSyscallCall = bpf_syscall_call(BPF_LINK_CREATE, std.Vec.view_of(link_payload)) catch {
+        BpfAbiError { msg } => fail BpfExecError { msg: msg },
+    }
+    let syscalls: Vec<BpfExecSyscall> = []
+    syscalls.push(BpfExecSyscall {
+        command: map_call.command,
+        name: map_call.name.clone(),
+        length: map_call.payload.len(),
+        result: "map_fd",
+    })
+    syscalls.push(BpfExecSyscall {
+        command: prog_call.command,
+        name: prog_call.name.clone(),
+        length: prog_call.payload.len(),
+        result: "prog_fd",
+    })
+    syscalls.push(BpfExecSyscall {
+        command: link_call.command,
+        name: link_call.name.clone(),
+        length: link_call.payload.len(),
+        result: "link_fd",
+    })
+    let fd_flow: Vec<str> = []
+    fd_flow.push("BPF_MAP_CREATE -> map_fd")
+    fd_flow.push("BPF_PROG_LOAD(insns, license) -> prog_fd")
+    fd_flow.push("BPF_LINK_CREATE(prog_fd, ifindex) -> link_fd")
+    let license_size: u64 = plan.license.len() + 1u64
+    BpfExecDoc {
+        ifindex: plan.ifindex,
+        map_name: map_name,
+        map_type: map_type,
+        map_type_name: bpf_map_type_name(map_type),
+        map_slots: map_slots,
+        slot_mask: bpf_plan_slot_mask(plan),
+        key_size: key_size,
+        value_size: value_size,
+        map_attr_size: map_payload.len(),
+        prog_name: prog_name,
+        prog_type: prog_type,
+        prog_type_name: bpf_prog_type_name(prog_type),
+        insn_count: insn_count,
+        program_size: plan.program_size,
+        license: plan.license.clone(),
+        license_size: license_size,
+        prog_attr_size: prog_payload.len(),
+        target_ifindex: target_ifindex,
+        attach_type: attach_type,
+        attach_type_name: bpfexec_attach_type_name(attach_type),
+        link_attr_size: link_payload.len(),
+        insns_size: plan.insn_count * BPF_INSN_SIZE,
+        fd_flow: fd_flow,
+        syscalls: syscalls,
+    }
+}
+
+/// Human-readable dry-run description matching Python's `format_bpf_exec_lines`.
+pub fn format_bpf_exec_lines(doc: BpfExecDoc) -> str {
+    let lines: Vec<str> = []
+    let l1 = "BPF exec (dry run): ifindex "
+    l1.push_u64(doc.ifindex)
+    l1.push(", map slots ")
+    l1.push_u64(doc.map_slots)
+    l1.push(" (slot mask 0x")
+    std.text.push_hex_u64(mut l1, doc.slot_mask, 1u64)
+    l1.push("), key size ")
+    l1.push_u64(doc.key_size)
+    l1.push(", value size ")
+    l1.push_u64(doc.value_size)
+    lines.push(l1)
+    let l2 = "Map: "
+    l2.push(doc.map_name)
+    l2.push(", type ")
+    l2.push(doc.map_type_name)
+    l2.push(" (")
+    l2.push_u64(doc.map_type)
+    l2.push("), max entries ")
+    l2.push_u64(doc.map_slots)
+    l2.push(", bpf_attr ")
+    l2.push_u64(doc.map_attr_size)
+    l2.push(" bytes")
+    lines.push(l2)
+    let l3 = "Program: "
+    l3.push(doc.prog_name)
+    l3.push(", type ")
+    l3.push(doc.prog_type_name)
+    l3.push(" (")
+    l3.push_u64(doc.prog_type)
+    l3.push("), ")
+    l3.push_u64(doc.insn_count)
+    l3.push(" instructions (")
+    l3.push_u64(doc.program_size)
+    l3.push(" bytes), license ")
+    l3.push(doc.license)
+    l3.push(", bpf_attr ")
+    l3.push_u64(doc.prog_attr_size)
+    l3.push(" bytes")
+    lines.push(l3)
+    let l4 = "Link: ifindex "
+    l4.push_u64(doc.target_ifindex)
+    l4.push(", attach type ")
+    l4.push(doc.attach_type_name)
+    l4.push(" (")
+    l4.push_u64(doc.attach_type)
+    l4.push("), bpf_attr ")
+    l4.push_u64(doc.link_attr_size)
+    l4.push(" bytes")
+    lines.push(l4)
+    let l5 = "Buffers: instructions "
+    l5.push_u64(doc.insns_size)
+    l5.push(" bytes, license ")
+    l5.push_u64(doc.license_size)
+    l5.push(" bytes (NUL-terminated)")
+    lines.push(l5)
+    lines.push("Syscalls:")
+    for i in 0..doc.syscalls.len() {
+        let call = "  "
+        call.push_u64(i + 1u64)
+        call.push(". ")
+        call.push(doc.syscalls[i].name.clone())
+        call.push(" (")
+        call.push_u64(doc.syscalls[i].command)
+        call.push("): ")
+        call.push_u64(doc.syscalls[i].length)
+        call.push(" bytes -> ")
+        call.push(doc.syscalls[i].result.clone())
+        lines.push(call)
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn bpfexec_kv_u64(
+    mut out: std.bytes.Bytes,
+    indent: u64,
+    key: str,
+    value: u64,
+    comma: bool,
+) {
+    push_spaces(mut out, indent)
+    out.push_byte(34u8)
+    out.push_str(key)
+    out.push_str("\": ")
+    out.push_u64(value)
+    if comma {
+        out.push_byte(44u8)
+    }
+    out.push_byte(10u8)
+}
+
+priv fn bpfexec_kv_str(
+    mut out: std.bytes.Bytes,
+    indent: u64,
+    key: str,
+    value: str,
+    comma: bool,
+) {
+    push_spaces(mut out, indent)
+    out.push_byte(34u8)
+    out.push_str(key)
+    out.push_str("\": ")
+    push_json_string(mut out, value)
+    if comma {
+        out.push_byte(44u8)
+    }
+    out.push_byte(10u8)
+}
+
+/// `json.dumps(document, indent=2)`-compatible rendering of the dry-run document.
+pub fn render_bpf_exec_json(doc: BpfExecDoc) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n")
+    bpfexec_kv_u64(mut out, 2u64, "ifindex", doc.ifindex, true)
+    out.push_str("  \"map\": {\n")
+    bpfexec_kv_str(mut out, 4u64, "name", doc.map_name, true)
+    bpfexec_kv_u64(mut out, 4u64, "type", doc.map_type, true)
+    bpfexec_kv_str(mut out, 4u64, "type_name", doc.map_type_name, true)
+    bpfexec_kv_u64(mut out, 4u64, "slots", doc.map_slots, true)
+    bpfexec_kv_u64(mut out, 4u64, "slot_mask", doc.slot_mask, true)
+    bpfexec_kv_u64(mut out, 4u64, "key_size", doc.key_size, true)
+    bpfexec_kv_u64(mut out, 4u64, "value_size", doc.value_size, true)
+    bpfexec_kv_u64(mut out, 4u64, "attr_size", doc.map_attr_size, false)
+    out.push_str("  },\n")
+    out.push_str("  \"program\": {\n")
+    bpfexec_kv_str(mut out, 4u64, "name", doc.prog_name, true)
+    bpfexec_kv_u64(mut out, 4u64, "type", doc.prog_type, true)
+    bpfexec_kv_str(mut out, 4u64, "type_name", doc.prog_type_name, true)
+    bpfexec_kv_u64(mut out, 4u64, "insn_count", doc.insn_count, true)
+    bpfexec_kv_u64(mut out, 4u64, "program_size", doc.program_size, true)
+    bpfexec_kv_str(mut out, 4u64, "license", doc.license, true)
+    bpfexec_kv_u64(mut out, 4u64, "license_size", doc.license_size, true)
+    bpfexec_kv_u64(mut out, 4u64, "attr_size", doc.prog_attr_size, false)
+    out.push_str("  },\n")
+    out.push_str("  \"link\": {\n")
+    bpfexec_kv_u64(mut out, 4u64, "target_ifindex", doc.target_ifindex, true)
+    bpfexec_kv_u64(mut out, 4u64, "attach_type", doc.attach_type, true)
+    bpfexec_kv_str(mut out, 4u64, "attach_type_name", doc.attach_type_name, true)
+    bpfexec_kv_u64(mut out, 4u64, "attr_size", doc.link_attr_size, false)
+    out.push_str("  },\n")
+    out.push_str("  \"buffers\": {\n")
+    bpfexec_kv_u64(mut out, 4u64, "insns_size", doc.insns_size, true)
+    bpfexec_kv_u64(mut out, 4u64, "license_size", doc.license_size, false)
+    out.push_str("  },\n")
+    out.push_str("  \"fd_flow\": [\n")
+    for i in 0..doc.fd_flow.len() {
+        push_spaces(mut out, 4u64)
+        push_json_string(mut out, doc.fd_flow[i].clone())
+        if i + 1u64 < doc.fd_flow.len() {
+            out.push_byte(44u8)
+        }
+        out.push_byte(10u8)
+    }
+    out.push_str("  ],\n")
+    out.push_str("  \"syscalls\": [\n")
+    for i in 0..doc.syscalls.len() {
+        out.push_str("    {\n")
+        bpfexec_kv_u64(mut out, 6u64, "command", doc.syscalls[i].command, true)
+        bpfexec_kv_str(mut out, 6u64, "name", doc.syscalls[i].name.clone(), true)
+        bpfexec_kv_u64(mut out, 6u64, "length", doc.syscalls[i].length, true)
+        bpfexec_kv_str(mut out, 6u64, "result", doc.syscalls[i].result.clone(), false)
+        out.push_str("    }")
+        if i + 1u64 < doc.syscalls.len() {
+            out.push_byte(44u8)
+        }
+        out.push_byte(10u8)
+    }
+    out.push_str("  ]\n}")
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}

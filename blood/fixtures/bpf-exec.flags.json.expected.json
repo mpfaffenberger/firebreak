@@ -1,0 +1,58 @@
+{
+  "ifindex": 7,
+  "map": {
+    "name": "mymap",
+    "type": 2,
+    "type_name": "BPF_MAP_TYPE_ARRAY",
+    "slots": 32,
+    "slot_mask": 31,
+    "key_size": 4,
+    "value_size": 24,
+    "attr_size": 72
+  },
+  "program": {
+    "name": "myprog",
+    "type": 6,
+    "type_name": "BPF_PROG_TYPE_XDP",
+    "insn_count": 3,
+    "program_size": 24,
+    "license": "MIT",
+    "license_size": 4,
+    "attr_size": 72
+  },
+  "link": {
+    "target_ifindex": 7,
+    "attach_type": 37,
+    "attach_type_name": "BPF_XDP",
+    "attr_size": 16
+  },
+  "buffers": {
+    "insns_size": 24,
+    "license_size": 4
+  },
+  "fd_flow": [
+    "BPF_MAP_CREATE -> map_fd",
+    "BPF_PROG_LOAD(insns, license) -> prog_fd",
+    "BPF_LINK_CREATE(prog_fd, ifindex) -> link_fd"
+  ],
+  "syscalls": [
+    {
+      "command": 0,
+      "name": "BPF_MAP_CREATE",
+      "length": 72,
+      "result": "map_fd"
+    },
+    {
+      "command": 5,
+      "name": "BPF_PROG_LOAD",
+      "length": 72,
+      "result": "prog_fd"
+    },
+    {
+      "command": 28,
+      "name": "BPF_LINK_CREATE",
+      "length": 16,
+      "result": "link_fd"
+    }
+  ]
+}

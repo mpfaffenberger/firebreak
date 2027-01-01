@@ -1,0 +1,9 @@
+BPF exec (dry run): ifindex 7, map slots 32 (slot mask 0x1f), key size 4, value size 24
+Map: mymap, type BPF_MAP_TYPE_ARRAY (2), max entries 32, bpf_attr 72 bytes
+Program: myprog, type BPF_PROG_TYPE_XDP (6), 3 instructions (24 bytes), license MIT, bpf_attr 72 bytes
+Link: ifindex 7, attach type BPF_XDP (37), bpf_attr 16 bytes
+Buffers: instructions 24 bytes, license 4 bytes (NUL-terminated)
+Syscalls:
+  1. BPF_MAP_CREATE (0): 72 bytes -> map_fd
+  2. BPF_PROG_LOAD (5): 72 bytes -> prog_fd
+  3. BPF_LINK_CREATE (28): 16 bytes -> link_fd

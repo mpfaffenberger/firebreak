@@ -364,6 +364,12 @@ follow-ups.
       `blood/dpdkinit.blood` (EAL argv and validation, mempool sizing,
       offload/RSS flag parse/format, ordered bring-up steps, text/`--json`
       output) with Python differential fixtures and in-memory Blood tests.
+- [x] `firebreak bpf-exec --dry-run` XDP load description in
+      `blood/bpfexec.blood` (`describe_bpf_load`: `bpf_attr` sizes,
+      slot mask, license/instruction buffer sizes, `fd_flow`, ordered
+      `BPF_MAP_CREATE`/`BPF_PROG_LOAD`/`BPF_LINK_CREATE` syscall preview,
+      text/`--json` output) with Python differential fixtures and
+      in-memory Blood tests.
 - [ ] Live-path telemetry exports (`--prometheus`/`--dashboard`/`--otlp-file`/
       `--serve`), `ingest` ingress ring, executor models and the GPU batch path.
 

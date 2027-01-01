@@ -133,6 +133,10 @@ rollback on `BPF_PROG_LOAD`/`BPF_LINK_CREATE` failures, close ordering and
 error reporting, slot bounds/value validation, and the `bpf-exec` CLI
 text/JSON/error paths.
 
+## Blood port (dry run)
+
+The Blood rewrite ports the dry-run description in `blood/bpfexec.blood` (`describe_bpf_load` and the `firebreak bpf-exec --dry-run` text / `--json` renderers); output is byte-identical to the Python CLI on the shared fixtures (`blood/fixtures/bpf-exec.*`). Real and simulated `bpf()` syscall execution (`BpfLoadSession`, `LinuxBpfSyscall`, `SimulatedBpfSyscall`) stays in Python for now; non-dry-run Blood runs exit 2.
+
 ## Out of scope
 
 Real `bpf()` syscalls against a live kernel from the Windows host (there is
