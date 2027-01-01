@@ -406,6 +406,12 @@ follow-ups.
       disassembly, `map_fd_patch` record and optional verifier summary,
       text/`--json` output) with Python differential fixtures and in-memory
       Blood tests; live `bpf()` loading stays Python-only.
+- [x] `firebreak xdp-apply` offline XDP verdict map and fail-closed action shim in
+      `blood/xdpaction.blood` (`XdpVerdictMap`, `VerdictMapSink`,
+      `XdpActionShim`, `run_xdp_actions`, `xdp_action_model_metrics` Prometheus/
+      dashboard/OTLP family, text/`--json` and export CLI) with Python
+      differential fixtures and in-memory Blood tests; sharded map, pump
+      wiring and the GPU engine stay Python-only.
 - [ ] Live-path telemetry exports (`--prometheus`/`--dashboard`/`--otlp-file`/
       `--serve`), `ingest --serve` / `--engine gpu` / threaded pipeline,
       executor models and the GPU batch path.
