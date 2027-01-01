@@ -1,0 +1,17 @@
+DPDK bring-up plan: 1 mempool(s), 1 port(s), 8 steps
+EAL: lcores 0, channels 4, 512 MB socket memory, prefix firebreak, IOVA va
+  argv: firebreak -l 0 -n 4 --socket-mem 512 --file-prefix firebreak --iova-mode va
+Mempool firebreak_mbufs: n=4095, cache=256, data_room=2304, priv=0, socket=0 (~9959040 bytes, elt 2432)
+Port 0: mtu 1500, 1 RX / 1 TX queues, rx desc 64, tx desc 64, promiscuous no, mempool firebreak_mbufs
+  rx offloads: none (0x0)
+  tx offloads: none (0x0)
+  rss: disabled
+Steps:
+  1. rte_eal_init(argc=11, argv=["firebreak", "-l", "0", "-n", "4", "--socket-mem", "512", "--file-prefix", "firebreak", "--iova-mode", "va"])
+  2. rte_eth_dev_count_avail(expected_ports=[0])
+  3. rte_pktmbuf_pool_create(name="firebreak_mbufs", n=4095, cache_size=256, priv_size=0, data_room_size=2304, socket_id=0)
+  4. rte_eth_dev_configure(port_id=0, nb_rx_queue=1, nb_tx_queue=1, port_conf={"rxmode": {"offloads": 0, "offload_names": []}, "txmode": {"offloads": 0, "offload_names": []}})
+  5. rte_eth_dev_set_mtu(port_id=0, mtu=1500)
+  6. rte_eth_rx_queue_setup(port_id=0, queue_id=0, nb_rx_desc=64, socket_id=0, mbuf_pool="firebreak_mbufs")
+  7. rte_eth_tx_queue_setup(port_id=0, queue_id=0, nb_tx_desc=64, socket_id=0, tx_conf={"offloads": 0})
+  8. rte_eth_dev_start(port_id=0)

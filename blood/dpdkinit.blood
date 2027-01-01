@@ -1,0 +1,2548 @@
+namespace firebreak
+
+// DPDK EAL, mempool and port bring-up planner: parity port of
+// firebreak/dpdkinit.py. Plans rte_eal_init, rte_pktmbuf_pool_create,
+// rte_eth_dev_configure and the rest of the ordered bring-up calls without
+// calling DPDK.
+
+/// Raised when a bring-up config, plan or flag list fails validation.
+pub struct DpdkInitError {
+    pub msg: str,
+}
+
+pub const DPINIT_ETHER_MIN_MTU: u64 = 68
+pub const DPINIT_ETHER_MAX_MTU: u64 = 9600
+pub const DPINIT_MBUF_DEFAULT_DATAROOM: u64 = 2176
+pub const DPINIT_PKTMBUF_HEADROOM: u64 = 128
+pub const DPINIT_MBUF_DEFAULT_BUF_SIZE: u64 = 2304
+pub const DPINIT_MBUF_HEADER_SIZE: u64 = 128
+pub const DPINIT_MEMPOOL_NAME_MAX: u64 = 32
+pub const DPINIT_MEMPOOL_CACHE_MAX: u64 = 512
+pub const DPINIT_MIN_RING_DESC: u64 = 64
+pub const DPINIT_MAX_RING_DESC: u64 = 4096
+pub const DPINIT_SOCKET_ID_ANY: i64 = -1
+
+pub const DPINIT_FLAG_SET_RX: u64 = 0
+pub const DPINIT_FLAG_SET_TX: u64 = 1
+pub const DPINIT_FLAG_SET_RSS: u64 = 2
+
+/// One named offload or RSS hash bit.
+pub struct DpdkFlagDef {
+    pub name: str,
+    pub bit: u64,
+}
+
+priv fn dpinit_rx_flag_defs() -> Vec<DpdkFlagDef> {
+    let defs: Vec<DpdkFlagDef> = [
+        DpdkFlagDef { name: "vlan-strip", bit: 1u64 },
+        DpdkFlagDef { name: "ipv4-csum", bit: 2u64 },
+        DpdkFlagDef { name: "udp-csum", bit: 4u64 },
+        DpdkFlagDef { name: "tcp-csum", bit: 8u64 },
+        DpdkFlagDef { name: "tcp-lro", bit: 16u64 },
+        DpdkFlagDef { name: "qinq-strip", bit: 32u64 },
+        DpdkFlagDef { name: "outer-ipv4-csum", bit: 64u64 },
+        DpdkFlagDef { name: "scatter", bit: 128u64 },
+        DpdkFlagDef { name: "timestamp", bit: 256u64 },
+        DpdkFlagDef { name: "keep-crc", bit: 1024u64 },
+        DpdkFlagDef { name: "vlan-filter", bit: 2048u64 },
+        DpdkFlagDef { name: "vlan-extend", bit: 4096u64 },
+        DpdkFlagDef { name: "rss-hash", bit: 8192u64 },
+    ]
+    defs
+}
+
+priv fn dpinit_tx_flag_defs() -> Vec<DpdkFlagDef> {
+    let defs: Vec<DpdkFlagDef> = [
+        DpdkFlagDef { name: "vlan-insert", bit: 1u64 },
+        DpdkFlagDef { name: "ipv4-csum", bit: 2u64 },
+        DpdkFlagDef { name: "udp-csum", bit: 4u64 },
+        DpdkFlagDef { name: "tcp-csum", bit: 8u64 },
+        DpdkFlagDef { name: "sctp-csum", bit: 16u64 },
+        DpdkFlagDef { name: "tcp-tso", bit: 32u64 },
+        DpdkFlagDef { name: "udp-tso", bit: 64u64 },
+        DpdkFlagDef { name: "qinq-insert", bit: 256u64 },
+        DpdkFlagDef { name: "multi-segs", bit: 8192u64 },
+        DpdkFlagDef { name: "mbuf-fast-free", bit: 16384u64 },
+    ]
+    defs
+}
+
+priv fn dpinit_rss_flag_defs() -> Vec<DpdkFlagDef> {
+    let defs: Vec<DpdkFlagDef> = [
+        DpdkFlagDef { name: "ipv4", bit: 4u64 },
+        DpdkFlagDef { name: "frag-ipv4", bit: 8u64 },
+        DpdkFlagDef { name: "tcp-ipv4", bit: 16u64 },
+        DpdkFlagDef { name: "udp-ipv4", bit: 32u64 },
+        DpdkFlagDef { name: "sctp-ipv4", bit: 64u64 },
+        DpdkFlagDef { name: "other-ipv4", bit: 128u64 },
+        DpdkFlagDef { name: "ipv6", bit: 256u64 },
+        DpdkFlagDef { name: "frag-ipv6", bit: 512u64 },
+        DpdkFlagDef { name: "tcp-ipv6", bit: 1024u64 },
+        DpdkFlagDef { name: "udp-ipv6", bit: 2048u64 },
+        DpdkFlagDef { name: "sctp-ipv6", bit: 4096u64 },
+        DpdkFlagDef { name: "other-ipv6", bit: 8192u64 },
+    ]
+    defs
+}
+
+priv fn dpinit_flag_defs(set_id: u64) -> Vec<DpdkFlagDef> {
+    if set_id == DPINIT_FLAG_SET_TX {
+        return dpinit_tx_flag_defs()
+    }
+    if set_id == DPINIT_FLAG_SET_RSS {
+        return dpinit_rss_flag_defs()
+    }
+    dpinit_rx_flag_defs()
+}
+
+/// Known flag names of one flag set in table order.
+pub fn dpdk_offload_flag_names(set_id: u64) -> Vec<str> {
+    let defs: Vec<DpdkFlagDef> = dpinit_flag_defs(set_id)
+    let names: Vec<str> = Vec.with_capacity<str>(defs.len())
+    for i in 0..defs.len() {
+        names.push(defs[i].name.clone())
+    }
+    names
+}
+
+pub fn parse_dpdk_offload_flags(
+    value: str,
+    set_id: u64,
+) -> u64 fails { DpdkInitError } {
+    let text: str = std.text.trim(value)
+    if text.len() == 0u64 || std.text.lower(text) == "none" {
+        return 0u64
+    }
+    let defs: Vec<DpdkFlagDef> = dpinit_flag_defs(set_id)
+    let flags: u64 = 0u64
+    let parts: Vec<str> = std.text.split(text, ",")
+    for i in 0..parts.len() {
+        let raw: str = std.text.trim(parts[i])
+        let token: str = std.text.replace(std.text.lower(raw), "_", "-")
+        if token.len() == 0u64 {
+            fail DpdkInitError { msg: "empty flag in ${py_repr(value)}" }
+        }
+        let bit: u64 = 0u64
+        for j in 0..defs.len() {
+            if token == defs[j].name {
+                bit = defs[j].bit
+            }
+        }
+        if bit == 0u64 {
+            let known: str = std.text.join(dpdk_offload_flag_names(set_id), ", ")
+            fail DpdkInitError {
+                msg: "unknown flag ${py_repr(raw)}; known flags: ${known}",
+            }
+        }
+        flags |= bit
+    }
+    flags
+}
+
+priv fn dpinit_flag_names_for(flags: u64, set_id: u64) -> Vec<str> {
+    let defs: Vec<DpdkFlagDef> = dpinit_flag_defs(set_id)
+    let names: Vec<str> = []
+    for i in 0..defs.len() {
+        if (flags & defs[i].bit) != 0u64 {
+            names.push(defs[i].name.clone())
+        }
+    }
+    names
+}
+
+/// Return the names of `flags` in table order, validating unknown bits.
+pub fn format_dpdk_offload_flags(
+    flags: u64,
+    set_id: u64,
+) -> Vec<str> fails { DpdkInitError } {
+    let defs: Vec<DpdkFlagDef> = dpinit_flag_defs(set_id)
+    let known: u64 = 0u64
+    for i in 0..defs.len() {
+        known |= defs[i].bit
+    }
+    let unknown: u64 = flags & ~known
+    if unknown != 0u64 {
+        fail DpdkInitError { msg: "unknown flag bits ${hex_u64(unknown)}" }
+    }
+    dpinit_flag_names_for(flags, set_id)
+}
+
+priv fn dpinit_check_uint(
+    name: str,
+    value: u64,
+    bits: u64,
+) -> u64 fails { DpdkInitError } {
+    if bits < 64u64 {
+        if value >= (1u64 << bits) {
+            fail DpdkInitError {
+                msg: "${name} must fit in ${bits} bits, got ${value}",
+            }
+        }
+    }
+    value
+}
+
+priv fn dpinit_is_alnum_underscore(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn dpinit_name_valid(value: str) -> bool {
+    if value.len() == 0u64 {
+        return false
+    }
+    for i in 0..value.len() {
+        let b: u8 = value.byte(i)
+        if i == 0u64 {
+            if !dpinit_is_alnum_underscore(b) {
+                return false
+            }
+        } else {
+            if !dpinit_is_alnum_underscore(b) && b != 46u8 && b != 45u8 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn dpinit_check_name(
+    name: str,
+    value: str,
+    max_len: u64,
+) -> str fails { DpdkInitError } {
+    if value.len() == 0u64 {
+        fail DpdkInitError { msg: "${name} must be a non-empty string" }
+    }
+    if value.len() > max_len {
+        fail DpdkInitError {
+            msg: "${name} must be at most ${max_len} characters, got ${value.len()}",
+        }
+    }
+    if !dpinit_name_valid(value) {
+        fail DpdkInitError {
+            msg: "${name} ${py_repr(value)} must start with a letter, digit, or underscore and contain only letters, digits, '_', '.', or '-'",
+        }
+    }
+    value.clone()
+}
+
+priv fn dpinit_check_pow2_range(
+    name: str,
+    value: u64,
+    minimum: u64,
+    maximum: u64,
+) -> u64 fails { DpdkInitError } {
+    dpinit_check_uint(name, value, 16u64)?
+    let bad: bool = value < minimum || value > maximum
+    if bad || (value & (value - 1u64)) != 0u64 {
+        fail DpdkInitError {
+            msg: "${name} must be a power of two between ${minimum} and ${maximum}, got ${value}",
+        }
+    }
+    value
+}
+
+priv fn dpinit_has_whitespace(value: str) -> bool {
+    for i in 0..value.len() {
+        let b: u8 = value.byte(i)
+        if b == 32u8 || (b >= 9u8 && b <= 13u8) || (b >= 28u8 && b <= 31u8) {
+            return true
+        }
+    }
+    false
+}
+
+/// Parse a decimal integer the way Python `int(text)` does for lcores,
+/// returning None when the text is not an integer. Overflowing magnitudes
+/// saturate so bounds checks still report the out-of-bounds message.
+priv fn dpinit_parse_i64_opt(value: str) -> Option<i64> {
+    let text: str = std.text.trim(value)
+    if text.len() == 0u64 {
+        return .None
+    }
+    let negative: bool = false
+    let body: str = text
+    let first: u8 = body.byte(0u64)
+    if first == 45u8 || first == 43u8 {
+        negative = first == 45u8
+        body = body[1u64..body.len()].clone()
+    }
+    if body.len() == 0u64 {
+        return .None
+    }
+    for i in 0..body.len() {
+        if !std.text.is_ascii_digit(body.byte(i)) {
+            return .None
+        }
+    }
+    let magnitude: u64 = std.text.parse_u64(body) catch {
+        std.Malformed { .. } => {
+            return .None
+        },
+        std.Overflow { .. } => {
+            return .Some(9223372036854775807i64)
+        },
+    }
+    if magnitude > 9223372036854775807u64 {
+        if negative && magnitude == 9223372036854775808u64 {
+            return .Some(-9223372036854775807i64 - 1i64)
+        }
+        return .Some(9223372036854775807i64)
+    }
+    let signed: i64 = magnitude.to_i64()
+    if negative {
+        return .Some(-signed)
+    }
+    .Some(signed)
+}
+
+priv fn dpinit_validate_lcores(value: str) -> str fails { DpdkInitError } {
+    let text: str = std.text.trim(value)
+    if text.len() == 0u64 {
+        fail DpdkInitError { msg: "lcores must be a non-empty string" }
+    }
+    let seen: Vec<bool> = Vec.filled<bool>(1024u64, false)
+    let parts: Vec<str> = std.text.split(text, ",")
+    for i in 0..parts.len() {
+        let part: str = std.text.trim(parts[i])
+        if part.len() == 0u64 {
+            fail DpdkInitError {
+                msg: "empty lcores item in ${py_repr(value)}",
+            }
+        }
+        let is_range: bool = std.text.contains(part, "-")
+        if is_range {
+            let bounds: Vec<str> = std.text.split(part, "-")
+            if bounds.len() != 2u64 {
+                fail DpdkInitError {
+                    msg: "invalid lcores range ${py_repr(part)}",
+                }
+            }
+            let start_opt: Option<i64> = dpinit_parse_i64_opt(bounds[0])
+            let end_opt: Option<i64> = dpinit_parse_i64_opt(bounds[1])
+            if start_opt is .None || end_opt is .None {
+                fail DpdkInitError {
+                    msg: "invalid lcores range ${py_repr(part)}",
+                }
+            }
+            let start: i64 = start_opt ?? 0i64
+            let end: i64 = end_opt ?? 0i64
+            if start < 0i64 || end < start || end > 1023i64 {
+                fail DpdkInitError {
+                    msg: "lcores range ${py_repr(part)} out of bounds",
+                }
+            }
+            let cpu: i64 = start
+            while cpu <= end {
+                if seen[cpu.to_u64()] {
+                    fail DpdkInitError {
+                        msg: "lcore ${cpu} is listed twice",
+                    }
+                }
+                seen[cpu.to_u64()] = true
+                cpu += 1i64
+            }
+        } else {
+            let cpu_opt: Option<i64> = dpinit_parse_i64_opt(part)
+            if cpu_opt is .None {
+                fail DpdkInitError { msg: "invalid lcore ${py_repr(part)}" }
+            }
+            let cpu: i64 = cpu_opt ?? 0i64
+            if cpu < 0i64 || cpu > 1023i64 {
+                fail DpdkInitError { msg: "lcore ${cpu} out of bounds" }
+            }
+            if seen[cpu.to_u64()] {
+                fail DpdkInitError { msg: "lcore ${cpu} is listed twice" }
+            }
+            seen[cpu.to_u64()] = true
+        }
+    }
+    text
+}
+
+priv fn dpinit_is_hex(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn dpinit_bdf_valid(value: str) -> bool {
+    if value.len() != 12u64 {
+        return false
+    }
+    let a: str = value
+    if a.byte(4u64) != 58u8 || a.byte(7u64) != 58u8 || a.byte(10u64) != 46u8 {
+        return false
+    }
+    for i in 0..10u64 {
+        if i == 4u64 || i == 7u64 {
+            continue
+        }
+        if !dpinit_is_hex(a.byte(i)) {
+            return false
+        }
+    }
+    let last: u8 = a.byte(11u64)
+    last >= 48u8 && last <= 55u8
+}
+
+priv fn dpinit_validate_bdf(value: str) -> str fails { DpdkInitError } {
+    if !dpinit_bdf_valid(value) {
+        fail DpdkInitError {
+            msg: "PCI device ${py_repr(value)} must look like DDDD:BB:DD.F",
+        }
+    }
+    std.text.lower(value)
+}
+
+priv fn dpinit_validate_devices(
+    name: str,
+    values: Vec<str>,
+) -> Vec<str> fails { DpdkInitError } {
+    let out: Vec<str> = []
+    for i in 0..values.len() {
+        let bdf: str = dpinit_validate_bdf(values[i])?
+        let dup: bool = false
+        for j in 0..out.len() {
+            if out[j] == bdf {
+                dup = true
+            }
+        }
+        if dup {
+            fail DpdkInitError {
+                msg: "duplicate ${name} PCI device ${bdf}",
+            }
+        }
+        out.push(bdf)
+    }
+    out
+}
+
+priv fn dpinit_validate_vdevs(values: Vec<str>) -> Vec<str> fails { DpdkInitError } {
+    let out: Vec<str> = []
+    for i in 0..values.len() {
+        let value: str = values[i]
+        if std.text.trim(value).len() == 0u64 {
+            fail DpdkInitError { msg: "vdev must be a non-empty string" }
+        }
+        if dpinit_has_whitespace(value) {
+            fail DpdkInitError {
+                msg: "vdev ${py_repr(value)} must not contain whitespace",
+            }
+        }
+        let dup: bool = false
+        for j in 0..out.len() {
+            if out[j] == value {
+                dup = true
+            }
+        }
+        if dup {
+            fail DpdkInitError { msg: "duplicate vdev ${py_repr(value)}" }
+        }
+        out.push(value.clone())
+    }
+    out
+}
+
+priv fn dpinit_clone_opt_str(value: Option<str>) -> Option<str> {
+    let out: Option<str> = if value is .Some(v) {
+        .Some(v.clone())
+    } else {
+        .None
+    }
+    out
+}
+
+priv fn dpinit_clone_strs(values: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(values.len())
+    for i in 0..values.len() {
+        out.push(values[i].clone())
+    }
+    out
+}
+
+/// Validated `rte_eal_init` arguments.
+pub struct DpdkEalConfig {
+    pub lcores: str,
+    pub channels: u64,
+    pub memory_mb: u64,
+    pub prefix: str,
+    pub iova_mode: str,
+    pub hugepage_dir: Option<str>,
+    pub allow_devices: Vec<str>,
+    pub block_devices: Vec<str>,
+    pub vdevs: Vec<str>,
+    pub no_huge: bool,
+    pub log_level: Option<str>,
+}
+
+pub fn new_dpdk_eal_config(
+    lcores: str,
+    channels: u64,
+    memory_mb: u64,
+    prefix: str,
+    iova_mode: str,
+    hugepage_dir: Option<str>,
+    allow_devices: Vec<str>,
+    block_devices: Vec<str>,
+    vdevs: Vec<str>,
+    no_huge: bool,
+    log_level: Option<str>,
+) -> DpdkEalConfig fails { DpdkInitError } {
+    let lc: str = dpinit_validate_lcores(lcores)?
+    dpinit_check_uint("channels", channels, 16u64)?
+    if channels < 1u64 || channels > 32u64 {
+        fail DpdkInitError {
+            msg: "channels must be between 1 and 32, got ${channels}",
+        }
+    }
+    dpinit_check_uint("memory_mb", memory_mb, 32u64)?
+    if memory_mb < 1u64 || memory_mb > 1048576u64 {
+        fail DpdkInitError {
+            msg: "memory_mb must be between 1 and 1048576, got ${memory_mb}",
+        }
+    }
+    dpinit_check_name("prefix", prefix, DPINIT_MEMPOOL_NAME_MAX)?
+    if iova_mode != "pa" && iova_mode != "va" {
+        fail DpdkInitError {
+            msg: "iova_mode must be 'pa' or 'va', got ${py_repr(iova_mode)}",
+        }
+    }
+    let huge_out: Option<str> = .None
+    if hugepage_dir is .Some(dir) {
+        if std.text.trim(dir).len() == 0u64 {
+            fail DpdkInitError {
+                msg: "hugepage_dir must be a non-empty string",
+            }
+        }
+        if no_huge {
+            fail DpdkInitError {
+                msg: "hugepage_dir cannot be combined with no_huge",
+            }
+        }
+        huge_out = .Some(dir.clone())
+    }
+    let allow: Vec<str> = dpinit_validate_devices("allow", allow_devices)?
+    let block: Vec<str> = dpinit_validate_devices("block", block_devices)?
+    let overlap: Vec<str> = []
+    for i in 0..allow.len() {
+        for j in 0..block.len() {
+            if allow[i] == block[j] {
+                overlap.push(allow[i].clone())
+            }
+        }
+    }
+    if overlap.len() > 0u64 {
+        overlap.sort()
+        let joined: str = std.text.join(overlap, ", ")
+        fail DpdkInitError {
+            msg: "device cannot be both allowed and blocked: ${joined}",
+        }
+    }
+    let vdev_list: Vec<str> = dpinit_validate_vdevs(vdevs)?
+    let log_out: Option<str> = .None
+    if log_level is .Some(level) {
+        if std.text.trim(level).len() == 0u64 {
+            fail DpdkInitError {
+                msg: "log_level must be a non-empty string",
+            }
+        }
+        if dpinit_has_whitespace(level) {
+            fail DpdkInitError {
+                msg: "log_level ${py_repr(level)} must not contain whitespace",
+            }
+        }
+        log_out = .Some(level.clone())
+    }
+    DpdkEalConfig {
+        lcores: lc.clone(),
+        channels: channels,
+        memory_mb: memory_mb,
+        prefix: prefix.clone(),
+        iova_mode: iova_mode.clone(),
+        hugepage_dir: huge_out,
+        allow_devices: allow,
+        block_devices: block,
+        vdevs: vdev_list,
+        no_huge: no_huge,
+        log_level: log_out,
+    }
+}
+
+/// Default `DpdkEalConfig()` matching the Python dataclass defaults.
+pub fn default_dpdk_eal_config() -> DpdkEalConfig fails { DpdkInitError } {
+    let allow: Vec<str> = []
+    let block: Vec<str> = []
+    let vdevs: Vec<str> = []
+    new_dpdk_eal_config(
+        "0", 4u64, 512u64, "firebreak", "va", .None,
+        allow, block, vdevs, false, .None,
+    )?
+}
+
+pub fn clone_dpdk_eal_config(c: DpdkEalConfig) -> DpdkEalConfig {
+    DpdkEalConfig {
+        lcores: c.lcores.clone(),
+        channels: c.channels,
+        memory_mb: c.memory_mb,
+        prefix: c.prefix.clone(),
+        iova_mode: c.iova_mode.clone(),
+        hugepage_dir: dpinit_clone_opt_str(c.hugepage_dir),
+        allow_devices: dpinit_clone_strs(c.allow_devices),
+        block_devices: dpinit_clone_strs(c.block_devices),
+        vdevs: dpinit_clone_strs(c.vdevs),
+        no_huge: c.no_huge,
+        log_level: dpinit_clone_opt_str(c.log_level),
+    }
+}
+
+/// Render the `rte_eal_init` argv list (including argv[0]).
+pub fn dpdk_eal_argv(eal: DpdkEalConfig) -> Vec<str> {
+    let argv: Vec<str> = []
+    argv.push("firebreak")
+    argv.push("-l")
+    argv.push(eal.lcores.clone())
+    argv.push("-n")
+    let channels_text = ""
+    channels_text.push_u64(eal.channels)
+    argv.push(channels_text)
+    argv.push("--socket-mem")
+    let memory_text = ""
+    memory_text.push_u64(eal.memory_mb)
+    argv.push(memory_text)
+    argv.push("--file-prefix")
+    argv.push(eal.prefix.clone())
+    argv.push("--iova-mode")
+    argv.push(eal.iova_mode.clone())
+    if eal.hugepage_dir is .Some(dir) {
+        argv.push("--huge-dir")
+        argv.push(dir.clone())
+    }
+    for i in 0..eal.allow_devices.len() {
+        argv.push("-a")
+        argv.push(eal.allow_devices[i].clone())
+    }
+    for i in 0..eal.block_devices.len() {
+        argv.push("-b")
+        argv.push(eal.block_devices[i].clone())
+    }
+    for i in 0..eal.vdevs.len() {
+        argv.push("--vdev")
+        argv.push(eal.vdevs[i].clone())
+    }
+    if eal.no_huge {
+        argv.push("--no-huge")
+    }
+    if eal.log_level is .Some(level) {
+        argv.push("--log-level")
+        argv.push(level.clone())
+    }
+    argv
+}
+
+/// Validated `rte_pktmbuf_pool_create` arguments.
+pub struct DpdkMempoolConfig {
+    pub name: str,
+    pub num_mbufs: u64,
+    pub cache_size: u64,
+    pub data_room_size: u64,
+    pub priv_size: u64,
+    pub socket_id: i64,
+}
+
+pub fn new_dpdk_mempool_config(
+    name: str,
+    num_mbufs: u64,
+    cache_size: u64,
+    data_room_size: u64,
+    priv_size: u64,
+    socket_id: i64,
+) -> DpdkMempoolConfig fails { DpdkInitError } {
+    dpinit_check_name("mempool name", name, DPINIT_MEMPOOL_NAME_MAX)?
+    dpinit_check_uint("num_mbufs", num_mbufs, 32u64)?
+    if num_mbufs < 1u64 || num_mbufs > 1000000u64 {
+        fail DpdkInitError {
+            msg: "num_mbufs must be between 1 and 1000000, got ${num_mbufs}",
+        }
+    }
+    dpinit_check_uint("cache_size", cache_size, 16u64)?
+    if cache_size != 0u64 {
+        let bad_cache: bool = cache_size > DPINIT_MEMPOOL_CACHE_MAX
+        if bad_cache || (cache_size & (cache_size - 1u64)) != 0u64 {
+            fail DpdkInitError {
+                msg: "cache_size must be 0 or a power of two up to ${DPINIT_MEMPOOL_CACHE_MAX}, got ${cache_size}",
+            }
+        }
+        if cache_size > num_mbufs {
+            fail DpdkInitError {
+                msg: "cache_size ${cache_size} exceeds num_mbufs ${num_mbufs}",
+            }
+        }
+    }
+    dpinit_check_uint("data_room_size", data_room_size, 32u64)?
+    if data_room_size < DPINIT_MBUF_DEFAULT_BUF_SIZE {
+        fail DpdkInitError {
+            msg: "data_room_size must be at least ${DPINIT_MBUF_DEFAULT_BUF_SIZE} (headroom + data room), got ${data_room_size}",
+        }
+    }
+    if data_room_size > 65536u64 {
+        fail DpdkInitError {
+            msg: "data_room_size must be at most 65536, got ${data_room_size}",
+        }
+    }
+    dpinit_check_uint("priv_size", priv_size, 16u64)?
+    if priv_size > 4096u64 || priv_size % 8u64 != 0u64 {
+        fail DpdkInitError {
+            msg: "priv_size must be a multiple of 8 up to 4096, got ${priv_size}",
+        }
+    }
+    if socket_id < DPINIT_SOCKET_ID_ANY || socket_id > 255i64 {
+        fail DpdkInitError {
+            msg: "socket_id must be -1 (any) or 0..255, got ${socket_id}",
+        }
+    }
+    DpdkMempoolConfig {
+        name: name.clone(),
+        num_mbufs: num_mbufs,
+        cache_size: cache_size,
+        data_room_size: data_room_size,
+        priv_size: priv_size,
+        socket_id: socket_id,
+    }
+}
+
+/// Default `DpdkMempoolConfig()` matching the Python dataclass defaults.
+pub fn default_dpdk_mempool_config() -> DpdkMempoolConfig fails { DpdkInitError } {
+    new_dpdk_mempool_config(
+        "firebreak_mbufs", 4095u64, 256u64, 2304u64, 0u64, 0i64
+    )?
+}
+
+pub fn clone_dpdk_mempool_config(pool: DpdkMempoolConfig) -> DpdkMempoolConfig {
+    DpdkMempoolConfig {
+        name: pool.name.clone(),
+        num_mbufs: pool.num_mbufs,
+        cache_size: pool.cache_size,
+        data_room_size: pool.data_room_size,
+        priv_size: pool.priv_size,
+        socket_id: pool.socket_id,
+    }
+}
+
+priv fn dpinit_elt_size(priv_size: u64, data_room_size: u64) -> u64 {
+    let raw: u64 = DPINIT_MBUF_HEADER_SIZE + priv_size + data_room_size
+    ((raw + 63u64) / 64u64) * 64u64
+}
+
+/// 64-byte-aligned per-mbuf element size.
+pub fn dpdk_mempool_elt_size(pool: DpdkMempoolConfig) -> u64 {
+    dpinit_elt_size(pool.priv_size, pool.data_room_size)
+}
+
+/// Estimated total bytes for the mempool.
+pub fn dpdk_mempool_estimated_bytes(pool: DpdkMempoolConfig) -> u64 {
+    pool.num_mbufs * dpdk_mempool_elt_size(pool)
+}
+
+priv fn dpinit_default_rss_key_vec() -> Vec<u8> {
+    let raw: [u8; 40] = default_rss_key_bytes()
+    let key: Vec<u8> = Vec.with_capacity<u8>(RSS_KEY_LENGTH)
+    for i in 0..RSS_KEY_LENGTH {
+        key.push(raw[i])
+    }
+    key
+}
+
+/// The two on/off features of a port config.
+@derive(Copy)
+pub struct DpdkPortToggles {
+    pub promiscuous: bool,
+    pub rss: bool,
+}
+
+/// Validated ethdev port configuration for `rte_eth_dev_configure`.
+pub struct DpdkPortConfig {
+    pub port_id: u64,
+    pub mtu: u64,
+    pub promiscuous: bool,
+    pub rx_offloads: u64,
+    pub tx_offloads: u64,
+    pub rss: bool,
+    pub rss_hash_flags: u64,
+    pub rss_key: Vec<u8>,
+    pub rx_queues: u64,
+    pub tx_queues: u64,
+    pub rx_desc: u64,
+    pub tx_desc: u64,
+    pub mempool: str,
+    pub socket_id: i64,
+}
+
+pub fn new_dpdk_port_config(
+    port_id: u64,
+    mtu: u64,
+    toggles: DpdkPortToggles,
+    rx_offloads: u64,
+    tx_offloads: u64,
+    rss_hash_flags: u64,
+    rss_key: Vec<u8>,
+    rx_queues: u64,
+    tx_queues: u64,
+    rx_desc: u64,
+    tx_desc: u64,
+    mempool: str,
+    socket_id: i64,
+) -> DpdkPortConfig fails { DpdkInitError } {
+    dpinit_check_uint("port_id", port_id, 8u64)?
+    if port_id >= RTE_MAX_PORTS {
+        fail DpdkInitError {
+            msg: "port_id must be below ${RTE_MAX_PORTS}, got ${port_id}",
+        }
+    }
+    if mtu < DPINIT_ETHER_MIN_MTU || mtu > DPINIT_ETHER_MAX_MTU {
+        fail DpdkInitError {
+            msg: "mtu must be between ${DPINIT_ETHER_MIN_MTU} and ${DPINIT_ETHER_MAX_MTU}, got ${mtu}",
+        }
+    }
+    format_dpdk_offload_flags(rx_offloads, DPINIT_FLAG_SET_RX)?
+    format_dpdk_offload_flags(tx_offloads, DPINIT_FLAG_SET_TX)?
+    let rss_defs: Vec<DpdkFlagDef> = dpinit_flag_defs(DPINIT_FLAG_SET_RSS)
+    let known_rss: u64 = 0u64
+    for i in 0..rss_defs.len() {
+        known_rss |= rss_defs[i].bit
+    }
+    let unknown_rss: u64 = rss_hash_flags & ~known_rss
+    if unknown_rss != 0u64 {
+        fail DpdkInitError {
+            msg: "unknown rss_hash_flags bits ${hex_u64(unknown_rss)}",
+        }
+    }
+    let promiscuous: bool = toggles.promiscuous
+    let rss: bool = toggles.rss
+    if rss {
+        if rss_key.len() != RSS_KEY_LENGTH {
+            fail DpdkInitError {
+                msg: "rss_key must be ${RSS_KEY_LENGTH} bytes, got ${rss_key.len()}",
+            }
+        }
+        if rss_hash_flags == 0u64 {
+            fail DpdkInitError { msg: "rss requires rss_hash_flags" }
+        }
+    } else {
+        if rss_hash_flags != 0u64 {
+            fail DpdkInitError {
+                msg: "rss_hash_flags requires rss to be enabled",
+            }
+        }
+    }
+    dpinit_check_uint("rx_queues", rx_queues, 16u64)?
+    if rx_queues < 1u64 || rx_queues > RTE_MAX_QUEUES {
+        fail DpdkInitError {
+            msg: "rx_queues must be between 1 and ${RTE_MAX_QUEUES}, got ${rx_queues}",
+        }
+    }
+    dpinit_check_uint("tx_queues", tx_queues, 16u64)?
+    if tx_queues < 1u64 || tx_queues > RTE_MAX_QUEUES {
+        fail DpdkInitError {
+            msg: "tx_queues must be between 1 and ${RTE_MAX_QUEUES}, got ${tx_queues}",
+        }
+    }
+    dpinit_check_pow2_range(
+        "rx_desc", rx_desc, DPINIT_MIN_RING_DESC, DPINIT_MAX_RING_DESC
+    )?
+    dpinit_check_pow2_range(
+        "tx_desc", tx_desc, DPINIT_MIN_RING_DESC, DPINIT_MAX_RING_DESC
+    )?
+    dpinit_check_name("mempool", mempool, DPINIT_MEMPOOL_NAME_MAX)?
+    if socket_id < DPINIT_SOCKET_ID_ANY || socket_id > 255i64 {
+        fail DpdkInitError {
+            msg: "socket_id must be -1 (any) or 0..255, got ${socket_id}",
+        }
+    }
+    let key: Vec<u8> = Vec.with_capacity<u8>(rss_key.len())
+    for i in 0..rss_key.len() {
+        key.push(rss_key[i])
+    }
+    DpdkPortConfig {
+        port_id: port_id,
+        mtu: mtu,
+        promiscuous: promiscuous,
+        rx_offloads: rx_offloads,
+        tx_offloads: tx_offloads,
+        rss: rss,
+        rss_hash_flags: rss_hash_flags,
+        rss_key: key,
+        rx_queues: rx_queues,
+        tx_queues: tx_queues,
+        rx_desc: rx_desc,
+        tx_desc: tx_desc,
+        mempool: mempool.clone(),
+        socket_id: socket_id,
+    }
+}
+
+/// Default `DpdkPortConfig()` matching the Python dataclass defaults.
+pub fn default_dpdk_port_config() -> DpdkPortConfig fails { DpdkInitError } {
+    let toggles = DpdkPortToggles { promiscuous: false, rss: false }
+    new_dpdk_port_config(
+        0u64, 1500u64, toggles, 0u64, 0u64, 0u64,
+        dpinit_default_rss_key_vec(), 1u64, 1u64, 64u64, 64u64,
+        "firebreak_mbufs", 0i64,
+    )?
+}
+
+pub fn clone_dpdk_port_config(port: DpdkPortConfig) -> DpdkPortConfig {
+    let key: Vec<u8> = Vec.with_capacity<u8>(port.rss_key.len())
+    for i in 0..port.rss_key.len() {
+        key.push(port.rss_key[i])
+    }
+    DpdkPortConfig {
+        port_id: port.port_id,
+        mtu: port.mtu,
+        promiscuous: port.promiscuous,
+        rx_offloads: port.rx_offloads,
+        tx_offloads: port.tx_offloads,
+        rss: port.rss,
+        rss_hash_flags: port.rss_hash_flags,
+        rss_key: key,
+        rx_queues: port.rx_queues,
+        tx_queues: port.tx_queues,
+        rx_desc: port.rx_desc,
+        tx_desc: port.tx_desc,
+        mempool: port.mempool.clone(),
+        socket_id: port.socket_id,
+    }
+}
+
+/// Port RX offload names in table order.
+pub fn dpdk_port_rx_offload_names(port: DpdkPortConfig) -> Vec<str> {
+    dpinit_flag_names_for(port.rx_offloads, DPINIT_FLAG_SET_RX)
+}
+
+/// Port TX offload names in table order.
+pub fn dpdk_port_tx_offload_names(port: DpdkPortConfig) -> Vec<str> {
+    dpinit_flag_names_for(port.tx_offloads, DPINIT_FLAG_SET_TX)
+}
+
+/// Port RSS hash names in table order.
+pub fn dpdk_port_rss_hash_names(port: DpdkPortConfig) -> Vec<str> {
+    dpinit_flag_names_for(port.rss_hash_flags, DPINIT_FLAG_SET_RSS)
+}
+
+/// Lowercase hex of the port's RSS key.
+pub fn dpdk_port_rss_key_hex(port: DpdkPortConfig) -> str {
+    std.enc.hex_str(std.Vec.view_of(port.rss_key))
+}
+
+/// Which ordered bring-up call a step plans.
+@derive(Copy, Eq)
+pub enum DpdkBringupStepKind {
+    EalInit,
+    CountAvail,
+    PoolCreate,
+    DevConfigure,
+    SetMtu,
+    RxQueueSetup,
+    TxQueueSetup,
+    DevStart,
+    PromiscuousEnable,
+}
+
+/// One ordered bring-up call a DPDK adapter must issue. The argument
+/// fields carry the values rendered for this step's kind.
+pub struct DpdkBringupStep {
+    pub kind: DpdkBringupStepKind,
+    pub function: str,
+    pub description: str,
+    pub argc: u64,
+    pub argv: Vec<str>,
+    pub expected_ports: Vec<u64>,
+    pub name: str,
+    pub num_mbufs: u64,
+    pub cache_size: u64,
+    pub priv_size: u64,
+    pub data_room_size: u64,
+    pub socket_id: i64,
+    pub estimated_bytes: u64,
+    pub port_id: u64,
+    pub rx_queues: u64,
+    pub tx_queues: u64,
+    pub rx_offloads: u64,
+    pub tx_offloads: u64,
+    pub rss: bool,
+    pub rss_hash_flags: u64,
+    pub rss_key_hex: str,
+    pub rss_key_len: u64,
+    pub mtu: u64,
+    pub queue_id: u64,
+    pub nb_desc: u64,
+}
+
+priv fn dpinit_blank_step(
+    kind: DpdkBringupStepKind,
+    function: str,
+    description: str,
+) -> DpdkBringupStep {
+    let argv: Vec<str> = []
+    let expected: Vec<u64> = []
+    DpdkBringupStep {
+        kind: kind,
+        function: function.clone(),
+        description: description.clone(),
+        argc: 0u64,
+        argv: argv,
+        expected_ports: expected,
+        name: "",
+        num_mbufs: 0u64,
+        cache_size: 0u64,
+        priv_size: 0u64,
+        data_room_size: 0u64,
+        socket_id: 0i64,
+        estimated_bytes: 0u64,
+        port_id: 0u64,
+        rx_queues: 0u64,
+        tx_queues: 0u64,
+        rx_offloads: 0u64,
+        tx_offloads: 0u64,
+        rss: false,
+        rss_hash_flags: 0u64,
+        rss_key_hex: "",
+        rss_key_len: 0u64,
+        mtu: 0u64,
+        queue_id: 0u64,
+        nb_desc: 0u64,
+    }
+}
+
+/// Validated EAL, mempool and port bring-up plan.
+pub struct DpdkInitPlan {
+    pub eal: DpdkEalConfig,
+    pub mempools: Vec<DpdkMempoolConfig>,
+    pub ports: Vec<DpdkPortConfig>,
+}
+
+pub fn new_dpdk_init_plan(
+    eal: Option<DpdkEalConfig>,
+    mempools: Option<Vec<DpdkMempoolConfig>>,
+    ports: Option<Vec<DpdkPortConfig>>,
+) -> DpdkInitPlan fails { DpdkInitError } {
+    let eal_cfg: DpdkEalConfig = default_dpdk_eal_config()?
+    if eal is .Some(cfg) {
+        eal_cfg = clone_dpdk_eal_config(cfg)
+    }
+    let pool_list: Vec<DpdkMempoolConfig> = []
+    if mempools is .Some(list) {
+        pool_list = list.clone()
+    } else {
+        pool_list.push(default_dpdk_mempool_config()?)
+    }
+    if pool_list.len() == 0u64 {
+        fail DpdkInitError { msg: "at least one mempool is required" }
+    }
+    let port_list: Vec<DpdkPortConfig> = []
+    if ports is .Some(list) {
+        port_list = list.clone()
+    } else {
+        port_list.push(default_dpdk_port_config()?)
+    }
+    if port_list.len() == 0u64 {
+        fail DpdkInitError { msg: "at least one port is required" }
+    }
+    let names: Vec<str> = Vec.with_capacity<str>(pool_list.len())
+    for i in 0..pool_list.len() {
+        let pname: str = pool_list[i].name.clone()
+        let dup: bool = false
+        for j in 0..names.len() {
+            if names[j] == pname {
+                dup = true
+            }
+        }
+        if dup {
+            fail DpdkInitError {
+                msg: "duplicate mempool name ${py_repr(pname)}",
+            }
+        }
+        names.push(pname)
+    }
+    let port_ids: Vec<u64> = Vec.with_capacity<u64>(port_list.len())
+    for i in 0..port_list.len() {
+        let pid: u64 = port_list[i].port_id
+        let dup: bool = false
+        for j in 0..port_ids.len() {
+            if port_ids[j] == pid {
+                dup = true
+            }
+        }
+        if dup {
+            fail DpdkInitError { msg: "duplicate port_id ${pid}" }
+        }
+        port_ids.push(pid)
+        let mp: str = port_list[i].mempool.clone()
+        let found: bool = false
+        for k in 0..names.len() {
+            if names[k] == mp {
+                found = true
+            }
+        }
+        if !found {
+            fail DpdkInitError {
+                msg: "port ${pid} references unknown mempool ${py_repr(mp)}",
+            }
+        }
+    }
+    DpdkInitPlan {
+        eal: eal_cfg,
+        mempools: pool_list,
+        ports: port_list,
+    }
+}
+
+pub fn clone_dpdk_init_plan(plan: DpdkInitPlan) -> DpdkInitPlan fails { DpdkInitError } {
+    let pools: Vec<DpdkMempoolConfig> = Vec.with_capacity<DpdkMempoolConfig>(plan.mempools.len())
+    for i in 0..plan.mempools.len() {
+        pools.push(new_dpdk_mempool_config(
+            plan.mempools[i].name.clone(),
+            plan.mempools[i].num_mbufs,
+            plan.mempools[i].cache_size,
+            plan.mempools[i].data_room_size,
+            plan.mempools[i].priv_size,
+            plan.mempools[i].socket_id,
+        )?)
+    }
+    let ports: Vec<DpdkPortConfig> = Vec.with_capacity<DpdkPortConfig>(plan.ports.len())
+    for i in 0..plan.ports.len() {
+        let key: Vec<u8> = Vec.with_capacity<u8>(plan.ports[i].rss_key.len())
+        for j in 0..plan.ports[i].rss_key.len() {
+            key.push(plan.ports[i].rss_key[j])
+        }
+        let toggles = DpdkPortToggles {
+            promiscuous: plan.ports[i].promiscuous,
+            rss: plan.ports[i].rss,
+        }
+        ports.push(new_dpdk_port_config(
+            plan.ports[i].port_id,
+            plan.ports[i].mtu,
+            toggles,
+            plan.ports[i].rx_offloads,
+            plan.ports[i].tx_offloads,
+            plan.ports[i].rss_hash_flags,
+            key,
+            plan.ports[i].rx_queues,
+            plan.ports[i].tx_queues,
+            plan.ports[i].rx_desc,
+            plan.ports[i].tx_desc,
+            plan.ports[i].mempool.clone(),
+            plan.ports[i].socket_id,
+        )?)
+    }
+    let eal_copy: DpdkEalConfig = clone_dpdk_eal_config(plan.eal)
+    DpdkInitPlan { eal: eal_copy, mempools: pools, ports: ports }
+}
+
+/// Return the ordered bring-up calls for `plan`.
+pub fn dpdk_init_plan_steps(plan: DpdkInitPlan) -> Vec<DpdkBringupStep> {
+    let steps: Vec<DpdkBringupStep> = []
+    let argv: Vec<str> = dpdk_eal_argv(plan.eal)
+    let argc: u64 = argv.len()
+    let eal_desc = "initialize EAL ("
+    eal_desc.push_u64(argc)
+    eal_desc.push(" args) on lcores ")
+    eal_desc.push(plan.eal.lcores)
+    let eal_step = dpinit_blank_step(
+        DpdkBringupStepKind.EalInit, "rte_eal_init", eal_desc
+    )
+    eal_step.argc = argc
+    eal_step.argv = argv
+    steps.push(eal_step)
+    let expected: Vec<u64> = Vec.with_capacity<u64>(plan.ports.len())
+    for i in 0..plan.ports.len() {
+        expected.push(plan.ports[i].port_id)
+    }
+    let avail_step = dpinit_blank_step(
+        DpdkBringupStepKind.CountAvail,
+        "rte_eth_dev_count_avail",
+        "verify the requested ports are probed",
+    )
+    avail_step.expected_ports = expected
+    steps.push(avail_step)
+    for i in 0..plan.mempools.len() {
+        let pname: str = plan.mempools[i].name.clone()
+        let n: u64 = plan.mempools[i].num_mbufs
+        let cache: u64 = plan.mempools[i].cache_size
+        let priv_size: u64 = plan.mempools[i].priv_size
+        let data_room: u64 = plan.mempools[i].data_room_size
+        let socket: i64 = plan.mempools[i].socket_id
+        let elt: u64 = dpinit_elt_size(priv_size, data_room)
+        let est: u64 = n * elt
+        let desc = "create mempool "
+        desc.push(pname)
+        desc.push(" (~")
+        desc.push_u64(est)
+        desc.push(" bytes)")
+        let step = dpinit_blank_step(
+            DpdkBringupStepKind.PoolCreate, "rte_pktmbuf_pool_create", desc
+        )
+        step.name = pname
+        step.num_mbufs = n
+        step.cache_size = cache
+        step.priv_size = priv_size
+        step.data_room_size = data_room
+        step.socket_id = socket
+        step.estimated_bytes = est
+        steps.push(step)
+    }
+    for i in 0..plan.ports.len() {
+        let pid: u64 = plan.ports[i].port_id
+        let rx_queues: u64 = plan.ports[i].rx_queues
+        let tx_queues: u64 = plan.ports[i].tx_queues
+        let rx_offloads: u64 = plan.ports[i].rx_offloads
+        let tx_offloads: u64 = plan.ports[i].tx_offloads
+        let rss: bool = plan.ports[i].rss
+        let rss_hash_flags: u64 = plan.ports[i].rss_hash_flags
+        let rss_key_hex: str = std.enc.hex_str(std.Vec.view_of(plan.ports[i].rss_key))
+        let rss_key_len: u64 = plan.ports[i].rss_key.len()
+        let mtu: u64 = plan.ports[i].mtu
+        let mempool: str = plan.ports[i].mempool.clone()
+        let rx_desc: u64 = plan.ports[i].rx_desc
+        let tx_desc: u64 = plan.ports[i].tx_desc
+        let socket: i64 = plan.ports[i].socket_id
+        let promisc: bool = plan.ports[i].promiscuous
+        let conf_desc = "configure port "
+        conf_desc.push_u64(pid)
+        conf_desc.push(" with ")
+        conf_desc.push_u64(rx_queues)
+        conf_desc.push(" RX and ")
+        conf_desc.push_u64(tx_queues)
+        conf_desc.push(" TX queues")
+        let conf = dpinit_blank_step(
+            DpdkBringupStepKind.DevConfigure, "rte_eth_dev_configure", conf_desc
+        )
+        conf.port_id = pid
+        conf.rx_queues = rx_queues
+        conf.tx_queues = tx_queues
+        conf.rx_offloads = rx_offloads
+        conf.tx_offloads = tx_offloads
+        conf.rss = rss
+        conf.rss_hash_flags = rss_hash_flags
+        conf.rss_key_hex = rss_key_hex
+        conf.rss_key_len = rss_key_len
+        steps.push(conf)
+        let mtu_desc = "set port "
+        mtu_desc.push_u64(pid)
+        mtu_desc.push(" MTU to ")
+        mtu_desc.push_u64(mtu)
+        let mtu_step = dpinit_blank_step(
+            DpdkBringupStepKind.SetMtu, "rte_eth_dev_set_mtu", mtu_desc
+        )
+        mtu_step.port_id = pid
+        mtu_step.mtu = mtu
+        steps.push(mtu_step)
+        for q in 0..rx_queues {
+            let rx_desc_text = "set up RX queue "
+            rx_desc_text.push_u64(q)
+            rx_desc_text.push(" on port ")
+            rx_desc_text.push_u64(pid)
+            let rx_step = dpinit_blank_step(
+                DpdkBringupStepKind.RxQueueSetup,
+                "rte_eth_rx_queue_setup",
+                rx_desc_text,
+            )
+            rx_step.port_id = pid
+            rx_step.queue_id = q
+            rx_step.nb_desc = rx_desc
+            rx_step.socket_id = socket
+            rx_step.name = mempool.clone()
+            steps.push(rx_step)
+        }
+        for q in 0..tx_queues {
+            let tx_desc_text = "set up TX queue "
+            tx_desc_text.push_u64(q)
+            tx_desc_text.push(" on port ")
+            tx_desc_text.push_u64(pid)
+            let tx_step = dpinit_blank_step(
+                DpdkBringupStepKind.TxQueueSetup,
+                "rte_eth_tx_queue_setup",
+                tx_desc_text,
+            )
+            tx_step.port_id = pid
+            tx_step.queue_id = q
+            tx_step.nb_desc = tx_desc
+            tx_step.socket_id = socket
+            steps.push(tx_step)
+        }
+        let start_desc = "start port "
+        start_desc.push_u64(pid)
+        let start_step = dpinit_blank_step(
+            DpdkBringupStepKind.DevStart, "rte_eth_dev_start", start_desc
+        )
+        start_step.port_id = pid
+        steps.push(start_step)
+        if promisc {
+            let promisc_desc = "enable promiscuous mode on port "
+            promisc_desc.push_u64(pid)
+            let promisc_step = dpinit_blank_step(
+                DpdkBringupStepKind.PromiscuousEnable,
+                "rte_eth_promiscuous_enable",
+                promisc_desc,
+            )
+            promisc_step.port_id = pid
+            steps.push(promisc_step)
+        }
+    }
+    steps
+}
+
+priv fn dpinit_push_u64_array_compact(mut out: std.bytes.Bytes, values: [u64]) {
+    out.push_byte(91u8)
+    for i in 0..values.len() {
+        if i > 0u64 {
+            out.push_str(", ")
+        }
+        out.push_u64(values[i])
+    }
+    out.push_byte(93u8)
+}
+
+priv fn dpinit_push_str_array_compact(mut out: std.bytes.Bytes, values: [str]) {
+    out.push_byte(91u8)
+    for i in 0..values.len() {
+        if i > 0u64 {
+            out.push_str(", ")
+        }
+        push_json_string(mut out, values[i])
+    }
+    out.push_byte(93u8)
+}
+
+/// Render a step's arguments as Python's `", ".join(f"{k}={json.dumps(v)}")`.
+priv fn dpinit_push_step_arguments_compact(
+    mut out: std.bytes.Bytes,
+    step: DpdkBringupStep,
+) {
+    match step.kind {
+        .EalInit => {
+            out.push_str("argc=")
+            out.push_u64(step.argc)
+            out.push_str(", argv=")
+            dpinit_push_str_array_compact(mut out, std.Vec.view_of(step.argv))
+        },
+        .CountAvail => {
+            out.push_str("expected_ports=")
+            dpinit_push_u64_array_compact(
+                mut out, std.Vec.view_of(step.expected_ports)
+            )
+        },
+        .PoolCreate => {
+            out.push_str("name=")
+            push_json_string(mut out, step.name)
+            out.push_str(", n=")
+            out.push_u64(step.num_mbufs)
+            out.push_str(", cache_size=")
+            out.push_u64(step.cache_size)
+            out.push_str(", priv_size=")
+            out.push_u64(step.priv_size)
+            out.push_str(", data_room_size=")
+            out.push_u64(step.data_room_size)
+            out.push_str(", socket_id=")
+            out.push_i64(step.socket_id)
+        },
+        .DevConfigure => {
+            out.push_str("port_id=")
+            out.push_u64(step.port_id)
+            out.push_str(", nb_rx_queue=")
+            out.push_u64(step.rx_queues)
+            out.push_str(", nb_tx_queue=")
+            out.push_u64(step.tx_queues)
+            out.push_str(", port_conf={\"rxmode\": {\"offloads\": ")
+            out.push_u64(step.rx_offloads)
+            out.push_str(", \"offload_names\": ")
+            let rx_names = dpinit_flag_names_for(
+                step.rx_offloads, DPINIT_FLAG_SET_RX
+            )
+            dpinit_push_str_array_compact(mut out, std.Vec.view_of(rx_names))
+            out.push_str("}, \"txmode\": {\"offloads\": ")
+            out.push_u64(step.tx_offloads)
+            out.push_str(", \"offload_names\": ")
+            let tx_names = dpinit_flag_names_for(
+                step.tx_offloads, DPINIT_FLAG_SET_TX
+            )
+            dpinit_push_str_array_compact(mut out, std.Vec.view_of(tx_names))
+            out.push_byte(125u8)
+            if step.rss {
+                out.push_str(", \"rx_adv_conf\": {\"rss_conf\": {\"rss_key_hex\": ")
+                push_json_string(mut out, step.rss_key_hex)
+                out.push_str(", \"rss_key_len\": ")
+                out.push_u64(step.rss_key_len)
+                out.push_str(", \"rss_hf\": ")
+                out.push_u64(step.rss_hash_flags)
+                out.push_str(", \"rss_hash_names\": ")
+                let rss_names = dpinit_flag_names_for(
+                    step.rss_hash_flags, DPINIT_FLAG_SET_RSS
+                )
+                dpinit_push_str_array_compact(
+                    mut out, std.Vec.view_of(rss_names)
+                )
+                out.push_str("}}")
+            }
+            out.push_byte(125u8)
+        },
+        .SetMtu => {
+            out.push_str("port_id=")
+            out.push_u64(step.port_id)
+            out.push_str(", mtu=")
+            out.push_u64(step.mtu)
+        },
+        .RxQueueSetup => {
+            out.push_str("port_id=")
+            out.push_u64(step.port_id)
+            out.push_str(", queue_id=")
+            out.push_u64(step.queue_id)
+            out.push_str(", nb_rx_desc=")
+            out.push_u64(step.nb_desc)
+            out.push_str(", socket_id=")
+            out.push_i64(step.socket_id)
+            out.push_str(", mbuf_pool=")
+            push_json_string(mut out, step.name)
+        },
+        .TxQueueSetup => {
+            out.push_str("port_id=")
+            out.push_u64(step.port_id)
+            out.push_str(", queue_id=")
+            out.push_u64(step.queue_id)
+            out.push_str(", nb_tx_desc=")
+            out.push_u64(step.nb_desc)
+            out.push_str(", socket_id=")
+            out.push_i64(step.socket_id)
+            out.push_str(", tx_conf={\"offloads\": 0}")
+        },
+        .DevStart => {
+            out.push_str("port_id=")
+            out.push_u64(step.port_id)
+        },
+        .PromiscuousEnable => {
+            out.push_str("port_id=")
+            out.push_u64(step.port_id)
+        },
+    }
+}
+
+/// Text report matching Python's `format_dpdk_init_lines`, lines joined by
+/// `\n`.
+pub fn render_dpdk_init_text(plan: DpdkInitPlan) -> str {
+    let steps: Vec<DpdkBringupStep> = dpdk_init_plan_steps(plan)
+    let out = std.bytes.Bytes.new()
+    out.push_str("DPDK bring-up plan: ")
+    out.push_u64(plan.mempools.len())
+    out.push_str(" mempool(s), ")
+    out.push_u64(plan.ports.len())
+    out.push_str(" port(s), ")
+    out.push_u64(steps.len())
+    out.push_str(" steps\n")
+    out.push_str("EAL: lcores ")
+    out.push_str(plan.eal.lcores)
+    out.push_str(", channels ")
+    out.push_u64(plan.eal.channels)
+    out.push_str(", ")
+    out.push_u64(plan.eal.memory_mb)
+    out.push_str(" MB socket memory, prefix ")
+    out.push_str(plan.eal.prefix)
+    out.push_str(", IOVA ")
+    out.push_str(plan.eal.iova_mode)
+    out.push_str("\n  argv: ")
+    let argv: Vec<str> = dpdk_eal_argv(plan.eal)
+    for i in 0..argv.len() {
+        if i > 0u64 {
+            out.push_str(" ")
+        }
+        out.push_str(argv[i])
+    }
+    for i in 0..plan.mempools.len() {
+        let pname: str = plan.mempools[i].name.clone()
+        let num_mbufs: u64 = plan.mempools[i].num_mbufs
+        let cache_size: u64 = plan.mempools[i].cache_size
+        let data_room: u64 = plan.mempools[i].data_room_size
+        let priv_size: u64 = plan.mempools[i].priv_size
+        let socket: i64 = plan.mempools[i].socket_id
+        let elt: u64 = dpinit_elt_size(priv_size, data_room)
+        let est: u64 = num_mbufs * elt
+        out.push_str("\nMempool ")
+        out.push_str(pname)
+        out.push_str(": n=")
+        out.push_u64(num_mbufs)
+        out.push_str(", cache=")
+        out.push_u64(cache_size)
+        out.push_str(", data_room=")
+        out.push_u64(data_room)
+        out.push_str(", priv=")
+        out.push_u64(priv_size)
+        out.push_str(", socket=")
+        out.push_i64(socket)
+        out.push_str(" (~")
+        out.push_u64(est)
+        out.push_str(" bytes, elt ")
+        out.push_u64(elt)
+        out.push_str(")")
+    }
+    for i in 0..plan.ports.len() {
+        let pid: u64 = plan.ports[i].port_id
+        let mtu: u64 = plan.ports[i].mtu
+        let rx_queues: u64 = plan.ports[i].rx_queues
+        let tx_queues: u64 = plan.ports[i].tx_queues
+        let rx_desc: u64 = plan.ports[i].rx_desc
+        let tx_desc: u64 = plan.ports[i].tx_desc
+        let promisc: bool = plan.ports[i].promiscuous
+        let mempool: str = plan.ports[i].mempool.clone()
+        let rx_offloads: u64 = plan.ports[i].rx_offloads
+        let tx_offloads: u64 = plan.ports[i].tx_offloads
+        let rss: bool = plan.ports[i].rss
+        let rss_hash_flags: u64 = plan.ports[i].rss_hash_flags
+        let rx_names = dpinit_flag_names_for(rx_offloads, DPINIT_FLAG_SET_RX)
+        let tx_names = dpinit_flag_names_for(tx_offloads, DPINIT_FLAG_SET_TX)
+        let rx_text: str = if rx_names.len() == 0u64 {
+            "none"
+        } else {
+            std.text.join(rx_names, ",")
+        }
+        let tx_text: str = if tx_names.len() == 0u64 {
+            "none"
+        } else {
+            std.text.join(tx_names, ",")
+        }
+        out.push_str("\nPort ")
+        out.push_u64(pid)
+        out.push_str(": mtu ")
+        out.push_u64(mtu)
+        out.push_str(", ")
+        out.push_u64(rx_queues)
+        out.push_str(" RX / ")
+        out.push_u64(tx_queues)
+        out.push_str(" TX queues, rx desc ")
+        out.push_u64(rx_desc)
+        out.push_str(", tx desc ")
+        out.push_u64(tx_desc)
+        out.push_str(", promiscuous ")
+        if promisc {
+            out.push_str("yes")
+        } else {
+            out.push_str("no")
+        }
+        out.push_str(", mempool ")
+        out.push_str(mempool)
+        out.push_str("\n  rx offloads: ")
+        out.push_str(rx_text)
+        out.push_str(" (")
+        out.push_str(hex_u64(rx_offloads))
+        out.push_str(")\n  tx offloads: ")
+        out.push_str(tx_text)
+        out.push_str(" (")
+        out.push_str(hex_u64(tx_offloads))
+        out.push_str(")")
+        if rss {
+            let rss_names = dpinit_flag_names_for(
+                rss_hash_flags, DPINIT_FLAG_SET_RSS
+            )
+            let rss_text: str = std.text.join(rss_names, ",")
+            out.push_str("\n  rss: ")
+            out.push_str(rss_text)
+            out.push_str(" (")
+            out.push_str(hex_u64(rss_hash_flags))
+            out.push_str("), key ")
+            out.push_str(std.enc.hex_str(std.Vec.view_of(plan.ports[i].rss_key)))
+        } else {
+            out.push_str("\n  rss: disabled")
+        }
+    }
+    out.push_str("\nSteps:")
+    for i in 0..steps.len() {
+        out.push_str("\n  ")
+        out.push_u64(i + 1u64)
+        out.push_str(". ")
+        out.push_str(steps[i].function)
+        out.push_byte(40u8)
+        dpinit_push_step_arguments_compact(mut out, steps[i])
+        out.push_byte(41u8)
+    }
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}
+
+priv fn dpinit_push_str_array_pretty(
+    mut out: std.bytes.Bytes,
+    values: [str],
+    base: u64,
+) {
+    if values.len() == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..values.len() {
+            push_spaces(mut out, base + 2u64)
+            push_json_string(mut out, values[i])
+            if i + 1u64 < values.len() {
+                out.push_byte(44u8)
+            }
+            out.push_byte(10u8)
+        }
+        push_spaces(mut out, base)
+        out.push_byte(93u8)
+    }
+}
+
+priv fn dpinit_push_u64_array_pretty(
+    mut out: std.bytes.Bytes,
+    values: [u64],
+    base: u64,
+) {
+    if values.len() == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..values.len() {
+            push_spaces(mut out, base + 2u64)
+            out.push_u64(values[i])
+            if i + 1u64 < values.len() {
+                out.push_byte(44u8)
+            }
+            out.push_byte(10u8)
+        }
+        push_spaces(mut out, base)
+        out.push_byte(93u8)
+    }
+}
+
+priv fn dpinit_push_bool_json(mut out: std.bytes.Bytes, value: bool) {
+    if value {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+}
+
+priv fn dpinit_push_eal_json(
+    mut out: std.bytes.Bytes,
+    eal: DpdkEalConfig,
+    argv: [str],
+    base: u64,
+) {
+    let pad: u64 = base + 2u64
+    out.push_str("{\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"lcores\": ")
+    push_json_string(mut out, eal.lcores)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"channels\": ")
+    out.push_u64(eal.channels)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"memory_mb\": ")
+    out.push_u64(eal.memory_mb)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"prefix\": ")
+    push_json_string(mut out, eal.prefix)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"iova_mode\": ")
+    push_json_string(mut out, eal.iova_mode)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"hugepage_dir\": ")
+    if eal.hugepage_dir is .Some(dir) {
+        push_json_string(mut out, dir)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"allow_devices\": ")
+    dpinit_push_str_array_pretty(
+        mut out, std.Vec.view_of(eal.allow_devices), pad
+    )
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"block_devices\": ")
+    dpinit_push_str_array_pretty(
+        mut out, std.Vec.view_of(eal.block_devices), pad
+    )
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"vdevs\": ")
+    dpinit_push_str_array_pretty(mut out, std.Vec.view_of(eal.vdevs), pad)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"no_huge\": ")
+    dpinit_push_bool_json(mut out, eal.no_huge)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"log_level\": ")
+    if eal.log_level is .Some(level) {
+        push_json_string(mut out, level)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"argc\": ")
+    out.push_u64(argv.len())
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"argv\": ")
+    dpinit_push_str_array_pretty(mut out, argv, pad)
+    out.push_byte(10u8)
+    push_spaces(mut out, base)
+    out.push_byte(125u8)
+}
+
+priv fn dpinit_push_pool_json(
+    mut out: std.bytes.Bytes,
+    pool: DpdkMempoolConfig,
+    base: u64,
+) {
+    let pad: u64 = base + 2u64
+    let elt: u64 = dpinit_elt_size(pool.priv_size, pool.data_room_size)
+    let est: u64 = pool.num_mbufs * elt
+    out.push_str("{\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"name\": ")
+    push_json_string(mut out, pool.name)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"num_mbufs\": ")
+    out.push_u64(pool.num_mbufs)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"cache_size\": ")
+    out.push_u64(pool.cache_size)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"data_room_size\": ")
+    out.push_u64(pool.data_room_size)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"priv_size\": ")
+    out.push_u64(pool.priv_size)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"socket_id\": ")
+    out.push_i64(pool.socket_id)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"elt_size\": ")
+    out.push_u64(elt)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"estimated_bytes\": ")
+    out.push_u64(est)
+    out.push_byte(10u8)
+    push_spaces(mut out, base)
+    out.push_byte(125u8)
+}
+
+priv fn dpinit_push_port_json(
+    mut out: std.bytes.Bytes,
+    port: DpdkPortConfig,
+    base: u64,
+) {
+    let pad: u64 = base + 2u64
+    let rx_names = dpinit_flag_names_for(port.rx_offloads, DPINIT_FLAG_SET_RX)
+    let tx_names = dpinit_flag_names_for(port.tx_offloads, DPINIT_FLAG_SET_TX)
+    let rss_names = dpinit_flag_names_for(
+        port.rss_hash_flags, DPINIT_FLAG_SET_RSS
+    )
+    let key_hex: str = std.enc.hex_str(std.Vec.view_of(port.rss_key))
+    out.push_str("{\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"port_id\": ")
+    out.push_u64(port.port_id)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"mtu\": ")
+    out.push_u64(port.mtu)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"promiscuous\": ")
+    dpinit_push_bool_json(mut out, port.promiscuous)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"rx_offloads\": ")
+    out.push_u64(port.rx_offloads)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"rx_offload_names\": ")
+    dpinit_push_str_array_pretty(mut out, std.Vec.view_of(rx_names), pad)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"tx_offloads\": ")
+    out.push_u64(port.tx_offloads)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"tx_offload_names\": ")
+    dpinit_push_str_array_pretty(mut out, std.Vec.view_of(tx_names), pad)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"rss\": ")
+    dpinit_push_bool_json(mut out, port.rss)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"rss_hash_flags\": ")
+    out.push_u64(port.rss_hash_flags)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"rss_hash_names\": ")
+    dpinit_push_str_array_pretty(mut out, std.Vec.view_of(rss_names), pad)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"rss_key_hex\": ")
+    push_json_string(mut out, key_hex)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"rx_queues\": ")
+    out.push_u64(port.rx_queues)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"tx_queues\": ")
+    out.push_u64(port.tx_queues)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"rx_desc\": ")
+    out.push_u64(port.rx_desc)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"tx_desc\": ")
+    out.push_u64(port.tx_desc)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"mempool\": ")
+    push_json_string(mut out, port.mempool)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"socket_id\": ")
+    out.push_i64(port.socket_id)
+    out.push_byte(10u8)
+    push_spaces(mut out, base)
+    out.push_byte(125u8)
+}
+
+priv fn dpinit_push_step_arguments_pretty(
+    mut out: std.bytes.Bytes,
+    step: DpdkBringupStep,
+    base: u64,
+) {
+    let pad: u64 = base + 2u64
+    out.push_str("{\n")
+    match step.kind {
+        .EalInit => {
+            push_spaces(mut out, pad)
+            out.push_str("\"argc\": ")
+            out.push_u64(step.argc)
+            out.push_str(",\n")
+            push_spaces(mut out, pad)
+            out.push_str("\"argv\": ")
+            dpinit_push_str_array_pretty(
+                mut out, std.Vec.view_of(step.argv), pad
+            )
+        },
+        .CountAvail => {
+            push_spaces(mut out, pad)
+            out.push_str("\"expected_ports\": ")
+            dpinit_push_u64_array_pretty(
+                mut out, std.Vec.view_of(step.expected_ports), pad
+            )
+        },
+        .PoolCreate => {
+            push_spaces(mut out, pad)
+            out.push_str("\"name\": ")
+            push_json_string(mut out, step.name)
+            out.push_str(",\n")
+            push_spaces(mut out, pad)
+            out.push_str("\"n\": ")
+            out.push_u64(step.num_mbufs)
+            out.push_str(",\n")
+            push_spaces(mut out, pad)
+            out.push_str("\"cache_size\": ")
+            out.push_u64(step.cache_size)
+            out.push_str(",\n")
+            push_spaces(mut out, pad)
+            out.push_str("\"priv_size\": ")
+            out.push_u64(step.priv_size)
+            out.push_str(",\n")
+            push_spaces(mut out, pad)
+            out.push_str("\"data_room_size\": ")
+            out.push_u64(step.data_room_size)
+            out.push_str(",\n")
+            push_spaces(mut out, pad)
+            out.push_str("\"socket_id\": ")
+            out.push_i64(step.socket_id)
+        },
+        .DevConfigure => {
+            let p1: u64 = pad + 2u64
+            let p2: u64 = p1 + 2u64
+            let p3: u64 = p1 + 2u64
+            let p4: u64 = p3 + 2u64
+            push_spaces(mut out, pad)
+            out.push_str("\"port_id\": ")
+            out.push_u64(step.port_id)
+            out.push_str(",\n")
+            push_spaces(mut out, pad)
+            out.push_str("\"nb_rx_queue\": ")
+            out.push_u64(step.rx_queues)
+            out.push_str(",\n")
+            push_spaces(mut out, pad)
+            out.push_str("\"nb_tx_queue\": ")
+            out.push_u64(step.tx_queues)
+            out.push_str(",\n")
+            push_spaces(mut out, pad)
+            out.push_str("\"port_conf\": {\n")
+            push_spaces(mut out, p1)
+            out.push_str("\"rxmode\": {\n")
+            push_spaces(mut out, p2)
+            out.push_str("\"offloads\": ")
+            out.push_u64(step.rx_offloads)
+            out.push_str(",\n")
+            push_spaces(mut out, p2)
+            out.push_str("\"offload_names\": ")
+            let rx_names = dpinit_flag_names_for(
+                step.rx_offloads, DPINIT_FLAG_SET_RX
+            )
+            dpinit_push_str_array_pretty(
+                mut out, std.Vec.view_of(rx_names), p2
+            )
+            out.push_byte(10u8)
+            push_spaces(mut out, p1)
+            out.push_str("},\n")
+            push_spaces(mut out, p1)
+            out.push_str("\"txmode\": {\n")
+            push_spaces(mut out, p2)
+            out.push_str("\"offloads\": ")
+            out.push_u64(step.tx_offloads)
+            out.push_str(",\n")
+            push_spaces(mut out, p2)
+            out.push_str("\"offload_names\": ")
+            let tx_names = dpinit_flag_names_for(
+                step.tx_offloads, DPINIT_FLAG_SET_TX
+            )
+            dpinit_push_str_array_pretty(
+                mut out, std.Vec.view_of(tx_names), p2
+            )
+            out.push_byte(10u8)
+            push_spaces(mut out, p1)
+            out.push_byte(125u8)
+            if step.rss {
+                out.push_str(",\n")
+                push_spaces(mut out, p1)
+                out.push_str("\"rx_adv_conf\": {\n")
+                push_spaces(mut out, p3)
+                out.push_str("\"rss_conf\": {\n")
+                push_spaces(mut out, p4)
+                out.push_str("\"rss_key_hex\": ")
+                push_json_string(mut out, step.rss_key_hex)
+                out.push_str(",\n")
+                push_spaces(mut out, p4)
+                out.push_str("\"rss_key_len\": ")
+                out.push_u64(step.rss_key_len)
+                out.push_str(",\n")
+                push_spaces(mut out, p4)
+                out.push_str("\"rss_hf\": ")
+                out.push_u64(step.rss_hash_flags)
+                out.push_str(",\n")
+                push_spaces(mut out, p4)
+                out.push_str("\"rss_hash_names\": ")
+                let rss_names = dpinit_flag_names_for(
+                    step.rss_hash_flags, DPINIT_FLAG_SET_RSS
+                )
+                dpinit_push_str_array_pretty(
+                    mut out, std.Vec.view_of(rss_names), p4
+                )
+                out.push_byte(10u8)
+                push_spaces(mut out, p3)
+                out.push_str("}\n")
+                push_spaces(mut out, p1)
+                out.push_byte(125u8)
+            }
+            out.push_byte(10u8)
+            push_spaces(mut out, pad)
+            out.push_byte(125u8)
+        },
+        .SetMtu => {
+            push_spaces(mut out, pad)
+            out.push_str("\"port_id\": ")
+            out.push_u64(step.port_id)
+            out.push_str(",\n")
+            push_spaces(mut out, pad)
+            out.push_str("\"mtu\": ")
+            out.push_u64(step.mtu)
+        },
+        .RxQueueSetup => {
+            push_spaces(mut out, pad)
+            out.push_str("\"port_id\": ")
+            out.push_u64(step.port_id)
+            out.push_str(",\n")
+            push_spaces(mut out, pad)
+            out.push_str("\"queue_id\": ")
+            out.push_u64(step.queue_id)
+            out.push_str(",\n")
+            push_spaces(mut out, pad)
+            out.push_str("\"nb_rx_desc\": ")
+            out.push_u64(step.nb_desc)
+            out.push_str(",\n")
+            push_spaces(mut out, pad)
+            out.push_str("\"socket_id\": ")
+            out.push_i64(step.socket_id)
+            out.push_str(",\n")
+            push_spaces(mut out, pad)
+            out.push_str("\"mbuf_pool\": ")
+            push_json_string(mut out, step.name)
+        },
+        .TxQueueSetup => {
+            push_spaces(mut out, pad)
+            out.push_str("\"port_id\": ")
+            out.push_u64(step.port_id)
+            out.push_str(",\n")
+            push_spaces(mut out, pad)
+            out.push_str("\"queue_id\": ")
+            out.push_u64(step.queue_id)
+            out.push_str(",\n")
+            push_spaces(mut out, pad)
+            out.push_str("\"nb_tx_desc\": ")
+            out.push_u64(step.nb_desc)
+            out.push_str(",\n")
+            push_spaces(mut out, pad)
+            out.push_str("\"socket_id\": ")
+            out.push_i64(step.socket_id)
+            out.push_str(",\n")
+            push_spaces(mut out, pad)
+            out.push_str("\"tx_conf\": {\n")
+            push_spaces(mut out, pad + 2u64)
+            out.push_str("\"offloads\": 0\n")
+            push_spaces(mut out, pad)
+            out.push_byte(125u8)
+        },
+        .DevStart => {
+            push_spaces(mut out, pad)
+            out.push_str("\"port_id\": ")
+            out.push_u64(step.port_id)
+        },
+        .PromiscuousEnable => {
+            push_spaces(mut out, pad)
+            out.push_str("\"port_id\": ")
+            out.push_u64(step.port_id)
+        },
+    }
+    out.push_byte(10u8)
+    push_spaces(mut out, base)
+    out.push_byte(125u8)
+}
+
+priv fn dpinit_push_step_json(
+    mut out: std.bytes.Bytes,
+    step: DpdkBringupStep,
+    base: u64,
+) {
+    let pad: u64 = base + 2u64
+    out.push_str("{\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"function\": ")
+    push_json_string(mut out, step.function)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"arguments\": ")
+    dpinit_push_step_arguments_pretty(mut out, step, pad)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"description\": ")
+    push_json_string(mut out, step.description)
+    out.push_byte(10u8)
+    push_spaces(mut out, base)
+    out.push_byte(125u8)
+}
+
+/// Pretty-printed JSON document matching Python's `describe_dpdk_init`.
+pub fn render_dpdk_init_json(plan: DpdkInitPlan) -> str {
+    let steps: Vec<DpdkBringupStep> = dpdk_init_plan_steps(plan)
+    let argv: Vec<str> = dpdk_eal_argv(plan.eal)
+    let eal_argc: u64 = argv.len()
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"eal\": ")
+    dpinit_push_eal_json(mut out, plan.eal, std.Vec.view_of(argv), 2u64)
+    out.push_str(",\n  \"mempools\": ")
+    if plan.mempools.len() == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..plan.mempools.len() {
+            push_spaces(mut out, 4u64)
+            dpinit_push_pool_json(mut out, plan.mempools[i], 4u64)
+            if i + 1u64 < plan.mempools.len() {
+                out.push_byte(44u8)
+            }
+            out.push_byte(10u8)
+        }
+        push_spaces(mut out, 2u64)
+        out.push_byte(93u8)
+    }
+    out.push_str(",\n  \"ports\": ")
+    if plan.ports.len() == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..plan.ports.len() {
+            push_spaces(mut out, 4u64)
+            dpinit_push_port_json(mut out, plan.ports[i], 4u64)
+            if i + 1u64 < plan.ports.len() {
+                out.push_byte(44u8)
+            }
+            out.push_byte(10u8)
+        }
+        push_spaces(mut out, 2u64)
+        out.push_byte(93u8)
+    }
+    out.push_str(",\n  \"steps\": ")
+    if steps.len() == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..steps.len() {
+            push_spaces(mut out, 4u64)
+            dpinit_push_step_json(mut out, steps[i], 4u64)
+            if i + 1u64 < steps.len() {
+                out.push_byte(44u8)
+            }
+            out.push_byte(10u8)
+        }
+        push_spaces(mut out, 2u64)
+        out.push_byte(93u8)
+    }
+    out.push_str(",\n  \"summary\": {\n    \"mempools\": ")
+    out.push_u64(plan.mempools.len())
+    out.push_str(",\n    \"ports\": ")
+    out.push_u64(plan.ports.len())
+    out.push_str(",\n    \"steps\": ")
+    out.push_u64(steps.len())
+    out.push_str(",\n    \"eal_argc\": ")
+    out.push_u64(eal_argc)
+    out.push_str("\n  }\n}")
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}
+
+priv fn dpinit_parse_signed_flag(value: str, flag: str) -> i64 fails { CliError } {
+    let text: str = std.text.trim(value)
+    let negative: bool = false
+    let body: str = text
+    let ok: bool = body.len() > 0u64
+    if ok {
+        let first: u8 = body.byte(0u64)
+        if first == 43u8 || first == 45u8 {
+            negative = first == 45u8
+            body = body[1u64..body.len()].clone()
+        }
+    }
+    let digits_ok: bool = body.len() > 0u64
+    if digits_ok {
+        for i in 0..body.len() {
+            if !std.text.is_ascii_digit(body.byte(i)) {
+                digits_ok = false
+            }
+        }
+    }
+    if !ok || !digits_ok {
+        fail CliError {
+            msg: "argument ${flag}: invalid int value: ${py_repr(value)}",
+            code: 2u8,
+        }
+    }
+    let magnitude: u64 = std.text.parse_u64(body) catch {
+        std.Malformed { .. } => fail CliError {
+            msg: "argument ${flag}: invalid int value: ${py_repr(value)}",
+            code: 2u8,
+        },
+        std.Overflow { .. } => 9223372036854775807u64,
+    }
+    if magnitude > 9223372036854775807u64 {
+        if negative {
+            return -9223372036854775807i64 - 1i64
+        }
+        return 9223372036854775807i64
+    }
+    let signed: i64 = magnitude.to_i64()
+    if negative {
+        return -signed
+    }
+    signed
+}
+
+priv fn dpinit_cli_value(
+    args: Vec<str>,
+    index: u64,
+    arg: str,
+    name: str,
+) -> Option<str> {
+    if arg == name {
+        if index + 1u64 >= args.len() {
+            return .None
+        }
+        return .Some(args[index + 1u64].clone())
+    }
+    .Some(arg[name.len() + 1u64..arg.len()].clone())
+}
+
+priv fn dpinit_cli_next(index: u64, arg: str, name: str) -> u64 {
+    if arg == name {
+        index + 2u64
+    } else {
+        index + 1u64
+    }
+}
+
+/// `firebreak dpdk-plan`: plan DPDK EAL, mempool and port bring-up.
+pub fn run_dpdk_plan(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { CliError } {
+    let lcores: str = "0"
+    let channels: u64 = 4u64
+    let memory_mb: u64 = 512u64
+    let prefix: str = "firebreak"
+    let iova_mode: str = "va"
+    let hugepage_dir: Option<str> = .None
+    let allow_devices: Vec<str> = []
+    let block_devices: Vec<str> = []
+    let vdevs: Vec<str> = []
+    let no_huge: bool = false
+    let log_level: Option<str> = .None
+    let mempool_name: str = "firebreak_mbufs"
+    let mbufs: u64 = 4095u64
+    let mbuf_cache: u64 = 256u64
+    let data_room: u64 = 2304u64
+    let mbuf_priv: u64 = 0u64
+    let mempool_socket: i64 = 0i64
+    let port: u64 = 0u64
+    let mtu: u64 = 1500u64
+    let promiscuous: bool = false
+    let rx_queues: u64 = 1u64
+    let tx_queues: u64 = 1u64
+    let rx_desc: u64 = 64u64
+    let tx_desc: u64 = 64u64
+    let rx_offloads: u64 = 0u64
+    let tx_offloads: u64 = 0u64
+    let rss: bool = false
+    let rss_hash: u64 = 0u64
+    let rss_key: [u8; 40] = default_rss_key_bytes()
+    let port_socket: i64 = 0i64
+    let want_json: bool = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--no-huge" {
+            no_huge = true
+            i += 1u64
+        } else if arg == "--promiscuous" {
+            promiscuous = true
+            i += 1u64
+        } else if arg == "--rss" {
+            rss = true
+            i += 1u64
+        } else if arg == "--json" {
+            want_json = true
+            i += 1u64
+        } else if arg == "--lcores" || arg.starts_with("--lcores=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--lcores")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            lcores = vopt ?? ""
+            i = dpinit_cli_next(i, arg, "--lcores")
+        } else if arg == "--channels" || arg.starts_with("--channels=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--channels")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            channels = reta_parse_flag_int(value, "--channels", true)?
+            i = dpinit_cli_next(i, arg, "--channels")
+        } else if arg == "--socket-mem" || arg.starts_with("--socket-mem=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--socket-mem")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            memory_mb = reta_parse_flag_int(value, "--socket-mem", true)?
+            i = dpinit_cli_next(i, arg, "--socket-mem")
+        } else if arg == "--prefix" || arg.starts_with("--prefix=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--prefix")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            prefix = vopt ?? ""
+            i = dpinit_cli_next(i, arg, "--prefix")
+        } else if arg == "--iova-mode" || arg.starts_with("--iova-mode=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--iova-mode")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            if value != "pa" && value != "va" {
+                fail CliError {
+                    msg: "argument --iova-mode: invalid choice: ${py_repr(value)} (choose from 'pa', 'va')",
+                    code: 2u8,
+                }
+            }
+            iova_mode = value
+            i = dpinit_cli_next(i, arg, "--iova-mode")
+        } else if arg == "--hugepage-dir" || arg.starts_with("--hugepage-dir=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--hugepage-dir")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            hugepage_dir = .Some(vopt ?? "")
+            i = dpinit_cli_next(i, arg, "--hugepage-dir")
+        } else if arg == "--allow-device" || arg.starts_with("--allow-device=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--allow-device")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            allow_devices.push(vopt ?? "")
+            i = dpinit_cli_next(i, arg, "--allow-device")
+        } else if arg == "--block-device" || arg.starts_with("--block-device=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--block-device")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            block_devices.push(vopt ?? "")
+            i = dpinit_cli_next(i, arg, "--block-device")
+        } else if arg == "--vdev" || arg.starts_with("--vdev=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--vdev")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            vdevs.push(vopt ?? "")
+            i = dpinit_cli_next(i, arg, "--vdev")
+        } else if arg == "--log-level" || arg.starts_with("--log-level=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--log-level")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            log_level = .Some(vopt ?? "")
+            i = dpinit_cli_next(i, arg, "--log-level")
+        } else if arg == "--mempool-name" || arg.starts_with("--mempool-name=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--mempool-name")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            mempool_name = vopt ?? ""
+            i = dpinit_cli_next(i, arg, "--mempool-name")
+        } else if arg == "--mbufs" || arg.starts_with("--mbufs=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--mbufs")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            mbufs = reta_parse_flag_int(value, "--mbufs", true)?
+            i = dpinit_cli_next(i, arg, "--mbufs")
+        } else if arg == "--mbuf-cache" || arg.starts_with("--mbuf-cache=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--mbuf-cache")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            mbuf_cache = reta_parse_flag_int(value, "--mbuf-cache", false)?
+            i = dpinit_cli_next(i, arg, "--mbuf-cache")
+        } else if arg == "--data-room" || arg.starts_with("--data-room=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--data-room")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            data_room = reta_parse_flag_int(value, "--data-room", true)?
+            i = dpinit_cli_next(i, arg, "--data-room")
+        } else if arg == "--mbuf-priv" || arg.starts_with("--mbuf-priv=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--mbuf-priv")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            mbuf_priv = reta_parse_flag_int(value, "--mbuf-priv", false)?
+            i = dpinit_cli_next(i, arg, "--mbuf-priv")
+        } else if arg == "--mempool-socket" || arg.starts_with("--mempool-socket=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--mempool-socket")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            mempool_socket = dpinit_parse_signed_flag(value, "--mempool-socket")?
+            i = dpinit_cli_next(i, arg, "--mempool-socket")
+        } else if arg == "--port" || arg.starts_with("--port=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--port")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            port = reta_parse_flag_int(value, "--port", false)?
+            i = dpinit_cli_next(i, arg, "--port")
+        } else if arg == "--mtu" || arg.starts_with("--mtu=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--mtu")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            mtu = reta_parse_flag_int(value, "--mtu", true)?
+            i = dpinit_cli_next(i, arg, "--mtu")
+        } else if arg == "--rx-queues" || arg.starts_with("--rx-queues=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--rx-queues")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            rx_queues = reta_parse_flag_int(value, "--rx-queues", true)?
+            i = dpinit_cli_next(i, arg, "--rx-queues")
+        } else if arg == "--tx-queues" || arg.starts_with("--tx-queues=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--tx-queues")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            tx_queues = reta_parse_flag_int(value, "--tx-queues", true)?
+            i = dpinit_cli_next(i, arg, "--tx-queues")
+        } else if arg == "--rx-desc" || arg.starts_with("--rx-desc=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--rx-desc")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            rx_desc = reta_parse_flag_int(value, "--rx-desc", true)?
+            i = dpinit_cli_next(i, arg, "--rx-desc")
+        } else if arg == "--tx-desc" || arg.starts_with("--tx-desc=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--tx-desc")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            tx_desc = reta_parse_flag_int(value, "--tx-desc", true)?
+            i = dpinit_cli_next(i, arg, "--tx-desc")
+        } else if arg == "--rx-offloads" || arg.starts_with("--rx-offloads=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--rx-offloads")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            rx_offloads = parse_dpdk_offload_flags(
+                value, DPINIT_FLAG_SET_RX
+            ) catch {
+                DpdkInitError { msg } => fail CliError {
+                    msg: "argument --rx-offloads: ${msg}",
+                    code: 2u8,
+                },
+            }
+            i = dpinit_cli_next(i, arg, "--rx-offloads")
+        } else if arg == "--tx-offloads" || arg.starts_with("--tx-offloads=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--tx-offloads")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            tx_offloads = parse_dpdk_offload_flags(
+                value, DPINIT_FLAG_SET_TX
+            ) catch {
+                DpdkInitError { msg } => fail CliError {
+                    msg: "argument --tx-offloads: ${msg}",
+                    code: 2u8,
+                },
+            }
+            i = dpinit_cli_next(i, arg, "--tx-offloads")
+        } else if arg == "--rss-hash" || arg.starts_with("--rss-hash=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--rss-hash")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            rss_hash = parse_dpdk_offload_flags(
+                value, DPINIT_FLAG_SET_RSS
+            ) catch {
+                DpdkInitError { msg } => fail CliError {
+                    msg: "argument --rss-hash: ${msg}",
+                    code: 2u8,
+                },
+            }
+            i = dpinit_cli_next(i, arg, "--rss-hash")
+        } else if arg == "--rss-key" || arg.starts_with("--rss-key=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--rss-key")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            rss_key = parse_rss_key_hex(value)?
+            i = dpinit_cli_next(i, arg, "--rss-key")
+        } else if arg == "--port-socket" || arg.starts_with("--port-socket=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--port-socket")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            port_socket = dpinit_parse_signed_flag(value, "--port-socket")?
+            i = dpinit_cli_next(i, arg, "--port-socket")
+        } else {
+            usage()
+            return 2u8
+        }
+    }
+    let eal: DpdkEalConfig = new_dpdk_eal_config(
+        lcores, channels, memory_mb, prefix, iova_mode, hugepage_dir,
+        allow_devices, block_devices, vdevs, no_huge, log_level,
+    ) catch {
+        DpdkInitError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    let pools: Vec<DpdkMempoolConfig> = []
+    let pool: DpdkMempoolConfig = new_dpdk_mempool_config(
+        mempool_name, mbufs, mbuf_cache, data_room, mbuf_priv, mempool_socket
+    ) catch {
+        DpdkInitError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    pools.push(pool)
+    let key_vec: Vec<u8> = Vec.with_capacity<u8>(RSS_KEY_LENGTH)
+    for k in 0..RSS_KEY_LENGTH {
+        key_vec.push(rss_key[k])
+    }
+    let ports: Vec<DpdkPortConfig> = []
+    let toggles = DpdkPortToggles { promiscuous: promiscuous, rss: rss }
+    let port_cfg: DpdkPortConfig = new_dpdk_port_config(
+        port, mtu, toggles, rx_offloads, tx_offloads, rss_hash,
+        key_vec, rx_queues, tx_queues, rx_desc, tx_desc, mempool_name,
+        port_socket,
+    ) catch {
+        DpdkInitError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    ports.push(port_cfg)
+    let plan: DpdkInitPlan = new_dpdk_init_plan(
+        .Some(eal), .Some(pools), .Some(ports)
+    ) catch {
+        DpdkInitError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    let text: str = if want_json {
+        render_dpdk_init_json(plan)
+    } else {
+        render_dpdk_init_text(plan)
+    }
+    write_stdout("${text}\n")?
+    0u8
+}

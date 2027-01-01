@@ -360,6 +360,10 @@ follow-ups.
       `rte_eth_link` codecs, ordered stats/link read plan, stats deltas
       with reset detection, fail-closed `PortHealthMonitor`, text/`--json`
       output) with Python differential fixtures and in-memory Blood tests.
+- [x] `firebreak dpdk-plan` DPDK EAL/mempool/port bring-up planner in
+      `blood/dpdkinit.blood` (EAL argv and validation, mempool sizing,
+      offload/RSS flag parse/format, ordered bring-up steps, text/`--json`
+      output) with Python differential fixtures and in-memory Blood tests.
 - [ ] Live-path telemetry exports (`--prometheus`/`--dashboard`/`--otlp-file`/
       `--serve`), `ingest` ingress ring, executor models and the GPU batch path.
 

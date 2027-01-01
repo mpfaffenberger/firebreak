@@ -1,0 +1,198 @@
+{
+  "eal": {
+    "lcores": "0",
+    "channels": 4,
+    "memory_mb": 512,
+    "prefix": "firebreak",
+    "iova_mode": "va",
+    "hugepage_dir": null,
+    "allow_devices": [],
+    "block_devices": [],
+    "vdevs": [],
+    "no_huge": true,
+    "log_level": null,
+    "argc": 12,
+    "argv": [
+      "firebreak",
+      "-l",
+      "0",
+      "-n",
+      "4",
+      "--socket-mem",
+      "512",
+      "--file-prefix",
+      "firebreak",
+      "--iova-mode",
+      "va",
+      "--no-huge"
+    ]
+  },
+  "mempools": [
+    {
+      "name": "firebreak_mbufs",
+      "num_mbufs": 255,
+      "cache_size": 128,
+      "data_room_size": 2304,
+      "priv_size": 0,
+      "socket_id": 0,
+      "elt_size": 2432,
+      "estimated_bytes": 620160
+    }
+  ],
+  "ports": [
+    {
+      "port_id": 0,
+      "mtu": 1500,
+      "promiscuous": false,
+      "rx_offloads": 8192,
+      "rx_offload_names": [
+        "rss-hash"
+      ],
+      "tx_offloads": 0,
+      "tx_offload_names": [],
+      "rss": true,
+      "rss_hash_flags": 16,
+      "rss_hash_names": [
+        "tcp-ipv4"
+      ],
+      "rss_key_hex": "6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a",
+      "rx_queues": 2,
+      "tx_queues": 1,
+      "rx_desc": 64,
+      "tx_desc": 64,
+      "mempool": "firebreak_mbufs",
+      "socket_id": 0
+    }
+  ],
+  "steps": [
+    {
+      "function": "rte_eal_init",
+      "arguments": {
+        "argc": 12,
+        "argv": [
+          "firebreak",
+          "-l",
+          "0",
+          "-n",
+          "4",
+          "--socket-mem",
+          "512",
+          "--file-prefix",
+          "firebreak",
+          "--iova-mode",
+          "va",
+          "--no-huge"
+        ]
+      },
+      "description": "initialize EAL (12 args) on lcores 0"
+    },
+    {
+      "function": "rte_eth_dev_count_avail",
+      "arguments": {
+        "expected_ports": [
+          0
+        ]
+      },
+      "description": "verify the requested ports are probed"
+    },
+    {
+      "function": "rte_pktmbuf_pool_create",
+      "arguments": {
+        "name": "firebreak_mbufs",
+        "n": 255,
+        "cache_size": 128,
+        "priv_size": 0,
+        "data_room_size": 2304,
+        "socket_id": 0
+      },
+      "description": "create mempool firebreak_mbufs (~620160 bytes)"
+    },
+    {
+      "function": "rte_eth_dev_configure",
+      "arguments": {
+        "port_id": 0,
+        "nb_rx_queue": 2,
+        "nb_tx_queue": 1,
+        "port_conf": {
+          "rxmode": {
+            "offloads": 8192,
+            "offload_names": [
+              "rss-hash"
+            ]
+          },
+          "txmode": {
+            "offloads": 0,
+            "offload_names": []
+          },
+          "rx_adv_conf": {
+            "rss_conf": {
+              "rss_key_hex": "6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a",
+              "rss_key_len": 40,
+              "rss_hf": 16,
+              "rss_hash_names": [
+                "tcp-ipv4"
+              ]
+            }
+          }
+        }
+      },
+      "description": "configure port 0 with 2 RX and 1 TX queues"
+    },
+    {
+      "function": "rte_eth_dev_set_mtu",
+      "arguments": {
+        "port_id": 0,
+        "mtu": 1500
+      },
+      "description": "set port 0 MTU to 1500"
+    },
+    {
+      "function": "rte_eth_rx_queue_setup",
+      "arguments": {
+        "port_id": 0,
+        "queue_id": 0,
+        "nb_rx_desc": 64,
+        "socket_id": 0,
+        "mbuf_pool": "firebreak_mbufs"
+      },
+      "description": "set up RX queue 0 on port 0"
+    },
+    {
+      "function": "rte_eth_rx_queue_setup",
+      "arguments": {
+        "port_id": 0,
+        "queue_id": 1,
+        "nb_rx_desc": 64,
+        "socket_id": 0,
+        "mbuf_pool": "firebreak_mbufs"
+      },
+      "description": "set up RX queue 1 on port 0"
+    },
+    {
+      "function": "rte_eth_tx_queue_setup",
+      "arguments": {
+        "port_id": 0,
+        "queue_id": 0,
+        "nb_tx_desc": 64,
+        "socket_id": 0,
+        "tx_conf": {
+          "offloads": 0
+        }
+      },
+      "description": "set up TX queue 0 on port 0"
+    },
+    {
+      "function": "rte_eth_dev_start",
+      "arguments": {
+        "port_id": 0
+      },
+      "description": "start port 0"
+    }
+  ],
+  "summary": {
+    "mempools": 1,
+    "ports": 1,
+    "steps": 9,
+    "eal_argc": 12
+  }
+}
