@@ -1,0 +1,199 @@
+namespace firebreak
+
+// In-memory parity tests for blood/xdpexec.blood against the Python oracle
+// (tests/test_xdpexec.py, firebreak.xdpexec.describe_xdp_socket). CLI output
+// parity lives in tests/test_blood_xdpexec.py and uses the
+// blood/fixtures/xdp-exec.* fixtures.
+
+fn xet_describe_default(queries: XdpExecQueries) -> XdpExecDoc fails { XdpAbiError } {
+    let plan: XdpSocketPlan = xdp_socket_plan_default()?
+    describe_xdp_socket(plan, .None, 2u64, .None, queries)?
+}
+
+fn xet_describe_flags() -> XdpExecDoc fails { XdpAbiError } {
+    let plan: XdpSocketPlan = xdp_socket_plan(
+        2u64,
+        0u64,
+        2048u64,
+        2048u64,
+        128u64,
+        32u64,
+        0u64,
+        65536u64,
+        XDP_SHARED_UMEM | XDP_USE_SG,
+        7u64,
+        XDP_UMEM_TX_METADATA_LEN,
+        32u64,
+        4096u64,
+    )?
+    describe_xdp_socket(
+        plan,
+        .None,
+        2u64,
+        .None,
+        XdpExecQueries { statistics: false, options: false },
+    )?
+}
+
+fn xet_describe_v1_err() -> str fails { XdpAbiError } {
+    let plan: XdpSocketPlan = xdp_socket_plan(
+        1u64,
+        0u64,
+        2048u64,
+        256u64,
+        64u64,
+        64u64,
+        0u64,
+        0u64,
+        XDP_COPY,
+        0u64,
+        XDP_UMEM_UNALIGNED_CHUNK_FLAG,
+        0u64,
+        4096u64,
+    )?
+    try {
+        let _d: XdpExecDoc = describe_xdp_socket(
+            plan,
+            .None,
+            1u64,
+            .None,
+            XdpExecQueries { statistics: false, options: false },
+        )?
+        ""
+    } catch {
+        XdpAbiError { msg } => msg,
+    }
+}
+
+test "xdpexec describe default sequence and allocated umem" {
+    let doc: XdpExecDoc = xet_describe_default(
+        XdpExecQueries { statistics: false, options: false },
+    )?
+    assert doc.allocated == true
+    assert doc.queries.len() == 0u64
+    assert doc.sequence.len() == 12u64
+    assert doc.sequence[0] == "socket(AF_XDP, SOCK_RAW, 0) -> xdp_fd"
+    assert doc.sequence[1] == "setsockopt(XDP_UMEM_REG, 32 bytes) -> ok (xdp_umem_reg.addr patched with the allocated 524288-byte page-aligned UMEM buffer)"
+    assert doc.sequence[2] == "setsockopt(XDP_UMEM_FILL_RING, 4 bytes) -> ok"
+    assert doc.sequence[3] == "setsockopt(XDP_UMEM_COMPLETION_RING, 4 bytes) -> ok"
+    assert doc.sequence[4] == "setsockopt(XDP_RX_RING, 4 bytes) -> ok"
+    assert doc.sequence[5] == "setsockopt(XDP_TX_RING, 4 bytes) -> ok"
+    assert doc.sequence[6] == "getsockopt(XDP_MMAP_OFFSETS, 128 bytes) -> ring offsets"
+    assert doc.sequence[7] == "mmap(rx, offset 0x0, 4096 bytes) -> rx_addr"
+    assert doc.sequence[8] == "mmap(tx, offset 0x80000000, 4096 bytes) -> tx_addr"
+    assert doc.sequence[9] == "mmap(fill, offset 0x100000000, 4096 bytes) -> fill_addr"
+    assert doc.sequence[10] == "mmap(completion, offset 0x180000000, 4096 bytes) -> completion_addr"
+    assert doc.sequence[11] == "bind(sockaddr_xdp, ifindex 1, queue 0) -> ok"
+}
+
+test "xdpexec describe fixed umem address and flag variants" {
+    let doc: XdpExecDoc = xet_describe_flags()?
+    assert doc.allocated == false
+    assert doc.sequence.len() == 12u64
+    assert doc.sequence[1] == "setsockopt(XDP_UMEM_REG, 32 bytes) -> ok"
+    assert doc.sequence[2] == "setsockopt(XDP_UMEM_FILL_RING, 4 bytes) -> ok"
+    assert doc.sequence[3] == "setsockopt(XDP_UMEM_COMPLETION_RING, 4 bytes) -> ok"
+    assert doc.sequence[4] == "setsockopt(XDP_RX_RING, 4 bytes) -> ok"
+    assert doc.sequence[5] == "setsockopt(XDP_TX_RING, 4 bytes) -> ok"
+    assert doc.sequence[6] == "getsockopt(XDP_MMAP_OFFSETS, 128 bytes) -> ring offsets"
+    assert doc.sequence[7] == "mmap(rx, offset 0x0, 4096 bytes) -> rx_addr"
+    assert doc.sequence[8] == "mmap(tx, offset 0x80000000, 4096 bytes) -> tx_addr"
+    assert doc.sequence[9] == "mmap(fill, offset 0x100000000, 4096 bytes) -> fill_addr"
+    assert doc.sequence[10] == "mmap(completion, offset 0x180000000, 4096 bytes) -> completion_addr"
+    assert doc.sequence[11] == "bind(sockaddr_xdp, ifindex 2, queue 0) -> ok"
+}
+
+test "xdpexec describe v1 umem_reg and query steps" {
+    let plan: XdpSocketPlan = xdp_socket_plan_default()?
+    let v1: XdpExecDoc = describe_xdp_socket(
+        plan,
+        .None,
+        1u64,
+        .None,
+        XdpExecQueries { statistics: false, options: false },
+    )?
+    assert v1.sequence.len() == 12u64
+    assert v1.sequence[1] == "setsockopt(XDP_UMEM_REG, 24 bytes) -> ok (xdp_umem_reg.addr patched with the allocated 524288-byte page-aligned UMEM buffer)"
+    assert v1.sequence[6] == "getsockopt(XDP_MMAP_OFFSETS, 128 bytes) -> ring offsets"
+    let q1: XdpExecDoc = xet_describe_default(
+        XdpExecQueries { statistics: true, options: false },
+    )?
+    assert q1.queries.len() == 1u64
+    assert q1.queries[0].option == XDP_STATISTICS
+    assert q1.queries[0].name == "XDP_STATISTICS"
+    assert q1.queries[0].length == 48u64
+    assert q1.sequence.len() == 13u64
+    assert q1.sequence[12] == "getsockopt(XDP_STATISTICS, 48 bytes) -> xdp_statistics counters"
+    let q2: XdpExecDoc = xet_describe_default(
+        XdpExecQueries { statistics: true, options: true },
+    )?
+    assert q2.queries.len() == 2u64
+    assert q2.queries[1].option == XDP_OPTIONS
+    assert q2.queries[1].name == "XDP_OPTIONS"
+    assert q2.queries[1].length == 4u64
+    assert q2.sequence.len() == 14u64
+    assert q2.sequence[12] == "getsockopt(XDP_STATISTICS, 48 bytes) -> xdp_statistics counters"
+    assert q2.sequence[13] == "getsockopt(XDP_OPTIONS, 4 bytes) -> xdp_options flags"
+}
+
+test "xdpexec describe rejects v1 umem_reg with flags" {
+    let expected: str = "xdp_umem_reg v1 has no flags or tx_metadata_len fields"
+    assert xet_describe_v1_err()? == expected
+}
+
+test "xdpexec json document has allocated, queries and sequence tail" {
+    let doc: XdpExecDoc = xet_describe_default(
+        XdpExecQueries { statistics: true, options: false },
+    )?
+    let json: str = render_xdp_exec_json(doc)?
+    assert json.starts_with("{\n  \"ifindex\": 1,\n  \"queue_id\": 0,\n  \"page_size\": 4096,\n")
+    assert json.ends_with("  ]\n}\n")
+    assert json.contains("\"reg_version\": 2,\n    \"reg_size\": 32,\n    \"reg_hex\": \"")
+    assert json.contains("\",\n    \"allocated\": true\n  },\n  \"rings\": {")
+    assert json.contains("\"mmap_regions\": [\n")
+    assert json.contains("\n  ],\n  \"queries\": [\n    {\n      \"option\": 7,\n      \"name\": \"XDP_STATISTICS\",\n      \"length\": 48\n    }\n  ],\n  \"sequence\": [\n")
+    assert json.contains("\n    \"bind(sockaddr_xdp, ifindex 1, queue 0) -> ok\",\n    \"getsockopt(XDP_STATISTICS, 48 bytes) -> xdp_statistics counters\"\n  ]\n}\n")
+    let bare: XdpExecDoc = xet_describe_flags()?
+    let bare_json: str = render_xdp_exec_json(bare)?
+    assert bare_json.contains("\",\n    \"allocated\": false\n  },\n  \"rings\": {")
+    assert bare_json.contains("\n  ],\n  \"queries\": [],\n  \"sequence\": [\n")
+}
+
+test "xdpexec text lines match the reference shape" {
+    let doc: XdpExecDoc = xet_describe_default(
+        XdpExecQueries { statistics: false, options: false },
+    )?
+    let text: str = format_xdp_exec_lines(doc)?
+    assert text.starts_with("AF_XDP exec (dry run): ifindex 1, queue 0, page size 4096, bind flags copy (0x2)\n")
+    assert text.contains("UMEM: 256 x 2048-byte chunks = 524288 bytes (allocation 524288), addr 0x0 (allocated page-aligned at run time)\n")
+    assert text.contains("Setup sequence:\n  1. socket(AF_XDP, SOCK_RAW, 0) -> xdp_fd\n  2. setsockopt(XDP_UMEM_REG, 32 bytes) -> ok (xdp_umem_reg.addr patched with the allocated 524288-byte page-aligned UMEM buffer)\n")
+    assert text.contains("  12. bind(sockaddr_xdp, ifindex 1, queue 0) -> ok\nRing mmaps (reference-v2 offsets):\n")
+    assert text.ends_with("  rx: offset 0x0 (pgoff 0x0), 4096 bytes\n  tx: offset 0x80000000 (pgoff 0x80000), 4096 bytes\n  fill: offset 0x100000000 (pgoff 0x100000), 4096 bytes\n  completion: offset 0x180000000 (pgoff 0x180000), 4096 bytes")
+    let flags: XdpExecDoc = xet_describe_flags()?
+    let flags_text: str = format_xdp_exec_lines(flags)?
+    assert flags_text.starts_with("AF_XDP exec (dry run): ifindex 2, queue 0, page size 4096, bind flags shared-umem,sg (0x11)\n")
+    assert flags_text.contains("UMEM: 2048 x 2048-byte chunks = 4194304 bytes (allocation 4194304), addr 0x10000\n")
+}
+
+test "xdpexec describe honours provided offsets and source overrides" {
+    let plan: XdpSocketPlan = xdp_socket_plan_default()?
+    let v1: XdpMmapOffsets = xdp_reference_mmap_offsets(1u64)?
+    let doc: XdpExecDoc = describe_xdp_socket(
+        plan,
+        .Some(v1),
+        2u64,
+        .None,
+        XdpExecQueries { statistics: false, options: false },
+    )?
+    let text: str = format_xdp_exec_lines(doc)?
+    assert text.contains("Ring mmaps (provided offsets):")
+    let doc2: XdpExecDoc = describe_xdp_socket(
+        plan,
+        .None,
+        2u64,
+        .Some("kernel"),
+        XdpExecQueries { statistics: false, options: false },
+    )?
+    let text2: str = format_xdp_exec_lines(doc2)?
+    assert text2.contains("Ring mmaps (kernel offsets):")
+}

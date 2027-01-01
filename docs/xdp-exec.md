@@ -144,6 +144,15 @@ kernel errors and malformed/oversized/non-bytes payloads surface as
 steps, and the CLI dry-run and session text output include the decoded
 records.
 
+## Blood port
+
+The offline `--dry-run` description (`describe_xdp_socket` and the
+`firebreak xdp-exec` dry-run CLI: text, `--json`, `--query-statistics`,
+`--query-options`) is ported to Blood in `blood/xdpexec.blood` and verified
+against the Python oracle on shared fixtures; the non-dry-run executor, the
+injectable syscall boundary and the simulated-kernel session tests remain
+Python-only.
+
 ## Out of scope
 
 The `poll()`/`sendto()` wakeup and readiness I/O layer lives in

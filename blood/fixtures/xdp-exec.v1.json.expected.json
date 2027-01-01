@@ -1,0 +1,144 @@
+{
+  "ifindex": 3,
+  "queue_id": 0,
+  "page_size": 4096,
+  "umem": {
+    "addr": 0,
+    "length": 65536,
+    "allocation_length": 65536,
+    "chunk_size": 2048,
+    "chunk_count": 32,
+    "headroom": 0,
+    "flags": 0,
+    "flag_names": [],
+    "tx_metadata_len": 0,
+    "reg_version": 1,
+    "reg_size": 24,
+    "reg_hex": "000000000000000000000100000000000008000000000000",
+    "allocated": true
+  },
+  "rings": {
+    "rx_ring_size": 64,
+    "tx_ring_size": 64,
+    "fill_ring_size": 64,
+    "completion_ring_size": 64
+  },
+  "setsockopt": [
+    {
+      "option": 4,
+      "name": "XDP_UMEM_REG",
+      "length": 24,
+      "payload_hex": "000000000000000000000100000000000008000000000000"
+    },
+    {
+      "option": 5,
+      "name": "XDP_UMEM_FILL_RING",
+      "length": 4,
+      "payload_hex": "40000000"
+    },
+    {
+      "option": 6,
+      "name": "XDP_UMEM_COMPLETION_RING",
+      "length": 4,
+      "payload_hex": "40000000"
+    },
+    {
+      "option": 2,
+      "name": "XDP_RX_RING",
+      "length": 4,
+      "payload_hex": "40000000"
+    },
+    {
+      "option": 3,
+      "name": "XDP_TX_RING",
+      "length": 4,
+      "payload_hex": "40000000"
+    }
+  ],
+  "getsockopt": {
+    "option": 1,
+    "name": "XDP_MMAP_OFFSETS",
+    "length": 128
+  },
+  "bind": {
+    "family": 44,
+    "ifindex": 3,
+    "queue_id": 0,
+    "flags": 2,
+    "flag_names": [
+      "copy"
+    ],
+    "shared_umem_fd": 0,
+    "length": 16,
+    "bytes_hex": "2c000200030000000000000000000000"
+  },
+  "mmap_offsets": {
+    "version": 2,
+    "rx": {
+      "producer": 0,
+      "consumer": 128,
+      "desc": 320,
+      "flags": 196
+    },
+    "tx": {
+      "producer": 0,
+      "consumer": 128,
+      "desc": 320,
+      "flags": 196
+    },
+    "fill": {
+      "producer": 0,
+      "consumer": 128,
+      "desc": 320,
+      "flags": 196
+    },
+    "completion": {
+      "producer": 0,
+      "consumer": 128,
+      "desc": 320,
+      "flags": 196
+    }
+  },
+  "mmap_offsets_source": "reference-v2",
+  "mmap_regions": [
+    {
+      "name": "rx",
+      "offset": 0,
+      "pgoff": 0,
+      "length": 4096
+    },
+    {
+      "name": "tx",
+      "offset": 2147483648,
+      "pgoff": 524288,
+      "length": 4096
+    },
+    {
+      "name": "fill",
+      "offset": 4294967296,
+      "pgoff": 1048576,
+      "length": 4096
+    },
+    {
+      "name": "completion",
+      "offset": 6442450944,
+      "pgoff": 1572864,
+      "length": 4096
+    }
+  ],
+  "queries": [],
+  "sequence": [
+    "socket(AF_XDP, SOCK_RAW, 0) -> xdp_fd",
+    "setsockopt(XDP_UMEM_REG, 24 bytes) -> ok (xdp_umem_reg.addr patched with the allocated 65536-byte page-aligned UMEM buffer)",
+    "setsockopt(XDP_UMEM_FILL_RING, 4 bytes) -> ok",
+    "setsockopt(XDP_UMEM_COMPLETION_RING, 4 bytes) -> ok",
+    "setsockopt(XDP_RX_RING, 4 bytes) -> ok",
+    "setsockopt(XDP_TX_RING, 4 bytes) -> ok",
+    "getsockopt(XDP_MMAP_OFFSETS, 128 bytes) -> ring offsets",
+    "mmap(rx, offset 0x0, 4096 bytes) -> rx_addr",
+    "mmap(tx, offset 0x80000000, 4096 bytes) -> tx_addr",
+    "mmap(fill, offset 0x100000000, 4096 bytes) -> fill_addr",
+    "mmap(completion, offset 0x180000000, 4096 bytes) -> completion_addr",
+    "bind(sockaddr_xdp, ifindex 3, queue 0) -> ok"
+  ]
+}

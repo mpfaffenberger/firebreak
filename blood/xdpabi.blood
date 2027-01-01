@@ -1275,6 +1275,24 @@ fn xa_source_text(source: Option<str>) -> str {
 }
 
 pub fn xdp_doc_json(doc: XdpConfigDoc) -> str fails { XdpAbiError } {
+    xa_doc_json_ext(doc, .None, "")?
+}
+
+/// Plan JSON with an optional `umem.allocated` flag and a document tail
+/// inserted after `mmap_regions` (used by `describe_xdp_socket`).
+pub fn xdp_doc_json_ext(
+    doc: XdpConfigDoc,
+    allocated: Option<bool>,
+    tail: str,
+) -> str fails { XdpAbiError } {
+    xa_doc_json_ext(doc, allocated, tail)?
+}
+
+fn xa_doc_json_ext(
+    doc: XdpConfigDoc,
+    allocated: Option<bool>,
+    tail: str,
+) -> str fails { XdpAbiError } {
     let p: XdpSocketPlan = doc.plan
     let ver: u64 = doc.umem_reg_version
     let offsets: Option<XdpMmapOffsets> = doc.offsets
@@ -1325,6 +1343,13 @@ pub fn xdp_doc_json(doc: XdpConfigDoc) -> str fails { XdpAbiError } {
     out.push_u64(reg_len)
     out.push_str(",\n    \"reg_hex\": ")
     xa_push_json_string(mut out, reg_hex)
+    if allocated is .Some(flag) {
+        if flag {
+            out.push_str(",\n    \"allocated\": true")
+        } else {
+            out.push_str(",\n    \"allocated\": false")
+        }
+    }
     out.push_str("\n  },\n  \"rings\": {\n    \"rx_ring_size\": ")
     out.push_u64(p.rx_ring_size)
     out.push_str(",\n    \"tx_ring_size\": ")
@@ -1429,6 +1454,10 @@ pub fn xdp_doc_json(doc: XdpConfigDoc) -> str fails { XdpAbiError } {
             out.push_str("\n")
         }
         out.push_str("  ]")
+    }
+    if tail.len() > 0u64 {
+        out.push_str(",\n")
+        out.push_str(tail)
     }
     out.push_str("\n}\n")
     std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
