@@ -257,6 +257,9 @@ fn sort_reload_specs(mut specs: Vec<ReloadSpec>) {
 fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(
         "usage: firebreak pcap --rules RULES.yaml [--json] [--reload INDEX=FILE]... PCAPFILE\n       firebreak flows [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak nat --nat NAT.yaml [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak stream-scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak rulepack list|show|validate [--packs DIR] [--json] [NAME]\n       firebreak bench-suite --suite SUITE.yaml [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE]\n       firebreak bench --rules RULES.yaml [--repeat N] [--warmup N] [--json] PCAPFILE\n       firebreak live-apply --rules RULES.yaml [--engine cpu] [--batch-size N] [--max-inflight N] [--quarantine-after N] [--reload INDEX=FILE]... [--json] PCAPFILE\n       firebreak dpdk-rss [--port N] [--rss-key HEX | --key-seed TEXT | --random-key] [--rss-hash FLAGS] [--rss-caps FLAGS] [--json]\n       firebreak dpdk-reta [--port N] [--rx-queues N] [--reta-size N] [--entries Q,Q,... | --weights W,W,...] [--json]
+       firebreak dpdk-plan [--lcores L] [--channels N] [--socket-mem MB] [--prefix P] [--iova-mode pa|va] [--hugepage-dir DIR] [--allow-device BDF]... [--block-device BDF]... [--vdev DEV]... [--no-huge] [--log-level LVL]
+                            [--mempool-name NAME] [--mbufs N] [--mbuf-cache N] [--data-room N] [--mbuf-priv N] [--mempool-socket ID] [--port N] [--mtu N] [--promiscuous]
+                            [--rx-queues N] [--tx-queues N] [--rx-desc N] [--tx-desc N] [--rx-offloads FLAGS] [--tx-offloads FLAGS] [--rss] [--rss-hash FLAGS] [--rss-key HEX] [--port-socket ID] [--json]
        firebreak dpdk-stats [--port N] [--reset-stats] [--link-nowait] [--stats-hex HEX] [--stats-prev-hex HEX] [--link-hex HEX] [--expected-speed MBPS] [--require-full-duplex] [--json]
        firebreak bpf-plan [--ifindex N] [--map-slots N] [--value-size N] [--map-flags FLAGS] [--map-name NAME] [--program FILE] [--insn-count N] [--license TEXT] [--prog-name NAME] [--prog-flags FLAGS] [--insns-addr ADDR] [--license-addr ADDR] [--json]
        firebreak xdp-config [--ifindex N] [--queue N] [--chunk-size N] [--chunks N] [--headroom N] [--rx-ring-size N] [--tx-ring-size N] [--umem-addr ADDR] [--page-size N] [--bind-flags FLAGS] [--shared-umem-fd FD] [--umem-flags FLAGS] [--tx-metadata-len N] [--umem-reg-version 1|2] [--json]"
@@ -2755,6 +2758,9 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, s
     }
     if args[0] == "dpdk-reta" {
         return run_dpdk_reta(args)?
+    }
+    if args[0] == "dpdk-plan" {
+        return run_dpdk_plan(args)?
     }
     if args[0] == "dpdk-stats" {
         return run_dpdk_stats(args)?

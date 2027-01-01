@@ -1,0 +1,454 @@
+namespace firebreak
+
+priv fn dit_eal_error(
+    lcores: str,
+    channels: u64,
+    memory_mb: u64,
+    prefix: str,
+    iova_mode: str,
+    hugepage_dir: Option<str>,
+    allow: Vec<str>,
+    block: Vec<str>,
+    vdevs: Vec<str>,
+    no_huge: bool,
+    log_level: Option<str>,
+) -> str {
+    try {
+        let _eal = new_dpdk_eal_config(
+            lcores, channels, memory_mb, prefix, iova_mode, hugepage_dir,
+            allow, block, vdevs, no_huge, log_level,
+        )?
+        "<no error>"
+    } catch {
+        DpdkInitError { msg } => msg.clone(),
+    }
+}
+
+priv fn dit_eal_num_error(field: u64, value: u64) -> str {
+    let allow: Vec<str> = []
+    let block: Vec<str> = []
+    let vdevs: Vec<str> = []
+    if field == 0u64 {
+        dit_eal_error(
+            "0", value, 512u64, "firebreak", "va", .None,
+            allow, block, vdevs, false, .None,
+        )
+    } else {
+        dit_eal_error(
+            "0", 4u64, value, "firebreak", "va", .None,
+            allow, block, vdevs, false, .None,
+        )
+    }
+}
+
+priv fn dit_mempool_error(
+    name: str,
+    num_mbufs: u64,
+    cache_size: u64,
+    data_room_size: u64,
+    priv_size: u64,
+    socket_id: i64,
+) -> str {
+    try {
+        let _pool = new_dpdk_mempool_config(
+            name, num_mbufs, cache_size, data_room_size, priv_size,
+            socket_id,
+        )?
+        "<no error>"
+    } catch {
+        DpdkInitError { msg } => msg.clone(),
+    }
+}
+
+priv fn dit_port_error_with_key(
+    port_id: u64,
+    mtu: u64,
+    rx_offloads: u64,
+    tx_offloads: u64,
+    rss: bool,
+    rss_hash_flags: u64,
+    key_len: u64,
+    rx_queues: u64,
+    tx_queues: u64,
+    rx_desc: u64,
+    tx_desc: u64,
+    mempool: str,
+    socket_id: i64,
+) -> str {
+    let key: Vec<u8> = Vec.with_capacity<u8>(key_len)
+    for i in 0..key_len {
+        key.push(i.to_u8())
+    }
+    let toggles = DpdkPortToggles { promiscuous: false, rss: rss }
+    try {
+        let _port = new_dpdk_port_config(
+            port_id, mtu, toggles, rx_offloads, tx_offloads,
+            rss_hash_flags, key, rx_queues, tx_queues, rx_desc, tx_desc,
+            mempool, socket_id,
+        )?
+        "<no error>"
+    } catch {
+        DpdkInitError { msg } => msg.clone(),
+    }
+}
+
+priv fn dit_port_check(
+    rx_offloads: u64,
+    tx_offloads: u64,
+    rss: bool,
+    rss_hash_flags: u64,
+) -> str {
+    dit_port_error_with_key(
+        0u64, 1500u64, rx_offloads, tx_offloads, rss, rss_hash_flags,
+        40u64, 1u64, 1u64, 64u64, 64u64, "firebreak_mbufs", 0i64,
+    )
+}
+
+priv fn dit_port_desc_error(rx_desc: u64, tx_desc: u64) -> str {
+    dit_port_error_with_key(
+        0u64, 1500u64, 0u64, 0u64, false, 0u64,
+        40u64, 1u64, 1u64, rx_desc, tx_desc, "firebreak_mbufs", 0i64,
+    )
+}
+
+test "dpdkinit flags parse and format" {
+    assert parse_dpdk_offload_flags("", DPINIT_FLAG_SET_RX)? == 0u64
+    assert parse_dpdk_offload_flags(" none ", DPINIT_FLAG_SET_RX)? == 0u64
+    let flags = parse_dpdk_offload_flags(
+        "rss_hash, ipv4-csum,udp_csum", DPINIT_FLAG_SET_RX
+    )?
+    assert flags == 8192u64 + 2u64 + 4u64
+    let names = format_dpdk_offload_flags(flags, DPINIT_FLAG_SET_RX)?
+    assert names.len() == 3u64
+    assert names[0] == "ipv4-csum"
+    assert names[1] == "udp-csum"
+    assert names[2] == "rss-hash"
+    let tx_names = format_dpdk_offload_flags(0u64, DPINIT_FLAG_SET_TX)?
+    assert tx_names.len() == 0u64
+    let rss = parse_dpdk_offload_flags("tcp_ipv4, udp-ipv4", DPINIT_FLAG_SET_RSS)?
+    assert rss == 16u64 + 32u64
+    let rss_names = format_dpdk_offload_flags(rss, DPINIT_FLAG_SET_RSS)?
+    assert rss_names[0] == "tcp-ipv4"
+    assert rss_names[1] == "udp-ipv4"
+    let bad_flag = try {
+        let _f = parse_dpdk_offload_flags("bogus", DPINIT_FLAG_SET_RX)?
+        "<no error>"
+    } catch {
+        DpdkInitError { msg } => msg.clone(),
+    }
+    assert bad_flag.contains("unknown flag")
+    assert bad_flag.contains("rss-hash")
+    let empty_flag = try {
+        let _f = parse_dpdk_offload_flags("ipv4-csum,,udp-csum", DPINIT_FLAG_SET_RX)?
+        "<no error>"
+    } catch {
+        DpdkInitError { msg } => msg.clone(),
+    }
+    assert empty_flag.contains("empty flag")
+    let bad_bits = try {
+        let _n = format_dpdk_offload_flags(1u64 << 40u64, DPINIT_FLAG_SET_TX)?
+        "<no error>"
+    } catch {
+        DpdkInitError { msg } => msg.clone(),
+    }
+    assert bad_bits.contains("unknown flag bits")
+}
+
+test "dpdkinit eal defaults argv and validation" {
+    let eal = default_dpdk_eal_config()?
+    let argv = dpdk_eal_argv(eal)
+    assert argv.len() == 11u64
+    assert argv[0] == "firebreak"
+    assert argv[1] == "-l"
+    assert argv[2] == "0"
+    assert argv[3] == "-n"
+    assert argv[4] == "4"
+    assert argv[5] == "--socket-mem"
+    assert argv[6] == "512"
+    assert argv[7] == "--file-prefix"
+    assert argv[8] == "firebreak"
+    assert argv[9] == "--iova-mode"
+    assert argv[10] == "va"
+    let allow: Vec<str> = []
+    let block: Vec<str> = []
+    let vdevs: Vec<str> = []
+    let full = new_dpdk_eal_config(
+        "0-1,4", 2u64, 1024u64, "fb-01", "pa", .Some("/dev/hugepages"),
+        allow, block, vdevs, false, .Some("lib.eal:7"),
+    )?
+    assert full.lcores == "0-1,4"
+    assert full.iova_mode == "pa"
+    assert dit_eal_num_error(0u64, 0u64).contains("between 1 and 32")
+    assert dit_eal_num_error(0u64, 33u64).contains("between 1 and 32")
+    assert dit_eal_num_error(1u64, 0u64).contains("between 1 and 1048576")
+    assert dit_eal_error("", 4u64, 512u64, "firebreak", "va", .None, allow, block, vdevs, false, .None).contains("non-empty string")
+    assert dit_eal_error("0,,1", 4u64, 512u64, "firebreak", "va", .None, allow, block, vdevs, false, .None).contains("empty lcores item")
+    assert dit_eal_error("0-1,1", 4u64, 512u64, "firebreak", "va", .None, allow, block, vdevs, false, .None).contains("listed twice")
+    assert dit_eal_error("-1", 4u64, 512u64, "firebreak", "va", .None, allow, block, vdevs, false, .None).contains("invalid lcores range")
+    assert dit_eal_error("0-1024", 4u64, 512u64, "firebreak", "va", .None, allow, block, vdevs, false, .None).contains("out of bounds")
+    assert dit_eal_error("0", 4u64, 512u64, "", "va", .None, allow, block, vdevs, false, .None).contains("non-empty string")
+    assert dit_eal_error("0", 4u64, 512u64, "bad prefix", "va", .None, allow, block, vdevs, false, .None).contains("must start with")
+    assert dit_eal_error("0", 4u64, 512u64, "firebreak", "auto", .None, allow, block, vdevs, false, .None).contains("'pa' or 'va'")
+    assert dit_eal_error("0", 4u64, 512u64, "firebreak", "va", .Some("/huge"), allow, block, vdevs, true, .None).contains("cannot be combined")
+    assert dit_eal_error("0", 4u64, 512u64, "firebreak", "va", .None, allow, block, vdevs, false, .Some("lib eal:7")).contains("whitespace")
+}
+
+test "dpdkinit eal bdf and vdev validation" {
+    let no: Vec<str> = []
+    let allow_bad: Vec<str> = []
+    allow_bad.push("01:00.0")
+    assert dit_eal_error("0", 4u64, 512u64, "firebreak", "va", .None, allow_bad, no, no, false, .None).contains("DDDD:BB:DD.F")
+    let allow_dup: Vec<str> = []
+    allow_dup.push("0000:01:00.0")
+    allow_dup.push("0000:01:00.0")
+    assert dit_eal_error("0", 4u64, 512u64, "firebreak", "va", .None, allow_dup, no, no, false, .None).contains("duplicate allow")
+    let allow_one: Vec<str> = []
+    allow_one.push("0000:01:00.0")
+    let block_one: Vec<str> = []
+    block_one.push("0000:01:00.0")
+    assert dit_eal_error("0", 4u64, 512u64, "firebreak", "va", .None, allow_one, block_one, no, false, .None).contains("both allowed and blocked")
+    let allow_upper: Vec<str> = []
+    allow_upper.push("0000:AB:00.0")
+    let block_upper: Vec<str> = []
+    block_upper.push("0000:CD:00.1")
+    let ok = new_dpdk_eal_config(
+        "0", 4u64, 512u64, "firebreak", "va", .None, allow_upper, block_upper, no, false, .None
+    )?
+    assert ok.allow_devices[0] == "0000:ab:00.0"
+    assert ok.block_devices[0] == "0000:cd:00.1"
+    let vdev_space: Vec<str> = []
+    vdev_space.push("net ring0")
+    assert dit_eal_error("0", 4u64, 512u64, "firebreak", "va", .None, no, no, vdev_space, false, .None).contains("whitespace")
+    let vdev_dup: Vec<str> = []
+    vdev_dup.push("net_ring0")
+    vdev_dup.push("net_ring0")
+    assert dit_eal_error("0", 4u64, 512u64, "firebreak", "va", .None, no, no, vdev_dup, false, .None).contains("duplicate vdev")
+}
+
+test "dpdkinit mempool defaults sizing and validation" {
+    let pool = default_dpdk_mempool_config()?
+    assert pool.data_room_size == 2304u64
+    assert dpdk_mempool_elt_size(pool) == 2432u64
+    assert dpdk_mempool_estimated_bytes(pool) == 4095u64 * 2432u64
+    let small = new_dpdk_mempool_config("p", 8u64, 0u64, 2304u64, 8u64, -1i64)?
+    assert dpdk_mempool_elt_size(small) == 2496u64
+    assert small.socket_id == -1i64
+    assert dit_mempool_error("", 4095u64, 256u64, 2304u64, 0u64, 0i64).contains("non-empty string")
+    assert dit_mempool_error("bad name", 4095u64, 256u64, 2304u64, 0u64, 0i64).contains("must start with")
+    assert dit_mempool_error("p", 0u64, 256u64, 2304u64, 0u64, 0i64).contains("between 1 and 1000000")
+    assert dit_mempool_error("p", 8u64, 3u64, 2304u64, 0u64, 0i64).contains("power of two")
+    assert dit_mempool_error("p", 8u64, 16u64, 2304u64, 0u64, 0i64).contains("exceeds num_mbufs")
+    assert dit_mempool_error("p", 8u64, 0u64, 2303u64, 0u64, 0i64).contains("at least 2304")
+    assert dit_mempool_error("p", 8u64, 0u64, 65537u64, 0u64, 0i64).contains("at most 65536")
+    assert dit_mempool_error("p", 8u64, 0u64, 2304u64, 4u64, 0i64).contains("multiple of 8")
+    assert dit_mempool_error("p", 8u64, 0u64, 2304u64, 0u64, -2i64).contains("socket_id must be -1")
+    assert dit_mempool_error("p", 8u64, 0u64, 2304u64, 0u64, 256i64).contains("socket_id must be -1")
+}
+
+test "dpdkinit port defaults offloads and rss" {
+    let port = default_dpdk_port_config()?
+    assert dpdk_port_rx_offload_names(port).len() == 0u64
+    assert dpdk_port_tx_offload_names(port).len() == 0u64
+    assert dpdk_port_rss_hash_names(port).len() == 0u64
+    let hex = dpdk_port_rss_key_hex(port)
+    assert hex.starts_with("6d5a")
+    assert hex.len() == 80u64
+    let rx_flags = 2u64 | 4u64 | 8u64 | 128u64 | 8192u64
+    let tx_flags = 2u64 | 4u64 | 8192u64
+    let rss_flags = 16u64 | 32u64 | 1024u64
+    let key: Vec<u8> = Vec.with_capacity<u8>(40u64)
+    for i in 0..40u64 {
+        key.push(i.to_u8())
+    }
+    let on = DpdkPortToggles { promiscuous: true, rss: true }
+    let full = new_dpdk_port_config(
+        3u64, 9000u64, on, rx_flags, tx_flags, rss_flags, key,
+        4u64, 2u64, 512u64, 2048u64, "other_pool", -1i64,
+    )?
+    let rx_names = dpdk_port_rx_offload_names(full)
+    assert rx_names.len() == 5u64
+    assert rx_names[0] == "ipv4-csum"
+    assert rx_names[1] == "udp-csum"
+    assert rx_names[3] == "scatter"
+    assert rx_names[4] == "rss-hash"
+    let tx_names = dpdk_port_tx_offload_names(full)
+    assert tx_names[0] == "ipv4-csum"
+    assert tx_names[2] == "multi-segs"
+    let rss_names = dpdk_port_rss_hash_names(full)
+    assert rss_names[0] == "tcp-ipv4"
+    assert rss_names[1] == "udp-ipv4"
+    assert rss_names[2] == "tcp-ipv6"
+    assert dpdk_port_rss_key_hex(full).starts_with("00010203")
+    assert dpdk_port_rss_key_hex(full).len() == 80u64
+    assert full.rx_desc == 512u64
+    assert full.tx_desc == 2048u64
+    assert full.socket_id == -1i64
+}
+
+test "dpdkinit port validation" {
+    assert dit_port_error_with_key(32u64, 1500u64, 0u64, 0u64, false, 0u64, 40u64, 1u64, 1u64, 64u64, 64u64, "firebreak_mbufs", 0i64).contains("below 32")
+    assert dit_port_error_with_key(0u64, 67u64, 0u64, 0u64, false, 0u64, 40u64, 1u64, 1u64, 64u64, 64u64, "firebreak_mbufs", 0i64).contains("between 68 and 9600")
+    assert dit_port_error_with_key(0u64, 9601u64, 0u64, 0u64, false, 0u64, 40u64, 1u64, 1u64, 64u64, 64u64, "firebreak_mbufs", 0i64).contains("between 68 and 9600")
+    assert dit_port_check(1u64 << 30u64, 0u64, false, 0u64).contains("unknown flag bits")
+    assert dit_port_check(0u64, 1u64 << 30u64, false, 0u64).contains("unknown flag bits")
+    assert dit_port_check(0u64, 0u64, true, 0u64).contains("rss requires rss_hash_flags")
+    assert dit_port_error_with_key(0u64, 1500u64, 0u64, 0u64, true, 4u64, 39u64, 1u64, 1u64, 64u64, 64u64, "firebreak_mbufs", 0i64).contains("40 bytes")
+    assert dit_port_check(0u64, 0u64, false, 4u64).contains("requires rss")
+    assert dit_port_check(0u64, 0u64, true, 1u64 << 30u64).contains("unknown rss_hash_flags")
+    assert dit_port_error_with_key(0u64, 1500u64, 0u64, 0u64, false, 0u64, 40u64, 0u64, 1u64, 64u64, 64u64, "firebreak_mbufs", 0i64).contains("rx_queues must be between 1 and 64")
+    assert dit_port_error_with_key(0u64, 1500u64, 0u64, 0u64, false, 0u64, 40u64, 1u64, 65u64, 64u64, 64u64, "firebreak_mbufs", 0i64).contains("tx_queues must be between 1 and 64")
+    assert dit_port_desc_error(100u64, 64u64).contains("power of two")
+    assert dit_port_desc_error(64u64, 63u64).contains("power of two")
+    assert dit_port_desc_error(8192u64, 64u64).contains("power of two")
+    assert dit_port_error_with_key(0u64, 1500u64, 0u64, 0u64, false, 0u64, 40u64, 1u64, 1u64, 64u64, 64u64, "bad pool", 0i64).contains("must start with a letter")
+    assert dit_port_error_with_key(0u64, 1500u64, 0u64, 0u64, false, 0u64, 40u64, 1u64, 1u64, 64u64, 64u64, "firebreak_mbufs", -2i64).contains("socket_id must be -1")
+}
+
+test "dpdkinit plan default steps and text" {
+    let plan = new_dpdk_init_plan(.None, .None, .None)?
+    let steps = dpdk_init_plan_steps(plan)
+    assert steps.len() == 8u64
+    assert steps[0].function == "rte_eal_init"
+    assert steps[0].argc == 11u64
+    assert steps[1].function == "rte_eth_dev_count_avail"
+    assert steps[1].expected_ports[0] == 0u64
+    assert steps[2].function == "rte_pktmbuf_pool_create"
+    assert steps[2].name == "firebreak_mbufs"
+    assert steps[2].estimated_bytes == 4095u64 * 2432u64
+    assert steps[3].function == "rte_eth_dev_configure"
+    assert steps[4].function == "rte_eth_dev_set_mtu"
+    assert steps[5].function == "rte_eth_rx_queue_setup"
+    assert steps[6].function == "rte_eth_tx_queue_setup"
+    assert steps[7].function == "rte_eth_dev_start"
+    let text = render_dpdk_init_text(plan)
+    let lines = text.lines()
+    assert lines.len() == 17u64
+    assert lines[0] == "DPDK bring-up plan: 1 mempool(s), 1 port(s), 8 steps"
+    assert lines[1] == "EAL: lcores 0, channels 4, 512 MB socket memory, prefix firebreak, IOVA va"
+    assert lines[2] == "  argv: firebreak -l 0 -n 4 --socket-mem 512 --file-prefix firebreak --iova-mode va"
+    assert lines[3].starts_with("Mempool firebreak_mbufs: n=4095, cache=256")
+    assert lines[4] == "Port 0: mtu 1500, 1 RX / 1 TX queues, rx desc 64, tx desc 64, promiscuous no, mempool firebreak_mbufs"
+    assert lines[5] == "  rx offloads: none (0x0)"
+    assert lines[6] == "  tx offloads: none (0x0)"
+    assert lines[7] == "  rss: disabled"
+    assert lines[8] == "Steps:"
+    assert lines[9].starts_with("  1. rte_eal_init(argc=11, argv=[\"firebreak\", \"-l\", \"0\"")
+    assert lines[10] == "  2. rte_eth_dev_count_avail(expected_ports=[0])"
+    assert lines[11] == "  3. rte_pktmbuf_pool_create(name=\"firebreak_mbufs\", n=4095, cache_size=256, priv_size=0, data_room_size=2304, socket_id=0)"
+    assert lines[16] == "  8. rte_eth_dev_start(port_id=0)"
+    let json = render_dpdk_init_json(plan)
+    assert json.contains("\"summary\": {\n    \"mempools\": 1,\n    \"ports\": 1,\n    \"steps\": 8,\n    \"eal_argc\": 11\n  }")
+    assert json.contains("\"no_huge\": false")
+    assert json.contains("\"hugepage_dir\": null")
+    assert json.contains("\"rx_offload_names\": []")
+    assert json.ends_with("\n  }\n}")
+}
+
+test "dpdkinit plan multi queue rss steps and json" {
+    let pools: Vec<DpdkMempoolConfig> = []
+    let p0 = new_dpdk_mempool_config("pool0", 1023u64, 128u64, 2304u64, 0u64, 0i64)?
+    let p1 = new_dpdk_mempool_config("pool1", 4095u64, 256u64, 2304u64, 0u64, 1i64)?
+    pools.push(clone_dpdk_mempool_config(p0))
+    pools.push(clone_dpdk_mempool_config(p1))
+    let ports: Vec<DpdkPortConfig> = []
+    let key = dpinit_default_rss_key_vec()
+    let on = DpdkPortToggles { promiscuous: true, rss: true }
+    let off = DpdkPortToggles { promiscuous: false, rss: false }
+    let port0 = new_dpdk_port_config(
+        0u64, 9000u64, on, 2u64 | 8192u64, 2u64 | 8192u64,
+        16u64 | 32u64, key, 2u64, 2u64, 128u64, 256u64, "pool0", 0i64,
+    )?
+    let port1 = new_dpdk_port_config(
+        1u64, 1500u64, off, 0u64, 0u64, 0u64,
+        dpinit_default_rss_key_vec(), 1u64, 1u64, 64u64, 64u64, "pool1", 0i64,
+    )?
+    ports.push(clone_dpdk_port_config(port0))
+    ports.push(clone_dpdk_port_config(port1))
+    let plan = new_dpdk_init_plan(.None, .Some(pools), .Some(ports))?
+    let steps = dpdk_init_plan_steps(plan)
+    assert steps.len() == 17u64
+    assert steps[2].name == "pool0"
+    assert steps[3].name == "pool1"
+    assert steps[11].function == "rte_eth_promiscuous_enable"
+    assert steps[12].port_id == 1u64
+    assert steps[16].port_id == 1u64
+    let text = render_dpdk_init_text(plan)
+    assert text.contains("\"rxmode\": {\"offloads\": 8194, \"offload_names\": [\"ipv4-csum\", \"rss-hash\"]}")
+    assert text.contains("\"rss_conf\": {\"rss_key_hex\": \"6d5a")
+    assert text.contains("\"rss_hf\": 48, \"rss_hash_names\": [\"tcp-ipv4\", \"udp-ipv4\"]")
+    assert text.contains("  rss: tcp-ipv4,udp-ipv4 (0x30), key ")
+    let json = render_dpdk_init_json(plan)
+    assert json.contains("\"steps\": 17")
+    assert json.contains("\"promiscuous\": true")
+    assert json.contains("\"rss_key_len\": 40")
+    assert json.contains("\"offload_names\": [\n              \"ipv4-csum\",\n              \"rss-hash\"\n            ]")
+}
+
+test "dpdkinit plan validation and signed flag parsing" {
+    let empty_pools: Vec<DpdkMempoolConfig> = []
+    let empty_msg = try {
+        let _p = new_dpdk_init_plan(.None, .Some(empty_pools), .None)?
+        "<no error>"
+    } catch {
+        DpdkInitError { msg } => msg.clone(),
+    }
+    assert empty_msg.contains("at least one mempool")
+    let empty_ports: Vec<DpdkPortConfig> = []
+    let empty_port_msg = try {
+        let _p = new_dpdk_init_plan(.None, .None, .Some(empty_ports))?
+        "<no error>"
+    } catch {
+        DpdkInitError { msg } => msg.clone(),
+    }
+    assert empty_port_msg.contains("at least one port")
+    let dup_pools: Vec<DpdkMempoolConfig> = []
+    let a = default_dpdk_mempool_config()?
+    let b = default_dpdk_mempool_config()?
+    dup_pools.push(clone_dpdk_mempool_config(a))
+    dup_pools.push(clone_dpdk_mempool_config(b))
+    let dup_pool_msg = try {
+        let _p = new_dpdk_init_plan(.None, .Some(dup_pools), .None)?
+        "<no error>"
+    } catch {
+        DpdkInitError { msg } => msg.clone(),
+    }
+    assert dup_pool_msg.contains("duplicate mempool name")
+    let dup_ports: Vec<DpdkPortConfig> = []
+    let pa = default_dpdk_port_config()?
+    let pb = default_dpdk_port_config()?
+    dup_ports.push(clone_dpdk_port_config(pa))
+    dup_ports.push(clone_dpdk_port_config(pb))
+    let dup_port_msg = try {
+        let _p = new_dpdk_init_plan(.None, .None, .Some(dup_ports))?
+        "<no error>"
+    } catch {
+        DpdkInitError { msg } => msg.clone(),
+    }
+    assert dup_port_msg.contains("duplicate port_id")
+    let other_pools: Vec<DpdkMempoolConfig> = []
+    let other = new_dpdk_mempool_config("other", 4095u64, 256u64, 2304u64, 0u64, 0i64)?
+    other_pools.push(clone_dpdk_mempool_config(other))
+    let bad_ports: Vec<DpdkPortConfig> = []
+    let off = DpdkPortToggles { promiscuous: false, rss: false }
+    let missing = new_dpdk_port_config(
+        0u64, 1500u64, off, 0u64, 0u64, 0u64,
+        dpinit_default_rss_key_vec(), 1u64, 1u64, 64u64, 64u64, "missing", 0i64,
+    )?
+    bad_ports.push(clone_dpdk_port_config(missing))
+    let unknown_msg = try {
+        let _p = new_dpdk_init_plan(.None, .Some(other_pools), .Some(bad_ports))?
+        "<no error>"
+    } catch {
+        DpdkInitError { msg } => msg.clone(),
+    }
+    assert unknown_msg.contains("unknown mempool")
+    assert dpinit_parse_signed_flag("-1", "--port-socket")? == -1i64
+    assert dpinit_parse_signed_flag("+12", "--port-socket")? == 12i64
+    let bad = try {
+        let _v = dpinit_parse_signed_flag("abc", "--port-socket")?
+        "<no error>"
+    } catch {
+        CliError { msg, code: _code } => msg.clone(),
+    }
+    assert bad.contains("invalid int value")
+}

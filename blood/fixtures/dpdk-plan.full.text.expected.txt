@@ -1,0 +1,20 @@
+DPDK bring-up plan: 1 mempool(s), 1 port(s), 11 steps
+EAL: lcores 0-1, channels 2, 256 MB socket memory, prefix fb0, IOVA pa
+  argv: firebreak -l 0-1 -n 2 --socket-mem 256 --file-prefix fb0 --iova-mode pa --huge-dir /huge -a 0000:01:00.0 -b 0000:02:00.0 --vdev net_ring0 --log-level lib.eal:8
+Mempool pool0: n=1023, cache=128, data_room=2400, priv=8, socket=1 (~2618880 bytes, elt 2560)
+Port 2: mtu 9000, 2 RX / 2 TX queues, rx desc 128, tx desc 256, promiscuous yes, mempool pool0
+  rx offloads: ipv4-csum,rss-hash (0x2002)
+  tx offloads: ipv4-csum,multi-segs (0x2002)
+  rss: tcp-ipv4,udp-ipv4 (0x30), key 6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a
+Steps:
+  1. rte_eal_init(argc=21, argv=["firebreak", "-l", "0-1", "-n", "2", "--socket-mem", "256", "--file-prefix", "fb0", "--iova-mode", "pa", "--huge-dir", "/huge", "-a", "0000:01:00.0", "-b", "0000:02:00.0", "--vdev", "net_ring0", "--log-level", "lib.eal:8"])
+  2. rte_eth_dev_count_avail(expected_ports=[2])
+  3. rte_pktmbuf_pool_create(name="pool0", n=1023, cache_size=128, priv_size=8, data_room_size=2400, socket_id=1)
+  4. rte_eth_dev_configure(port_id=2, nb_rx_queue=2, nb_tx_queue=2, port_conf={"rxmode": {"offloads": 8194, "offload_names": ["ipv4-csum", "rss-hash"]}, "txmode": {"offloads": 8194, "offload_names": ["ipv4-csum", "multi-segs"]}, "rx_adv_conf": {"rss_conf": {"rss_key_hex": "6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a", "rss_key_len": 40, "rss_hf": 48, "rss_hash_names": ["tcp-ipv4", "udp-ipv4"]}}})
+  5. rte_eth_dev_set_mtu(port_id=2, mtu=9000)
+  6. rte_eth_rx_queue_setup(port_id=2, queue_id=0, nb_rx_desc=128, socket_id=3, mbuf_pool="pool0")
+  7. rte_eth_rx_queue_setup(port_id=2, queue_id=1, nb_rx_desc=128, socket_id=3, mbuf_pool="pool0")
+  8. rte_eth_tx_queue_setup(port_id=2, queue_id=0, nb_tx_desc=256, socket_id=3, tx_conf={"offloads": 0})
+  9. rte_eth_tx_queue_setup(port_id=2, queue_id=1, nb_tx_desc=256, socket_id=3, tx_conf={"offloads": 0})
+  10. rte_eth_dev_start(port_id=2)
+  11. rte_eth_promiscuous_enable(port_id=2)

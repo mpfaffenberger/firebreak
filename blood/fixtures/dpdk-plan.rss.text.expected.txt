@@ -1,0 +1,18 @@
+DPDK bring-up plan: 1 mempool(s), 1 port(s), 9 steps
+EAL: lcores 0, channels 4, 512 MB socket memory, prefix firebreak, IOVA va
+  argv: firebreak -l 0 -n 4 --socket-mem 512 --file-prefix firebreak --iova-mode va --no-huge
+Mempool firebreak_mbufs: n=255, cache=128, data_room=2304, priv=0, socket=0 (~620160 bytes, elt 2432)
+Port 0: mtu 1500, 2 RX / 1 TX queues, rx desc 64, tx desc 64, promiscuous no, mempool firebreak_mbufs
+  rx offloads: rss-hash (0x2000)
+  tx offloads: none (0x0)
+  rss: tcp-ipv4 (0x10), key 6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a
+Steps:
+  1. rte_eal_init(argc=12, argv=["firebreak", "-l", "0", "-n", "4", "--socket-mem", "512", "--file-prefix", "firebreak", "--iova-mode", "va", "--no-huge"])
+  2. rte_eth_dev_count_avail(expected_ports=[0])
+  3. rte_pktmbuf_pool_create(name="firebreak_mbufs", n=255, cache_size=128, priv_size=0, data_room_size=2304, socket_id=0)
+  4. rte_eth_dev_configure(port_id=0, nb_rx_queue=2, nb_tx_queue=1, port_conf={"rxmode": {"offloads": 8192, "offload_names": ["rss-hash"]}, "txmode": {"offloads": 0, "offload_names": []}, "rx_adv_conf": {"rss_conf": {"rss_key_hex": "6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a6d5a", "rss_key_len": 40, "rss_hf": 16, "rss_hash_names": ["tcp-ipv4"]}}})
+  5. rte_eth_dev_set_mtu(port_id=0, mtu=1500)
+  6. rte_eth_rx_queue_setup(port_id=0, queue_id=0, nb_rx_desc=64, socket_id=0, mbuf_pool="firebreak_mbufs")
+  7. rte_eth_rx_queue_setup(port_id=0, queue_id=1, nb_rx_desc=64, socket_id=0, mbuf_pool="firebreak_mbufs")
+  8. rte_eth_tx_queue_setup(port_id=0, queue_id=0, nb_tx_desc=64, socket_id=0, tx_conf={"offloads": 0})
+  9. rte_eth_dev_start(port_id=0)
