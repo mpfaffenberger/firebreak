@@ -1,0 +1,3 @@
+BPF info plan: map firebreak_vmap (slots 256, slot mask 0xff, key size 4, value size 16), program firebreak_xdp (1 instructions, 8 bytes)
+Map info (88 bytes): id 12, name firebreak_vmap, type BPF_MAP_TYPE_ARRAY (2), key size 4, value size 16, max entries 256, flags none, ifindex 0
+Identity: matches the verdict plan (6 checks)

@@ -262,6 +262,7 @@ fn usage() needs { std.sys.Stdio } {
                             [--rx-queues N] [--tx-queues N] [--rx-desc N] [--tx-desc N] [--rx-offloads FLAGS] [--tx-offloads FLAGS] [--rss] [--rss-hash FLAGS] [--rss-key HEX] [--port-socket ID] [--json]
        firebreak dpdk-stats [--port N] [--reset-stats] [--link-nowait] [--stats-hex HEX] [--stats-prev-hex HEX] [--link-hex HEX] [--expected-speed MBPS] [--require-full-duplex] [--json]
        firebreak bpf-plan [--ifindex N] [--map-slots N] [--value-size N] [--map-flags FLAGS] [--map-name NAME] [--program FILE] [--insn-count N] [--license TEXT] [--prog-name NAME] [--prog-flags FLAGS] [--insns-addr ADDR] [--license-addr ADDR] [--json]
+       firebreak bpf-info [--map-info-hex HEX] [--prog-info-hex HEX] [--pin-map PATH] [--pin-prog PATH] [--get-path PATH] [--ifindex N] [--map-slots N] [--value-size N] [--map-name NAME] [--prog-name NAME] [--insn-count N] [--json]
        firebreak xdp-config [--ifindex N] [--queue N] [--chunk-size N] [--chunks N] [--headroom N] [--rx-ring-size N] [--tx-ring-size N] [--umem-addr ADDR] [--page-size N] [--bind-flags FLAGS] [--shared-umem-fd FD] [--umem-flags FLAGS] [--tx-metadata-len N] [--umem-reg-version 1|2] [--json]
        firebreak xdp-program [--map-fd FD] [--map-slots N] [--generation N] [--output FILE] [--json]"
     )
@@ -2919,6 +2920,9 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, s
     if args[0] == "bpf-exec" {
         return run_bpf_exec(args)?
     }
+    if args[0] == "bpf-info" {
+        return run_bpf_info(args)?
+    }
     if args[0] == "live-apply" {
         return run_live_apply(args)?
     }
@@ -4662,5 +4666,212 @@ pub fn run_dpdk_stats(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { CliE
             code: 1u8,
         },
     }
+    0u8
+}
+pub fn run_bpf_info(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { CliError } {
+    let ifindex: u64 = 1u64
+    let map_slots: u64 = 256u64
+    let value_size: u64 = 16u64
+    let map_name: str = "firebreak_vmap"
+    let prog_name: str = "firebreak_xdp"
+    let insn_count: Option<u64> = .None
+    let map_info_hex: Option<str> = .None
+    let prog_info_hex: Option<str> = .None
+    let pin_map: Option<str> = .None
+    let pin_prog: Option<str> = .None
+    let get_path: Option<str> = .None
+    let want_json: bool = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--json" {
+            want_json = true
+        } else if arg == "--ifindex" || arg.starts_with("--ifindex=") {
+            let value: str = ""
+            if arg == "--ifindex" {
+                if i + 1u64 >= args.len() {
+                    usage()
+                    return 2u8
+                }
+                i += 1u64
+                value = args[i].clone()
+            } else {
+                value = arg[10u64..arg.len()].clone()
+            }
+            ifindex = reta_parse_flag_int(value, "--ifindex", true)?
+        } else if arg == "--map-slots" || arg.starts_with("--map-slots=") {
+            let value: str = ""
+            if arg == "--map-slots" {
+                if i + 1u64 >= args.len() {
+                    usage()
+                    return 2u8
+                }
+                i += 1u64
+                value = args[i].clone()
+            } else {
+                value = arg[12u64..arg.len()].clone()
+            }
+            map_slots = reta_parse_flag_int(value, "--map-slots", true)?
+        } else if arg == "--value-size" || arg.starts_with("--value-size=") {
+            let value: str = ""
+            if arg == "--value-size" {
+                if i + 1u64 >= args.len() {
+                    usage()
+                    return 2u8
+                }
+                i += 1u64
+                value = args[i].clone()
+            } else {
+                value = arg[13u64..arg.len()].clone()
+            }
+            value_size = reta_parse_flag_int(value, "--value-size", true)?
+        } else if arg == "--map-name" || arg.starts_with("--map-name=") {
+            if arg == "--map-name" {
+                if i + 1u64 >= args.len() {
+                    usage()
+                    return 2u8
+                }
+                i += 1u64
+                map_name = args[i].clone()
+            } else {
+                map_name = arg[11u64..arg.len()].clone()
+            }
+        } else if arg == "--prog-name" || arg.starts_with("--prog-name=") {
+            if arg == "--prog-name" {
+                if i + 1u64 >= args.len() {
+                    usage()
+                    return 2u8
+                }
+                i += 1u64
+                prog_name = args[i].clone()
+            } else {
+                prog_name = arg[12u64..arg.len()].clone()
+            }
+        } else if arg == "--insn-count" || arg.starts_with("--insn-count=") {
+            let value: str = ""
+            if arg == "--insn-count" {
+                if i + 1u64 >= args.len() {
+                    usage()
+                    return 2u8
+                }
+                i += 1u64
+                value = args[i].clone()
+            } else {
+                value = arg[13u64..arg.len()].clone()
+            }
+            insn_count = .Some(reta_parse_flag_int(value, "--insn-count", true)?)
+        } else if arg == "--map-info-hex" || arg.starts_with("--map-info-hex=") {
+            if arg == "--map-info-hex" {
+                if i + 1u64 >= args.len() {
+                    usage()
+                    return 2u8
+                }
+                i += 1u64
+                map_info_hex = .Some(args[i].clone())
+            } else {
+                map_info_hex = .Some(arg[15u64..arg.len()].clone())
+            }
+        } else if arg == "--prog-info-hex" || arg.starts_with("--prog-info-hex=") {
+            if arg == "--prog-info-hex" {
+                if i + 1u64 >= args.len() {
+                    usage()
+                    return 2u8
+                }
+                i += 1u64
+                prog_info_hex = .Some(args[i].clone())
+            } else {
+                prog_info_hex = .Some(arg[16u64..arg.len()].clone())
+            }
+        } else if arg == "--pin-map" || arg.starts_with("--pin-map=") {
+            if arg == "--pin-map" {
+                if i + 1u64 >= args.len() {
+                    usage()
+                    return 2u8
+                }
+                i += 1u64
+                pin_map = .Some(args[i].clone())
+            } else {
+                pin_map = .Some(arg[10u64..arg.len()].clone())
+            }
+        } else if arg == "--pin-prog" || arg.starts_with("--pin-prog=") {
+            if arg == "--pin-prog" {
+                if i + 1u64 >= args.len() {
+                    usage()
+                    return 2u8
+                }
+                i += 1u64
+                pin_prog = .Some(args[i].clone())
+            } else {
+                pin_prog = .Some(arg[11u64..arg.len()].clone())
+            }
+        } else if arg == "--get-path" || arg.starts_with("--get-path=") {
+            if arg == "--get-path" {
+                if i + 1u64 >= args.len() {
+                    usage()
+                    return 2u8
+                }
+                i += 1u64
+                get_path = .Some(args[i].clone())
+            } else {
+                get_path = .Some(arg[11u64..arg.len()].clone())
+            }
+        } else {
+            fail CliError { msg: "unrecognized arguments: ${arg}", code: 2u8 }
+        }
+        i += 1u64
+    }
+    let plan: BpfXdpLoadPlan = bpf_info_plan(
+        map_slots,
+        value_size,
+        map_name,
+        prog_name,
+        insn_count,
+        ifindex,
+    ) catch {
+        BpfInfoError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    let has_map: bool = false
+    let map_info: BpfMapInfo = zero_bpf_map_info()
+    if map_info_hex is .Some(text) {
+        let parsed: BpfMapInfo = parse_map_info_hex(text) catch {
+            BpfInfoError { msg } => fail CliError { msg: msg, code: 2u8 },
+        }
+        map_info = parsed
+        has_map = true
+    }
+    let has_prog: bool = false
+    let prog_info: BpfProgInfo = zero_bpf_prog_info()
+    if prog_info_hex is .Some(text) {
+        let parsed: BpfProgInfo = parse_prog_info_hex(text) catch {
+            BpfInfoError { msg } => fail CliError { msg: msg, code: 2u8 },
+        }
+        prog_info = parsed
+        has_prog = true
+    }
+    let doc: BpfInfoDocument = describe_bpf_info(
+        plan,
+        has_map,
+        map_info,
+        has_prog,
+        prog_info,
+        pin_map,
+        pin_prog,
+        get_path,
+    ) catch {
+        BpfInfoError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    if doc.has_identity && !doc.identity_ok {
+        let text: str = bi_join(bi_clone_strs(doc.mismatches), "; ")
+        fail CliError {
+            msg: "kernel BPF object identity does not match the verdict plan: ${text}",
+            code: 2u8,
+        }
+    }
+    let text_out: str = if want_json {
+        render_bpf_info_json(doc)
+    } else {
+        render_bpf_info_text(doc)
+    }
+    write_stdout("${text_out}\n")?
     0u8
 }

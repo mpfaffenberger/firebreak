@@ -35,8 +35,9 @@ This directory is the Blood workspace for the Firebreak rewrite. The Python pack
 | `firebreak.dpdkstats` | `dpdkstats.blood` | DPDK port statistics and link-status model: 704-byte `rte_eth_stats` and 8-byte `rte_eth_link` codecs, `stats_delta` with decrease rejection, ordered stats/link read plan, fail-closed `PortHealthMonitor` / `PortObservation`, and the `firebreak dpdk-stats` text/`--json` output |
 | `firebreak.dpdkinit` | `dpdkinit.blood` | DPDK EAL/mempool/port bring-up planner: lcores/BDF/vdev validation, EAL argv rendering, mempool sizing, RX/TX offload and RSS flag parse/format, port validation, ordered bring-up steps, and the `firebreak dpdk-plan` text/`--json` output |
 | `firebreak.xdpprogram` | `xdpprogram.blood` | eBPF XDP verdict program model: 8-byte `BpfInstruction` codecs, label-resolving assembler and disassembler, `XdpVerdictProgram` validation and deterministic 23-instruction builder, and the `firebreak xdp-program` text/`--json`/`--output` CLI |
+| `firebreak.bpfinfo` | `bpfinfo.blood` | BPF object identity and bpffs pinning dry-run planner: `BpfObjInfoAttr`/`BpfObjPinAttr` 16-byte `union bpf_attr` codecs, 88-byte `bpf_map_info` and 232-byte `bpf_prog_info` pack/unpack/hex parsers, fail-closed verdict `check_verdict_identity`/`require_verdict_identity`, pin path validation, ordered `pin-map`/`pin-prog`/`get` call plan, and `firebreak bpf-info` text/`--json` output; live `BpfObjectQuery` syscalls stay Python-only |
 
-Not ported yet: the Python `prepare` reload hook, `scan --engine gpu` / `--batch-size` / `--threads`, the `--serve` metrics export and `--otlp-endpoint` / `--otlp-header` exporters, stream `--dashboard` / `--otlp-file`, `live-apply --engine gpu`, `ingest --engine gpu` / `--pipeline threaded` / `--serve`, stream/GPU slices, `bench`, `gpu-bench`, `doctor`, the `bpf-exec` non-dry-run `bpf()` executor, the remaining DPDK/XDP planner CLIs (`dpdk-exec`, `xdp-verify`, `xdp-exec`, ...), the AF_XDP ring buffer view (`XdpRingBuffer`), and the rest of the CLI. The Blood policy model is single-threaded. See [`docs/blood-rewrite.md`](../docs/blood-rewrite.md) for the phase plan and follow-ups.
+Not ported yet: the Python `prepare` reload hook, `scan --engine gpu` / `--batch-size` / `--threads`, the `--serve` metrics export and `--otlp-endpoint` / `--otlp-header` exporters, stream `--dashboard` / `--otlp-file`, `live-apply --engine gpu`, `ingest --engine gpu` / `--pipeline threaded` / `--serve`, stream/GPU slices, `bench`, `gpu-bench`, `doctor`, the `bpf-exec` non-dry-run `bpf()` executor, the `bpf-info` live `BpfObjectQuery` syscall boundary (`BPF_OBJ_GET_INFO_BY_FD` / `BPF_OBJ_PIN` / `BPF_OBJ_GET`), the remaining DPDK/XDP planner CLIs (`dpdk-exec`, `xdp-verify`, `xdp-exec`, ...), the AF_XDP ring buffer view (`XdpRingBuffer`), and the rest of the CLI. The Blood policy model is single-threaded. See [`docs/blood-rewrite.md`](../docs/blood-rewrite.md) for the phase plan and follow-ups.
 
 `blood-lint.json` allows `unwired_export`: the binary wires the `pcap --reload` path, while the rest of the ported `firebreak.policy` API (rollback, generation summaries, `reloadable_reload`) is exercised by `blood test`.
 
@@ -93,6 +94,8 @@ firebreak.exe xdp-config --json --ifindex 2 --bind-flags shared-umem,sg --shared
 firebreak.exe xdp-program --map-fd 7 --map-slots 64 --generation 9
 firebreak.exe xdp-program --json --map-fd 7 --map-slots 64 --generation 9
 firebreak.exe xdp-program --map-fd 3 --map-slots 8 --output xdp-program.bpf
+firebreak.exe bpf-info --map-info-hex <176-char HEX> --prog-info-hex <464-char HEX> --pin-map /sys/fs/bpf/fb/map --json
+firebreak.exe bpf-info --pin-prog /sys/fs/bpf/fb/prog --get-path /sys/fs/bpf/fb/old
 ```
 
 The `yaml` dependency is pinned to Blood `v0.0.28` in `package.lock`. On non-Windows hosts install Blood from https://github.com/anomalyco/blood and the platform toolchain per its `docs/`.
@@ -149,6 +152,8 @@ The `yaml` dependency is pinned to Blood `v0.0.28` in `package.lock`. On non-Win
 - `fixtures/bpf-exec.{default,flags,flags-only,wide}.{text.expected.txt,json.expected.json}` — exact Python `firebreak bpf-exec` text and `--json` output (LF-normalized)
 - `fixtures/xdp-program.{default,custom,single}.{text.expected.txt,json.expected.json}` — exact Python `firebreak xdp-program` text and `--json` output (LF-normalized)
 - `fixtures/xdp-program.bpf` — 184-byte raw verdict program for `--map-fd 3 --map-slots 8 --generation 2`, compared against `--output`
+- `fixtures/bpf-map-info*.hex`, `fixtures/bpf-prog-info*.hex` — hex-encoded matching, mismatching and custom `bpf_map_info` / `bpf_prog_info` buffers for `bpf-info`
+- `fixtures/bpf-info-*.{text.expected.txt,json.expected.json}` — exact Python `firebreak bpf-info` combined, custom, map-only and pin/get-only text and `--json` output (LF-normalized)
 
 With Blood installed, `python -m pytest tests/test_blood_port.py tests/test_blood_dpdk_plan.py tests/test_blood_bpfexec.py -q` runs `blood check`/`test`/`lint`, builds the binary, and compares its output against the Python oracle. Set `BLOOD_BIN` if `blood` is not on `PATH`.
 
@@ -182,6 +187,8 @@ The NAT fixtures and expected outputs are generated from the Python reference (`
 `fixtures/dpdk-plan.*.expected.*` are generated from the Python reference (`firebreak dpdk-plan`) by `blood/parity/make_dpdk_plan_fixtures.py`; regenerate with `python blood/parity/make_dpdk_plan_fixtures.py` from the repo root.
 
 `fixtures/xdp-program.*.expected.*` and `fixtures/xdp-program.bpf` are generated from the Python reference (`firebreak xdp-program`) by `blood/parity/make_xdp_program_fixtures.py`; regenerate with `python blood/parity/make_xdp_program_fixtures.py` from the repo root.
+
+`fixtures/bpf-map-info*.hex`, `fixtures/bpf-prog-info*.hex` and `fixtures/bpf-info-*.expected.*` are generated from the Python reference (`firebreak bpf-info`) by `blood/parity/make_bpf_info_fixtures.py`; regenerate with `python blood/parity/make_bpf_info_fixtures.py` from the repo root.
 
 `fixtures/xdp-config.{default,shared-txmeta,v1}.{text.expected.txt,json.expected.json}` are generated from the Python reference CLI by `blood/parity/make_xdp_config_fixtures.py`; regenerate with `python blood/parity/make_xdp_config_fixtures.py` from the repo root.
 

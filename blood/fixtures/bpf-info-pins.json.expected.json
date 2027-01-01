@@ -1,0 +1,67 @@
+{
+  "plan": {
+    "ifindex": 1,
+    "map": {
+      "name": "firebreak_vmap",
+      "type": 2,
+      "type_name": "BPF_MAP_TYPE_ARRAY",
+      "slots": 256,
+      "slot_mask": 255,
+      "key_size": 4,
+      "value_size": 16,
+      "max_entries": 256,
+      "flags": 0,
+      "flag_names": [],
+      "info_size": 88
+    },
+    "program": {
+      "name": "firebreak_xdp",
+      "type": 6,
+      "type_name": "BPF_PROG_TYPE_XDP",
+      "insn_count": 1,
+      "program_size": 8,
+      "info_size": 232
+    }
+  },
+  "map_info": null,
+  "program_info": null,
+  "identity": null,
+  "calls": [
+    {
+      "action": "pin-map",
+      "command": 6,
+      "name": "BPF_OBJ_PIN",
+      "length": 16,
+      "payload_hex": "00000000000000000000000000000000",
+      "path": "/sys/fs/bpf/fb/map",
+      "path_bytes": "2f7379732f66732f6270662f66622f6d617000",
+      "path_len": 19,
+      "fd_source": "map_fd",
+      "result": "0"
+    },
+    {
+      "action": "pin-prog",
+      "command": 6,
+      "name": "BPF_OBJ_PIN",
+      "length": 16,
+      "payload_hex": "00000000000000000000000000000000",
+      "path": "/sys/fs/bpf/fb/prog",
+      "path_bytes": "2f7379732f66732f6270662f66622f70726f6700",
+      "path_len": 20,
+      "fd_source": "prog_fd",
+      "result": "0"
+    },
+    {
+      "action": "get",
+      "command": 7,
+      "name": "BPF_OBJ_GET",
+      "length": 16,
+      "payload_hex": "00000000000000000000000000000000",
+      "path": "/sys/fs/bpf/fb/old",
+      "path_bytes": "2f7379732f66732f6270662f66622f6f6c6400",
+      "path_len": 19,
+      "fd_source": null,
+      "result": "fd"
+    }
+  ]
+}

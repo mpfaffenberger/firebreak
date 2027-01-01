@@ -1,0 +1,4 @@
+BPF info plan: map fb_verdict (slots 64, slot mask 0x3f, key size 4, value size 8), program fb_xdp (4 instructions, 32 bytes)
+Map info (88 bytes): id 33, name fb_verdict, type BPF_MAP_TYPE_ARRAY (2), key size 4, value size 8, max entries 64, flags none, ifindex 0
+Program info (232 bytes): id 44, name fb_xdp, type BPF_PROG_TYPE_XDP (6), tag 0908070605040302, xlated 32 bytes, jited 64 bytes, verified insns 0, gpl compatible yes, ifindex 0
+Identity: matches the verdict plan (9 checks)

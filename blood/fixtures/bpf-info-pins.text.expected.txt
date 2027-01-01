@@ -1,0 +1,5 @@
+BPF info plan: map firebreak_vmap (slots 256, slot mask 0xff, key size 4, value size 16), program firebreak_xdp (1 instructions, 8 bytes)
+Planned calls:
+  1. BPF_OBJ_PIN (6): 16 bytes, path /sys/fs/bpf/fb/map (19 bytes NUL-terminated), fd from map_fd -> 0
+  2. BPF_OBJ_PIN (6): 16 bytes, path /sys/fs/bpf/fb/prog (20 bytes NUL-terminated), fd from prog_fd -> 0
+  3. BPF_OBJ_GET (7): 16 bytes, path /sys/fs/bpf/fb/old (19 bytes NUL-terminated) -> fd
