@@ -1,0 +1,13 @@
+0 pass accept allow-dns
+1 pass accept allow-web
+2 pass log allow-ack-psh log
+3 pass mark from-admin mark
+4 drop drop deny-icmp
+
+Packets: 5 (4 passed, 1 dropped; 1 logged, 1 marked)
+Batches: 3 (queue limit 1, backpressure events 2)
+Faults: 0 batches, 0 packets dropped (0 batches processed after faults)
+Quarantine: clear (threshold 3, consecutive faults 0, events 0, 0 batches / 0 packets dropped, 0 resets)
+Fail-closed: 0 invalid actions, 0 unparsed frames, 0 missing verdicts, 0 mismatched verdicts
+Policy: generation 1 (reloads 0, rollbacks 0, staged no)
+Ring: capacity 3, 5 enqueued, 5 dequeued, peak occupancy 3, full events 0, live backpressure retries 2

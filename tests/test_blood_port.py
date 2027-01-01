@@ -4361,3 +4361,424 @@ def test_blood_cli_xdp_program_errors_match_python(blood_exe, tmp_path):
     assert "cannot write program file" in blood_result.stderr.decode(
         "utf-8", errors="replace"
     )
+
+
+INGEST_CASES = [
+    (
+        "sample-us.ingest",
+        ["sample-us.pcap", "--batch-size", "4", "--ring-capacity", "8"],
+    ),
+    (
+        "sample-ns-be.ingest-batches",
+        [
+            "sample-ns-be.pcap",
+            "--batch-size",
+            "2",
+            "--ring-capacity",
+            "3",
+            "--max-inflight",
+            "1",
+            "--quarantine-after",
+            "3",
+        ],
+    ),
+    ("scan-empty.ingest", ["scan-empty.pcap"]),
+]
+
+
+def _ingest_args(case_args, json_output):
+    pcap = case_args[0]
+    rest = case_args[1:]
+    args = ["ingest", "--rules", "blood/fixtures/rules.yaml"]
+    args.extend(rest)
+    if json_output:
+        args.append("--json")
+    args.append("blood/fixtures/" + pcap)
+    return args
+
+
+def _ingest_expected(name, json_output):
+    suffix = ".expected.json" if json_output else ".expected.txt"
+    return _normalize_newlines(
+        (FIXTURES / (name + suffix)).read_text(encoding="utf-8")
+    )
+
+
+@pytest.mark.parametrize("json_output", [False, True], ids=["text", "json"])
+@pytest.mark.parametrize(
+    "name,case_args", INGEST_CASES, ids=[case[0] for case in INGEST_CASES]
+)
+def test_blood_ingest_fixture_matches_python_reference(
+    name, case_args, json_output
+):
+    args = _ingest_args(case_args, json_output)
+    result = subprocess.run(
+        [sys.executable, "-m", "firebreak"] + args,
+        cwd=ROOT,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+    assert _normalize_newlines(result.stdout.decode("utf-8")) == (
+        _ingest_expected(name, json_output)
+    )
+
+
+@pytest.mark.parametrize("json_output", [False, True], ids=["text", "json"])
+@pytest.mark.parametrize(
+    "name,case_args", INGEST_CASES, ids=[case[0] for case in INGEST_CASES]
+)
+def test_blood_cli_ingest_matches_python_reference(
+    name, case_args, json_output, blood_exe
+):
+    args = _ingest_args(case_args, json_output)
+    result = subprocess.run(
+        [str(blood_exe)] + args, cwd=ROOT, capture_output=True
+    )
+    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+    assert _normalize_newlines(result.stdout.decode("utf-8")) == (
+        _ingest_expected(name, json_output)
+    )
+    reference = subprocess.run(
+        [sys.executable, "-m", "firebreak"] + args,
+        cwd=ROOT,
+        capture_output=True,
+    )
+    assert reference.returncode == 0
+    assert _normalize_newlines(result.stdout.decode("utf-8")) == (
+        _normalize_newlines(reference.stdout.decode("utf-8"))
+    )
+
+
+def test_blood_cli_ingest_errors_match_python(blood_exe):
+    f = "blood/fixtures/"
+    cases = [
+        ["ingest", "--rules", f + "missing.yaml", f + "sample-us.pcap"],
+        ["ingest", "--rules", f + "rules.yaml", f + "missing.pcap"],
+        ["ingest", "--rules", f + "signatures.yaml", f + "sample-us.pcap"],
+        ["ingest", "--rules", f + "rules.yaml", "README.md"],
+        [
+            "ingest",
+            "--rules",
+            f + "rules.yaml",
+            "--batch-size",
+            "0",
+            f + "sample-us.pcap",
+        ],
+        [
+            "ingest",
+            "--rules",
+            f + "rules.yaml",
+            "--ring-capacity",
+            "0",
+            f + "sample-us.pcap",
+        ],
+        [
+            "ingest",
+            "--rules",
+            f + "rules.yaml",
+            "--max-inflight",
+            "0",
+            f + "sample-us.pcap",
+        ],
+        [
+            "ingest",
+            "--rules",
+            f + "rules.yaml",
+            "--quarantine-after",
+            "0",
+            f + "sample-us.pcap",
+        ],
+        [
+            "ingest",
+            "--rules",
+            f + "rules.yaml",
+            "--batch-size",
+            "abc",
+            f + "sample-us.pcap",
+        ],
+        [
+            "ingest",
+            "--rules",
+            f + "rules.yaml",
+            "--engine",
+            "bogus",
+            f + "sample-us.pcap",
+        ],
+        [
+            "ingest",
+            "--rules",
+            f + "rules.yaml",
+            "--pipeline",
+            "bogus",
+            f + "sample-us.pcap",
+        ],
+        [
+            "ingest",
+            "--rules",
+            f + "rules.yaml",
+            "--threads",
+            "0",
+            f + "sample-us.pcap",
+        ],
+        [
+            "ingest",
+            "--rules",
+            f + "rules.yaml",
+            "--threads",
+            "abc",
+            f + "sample-us.pcap",
+        ],
+        [
+            "ingest",
+            "--rules",
+            f + "rules.yaml",
+            "--serve-seconds",
+            "1",
+            f + "sample-us.pcap",
+        ],
+        [
+            "ingest",
+            "--rules",
+            f + "rules.yaml",
+            "--bogus",
+            f + "sample-us.pcap",
+        ],
+        [
+            "ingest",
+            "--rules",
+            f + "rules.yaml",
+            f + "sample-us.pcap",
+            "extra",
+        ],
+        ["ingest", "--rules", "--json", f + "sample-us.pcap"],
+        ["ingest", f + "sample-us.pcap"],
+        ["ingest", "--rules", f + "rules.yaml"],
+    ]
+    for args in cases:
+        blood_result = subprocess.run(
+            [str(blood_exe)] + args, cwd=ROOT, capture_output=True
+        )
+        reference = subprocess.run(
+            [sys.executable, "-m", "firebreak"] + args,
+            cwd=ROOT,
+            capture_output=True,
+        )
+        assert blood_result.returncode == reference.returncode, args
+        assert blood_result.stdout == reference.stdout == b"", args
+        assert blood_result.stderr != b"", args
+        assert reference.stderr != b"", args
+
+
+@pytest.mark.parametrize(
+    "flag,expected_code,fragment",
+    [
+        (
+            ["--engine", "gpu"],
+            2,
+            "GPU engine is not available in the Blood port",
+        ),
+        (
+            ["--pipeline", "threaded"],
+            2,
+            "threaded pipeline is not available in the Blood port",
+        ),
+    ],
+    ids=["gpu-engine", "threaded-pipeline"],
+)
+def test_blood_cli_ingest_out_of_scope_modes_are_reported(
+    flag, expected_code, fragment, blood_exe
+):
+    result = subprocess.run(
+        [
+            str(blood_exe),
+            "ingest",
+            "--rules",
+            "blood/fixtures/rules.yaml",
+        ]
+        + flag
+        + ["blood/fixtures/sample-us.pcap"],
+        cwd=ROOT,
+        capture_output=True,
+    )
+    assert result.returncode == expected_code
+    assert result.stdout == b""
+    assert fragment in result.stderr.decode("utf-8", errors="replace")
+
+
+INGEST_TELEMETRY_EXPORTS = (
+    ("prom", "--prometheus", ".expected.prom", _normalize_newlines),
+    ("html", "--dashboard", ".expected.html", _normalize_scan_dashboard),
+    ("otlp", "--otlp-file", ".expected.otlp.json", _normalize_scan_otlp),
+)
+
+
+def _ingest_export_args(case_args, paths, json_output=False):
+    pcap = case_args[0]
+    rest = case_args[1:]
+    args = ["ingest", "--rules", "blood/fixtures/rules.yaml"]
+    args.extend(rest)
+    for kind, flag, _suffix, _norm in INGEST_TELEMETRY_EXPORTS:
+        args.extend([flag, str(paths[kind])])
+    if json_output:
+        args.append("--json")
+    args.append("blood/fixtures/" + pcap)
+    return args
+
+
+def _ingest_export_paths(tmp_path, label):
+    return {
+        "prom": tmp_path / f"{label}.prom",
+        "html": tmp_path / f"{label}.html",
+        "otlp": tmp_path / f"{label}.otlp.json",
+    }
+
+
+@pytest.mark.parametrize(
+    "name,case_args", INGEST_CASES, ids=[case[0] for case in INGEST_CASES]
+)
+def test_blood_cli_ingest_telemetry_exports_match_python_reference(
+    name, case_args, tmp_path, blood_exe
+):
+    blood_paths = _ingest_export_paths(tmp_path, "blood")
+    python_paths = _ingest_export_paths(tmp_path, "python")
+    blood_result = subprocess.run(
+        [str(blood_exe)] + _ingest_export_args(case_args, blood_paths),
+        cwd=ROOT,
+        capture_output=True,
+    )
+    python_result = subprocess.run(
+        [sys.executable, "-m", "firebreak"]
+        + _ingest_export_args(case_args, python_paths),
+        cwd=ROOT,
+        capture_output=True,
+    )
+    assert blood_result.returncode == 0, blood_result.stderr.decode(
+        "utf-8", errors="replace"
+    )
+    assert python_result.returncode == 0, python_result.stderr.decode(
+        "utf-8", errors="replace"
+    )
+    for kind, _flag, suffix, normalizer in INGEST_TELEMETRY_EXPORTS:
+        expected = _normalize_newlines(
+            (FIXTURES / (name + suffix)).read_text(encoding="utf-8")
+        )
+        blood_raw = blood_paths[kind].read_text(encoding="utf-8")
+        python_raw = python_paths[kind].read_text(encoding="utf-8")
+        assert normalizer(blood_raw) == expected
+        assert normalizer(python_raw) == expected
+        assert normalizer(blood_raw) == normalizer(python_raw)
+    assert _normalize_newlines(blood_result.stdout.decode("utf-8")) == (
+        _normalize_newlines(python_result.stdout.decode("utf-8"))
+    )
+
+
+def test_blood_cli_ingest_all_exports_with_json_match_python_reference(
+    tmp_path, blood_exe
+):
+    case_args = ["sample-us.pcap", "--batch-size", "4", "--ring-capacity", "8"]
+    results = {}
+    paths_by_label = {}
+    for label, prefix in (
+        ("blood", [str(blood_exe)]),
+        ("python", [sys.executable, "-m", "firebreak"]),
+    ):
+        paths = _ingest_export_paths(tmp_path, label)
+        paths_by_label[label] = paths
+        results[label] = subprocess.run(
+            prefix + _ingest_export_args(case_args, paths, json_output=True),
+            cwd=ROOT,
+            capture_output=True,
+        )
+    for label in ("blood", "python"):
+        assert results[label].returncode == 0, results[label].stderr.decode(
+            "utf-8", errors="replace"
+        )
+        assert _normalize_newlines(results[label].stdout.decode("utf-8")) == (
+            _ingest_expected("sample-us.ingest", True)
+        )
+        paths = paths_by_label[label]
+        for kind, _flag, suffix, normalizer in INGEST_TELEMETRY_EXPORTS:
+            expected = _normalize_newlines(
+                (FIXTURES / ("sample-us.ingest" + suffix)).read_text(
+                    encoding="utf-8"
+                )
+            )
+            assert normalizer(paths[kind].read_text(encoding="utf-8")) == (
+                expected
+            )
+
+
+def test_blood_cli_ingest_export_errors_match_python(tmp_path, blood_exe):
+    rules = "blood/fixtures/rules.yaml"
+    pcap = "blood/fixtures/sample-us.pcap"
+    missing = str(tmp_path / "missing")
+    cases = [
+        (
+            ["ingest", "--rules", rules, "--prometheus", missing + "/m.prom", pcap],
+            1,
+            "cannot write metrics file",
+        ),
+        (
+            ["ingest", "--rules", rules, "--dashboard", missing + "/d.html", pcap],
+            1,
+            "cannot write dashboard file",
+        ),
+        (
+            ["ingest", "--rules", rules, "--otlp-file", missing + "/o.json", pcap],
+            1,
+            "cannot write OTLP file",
+        ),
+        (["ingest", "--rules", rules, "--prometheus"], 2, "usage:"),
+        (["ingest", "--rules", rules, "--dashboard"], 2, "usage:"),
+        (["ingest", "--rules", rules, "--otlp-file"], 2, "usage:"),
+        (["ingest", "--rules", rules, "--ring-capacity"], 2, "usage:"),
+        (["ingest", "--rules", rules, "--pipeline"], 2, "usage:"),
+    ]
+    for args, expected_code, fragment in cases:
+        blood_result = subprocess.run(
+            [str(blood_exe)] + args, cwd=ROOT, capture_output=True
+        )
+        python_result = subprocess.run(
+            [sys.executable, "-m", "firebreak"] + args,
+            cwd=ROOT,
+            capture_output=True,
+        )
+        assert blood_result.returncode == expected_code, args
+        assert python_result.returncode == expected_code, args
+        assert blood_result.stdout == b"", args
+        assert python_result.stdout == b"", args
+        assert fragment in blood_result.stderr.decode(
+            "utf-8", errors="replace"
+        ), args
+        assert fragment in python_result.stderr.decode(
+            "utf-8", errors="replace"
+        ), args
+
+
+def test_blood_cli_ingest_empty_export_paths_are_skipped_like_python(blood_exe):
+    for prefix in ([str(blood_exe)], [sys.executable, "-m", "firebreak"]):
+        result = subprocess.run(
+            prefix
+            + [
+                "ingest",
+                "--rules",
+                "blood/fixtures/rules.yaml",
+                "--prometheus",
+                "",
+                "--dashboard",
+                "",
+                "--otlp-file",
+                "",
+                "blood/fixtures/sample-us.pcap",
+                "--batch-size",
+                "4",
+                "--ring-capacity",
+                "8",
+            ],
+            cwd=ROOT,
+            capture_output=True,
+        )
+        assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+        assert _normalize_newlines(result.stdout.decode("utf-8")) == (
+            _ingest_expected("sample-us.ingest", False)
+        )
