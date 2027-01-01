@@ -132,6 +132,12 @@ pub struct IngestSource {
     pub remaining: u64
     pub exhausted: bool
     pub pulled: u64
+    /// Test seam mirroring a source that, after `stall_at` delivered frames,
+    /// returns one empty pull while not exhausted before resuming.
+    pub stall_at: Option<u64>
+    pub stalled: bool
+    /// Test seam mirroring a misbehaving source that ignores `max_frames`.
+    pub greedy: bool
 }
 
 pub fn new_ingest_source(move frames: Vec<Packet>) -> IngestSource {
@@ -142,7 +148,28 @@ pub fn new_ingest_source(move frames: Vec<Packet>) -> IngestSource {
         remaining: total,
         exhausted: false,
         pulled: 0u64,
+        stall_at: .None,
+        stalled: false,
+        greedy: false,
     }
+}
+
+/// In-memory source that stalls once after `stall_at` frames (transient empty
+/// pull while not exhausted), like the `_BurstySource` test double in
+/// `tests/test_threaded.py`.
+pub fn new_stalled_ingest_source(move frames: Vec<Packet>, stall_at: u64) -> IngestSource {
+    let source: IngestSource = new_ingest_source(move frames)
+    source.stall_at = .Some(stall_at)
+    source
+}
+
+/// In-memory source that returns every remaining frame regardless of
+/// `max_frames`, like the `_GreedySource` test double in
+/// `tests/test_threaded.py`.
+pub fn new_greedy_ingest_source(move frames: Vec<Packet>) -> IngestSource {
+    let source: IngestSource = new_ingest_source(move frames)
+    source.greedy = true
+    source
 }
 
 pub fn ingest_source_receive(
@@ -158,9 +185,31 @@ pub fn ingest_source_receive(
     if source.exhausted {
         return out
     }
+    if source.greedy {
+        while source.remaining > 0u64 {
+            let next: Option<Packet> = std.Vec.try_pop(mut source.frames)
+            if next is .Some(packet) {
+                source.remaining -= 1u64
+                out.push(packet)
+            }
+        }
+        source.pulled += out.len()
+        return out
+    }
+    let limit: u64 = max_frames
+    if source.stall_at is .Some(stall_at) {
+        if source.stalled {
+            // Resumed: pull normally.
+        } else if source.pulled >= stall_at {
+            source.stalled = true
+            return out
+        } else if stall_at - source.pulled < limit {
+            limit = stall_at - source.pulled
+        }
+    }
     let full: bool = false
     while !full {
-        if out.len() >= max_frames {
+        if out.len() >= limit {
             full = true
         } else if source.remaining == 0u64 {
             source.exhausted = true
@@ -197,6 +246,7 @@ pub struct IngestLoop {
 
 /// Ring and submission counters reported by `IngestLoop.metrics()` (and the
 /// `--json` document and `Ring:` text line).
+@derive(Copy)
 pub struct IngestCounters {
     pub ring_capacity: u64
     pub ring_enqueued: u64
@@ -355,7 +405,7 @@ pub fn ingest_format_ring_line(counters: IngestCounters) -> str {
 /// Text output of `firebreak ingest`: decision lines, live-path metrics block
 /// and the `Ring:` summary line.
 pub fn render_ingest_text(
-    pump: IngestLoop,
+    path: LivePath,
     counters: IngestCounters,
     decisions: Vec<LiveDecision>,
 ) -> str {
@@ -368,7 +418,7 @@ pub fn render_ingest_text(
     if count > 0u64 {
         out.push("\n")
     }
-    out.push(live_format_metrics_text(pump.path))
+    out.push(live_format_metrics_text(path))
     out.push(ingest_format_ring_line(counters))
     out.push("\n")
     out
@@ -378,8 +428,34 @@ pub fn render_ingest_text(
 /// key order: header, `IngestLoop.metrics()` counters, live-path metrics, then
 /// decisions.
 pub fn render_ingest_json(
-    pump: IngestLoop,
+    path: LivePath,
     counters: IngestCounters,
+    pcap_path: str,
+    rules_path: str,
+    batch_size: u64,
+    decisions: Vec<LiveDecision>,
+) -> str {
+    render_ingest_json_common(
+        path,
+        counters,
+        "serial",
+        .None,
+        pcap_path,
+        rules_path,
+        batch_size,
+        decisions,
+    )
+}
+
+/// Shared `firebreak ingest` JSON document emitter: serial and threaded runs
+/// share every key and formatting detail; the threaded run adds
+/// `"threaded": true` after `batch_size` and the five threaded counters after
+/// `live_backpressure_retries`, matching the Python document key order.
+pub fn render_ingest_json_common(
+    path: LivePath,
+    counters: IngestCounters,
+    pipeline: str,
+    threaded: Option<ThreadedCounters>,
     pcap_path: str,
     rules_path: str,
     batch_size: u64,
@@ -390,8 +466,13 @@ pub fn render_ingest_json(
     push_json_string(mut out, pcap_path)
     out.push_str(",\n  \"rules\": ")
     push_json_string(mut out, rules_path)
-    out.push_str(",\n  \"pipeline\": \"serial\",\n  \"batch_size\": ")
+    out.push_str(",\n  \"pipeline\": ")
+    push_json_string(mut out, pipeline)
+    out.push_str(",\n  \"batch_size\": ")
     out.push_u64(batch_size)
+    if threaded is .Some(_) {
+        out.push_str(",\n  \"threaded\": true")
+    }
     out.push_str(",\n  \"ring_capacity\": ")
     out.push_u64(counters.ring_capacity)
     out.push_str(",\n  \"ring_enqueued\": ")
@@ -412,82 +493,98 @@ pub fn render_ingest_json(
     out.push_u64(counters.frames_submitted)
     out.push_str(",\n  \"live_backpressure_retries\": ")
     out.push_u64(counters.live_backpressure_retries)
+    if threaded is .Some(tc) {
+        out.push_str(",\n  \"producer_waits\": ")
+        out.push_u64(tc.producer_waits)
+        out.push_str(",\n  \"consumer_waits\": ")
+        out.push_u64(tc.consumer_waits)
+        out.push_str(",\n  \"idle_polls\": ")
+        out.push_u64(tc.idle_polls)
+        out.push_str(",\n  \"stopped_early\": ")
+        if tc.stopped_early {
+            out.push_str("true")
+        } else {
+            out.push_str("false")
+        }
+        out.push_str(",\n  \"remaining_ring\": ")
+        out.push_u64(tc.remaining_ring)
+    }
     out.push_str(",\n  \"batches\": ")
-    out.push_u64(pump.path.batches)
+    out.push_u64(path.batches)
     out.push_str(",\n  \"packets\": ")
-    out.push_u64(pump.path.packets)
+    out.push_u64(path.packets)
     out.push_str(",\n  \"passed\": ")
-    out.push_u64(pump.path.passed)
+    out.push_u64(path.passed)
     out.push_str(",\n  \"dropped\": ")
-    out.push_u64(pump.path.dropped)
+    out.push_u64(path.dropped)
     out.push_str(",\n  \"logged\": ")
-    out.push_u64(pump.path.logged)
+    out.push_u64(path.logged)
     out.push_str(",\n  \"marked\": ")
-    out.push_u64(pump.path.marked)
+    out.push_u64(path.marked)
     out.push_str(",\n  \"fault_batches\": ")
-    out.push_u64(pump.path.fault_batches)
+    out.push_u64(path.fault_batches)
     out.push_str(",\n  \"fault_packets\": ")
-    out.push_u64(pump.path.fault_packets)
+    out.push_u64(path.fault_packets)
     out.push_str(",\n  \"recovered_batches\": ")
-    out.push_u64(pump.path.recovered_batches)
+    out.push_u64(path.recovered_batches)
     out.push_str(",\n  \"consecutive_faults\": ")
-    out.push_u64(pump.path.consecutive_faults)
+    out.push_u64(path.consecutive_faults)
     out.push_str(",\n  \"max_consecutive_faults\": ")
-    if pump.path.max_consecutive_faults is .Some(limit) {
+    if path.max_consecutive_faults is .Some(limit) {
         out.push_u64(limit)
     } else {
         out.push_str("0")
     }
     out.push_str(",\n  \"quarantined\": ")
-    if pump.path.quarantined {
+    if path.quarantined {
         out.push_str("1")
     } else {
         out.push_str("0")
     }
     out.push_str(",\n  \"quarantine_events\": ")
-    out.push_u64(pump.path.quarantine_events)
+    out.push_u64(path.quarantine_events)
     out.push_str(",\n  \"quarantine_batches\": ")
-    out.push_u64(pump.path.quarantine_batches)
+    out.push_u64(path.quarantine_batches)
     out.push_str(",\n  \"quarantine_packets\": ")
-    out.push_u64(pump.path.quarantine_packets)
+    out.push_u64(path.quarantine_packets)
     out.push_str(",\n  \"quarantine_resets\": ")
-    out.push_u64(pump.path.quarantine_resets)
+    out.push_u64(path.quarantine_resets)
     out.push_str(",\n  \"invalid_action_packets\": ")
-    out.push_u64(pump.path.invalid_action_packets)
+    out.push_u64(path.invalid_action_packets)
     out.push_str(",\n  \"unparsed_frames\": ")
-    out.push_u64(pump.path.unparsed_frames)
+    out.push_u64(path.unparsed_frames)
     out.push_str(",\n  \"missing_verdict_packets\": ")
-    out.push_u64(pump.path.missing_verdict_packets)
+    out.push_u64(path.missing_verdict_packets)
     out.push_str(",\n  \"mismatched_verdict_packets\": ")
-    out.push_u64(pump.path.mismatched_verdict_packets)
+    out.push_u64(path.mismatched_verdict_packets)
     out.push_str(",\n  \"extra_verdicts\": ")
-    out.push_u64(pump.path.extra_verdicts)
+    out.push_u64(path.extra_verdicts)
     out.push_str(",\n  \"backpressure_events\": ")
-    out.push_u64(pump.path.backpressure_events)
+    out.push_u64(path.backpressure_events)
     out.push_str(",\n  \"pending_batches\": ")
-    out.push_u64(pump.path.queue.len())
+    out.push_u64(path.queue.len())
     out.push_str(",\n  \"max_inflight_batches\": ")
-    out.push_u64(pump.path.max_inflight_batches)
+    out.push_u64(path.max_inflight_batches)
     out.push_str(",\n  \"policy_generation\": ")
-    out.push_u64(policy_generation(pump.path.engine.policy))
+    out.push_u64(policy_generation(path.engine.policy))
     out.push_str(",\n  \"policy_reloads\": ")
-    out.push_u64(pump.path.policy_reloads)
+    out.push_u64(path.policy_reloads)
     out.push_str(",\n  \"policy_rollbacks\": ")
-    out.push_u64(pump.path.policy_rollbacks)
+    out.push_u64(path.policy_rollbacks)
     out.push_str(",\n  \"staged_policy\": ")
-    if pump.path.engine.policy.staged is .Some(_) {
+    if path.engine.policy.staged is .Some(_) {
         out.push_str("1")
     } else {
         out.push_str("0")
     }
     out.push_str(",\n  \"faults\": ")
-    let fault_count: u64 = pump.path.faults.len()
+    let fault_count: u64 = path.faults.len()
     if fault_count == 0u64 {
         out.push_str("[]")
     } else {
         out.push_str("[\n")
         for i in 0..fault_count {
-            push_json_live_fault(mut out, pump.path.faults[i])
+            push_json_live_fault(mut out, path.faults[i])
             if i + 1u64 < fault_count {
                 out.push_str(",")
             }
@@ -496,7 +593,7 @@ pub fn render_ingest_json(
         out.push_str("  ]")
     }
     out.push_str(",\n  \"reloads\": ")
-    push_json_reloads(mut out, pump.path.engine.policy.reloads)
+    push_json_reloads(mut out, path.engine.policy.reloads)
     out.push_str(",\n  \"decisions\": ")
     let count: u64 = decisions.len()
     if count == 0u64 {

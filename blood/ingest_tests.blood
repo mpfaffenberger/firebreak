@@ -251,12 +251,12 @@ test "ingest renderers mirror Python text and JSON layout" {
     let run: IngestRun = ingest_loop_run(move pump)?
     let counters: IngestCounters = ingest_loop_counters(run.pump)
 
-    let text: str = render_ingest_text(run.pump, counters, run.decisions)
+    let text: str = render_ingest_text(run.pump.path, counters, run.decisions)
     assert std.text.contains(text, "Packets: 2 (2 passed, 0 dropped; 0 logged, 0 marked)\n")
     assert std.text.contains(text, "live backpressure retries 0\n")
 
     let json: str = render_ingest_json(
-        run.pump,
+        run.pump.path,
         counters,
         "in.pcap",
         "rules.yaml",

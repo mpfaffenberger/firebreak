@@ -115,6 +115,26 @@ counters alongside the existing ingest and live-path metrics; decisions match
 threaded producer/consumer families alongside the ring and live-path
 counters when `threaded` is true (see [telemetry.md](telemetry.md)).
 
+## Blood port
+
+`blood/threaded.blood` ports the producer/consumer pipeline to Blood:
+`new_threaded_ingest` builds a `ThreadedIngest` over the ported `IngestSource`,
+`IngestRing` and `LivePath`, `threaded_ingest_run` runs the producer and
+consumer tasks under one mutex-guarded state and returns a `ThreadedRun`
+(`decisions`, `path`, `counters`), and `threaded_ingest_request_stop` requests
+an early stop whose already-ringed frames are still drained. The CLI
+`firebreak ingest --pipeline threaded` prints the same decision lines, live
+metrics block, `Ring:` line and additional `Threaded:` line, and `--json` adds
+`"pipeline": "threaded"`, `"threaded": true` and the five threaded counters in
+Python key order; Prometheus/dashboard/OTLP exports include the five
+`firebreak_ingest_*` threaded families.
+
+The intra-run counters `producer_waits`, `consumer_waits`, `idle_polls` and
+`ring_peak_occupancy` depend on task scheduling in both implementations, so the
+Blood/Python parity checks compare them as integers rather than byte-for-byte;
+every other field, decision and export sample matches the Python reference.
+The optional verdict sink and the GPU engine remain Python-only.
+
 ## Follow-ups
 
 - Real AF_XDP/DPDK socket adapters feeding `ThreadedIngest`: `XdpSource` and

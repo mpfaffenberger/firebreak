@@ -1663,6 +1663,70 @@ pub fn ingest_metrics(
     samples
 }
 
+/// `(metric name, kind, help text)` specs for the threaded producer/consumer
+/// families, in the same order as `firebreak.telemetry.THREADED_INGEST_METRIC_SPECS`.
+fn threaded_ingest_metric_specs() -> Vec<MetricSpec> {
+    let specs: Vec<MetricSpec> = []
+    specs.push(MetricSpec {
+        name: "firebreak_ingest_producer_waits_total",
+        kind: .Counter,
+        help_text: "Producer waits for free ingress ring space.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_ingest_consumer_waits_total",
+        kind: .Counter,
+        help_text: "Consumer waits for ingress ring data.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_ingest_idle_polls_total",
+        kind: .Counter,
+        help_text: "Consumer idle polls while the producer was running.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_ingest_stopped_early",
+        kind: .Gauge,
+        help_text: "Whether the pipeline stopped before the source was exhausted (1 = yes, 0 = no).",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_ingest_remaining_ring",
+        kind: .Gauge,
+        help_text: "Frames left in the ingress ring when the pipeline stopped.",
+    })
+    specs
+}
+
+/// Build the exporter samples for the threaded ingest pipeline, matching
+/// `firebreak.telemetry.ingest_metrics` with `threaded=True`: the ten base
+/// ingest families followed by the five threaded families. The CLI passes
+/// `include_build_info = false` because `live_path_metrics` already emitted
+/// `firebreak_build_info`.
+pub fn threaded_ingest_metrics(counters: ThreadedCounters, engine: str) -> Vec<Metric> {
+    let samples: Vec<Metric> = ingest_metrics(threaded_base_counters(counters), engine, false)
+    let specs: Vec<MetricSpec> = threaded_ingest_metric_specs()
+    let stopped: u64 = 0u64
+    if counters.stopped_early {
+        stopped = 1u64
+    }
+    let values: Vec<u64> = [
+        counters.producer_waits,
+        counters.consumer_waits,
+        counters.idle_polls,
+        stopped,
+        counters.remaining_ring,
+    ]
+    for i in 0..specs.len() {
+        samples.push(Metric {
+            name: specs[i].name.clone(),
+            kind: specs[i].kind,
+            help_text: specs[i].help_text.clone(),
+            labels: engine_label(engine),
+            value: values[i],
+            float_value: .None,
+        })
+    }
+    samples
+}
+
 /// `(metric name, kind, help text)` specs for the XDP action shim, in the
 /// same order as `firebreak.telemetry.XDP_ACTION_METRIC_SPECS`.
 fn xdp_action_metric_specs() -> Vec<MetricSpec> {

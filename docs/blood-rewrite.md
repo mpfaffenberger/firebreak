@@ -1240,10 +1240,10 @@ Parity verification:
 
 Known scope differences for the ingest slice:
 
-- only the serial CPU pipeline is ported: `--pipeline threaded` and
-  `--engine gpu` fail with exit 2 and a "not available in the Blood port"
-  message; `--serve` / `--serve-seconds` are rejected as unknown options
-  (usage, exit 2)
+- only the CPU pipelines are ported (`--pipeline serial` and `--pipeline
+  threaded`, see Phase 4s): `--engine gpu` fails with exit 2 and a "not
+  available in the Blood port" message; `--serve` / `--serve-seconds` are
+  rejected as unknown options (usage, exit 2)
 - `IngestLoop`'s optional verdict sink (`RecordingSink` / custom `VerdictSink`)
   is not modelled; decisions are returned from `ingest_loop_run`
 - unreadable rules/pcap files report `cannot read rules file <path>` /
@@ -1516,7 +1516,7 @@ Known scope differences for the ring buffer slice:
   `--serve`/`--otlp-endpoint` exporters and the `xdp-replay`/`xdp-adapter`
   CLI wiring that consumes the ring view stay Python-only for now
 
-## Phase 4q - `firebreak dpdk-exec` DPDK bring-up executor (done)
+## Phase 4r - `firebreak dpdk-exec` DPDK bring-up executor (done)
 
 Ported the DPDK bring-up executor, rollback/teardown session and the
 `firebreak dpdk-exec` CLI to `blood/dpdkexec.blood` and
@@ -1567,10 +1567,78 @@ Known scope differences for the dpdk-exec slice:
   Blood; usage/argparse preamble wording differs while exit codes, empty
   stdout and `error: ...` message bodies match
 
+## Phase 4s - `firebreak ingest --pipeline threaded` producer/consumer pipeline (done)
+
+Ported `firebreak.threaded` and the `firebreak ingest --pipeline threaded` mode
+to `blood/threaded.blood`, `blood/threaded_tests.blood`, `blood/ingest.blood`
+(test-seam sources, shared JSON emitter) and `blood/telemetry.blood`:
+
+- `new_threaded_ingest` validates `batch_size`, then `poll_interval_ns`, then
+  the ring capacity, and wraps `IngestSource`, `IngestRing` and `LivePath` in a
+  `ThreadedIngest` handle over shared state
+- producer and consumer tasks (Blood `scope`/`fork` with `std.tasks.PoolTasks`)
+  hand frames through the bounded ring under one mutex: the producer waits when
+  the ring is full (`producer_waits`), pulls at most the free ring slots,
+  rejects an overfilling source (`source returned N frames for M free ring
+  slots`) and flags a momentarily idle pull (`idle_polls`); the consumer pops
+  a batch when it reaches `batch_size`, the ring is full, the producer is done,
+  the source was momentarily idle or stop was requested (`consumer_waits`),
+  submits to `LivePath` with the same retry/drain rule, and emits decisions in
+  frame order
+- `threaded_ingest_run` returns `ThreadedRun` (`decisions`, `path`,
+  `counters: ThreadedCounters`); `threaded_ingest_request_stop` requests an
+  early stop whose ringed frames still drain (`stopped_early`,
+  `remaining_ring`); `threaded_ingest_release` releases an unused handle;
+  `run_threaded_ingest` is the one-shot wrapper
+- `threaded_format_line`, `render_threaded_text` and `render_threaded_json`
+  match Python output; the serial renderer now shares
+  `render_ingest_json_common` so both pipelines emit identical documents with
+  only the threaded additions
+- `threaded_ingest_metrics` appends the five `firebreak_ingest_*` threaded
+  families (`producer_waits_total`, `consumer_waits_total`, `idle_polls_total`,
+  `stopped_early` gauge, `remaining_ring` gauge) after the ten base ingest
+  families, matching `THREADED_INGEST_METRIC_SPECS` order and help text
+- `blood/main.blood` accepts `--pipeline threaded`, keeps the decision/live/
+  `Ring:` output and adds the `Threaded:` line or the threaded JSON keys and
+  export samples; `main` provides `std.tasks.PoolTasks`
+- `IngestSource` gained `stall_at`/`greedy` test seams with
+  `new_stalled_ingest_source` / `new_greedy_ingest_source`, mirroring the
+  `_BurstySource` / `_GreedySource` doubles in `tests/test_threaded.py`
+
+Parity verification:
+
+- `tests/test_blood_port.py` runs both CLIs with `--pipeline threaded` on the
+  shared ingest cases (text and `--json`): decisions, Python key order, ring
+  and live counters match the Python reference; the scheduling-dependent
+  `producer_waits`, `consumer_waits`, `idle_polls` and `ring_peak_occupancy`
+  are compared as integers/`peak occupancy N`
+- threaded `--prometheus` HELP/TYPE lines and metric keys match Python exactly
+  (44 samples, dynamic values compared as digits), and dashboard/OTLP outputs
+  include the five threaded families
+- threaded JSON/text decisions match the serial Blood run (the threaded
+  pipeline can drain `live_backpressure_retries` at a different point; each
+  mode is checked against its Python reference)
+- `blood/threaded_tests.blood` covers validation order, decision parity with
+  `live_run`, live-path draining, greedy-source rejection, stalled-source idle
+  flush, pre-run stop, the one-shot wrapper, renderers and metric order/labels;
+  `blood check`, `blood test`, `blood lint` and `blood build firebreak.main`
+  pass (365 tests)
+
+Known scope differences for the threaded slice:
+
+- the optional verdict sink is not modelled (matches the ported `IngestLoop`)
+- early stop is requested through `threaded_ingest_request_stop` before
+  `threaded_ingest_run` consumes the handle; there is no mid-run sink hook to
+  call it, so the in-flight drain path is exercised by the producer/consumer
+  loop but not by a slow-classifier test
+- with the current `LivePath` submit/drain rule the backpressure retry branch is
+  not reachable from a default run (same as Python without a rejecting path
+  subclass); it is ported but only structurally exercised
+
 ## Next Blood slices
 
 1. `scan --engine gpu`, `--serve` / `--otlp-endpoint` exporter modes and the GPU stream path
-2. `live-apply --serve` / `--otlp-endpoint` exporters, `ingest --serve` / `--engine gpu` / threaded pipeline
+2. `live-apply --serve` / `--otlp-endpoint` exporters, `ingest --serve` / `--engine gpu`
 3. Executor models and the GPU batch path (`live-apply --engine gpu`, `gpu-parse`, `gpu-classify`, `gpu-bench`, `bench`)
 4. Remaining pump/executor/replay CLIs (`dpdk-burst`, `dpdk-adapter`, `xdp-adapter`, `xdp-replay`)
 

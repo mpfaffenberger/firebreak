@@ -256,7 +256,7 @@ fn sort_reload_specs(mut specs: Vec<ReloadSpec>) {
 
 fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(
-        "usage: firebreak pcap --rules RULES.yaml [--json] [--reload INDEX=FILE]... PCAPFILE\n       firebreak flows [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak nat --nat NAT.yaml [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak stream-scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak rulepack list|show|validate [--packs DIR] [--json] [NAME]\n       firebreak bench-suite --suite SUITE.yaml [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE]\n       firebreak bench --rules RULES.yaml [--repeat N] [--warmup N] [--json] PCAPFILE\n       firebreak live-apply --rules RULES.yaml [--engine cpu] [--batch-size N] [--max-inflight N] [--quarantine-after N] [--reload INDEX=FILE]... [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak ingest --rules RULES.yaml [--engine cpu] [--batch-size N] [--ring-capacity N] [--max-inflight N] [--quarantine-after N] [--pipeline serial] [--threads N] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak dpdk-rss [--port N] [--rss-key HEX | --key-seed TEXT | --random-key] [--rss-hash FLAGS] [--rss-caps FLAGS] [--json]\n       firebreak dpdk-reta [--port N] [--rx-queues N] [--reta-size N] [--entries Q,Q,... | --weights W,W,...] [--json]
+        "usage: firebreak pcap --rules RULES.yaml [--json] [--reload INDEX=FILE]... PCAPFILE\n       firebreak flows [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak nat --nat NAT.yaml [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak stream-scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak rulepack list|show|validate [--packs DIR] [--json] [NAME]\n       firebreak bench-suite --suite SUITE.yaml [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE]\n       firebreak bench --rules RULES.yaml [--repeat N] [--warmup N] [--json] PCAPFILE\n       firebreak live-apply --rules RULES.yaml [--engine cpu] [--batch-size N] [--max-inflight N] [--quarantine-after N] [--reload INDEX=FILE]... [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak ingest --rules RULES.yaml [--engine cpu] [--batch-size N] [--ring-capacity N] [--max-inflight N] [--quarantine-after N] [--pipeline serial|threaded] [--threads N] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak dpdk-rss [--port N] [--rss-key HEX | --key-seed TEXT | --random-key] [--rss-hash FLAGS] [--rss-caps FLAGS] [--json]\n       firebreak dpdk-reta [--port N] [--rx-queues N] [--reta-size N] [--entries Q,Q,... | --weights W,W,...] [--json]
        firebreak dpdk-plan [--lcores L] [--channels N] [--socket-mem MB] [--prefix P] [--iova-mode pa|va] [--hugepage-dir DIR] [--allow-device BDF]... [--block-device BDF]... [--vdev DEV]... [--no-huge] [--log-level LVL]
                             [--mempool-name NAME] [--mbufs N] [--mbuf-cache N] [--data-room N] [--mbuf-priv N] [--mempool-socket ID] [--port N] [--mtu N] [--promiscuous]
                             [--rx-queues N] [--tx-queues N] [--rx-desc N] [--tx-desc N] [--rx-offloads FLAGS] [--tx-offloads FLAGS] [--rss] [--rss-hash FLAGS] [--rss-key HEX] [--port-socket ID] [--json]
@@ -2884,7 +2884,7 @@ pub fn run_bpf_exec(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
     }
 }
 
-fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Env } fails { CliError } {
+fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Env, std.tasks.Tasks } fails { CliError } {
     if args.len() < 1u64 {
         usage()
         return 2u8
@@ -3396,13 +3396,15 @@ fn run_nat(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Cloc
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
-    try {
-        run(std.os.args())?
-    } catch {
-        CliError { msg, code } => {
-            std.sys.Stdio.eprintln("error: ${msg}")
-            code
-        },
+    provide { std.tasks.PoolTasks } {
+        try {
+            run(std.os.args())?
+        } catch {
+            CliError { msg, code } => {
+                std.sys.Stdio.eprintln("error: ${msg}")
+                code
+            },
+        }
     }
 }
 
@@ -4490,7 +4492,7 @@ fn run_xdp_apply(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
 
 /// `firebreak ingest`: replay a pcap through the bounded ingress ring and the
 /// CPU live path, ported from `firebreak.cli._run_ingest` (serial pipeline).
-fn run_ingest_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { CliError } {
+fn run_ingest_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { CliError } {
     let rules_path: Option<str> = .None
     let pcap_path: Option<str> = .None
     let want_json: bool = false
@@ -4501,6 +4503,7 @@ fn run_ingest_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
     let prometheus_path: Option<str> = .None
     let dashboard_path: Option<str> = .None
     let otlp_path: Option<str> = .None
+    let threaded_pipeline: bool = false
     let i: u64 = 1u64
     while i < args.len() {
         let arg: str = args[i]
@@ -4598,12 +4601,8 @@ fn run_ingest_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
                 return 2u8
             }
             if value == "threaded" {
-                fail CliError {
-                    msg: "threaded pipeline is not available in the Blood port; use --pipeline serial",
-                    code: 2u8,
-                }
-            }
-            if value != "serial" {
+                threaded_pipeline = true
+            } else if value != "serial" {
                 fail CliError {
                     msg: "argument --pipeline: invalid choice: '${value}' (choose from 'serial', 'threaded')",
                     code: 2u8,
@@ -4705,20 +4704,70 @@ fn run_ingest_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
         PcapError { msg } => fail CliError { msg: msg, code: 2u8 },
     }
 
-    let path: LivePath = new_live_path(move ruleset, max_inflight, quarantine_after)
-    let source: IngestSource = new_ingest_source(move packets)
-    let pump: IngestLoop = new_ingest_loop(move source, move path, ring_capacity, batch_size) catch {
-        IngestError { msg } => fail CliError { msg: msg, code: 2u8 },
+    let path_live: Option<LivePath> = .None
+    let counters: IngestCounters = IngestCounters {
+        ring_capacity: 0u64,
+        ring_enqueued: 0u64,
+        ring_dequeued: 0u64,
+        ring_occupancy: 0u64,
+        ring_peak_occupancy: 0u64,
+        ring_full_events: 0u64,
+        source_frames: 0u64,
+        batches_submitted: 0u64,
+        frames_submitted: 0u64,
+        live_backpressure_retries: 0u64,
     }
-    let run: IngestRun = ingest_loop_run(move pump) catch {
-        IngestError { msg } => fail CliError { msg: msg, code: 2u8 },
+    let threaded_counters: Option<ThreadedCounters> = .None
+    let decisions: Vec<LiveDecision> = []
+    if threaded_pipeline {
+        let path: LivePath = new_live_path(move ruleset, max_inflight, quarantine_after)
+        let source: IngestSource = new_ingest_source(move packets)
+        let ingest: ThreadedIngest = new_threaded_ingest(
+            move source,
+            move path,
+            ring_capacity,
+            batch_size,
+            DEFAULT_THREADED_POLL_INTERVAL_NS,
+        ) catch {
+            IngestError { msg } => fail CliError { msg: msg, code: 2u8 },
+        }
+        let run: ThreadedRun = try {
+            threaded_ingest_run(move ingest)?
+        } catch {
+            IngestError { msg } => fail CliError { msg: msg, code: 2u8 },
+        }
+        counters = threaded_base_counters(run.counters)
+        threaded_counters = .Some(run.counters)
+        path_live = .Some(run.path)
+        decisions = run.decisions
+    } else {
+        let path: LivePath = new_live_path(move ruleset, max_inflight, quarantine_after)
+        let source: IngestSource = new_ingest_source(move packets)
+        let pump: IngestLoop = new_ingest_loop(move source, move path, ring_capacity, batch_size) catch {
+            IngestError { msg } => fail CliError { msg: msg, code: 2u8 },
+        }
+        let run: IngestRun = ingest_loop_run(move pump) catch {
+            IngestError { msg } => fail CliError { msg: msg, code: 2u8 },
+        }
+        counters = ingest_loop_counters(run.pump)
+        path_live = .Some(run.pump.path)
+        decisions = run.decisions
     }
-    let counters: IngestCounters = ingest_loop_counters(run.pump)
+    let .Some(path) = path_live else {
+        fail CliError {
+            msg: "ingest pipeline produced no live path",
+            code: 2u8,
+        }
+    }
 
     if prometheus_path is .Some(prom_file) {
         if prom_file.len() > 0u64 {
-            let samples: Vec<Metric> = live_path_metrics(run.pump.path, INGEST_ENGINE, .None)
-            let stage_samples: Vec<Metric> = ingest_metrics(counters, INGEST_ENGINE, false)
+            let samples: Vec<Metric> = live_path_metrics(path, INGEST_ENGINE, .None)
+            let stage_samples: Vec<Metric> = if threaded_counters is .Some(tc) {
+                threaded_ingest_metrics(tc, INGEST_ENGINE)
+            } else {
+                ingest_metrics(counters, INGEST_ENGINE, false)
+            }
             std.Vec.append_move(mut samples, move stage_samples)
             let metrics: str = render_prometheus(samples)
             std.sys.write_text(prom_file, metrics) catch {
@@ -4731,8 +4780,12 @@ fn run_ingest_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
     }
     if dashboard_path is .Some(dash_file) {
         if dash_file.len() > 0u64 {
-            let samples: Vec<Metric> = live_path_metrics(run.pump.path, INGEST_ENGINE, .None)
-            let stage_samples: Vec<Metric> = ingest_metrics(counters, INGEST_ENGINE, false)
+            let samples: Vec<Metric> = live_path_metrics(path, INGEST_ENGINE, .None)
+            let stage_samples: Vec<Metric> = if threaded_counters is .Some(tc) {
+                threaded_ingest_metrics(tc, INGEST_ENGINE)
+            } else {
+                ingest_metrics(counters, INGEST_ENGINE, false)
+            }
             std.Vec.append_move(mut samples, move stage_samples)
             let now_ns: i64 = std.time.wall_ns()
             let stamp: std.time.Timestamp = std.time.Timestamp { ns: now_ns }
@@ -4755,8 +4808,12 @@ fn run_ingest_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
     }
     if otlp_path is .Some(otlp_out) {
         if otlp_out.len() > 0u64 {
-            let samples: Vec<Metric> = live_path_metrics(run.pump.path, INGEST_ENGINE, .None)
-            let stage_samples: Vec<Metric> = ingest_metrics(counters, INGEST_ENGINE, false)
+            let samples: Vec<Metric> = live_path_metrics(path, INGEST_ENGINE, .None)
+            let stage_samples: Vec<Metric> = if threaded_counters is .Some(tc) {
+                threaded_ingest_metrics(tc, INGEST_ENGINE)
+            } else {
+                ingest_metrics(counters, INGEST_ENGINE, false)
+            }
             std.Vec.append_move(mut samples, move stage_samples)
             let now_ns: i64 = std.time.wall_ns()
             let body: str = render_otlp_json(samples, now_ns.to_u64())
@@ -4771,16 +4828,17 @@ fn run_ingest_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
     }
 
     let text: str = if want_json {
-        render_ingest_json(
-            run.pump,
-            counters,
-            pcap_file,
-            rules_file,
-            batch_size,
-            run.decisions,
-        )
+        if threaded_counters is .Some(tc) {
+            render_threaded_json(path, tc, pcap_file, rules_file, batch_size, decisions)
+        } else {
+            render_ingest_json(path, counters, pcap_file, rules_file, batch_size, decisions)
+        }
     } else {
-        render_ingest_text(run.pump, counters, run.decisions)
+        if threaded_counters is .Some(tc) {
+            render_threaded_text(path, tc, decisions)
+        } else {
+            render_ingest_text(path, counters, decisions)
+        }
     }
     std.sys.Stdio.write_out(text) catch {
         std.sys.IoError { .. } => fail CliError {

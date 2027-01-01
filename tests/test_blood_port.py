@@ -4577,13 +4577,8 @@ def test_blood_cli_ingest_errors_match_python(blood_exe):
             2,
             "GPU engine is not available in the Blood port",
         ),
-        (
-            ["--pipeline", "threaded"],
-            2,
-            "threaded pipeline is not available in the Blood port",
-        ),
     ],
-    ids=["gpu-engine", "threaded-pipeline"],
+    ids=["gpu-engine"],
 )
 def test_blood_cli_ingest_out_of_scope_modes_are_reported(
     flag, expected_code, fragment, blood_exe
@@ -4603,6 +4598,210 @@ def test_blood_cli_ingest_out_of_scope_modes_are_reported(
     assert result.returncode == expected_code
     assert result.stdout == b""
     assert fragment in result.stderr.decode("utf-8", errors="replace")
+
+
+THREADED_DYNAMIC_FIELDS = frozenset(
+    {"producer_waits", "consumer_waits", "idle_polls", "ring_peak_occupancy"}
+)
+_THREADED_LINE_RE = re.compile(
+    r"Threaded: producer waited \d+ times, consumer waited \d+ times, idle polls \d+"
+)
+_PEAK_OCCUPANCY_RE = re.compile(r"peak occupancy \d+")
+
+
+def _threaded_args(case_args, json_output=False):
+    pcap = case_args[0]
+    rest = case_args[1:]
+    args = ["ingest", "--rules", "blood/fixtures/rules.yaml", "--pipeline", "threaded"]
+    args.extend(rest)
+    if json_output:
+        args.append("--json")
+    args.append("blood/fixtures/" + pcap)
+    return args
+
+
+def _threaded_export_args(case_args, paths):
+    args = _threaded_args(case_args)
+    for kind, flag, _suffix, _norm in INGEST_TELEMETRY_EXPORTS:
+        args.extend([flag, str(paths[kind])])
+    return args
+
+
+def _normalize_threaded_text(text):
+    text = _normalize_newlines(text)
+    text = _THREADED_LINE_RE.sub(
+        "Threaded: producer waited N times, consumer waited N times, idle polls N",
+        text,
+    )
+    return _PEAK_OCCUPANCY_RE.sub("peak occupancy N", text)
+
+
+def _parse_prometheus_entries(text):
+    entries = []
+    for line in _normalize_newlines(text).splitlines():
+        if not line or line.startswith("#"):
+            continue
+        key, value = line.rsplit(" ", 1)
+        entries.append((key, value))
+    return entries
+
+
+@pytest.mark.parametrize("json_output", [False, True], ids=["text", "json"])
+@pytest.mark.parametrize(
+    "name,case_args", INGEST_CASES, ids=[case[0] for case in INGEST_CASES]
+)
+def test_blood_cli_ingest_threaded_matches_python_reference(
+    name, case_args, json_output, blood_exe
+):
+    args = _threaded_args(case_args, json_output)
+    blood_result = subprocess.run(
+        [str(blood_exe)] + args, cwd=ROOT, capture_output=True
+    )
+    python_result = subprocess.run(
+        [sys.executable, "-m", "firebreak"] + args,
+        cwd=ROOT,
+        capture_output=True,
+    )
+    assert blood_result.returncode == 0, blood_result.stderr.decode(
+        "utf-8", errors="replace"
+    )
+    assert python_result.returncode == 0, python_result.stderr.decode(
+        "utf-8", errors="replace"
+    )
+    blood_out = blood_result.stdout.decode("utf-8")
+    python_out = python_result.stdout.decode("utf-8")
+    if json_output:
+        blood_doc = json.loads(blood_out)
+        python_doc = json.loads(python_out)
+        assert list(blood_doc) == list(python_doc)
+        assert blood_doc["pipeline"] == "threaded"
+        assert blood_doc["threaded"] is True
+        assert blood_doc["stopped_early"] is False
+        assert blood_doc["remaining_ring"] == 0
+        for field in THREADED_DYNAMIC_FIELDS:
+            assert isinstance(blood_doc[field], int), field
+            assert isinstance(python_doc[field], int), field
+        for key in python_doc:
+            if key in THREADED_DYNAMIC_FIELDS:
+                continue
+            assert blood_doc[key] == python_doc[key], key
+    else:
+        assert _normalize_threaded_text(blood_out) == _normalize_threaded_text(
+            python_out
+        )
+        assert "Threaded: producer waited " in blood_out
+        assert blood_out.count("Threaded: ") == 1
+
+
+def test_blood_cli_ingest_threaded_matches_serial_decisions(blood_exe):
+    case_args = ["sample-us.pcap", "--batch-size", "4", "--ring-capacity", "8"]
+    serial_result = subprocess.run(
+        [str(blood_exe)] + _ingest_args(case_args, True),
+        cwd=ROOT,
+        capture_output=True,
+    )
+    threaded_result = subprocess.run(
+        [str(blood_exe)] + _threaded_args(case_args, True),
+        cwd=ROOT,
+        capture_output=True,
+    )
+    assert serial_result.returncode == 0, serial_result.stderr.decode(
+        "utf-8", errors="replace"
+    )
+    assert threaded_result.returncode == 0, threaded_result.stderr.decode(
+        "utf-8", errors="replace"
+    )
+    serial_doc = json.loads(serial_result.stdout.decode("utf-8"))
+    threaded_doc = json.loads(threaded_result.stdout.decode("utf-8"))
+    assert "threaded" not in serial_doc
+    assert threaded_doc["threaded"] is True
+    assert threaded_doc["pipeline"] == "threaded"
+    assert threaded_doc["decisions"] == serial_doc["decisions"]
+    for key in serial_doc:
+        if key == "pipeline" or key in THREADED_DYNAMIC_FIELDS:
+            continue
+        if key in ("live_backpressure_retries", "backpressure_events"):
+            # The threaded pipeline only submits when the consumer pops a
+            # batch, so the serial and threaded runs can drain at different
+            # points; each mode is compared against its Python reference.
+            continue
+        assert threaded_doc[key] == serial_doc[key], key
+
+
+def test_blood_cli_ingest_threaded_telemetry_matches_python_reference(
+    tmp_path, blood_exe
+):
+    case_args = ["sample-us.pcap", "--batch-size", "4", "--ring-capacity", "8"]
+    outputs = {}
+    for label, prefix in (
+        ("blood", [str(blood_exe)]),
+        ("python", [sys.executable, "-m", "firebreak"]),
+    ):
+        paths = _ingest_export_paths(tmp_path, label)
+        result = subprocess.run(
+            prefix + _threaded_export_args(case_args, paths),
+            cwd=ROOT,
+            capture_output=True,
+        )
+        assert result.returncode == 0, result.stderr.decode(
+            "utf-8", errors="replace"
+        )
+        outputs[label] = {
+            kind: paths[kind].read_text(encoding="utf-8")
+            for kind in ("prom", "html", "otlp")
+        }
+    blood_prom = outputs["blood"]["prom"]
+    python_prom = outputs["python"]["prom"]
+    assert [
+        line for line in _normalize_newlines(blood_prom).splitlines() if line.startswith("#")
+    ] == [
+        line for line in _normalize_newlines(python_prom).splitlines() if line.startswith("#")
+    ]
+    blood_entries = _parse_prometheus_entries(blood_prom)
+    python_entries = _parse_prometheus_entries(python_prom)
+    assert [key for key, _value in blood_entries] == [
+        key for key, _value in python_entries
+    ]
+    assert len(blood_entries) == 44
+    for (b_key, b_val), (_p_key, p_val) in zip(blood_entries, python_entries):
+        if any(name in b_key for name in THREADED_DYNAMIC_FIELDS):
+            assert b_val.isdigit() and p_val.isdigit(), b_key
+        else:
+            assert b_val == p_val, b_key
+    for label in ("blood", "python"):
+        html = outputs[label]["html"]
+        otlp = outputs[label]["otlp"]
+        for name in (
+            "producer_waits_total",
+            "consumer_waits_total",
+            "idle_polls_total",
+            "stopped_early",
+            "remaining_ring",
+        ):
+            assert name in html, (label, name)
+            assert name in otlp, (label, name)
+
+
+def test_blood_cli_ingest_threaded_invalid_pipeline_matches_python(blood_exe):
+    args = [
+        "ingest",
+        "--rules",
+        "blood/fixtures/rules.yaml",
+        "--pipeline",
+        "bogus",
+        "blood/fixtures/sample-us.pcap",
+    ]
+    blood_result = subprocess.run(
+        [str(blood_exe)] + args, cwd=ROOT, capture_output=True
+    )
+    python_result = subprocess.run(
+        [sys.executable, "-m", "firebreak"] + args,
+        cwd=ROOT,
+        capture_output=True,
+    )
+    assert blood_result.returncode == python_result.returncode == 2
+    assert blood_result.stdout == python_result.stdout == b""
+    assert "--pipeline" in blood_result.stderr.decode("utf-8", errors="replace")
 
 
 INGEST_TELEMETRY_EXPORTS = (
