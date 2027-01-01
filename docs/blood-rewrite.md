@@ -1635,11 +1635,73 @@ Known scope differences for the threaded slice:
   not reachable from a default run (same as Python without a rejecting path
   subclass); it is ported but only structurally exercised
 
+## Phase 4t - `firebreak dpdk-replay` modelled DPDK data plane (done)
+
+Ported `firebreak.dpdk` and the `firebreak dpdk-replay` CLI to
+`blood/dpdkport.blood`, `blood/dpdkport_tests.blood` and the telemetry family
+in `blood/telemetry.blood`, plus two supporting additions:
+
+- `blood/pcap.blood`: `RawFrame` (index, timestamps, resolution, original
+  length, payload bytes) and `parse_pcap_frames`, now also backing
+  `parse_pcap_bytes`
+- `blood/xdpaction.blood`: `VerdictShimPath` / `VerdictShimStats` (verdict map
+  + publisher + action shim with `apply` / `apply_generation` and `stats`),
+  used by the DPDK sink when `--verdict-map-slots N` is passed
+- `MbufPool`: FIFO free list over a flat byte store, single and chained
+  alloc/free, `link` cycle checks, `addr`/`index_of`, `write`/`read` and
+  `write_chain`/`read_chain` with the Python error message bodies
+- `DpdkRxRing` / `DpdkTxRing`: reusable-descriptor refill/mark_ready/consume
+  and enqueue/dequeue with short-burst and full-event counters
+- `DpdkPort`: `refill_rx` shortfall accounting, `rx_burst`, `tx_burst` chain
+  and length validation
+- `DpdkPeer`: offer capacity validation, delivery with jumbo segment chaining,
+  TX polling with optional payload capture and RX metadata take
+- `DpdkSource`: modelled RX bursts with per-frame in-flight mbuf ownership,
+  duplicate frame-index detection and synthetic metadata fallback
+- `DpdkVerdictSink` + `dpdk_replay_emit`: pass bursts to TX (drain + retry on
+  full, then free), drop frees the chain, `tx_free_thresh` headroom drains,
+  unmatched decisions, logged/marked counters and optional verdict shim path
+- `DpdkLoop` + `dpdk_pump`: `IngestLoop` batching/backpressure retries over
+  the DPDK source, RawFrame-to-Packet parsing before `live_submit`, drained
+  decisions through the sink, ring counters and final TX drain
+- `DpdkModelCounters` + `dpdk_model_counters`: 46 `dpdk_*` fields in the
+  Python JSON key order; `format_dpdk_line` and the `Verdict shim:` line
+- `firebreak_dpdk_*` `engine`-labelled metric family (45 samples, no build
+  info, spec order matching `firebreak.telemetry.DPDK_METRIC_SPECS`)
+- `firebreak dpdk-replay --rules RULES.yaml [--engine cpu] [--batch-size N]
+  [--ring-capacity N] [--max-inflight N] [--quarantine-after N]
+  [--verdict-map-slots N] [--mbuf-size N] [--mbuf-segments N] [--pool-size N]
+  [--rx-desc-size N] [--tx-desc-size N] [--tx-free-thresh N] [--threads N]
+  [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAP`
+  in `blood/main.blood` with `--flag=value` forms and `-r` alias
+
+Parity verification:
+
+- `blood/parity/make_dpdk_replay_fixtures.py` writes
+  `blood/fixtures/dpdk-replay-jumbo.pcap` and 6 cases (default, small ring,
+  verdict map, `--flag=value`, jumbo multi-segment, long replay) as text and
+  `--json` from the Python oracle, plus the Prometheus fixture;
+  `tests/test_blood_dpdk_replay.py` checks byte-identical (LF-normalized)
+  stdout, Prometheus bytes, dashboard/OTLP parity modulo timestamps, error
+  exit codes/messages and `--engine gpu` rejection
+- `blood/dpdkport_tests.blood` covers pool/ring/port/peer/source/sink
+  behaviour, error texts, verdict-shim counters and line formats
+- `blood check`, `blood test`, `blood lint` and `blood build firebreak.main`
+  pass
+
+Known scope differences for the dpdk-replay slice:
+
+- `dpdk-mq-replay` (multi-queue RSS burst model), `dpdk-burst`, `dpdk-adapter`
+  and non-dry-run `dpdk-exec` stay Python-only; the hardened/sharded verdict
+  map variants of `xdpaction` are not ported yet
+- `--engine gpu` is not available in the Blood port and fails with exit 2;
+  `--serve` and `--otlp-endpoint` stay Python-only
+- usage/argparse preamble wording differs from Python while exit codes, empty
+  stdout and `error: ...` message bodies match
 ## Next Blood slices
 
 1. `scan --engine gpu`, `--serve` / `--otlp-endpoint` exporter modes and the GPU stream path
 2. `live-apply --serve` / `--otlp-endpoint` exporters, `ingest --serve` / `--engine gpu`
 3. Executor models and the GPU batch path (`live-apply --engine gpu`, `gpu-parse`, `gpu-classify`, `gpu-bench`, `bench`)
-4. Remaining pump/executor/replay CLIs (`dpdk-burst`, `dpdk-adapter`, `xdp-adapter`, `xdp-replay`)
-
+4. Remaining pump/executor/replay CLIs (`dpdk-mq-replay`, `dpdk-burst`, `dpdk-adapter`, `xdp-adapter`, `xdp-replay`)
 Until parity is reached the Python tests and benchmarks remain the source of truth for the README.

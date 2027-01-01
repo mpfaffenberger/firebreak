@@ -1,0 +1,1866 @@
+namespace firebreak
+
+// Modelled DPDK single-port data plane, ported from `firebreak/dpdk.py`:
+// mbuf pool, RX/TX descriptor rings, burst port, simulated peer, frame source
+// and verdict sink. No real DPDK or NIC calls are made; every counter and
+// error message must match the Python reference.
+
+pub const DPDK_DEFAULT_MBUF_SIZE: u64 = 2048u64
+pub const DPDK_DEFAULT_POOL_SIZE: u64 = 256u64
+pub const DPDK_DEFAULT_MAX_SEGMENTS: u64 = 1u64
+pub const DPDK_DEFAULT_RX_DESC_SIZE: u64 = 64u64
+pub const DPDK_DEFAULT_TX_DESC_SIZE: u64 = 64u64
+
+/// Error raised by the modelled DPDK path (same message text as the Python
+/// `ValueError`/`RuntimeError` cases in `firebreak.dpdk`).
+pub struct DpdkError {
+    pub msg: str
+}
+
+/// One RX/TX descriptor: the mbuf holding the frame and the payload length.
+@derive(Copy)
+pub struct DpdkDescriptor {
+    pub mbuf: u64
+    pub length: u64
+}
+
+fn dpdk_check_positive(name: str, value: u64) fails { DpdkError } {
+    if value < 1u64 {
+        fail DpdkError {
+            msg: "${name} must be at least 1, got ${value}",
+        }
+    }
+}
+
+fn dpdk_check_power_of_two(name: str, value: u64) fails { DpdkError } {
+    dpdk_check_positive(name, value)?
+    if (value & (value - 1u64)) != 0u64 {
+        fail DpdkError {
+            msg: "${name} must be a power of two, got ${value}",
+        }
+    }
+}
+
+/// Fixed-size frame buffer pool, ported from `firebreak.dpdk.MbufPool`.
+/// Mbufs live in a flat byte store; the free list is FIFO so mbuf indexes are
+/// handed out and recycled in the same order as the Python model.
+pub struct MbufPool {
+    pub mbuf_size: u64
+    pub pool_size: u64
+    pub in_use: u64
+    pub allocated: u64
+    pub freed: u64
+    pub alloc_failures: u64
+    free_list: Vec<u64>
+    used: Vec<bool>
+    next_link: Vec<u64>
+    has_next: Vec<bool>
+    data: Vec<u8>
+}
+
+pub fn new_mbuf_pool(mbuf_size: u64, pool_size: u64) -> MbufPool fails { DpdkError } {
+    dpdk_check_positive("mbuf_size", mbuf_size)?
+    dpdk_check_positive("pool_size", pool_size)?
+    let free_list: Vec<u64> = []
+    for index in 0..pool_size {
+        free_list.push(index)
+    }
+    MbufPool {
+        mbuf_size: mbuf_size,
+        pool_size: pool_size,
+        in_use: 0u64,
+        allocated: 0u64,
+        freed: 0u64,
+        alloc_failures: 0u64,
+        free_list: free_list,
+        used: Vec.filled<bool>(pool_size, false),
+        next_link: Vec.filled<u64>(pool_size, 0u64),
+        has_next: Vec.filled<bool>(pool_size, false),
+        data: Vec.filled<u8>(mbuf_size * pool_size, 0u8),
+    }
+}
+
+pub fn MbufPool.free_mbufs(pool: MbufPool) -> u64 {
+    pool.free_list.len()
+}
+
+pub fn MbufPool.total_bytes(pool: MbufPool) -> u64 {
+    pool.mbuf_size * pool.pool_size
+}
+
+fn dpdk_check_index(pool: MbufPool, index: u64) fails { DpdkError } {
+    if index >= pool.pool_size {
+        fail DpdkError {
+            msg: "mbuf index ${index} out of range",
+        }
+    }
+}
+
+pub fn MbufPool.addr(pool: MbufPool, index: u64) -> u64 fails { DpdkError } {
+    dpdk_check_index(pool, index)?
+    index * pool.mbuf_size
+}
+
+pub fn MbufPool.index_of(pool: MbufPool, addr: u64) -> u64 fails { DpdkError } {
+    if addr >= pool.total_bytes() || (addr % pool.mbuf_size) != 0u64 {
+        fail DpdkError {
+            msg: "address ${addr} is not an mbuf boundary",
+        }
+    }
+    addr / pool.mbuf_size
+}
+
+pub fn MbufPool.is_allocated(pool: MbufPool, index: u64) -> bool fails { DpdkError } {
+    dpdk_check_index(pool, index)?
+    pool.used[index]
+}
+
+/// Allocate one mbuf from the head of the free list, or return `.None`
+/// (counting an allocation failure) when the pool is exhausted.
+pub fn MbufPool.alloc(mut pool: MbufPool) -> Option<u64> {
+    if pool.free_list.len() == 0u64 {
+        pool.alloc_failures += 1u64
+        return .None
+    }
+    let next: Option<u64> = std.Vec.try_remove(mut pool.free_list, 0u64)
+    let index: u64 = match next {
+        .Some(value) => value,
+        .None => 0u64,
+    }
+    pool.used[index] = true
+    pool.in_use += 1u64
+    pool.allocated += 1u64
+    .Some(index)
+}
+
+pub fn MbufPool.free(mut pool: MbufPool, index: u64) fails { DpdkError } {
+    dpdk_check_index(pool, index)?
+    if !pool.used[index] {
+        fail DpdkError {
+            msg: "mbuf ${index} is not allocated",
+        }
+    }
+    if pool.has_next[index] {
+        fail DpdkError {
+            msg: "mbuf ${index} heads a multi-segment chain; free the chain",
+        }
+    }
+    pool.used[index] = false
+    pool.free_list.push(index)
+    pool.in_use -= 1u64
+    pool.freed += 1u64
+}
+
+pub fn MbufPool.link(mut pool: MbufPool, head: u64, tail: u64) fails { DpdkError } {
+    dpdk_check_index(pool, head)?
+    dpdk_check_index(pool, tail)?
+    if !pool.used[head] || !pool.used[tail] {
+        fail DpdkError {
+            msg: "cannot link unallocated mbufs",
+        }
+    }
+    if head == tail {
+        fail DpdkError {
+            msg: "cannot link an mbuf to itself",
+        }
+    }
+    if pool.has_next[head] {
+        fail DpdkError {
+            msg: "mbuf ${head} already has a next segment",
+        }
+    }
+    let cursor: u64 = tail
+    let walking: bool = true
+    while walking {
+        if cursor == head {
+            fail DpdkError {
+                msg: "linking would create an mbuf chain cycle",
+            }
+        }
+        if pool.has_next[cursor] {
+            cursor = pool.next_link[cursor]
+        } else {
+            walking = false
+        }
+    }
+    pool.has_next[head] = true
+    pool.next_link[head] = tail
+}
+
+fn dpdk_chain_contains(chain: Vec<u64>, value: u64) -> bool {
+    let found: bool = false
+    for k in 0..chain.len() {
+        if chain[k] == value {
+            found = true
+        }
+    }
+    found
+}
+
+/// Allocate `segments` mbufs and link them into one chain. Returns `.None`
+/// (counting a failure) when the pool has fewer free mbufs than requested.
+pub fn MbufPool.alloc_chain(mut pool: MbufPool, segments: u64) -> Option<u64> fails { DpdkError } {
+    dpdk_check_positive("segments", segments)?
+    if segments > pool.free_list.len() {
+        pool.alloc_failures += 1u64
+        return .None
+    }
+    let mbufs: Vec<u64> = []
+    let keep: bool = true
+    while keep {
+        if mbufs.len() >= segments {
+            keep = false
+        } else {
+            let got: Option<u64> = pool.alloc()
+            if got is .Some(mbuf) {
+                mbufs.push(mbuf)
+            } else {
+                keep = false
+            }
+        }
+    }
+    for k in 0..mbufs.len() {
+        if k + 1u64 < mbufs.len() {
+            pool.has_next[mbufs[k]] = true
+            pool.next_link[mbufs[k]] = mbufs[k + 1u64]
+        }
+    }
+    .Some(mbufs[0])
+}
+
+/// Follow the chain from `head`, rejecting unallocated, out-of-range and
+/// cyclic chains with the same checks as the Python model.
+pub fn MbufPool.chain(pool: MbufPool, head: u64) -> Vec<u64> fails { DpdkError } {
+    dpdk_check_index(pool, head)?
+    if !pool.used[head] {
+        fail DpdkError {
+            msg: "mbuf ${head} is not allocated",
+        }
+    }
+    let chain: Vec<u64> = []
+    chain.push(head)
+    let cursor: u64 = 0u64
+    let more: bool = pool.has_next[head]
+    if more {
+        cursor = pool.next_link[head]
+    }
+    while more {
+        if dpdk_chain_contains(chain, cursor) || chain.len() >= pool.pool_size {
+            fail DpdkError {
+                msg: "mbuf chain is cyclic",
+            }
+        }
+        dpdk_check_index(pool, cursor)?
+        if !pool.used[cursor] {
+            fail DpdkError {
+                msg: "mbuf ${cursor} in chain is not allocated",
+            }
+        }
+        chain.push(cursor)
+        if pool.has_next[cursor] {
+            cursor = pool.next_link[cursor]
+        } else {
+            more = false
+        }
+    }
+    chain
+}
+
+pub fn MbufPool.chain_length(pool: MbufPool, head: u64) -> u64 fails { DpdkError } {
+    let chain: Vec<u64> = pool.chain(head)?
+    chain.len()
+}
+
+pub fn MbufPool.capacity(pool: MbufPool, head: u64) -> u64 fails { DpdkError } {
+    let segments: u64 = pool.chain_length(head)?
+    segments * pool.mbuf_size
+}
+
+pub fn MbufPool.write_chain(mut pool: MbufPool, head: u64, payload: [u8]) -> u64 fails { DpdkError } {
+    let chain: Vec<u64> = pool.chain(head)?
+    let capacity: u64 = chain.len() * pool.mbuf_size
+    let plen: u64 = payload.len()
+    if plen > capacity {
+        fail DpdkError {
+            msg: "payload of ${plen} bytes does not fit in a ${chain.len()}-segment x ${pool.mbuf_size}-byte mbuf chain",
+        }
+    }
+    let offset: u64 = 0u64
+    for k in 0..chain.len() {
+        if offset < plen {
+            let start: u64 = chain[k] * pool.mbuf_size
+            let chunk: u64 = plen - offset
+            let take: u64 = if chunk < pool.mbuf_size { chunk } else { pool.mbuf_size }
+            for j in 0..take {
+                pool.data[start + j] = payload[offset + j]
+            }
+            offset += take
+        }
+    }
+    plen
+}
+
+pub fn MbufPool.read_chain(pool: MbufPool, head: u64, length: u64) -> Vec<u8> fails { DpdkError } {
+    let chain: Vec<u64> = pool.chain(head)?
+    let capacity: u64 = chain.len() * pool.mbuf_size
+    if length > capacity {
+        fail DpdkError {
+            msg: "read length ${length} outside mbuf chain capacity ${capacity}",
+        }
+    }
+    let out: Vec<u8> = []
+    let remaining: u64 = length
+    for k in 0..chain.len() {
+        if remaining > 0u64 {
+            let take: u64 = if remaining < pool.mbuf_size { remaining } else { pool.mbuf_size }
+            let start: u64 = chain[k] * pool.mbuf_size
+            for j in 0..take {
+                out.push(pool.data[start + j])
+            }
+            remaining -= take
+        }
+    }
+    out
+}
+
+pub fn MbufPool.free_chain(mut pool: MbufPool, head: u64) fails { DpdkError } {
+    let chain: Vec<u64> = pool.chain(head)?
+    for k in 0..chain.len() {
+        let index: u64 = chain[k]
+        pool.has_next[index] = false
+        pool.next_link[index] = 0u64
+    }
+    for k in 0..chain.len() {
+        pool.free(chain[k])?
+    }
+}
+
+pub fn MbufPool.write(mut pool: MbufPool, index: u64, payload: [u8]) -> u64 fails { DpdkError } {
+    dpdk_check_index(pool, index)?
+    if !pool.used[index] {
+        fail DpdkError {
+            msg: "mbuf ${index} is not allocated",
+        }
+    }
+    let plen: u64 = payload.len()
+    if plen > pool.mbuf_size {
+        fail DpdkError {
+            msg: "payload of ${plen} bytes does not fit in a ${pool.mbuf_size}-byte mbuf",
+        }
+    }
+    let start: u64 = index * pool.mbuf_size
+    for j in 0..plen {
+        pool.data[start + j] = payload[j]
+    }
+    plen
+}
+
+pub fn MbufPool.read(pool: MbufPool, index: u64, length: u64) -> Vec<u8> fails { DpdkError } {
+    dpdk_check_index(pool, index)?
+    if !pool.used[index] {
+        fail DpdkError {
+            msg: "mbuf ${index} is not allocated",
+        }
+    }
+    if length > pool.mbuf_size {
+        fail DpdkError {
+            msg: "read length ${length} outside mbuf size ${pool.mbuf_size}",
+        }
+    }
+    let out: Vec<u8> = []
+    let start: u64 = index * pool.mbuf_size
+    for j in 0..length {
+        out.push(pool.data[start + j])
+    }
+    out
+}
+
+/// RX descriptor ring with the reusable-descriptor model of
+/// `firebreak.dpdk.DpdkRxRing`: refilled descriptors are filled by the peer
+/// (mark_ready) and consumed in bursts.
+pub struct DpdkRxRing {
+    pub name: str
+    pub size: u64
+    pub head: u64
+    pub tail: u64
+    pub ready: u64
+    pub refilled: u64
+    pub marked: u64
+    pub consumed: u64
+    slot_mbuf: Vec<u64>
+    slot_length: Vec<u64>
+    slot_valid: Vec<bool>
+    slot_ready: Vec<bool>
+}
+
+pub fn new_dpdk_rx_ring(size: u64, name: str) -> DpdkRxRing fails { DpdkError } {
+    dpdk_check_power_of_two("${name} size", size)?
+    DpdkRxRing {
+        name: name.clone(),
+        size: size,
+        head: 0u64,
+        tail: 0u64,
+        ready: 0u64,
+        refilled: 0u64,
+        marked: 0u64,
+        consumed: 0u64,
+        slot_mbuf: Vec.filled<u64>(size, 0u64),
+        slot_length: Vec.filled<u64>(size, 0u64),
+        slot_valid: Vec.filled<bool>(size, false),
+        slot_ready: Vec.filled<bool>(size, false),
+    }
+}
+
+pub fn DpdkRxRing.available(ring: DpdkRxRing) -> u64 {
+    ring.head - ring.tail
+}
+
+pub fn DpdkRxRing.free(ring: DpdkRxRing) -> u64 {
+    ring.size - ring.available()
+}
+
+pub fn DpdkRxRing.empty(ring: DpdkRxRing) -> u64 {
+    ring.available() - ring.ready
+}
+
+pub fn DpdkRxRing.refill(mut ring: DpdkRxRing, mbufs: Vec<u64>) -> u64 {
+    let free: u64 = ring.free()
+    let accepted: u64 = if mbufs.len() < free { mbufs.len() } else { free }
+    let mask: u64 = ring.size - 1u64
+    for offset in 0..accepted {
+        let slot: u64 = (ring.head + offset) & mask
+        ring.slot_mbuf[slot] = mbufs[offset]
+        ring.slot_length[slot] = 0u64
+        ring.slot_valid[slot] = true
+        ring.slot_ready[slot] = false
+    }
+    ring.head += accepted
+    ring.refilled += accepted
+    accepted
+}
+
+/// The mbuf of the next refilled-but-empty descriptor, or `.None`.
+pub fn DpdkRxRing.next_empty_mbuf(ring: DpdkRxRing) -> Option<u64> {
+    if ring.ready >= ring.available() {
+        return .None
+    }
+    let slot: u64 = (ring.tail + ring.ready) & (ring.size - 1u64)
+    if !ring.slot_valid[slot] {
+        return .None
+    }
+    .Some(ring.slot_mbuf[slot])
+}
+
+pub fn DpdkRxRing.mark_ready(mut ring: DpdkRxRing, length: u64) -> Option<u64> {
+    if ring.ready >= ring.available() {
+        return .None
+    }
+    let slot: u64 = (ring.tail + ring.ready) & (ring.size - 1u64)
+    if !ring.slot_valid[slot] {
+        return .None
+    }
+    ring.slot_length[slot] = length
+    ring.slot_ready[slot] = true
+    ring.ready += 1u64
+    ring.marked += 1u64
+    .Some(ring.slot_mbuf[slot])
+}
+
+pub fn DpdkRxRing.consume(mut ring: DpdkRxRing, max_count: u64) -> Vec<DpdkDescriptor> fails { DpdkError } {
+    dpdk_check_positive("max_count", max_count)?
+    let count: u64 = if max_count < ring.ready { max_count } else { ring.ready }
+    let descriptors: Vec<DpdkDescriptor> = []
+    if count == 0u64 {
+        return descriptors
+    }
+    let mask: u64 = ring.size - 1u64
+    for offset in 0..count {
+        let slot: u64 = (ring.tail + offset) & mask
+        if !ring.slot_valid[slot] || !ring.slot_ready[slot] {
+            fail DpdkError {
+                msg: "RX ring is out of sync with its ready count",
+            }
+        }
+        descriptors.push(DpdkDescriptor {
+            mbuf: ring.slot_mbuf[slot],
+            length: ring.slot_length[slot],
+        })
+        ring.slot_valid[slot] = false
+        ring.slot_ready[slot] = false
+    }
+    ring.tail += count
+    ring.ready -= count
+    ring.consumed += count
+    descriptors
+}
+
+/// TX descriptor ring with the reusable-descriptor model of
+/// `firebreak.dpdk.DpdkTxRing`.
+pub struct DpdkTxRing {
+    pub name: str
+    pub size: u64
+    pub head: u64
+    pub tail: u64
+    pub enqueued: u64
+    pub dequeued: u64
+    pub short_bursts: u64
+    pub full_events: u64
+    slot_mbuf: Vec<u64>
+    slot_length: Vec<u64>
+    slot_valid: Vec<bool>
+}
+
+pub fn new_dpdk_tx_ring(size: u64, name: str) -> DpdkTxRing fails { DpdkError } {
+    dpdk_check_power_of_two("${name} size", size)?
+    DpdkTxRing {
+        name: name.clone(),
+        size: size,
+        head: 0u64,
+        tail: 0u64,
+        enqueued: 0u64,
+        dequeued: 0u64,
+        short_bursts: 0u64,
+        full_events: 0u64,
+        slot_mbuf: Vec.filled<u64>(size, 0u64),
+        slot_length: Vec.filled<u64>(size, 0u64),
+        slot_valid: Vec.filled<bool>(size, false),
+    }
+}
+
+pub fn DpdkTxRing.available(ring: DpdkTxRing) -> u64 {
+    ring.head - ring.tail
+}
+
+pub fn DpdkTxRing.free(ring: DpdkTxRing) -> u64 {
+    ring.size - ring.available()
+}
+
+/// Enqueue as many descriptors as fit, counting short bursts and full events
+/// the way `DpdkTxRing.enqueue` does.
+pub fn DpdkTxRing.enqueue(mut ring: DpdkTxRing, descriptors: Vec<DpdkDescriptor>) -> u64 {
+    let count: u64 = descriptors.len()
+    if count == 0u64 {
+        return 0u64
+    }
+    let free: u64 = ring.free()
+    let accepted: u64 = if count < free { count } else { free }
+    let mask: u64 = ring.size - 1u64
+    for offset in 0..accepted {
+        let slot: u64 = (ring.head + offset) & mask
+        ring.slot_mbuf[slot] = descriptors[offset].mbuf
+        ring.slot_length[slot] = descriptors[offset].length
+        ring.slot_valid[slot] = true
+    }
+    ring.head += accepted
+    ring.enqueued += accepted
+    if accepted < count {
+        ring.short_bursts += 1u64
+        if accepted == 0u64 {
+            ring.full_events += 1u64
+        }
+    }
+    accepted
+}
+
+pub fn DpdkTxRing.dequeue(mut ring: DpdkTxRing, max_count: u64) -> Vec<DpdkDescriptor> fails { DpdkError } {
+    dpdk_check_positive("max_count", max_count)?
+    let available: u64 = ring.available()
+    let count: u64 = if max_count < available { max_count } else { available }
+    let descriptors: Vec<DpdkDescriptor> = []
+    if count == 0u64 {
+        return descriptors
+    }
+    let mask: u64 = ring.size - 1u64
+    for offset in 0..count {
+        let slot: u64 = (ring.tail + offset) & mask
+        if !ring.slot_valid[slot] {
+            fail DpdkError {
+                msg: "TX ring is out of sync with its head",
+            }
+        }
+        descriptors.push(DpdkDescriptor {
+            mbuf: ring.slot_mbuf[slot],
+            length: ring.slot_length[slot],
+        })
+        ring.slot_valid[slot] = false
+    }
+    ring.tail += count
+    ring.dequeued += count
+    descriptors
+}
+
+/// One modelled DPDK port: mbuf pool, RX ring, TX ring and the burst entry
+/// points of `firebreak.dpdk.DpdkPort`.
+pub struct DpdkPort {
+    pub max_segments: u64
+    pub pool: MbufPool
+    pub rx: DpdkRxRing
+    pub tx: DpdkTxRing
+    pub rx_burst_packets: u64
+    pub tx_burst_packets: u64
+    pub refill_shortfalls: u64
+}
+
+pub fn new_dpdk_port(
+    mbuf_size: u64,
+    pool_size: u64,
+    rx_desc_size: u64,
+    tx_desc_size: u64,
+    max_segments: u64,
+) -> DpdkPort fails { DpdkError } {
+    dpdk_check_positive("max_segments", max_segments)?
+    let pool: MbufPool = new_mbuf_pool(mbuf_size, pool_size)?
+    let rx: DpdkRxRing = new_dpdk_rx_ring(rx_desc_size, "rx")?
+    let tx: DpdkTxRing = new_dpdk_tx_ring(tx_desc_size, "tx")?
+    DpdkPort {
+        max_segments: max_segments,
+        pool: pool,
+        rx: rx,
+        tx: tx,
+        rx_burst_packets: 0u64,
+        tx_burst_packets: 0u64,
+        refill_shortfalls: 0u64,
+    }
+}
+
+pub fn DpdkPort.max_frame_bytes(port: DpdkPort) -> u64 {
+    port.pool.mbuf_size * port.max_segments
+}
+
+/// Refill RX descriptors from the pool, recording any shortfall caused by a
+/// nearly empty mbuf pool.
+pub fn DpdkPort.refill_rx(mut port: DpdkPort, count: u64) -> u64 fails { DpdkError } {
+    dpdk_check_positive("count", count)?
+    let rx_free: u64 = port.rx.free()
+    let wanted: u64 = if count < rx_free { count } else { rx_free }
+    let pool_free: u64 = port.pool.free_mbufs()
+    let available: u64 = if wanted < pool_free { wanted } else { pool_free }
+    if available < wanted {
+        port.refill_shortfalls += wanted - available
+    }
+    if available == 0u64 {
+        return 0u64
+    }
+    let mbufs: Vec<u64> = []
+    let filling: bool = true
+    while filling {
+        if mbufs.len() >= available {
+            filling = false
+        } else {
+            let got: Option<u64> = port.pool.alloc()
+            if got is .Some(mbuf) {
+                mbufs.push(mbuf)
+            } else {
+                filling = false
+            }
+        }
+    }
+    let accepted: u64 = port.rx.refill(mbufs)
+    if accepted < mbufs.len() {
+        for k in accepted..mbufs.len() {
+            port.pool.free(mbufs[k])?
+        }
+        fail DpdkError {
+            msg: "RX ring unexpectedly full",
+        }
+    }
+    accepted
+}
+
+pub fn DpdkPort.rx_burst(mut port: DpdkPort, max_packets: u64) -> Vec<DpdkDescriptor> fails { DpdkError } {
+    dpdk_check_positive("max_packets", max_packets)?
+    let descriptors: Vec<DpdkDescriptor> = port.rx.consume(max_packets)?
+    port.rx_burst_packets += descriptors.len()
+    descriptors
+}
+
+pub fn DpdkPort.tx_burst(mut port: DpdkPort, descriptors: Vec<DpdkDescriptor>) -> u64 fails { DpdkError } {
+    for k in 0..descriptors.len() {
+        let descriptor: DpdkDescriptor = descriptors[k]
+        let chain: Vec<u64> = port.pool.chain(descriptor.mbuf)?
+        if chain.len() > port.max_segments {
+            fail DpdkError {
+                msg: "TX mbuf chain of ${chain.len()} segments exceeds max_segments ${port.max_segments}",
+            }
+        }
+        let capacity: u64 = chain.len() * port.pool.mbuf_size
+        if descriptor.length > capacity {
+            fail DpdkError {
+                msg: "TX length ${descriptor.length} outside mbuf chain capacity ${capacity}",
+            }
+        }
+    }
+    let accepted: u64 = port.tx.enqueue(descriptors)
+    port.tx_burst_packets += accepted
+    accepted
+}
+
+/// Replay metadata captured when a frame entered the RX ring, keyed by mbuf.
+@derive(Copy)
+pub struct RawFrameMeta {
+    pub index: u64
+    pub ts_sec: u64
+    pub ts_frac: u64
+    pub ts_resolution: u64
+    pub orig_len: u64
+}
+
+/// Simulated NIC/PMD side of a DPDK port, ported from
+/// `firebreak.dpdk.DpdkPeer`: offered frames wait until they fit in the RX
+/// ring, `deliver` fills RX descriptors (chaining jumbo segments) and
+/// `poll_tx` drains TX descriptors, capturing payloads and freeing mbufs.
+pub struct DpdkPeer {
+    pub capture_tx: bool
+    pub captured_tx: Vec<Vec<u8>>
+    pub offered: u64
+    pub delivered: u64
+    pub segmented_frames: u64
+    pub tx_consumed: u64
+    pub transmitted_bytes: u64
+    pub rx_missed: u64
+    pub rx_nombuf: u64
+    pending: Vec<RawFrame>
+    meta_present: Vec<bool>
+    meta_index: Vec<u64>
+    meta_ts_sec: Vec<u64>
+    meta_ts_frac: Vec<u64>
+    meta_ts_res: Vec<u64>
+    meta_orig_len: Vec<u64>
+}
+
+pub fn new_dpdk_peer(port: DpdkPort, capture_tx: bool, move frames: Vec<RawFrame>) -> DpdkPeer fails { DpdkError } {
+    let slots: u64 = port.pool.pool_size
+    let peer: DpdkPeer = DpdkPeer {
+        capture_tx: capture_tx,
+        captured_tx: [],
+        offered: 0u64,
+        delivered: 0u64,
+        segmented_frames: 0u64,
+        tx_consumed: 0u64,
+        transmitted_bytes: 0u64,
+        rx_missed: 0u64,
+        rx_nombuf: 0u64,
+        pending: [],
+        meta_present: Vec.filled<bool>(slots, false),
+        meta_index: Vec.filled<u64>(slots, 0u64),
+        meta_ts_sec: Vec.filled<u64>(slots, 0u64),
+        meta_ts_frac: Vec.filled<u64>(slots, 0u64),
+        meta_ts_res: Vec.filled<u64>(slots, 0u64),
+        meta_orig_len: Vec.filled<u64>(slots, 0u64),
+    }
+    let more: bool = frames.len() > 0u64
+    while more {
+        let next: Option<RawFrame> = std.Vec.try_remove(mut frames, 0u64)
+        if next is .Some(frame) {
+            dpdk_peer_offer(mut peer, port, move frame)?
+        } else {
+            more = false
+        }
+    }
+    peer
+}
+
+/// Queue one frame for delivery into the RX ring, rejecting frames larger
+/// than the port's mbuf capacity.
+pub fn dpdk_peer_offer(mut peer: DpdkPeer, port: DpdkPort, move frame: RawFrame) fails { DpdkError } {
+    let limit: u64 = port.max_frame_bytes()
+    let frame_len: u64 = frame.data.len()
+    if frame_len > limit {
+        fail DpdkError {
+            msg: "frame ${frame.index} is ${frame_len} bytes, larger than the ${limit}-byte mbuf capacity (${port.pool.mbuf_size} bytes x ${port.max_segments} segments)",
+        }
+    }
+    peer.pending.push(frame)
+    peer.offered += 1u64
+}
+
+pub fn dpdk_peer_frames_pending(peer: DpdkPeer) -> u64 {
+    peer.pending.len()
+}
+
+/// Deliver one pending frame into the next empty RX descriptor; returns 1 when
+/// a frame was delivered and 0 when the ring or pool could not accept it.
+fn dpdk_peer_deliver_one(mut peer: DpdkPeer, mut port: DpdkPort) -> u64 fails { DpdkError } {
+    let found: Option<u64> = port.rx.next_empty_mbuf()
+    let mbuf: u64 = 0u64
+    if found is .Some(value) {
+        mbuf = value
+    } else {
+        if port.rx.free() == 0u64 {
+            peer.rx_missed += 1u64
+            return 0u64
+        }
+        let refilled: u64 = port.refill_rx(1u64)?
+        if refilled == 0u64 {
+            peer.rx_nombuf += 1u64
+            return 0u64
+        }
+        let second: Option<u64> = port.rx.next_empty_mbuf()
+        if second is .Some(value) {
+            mbuf = value
+        } else {
+            fail DpdkError {
+                msg: "RX refill did not provide an empty descriptor",
+            }
+        }
+    }
+    let frame_len: u64 = peer.pending[0].data.len()
+    let mbuf_size: u64 = port.pool.mbuf_size
+    let raw_segments: u64 = (frame_len + mbuf_size - 1u64) / mbuf_size
+    let segments: u64 = if raw_segments < 1u64 { 1u64 } else { raw_segments }
+    if segments > 1u64 {
+        let extra: Option<u64> = port.pool.alloc_chain(segments - 1u64)?
+        if extra is .Some(extra_head) {
+            port.pool.link(mbuf, extra_head)?
+        } else {
+            peer.rx_nombuf += 1u64
+            return 0u64
+        }
+    }
+    let next: Option<RawFrame> = std.Vec.try_remove(mut peer.pending, 0u64)
+    let frame: RawFrame = match next {
+        .Some(value) => value,
+        .None => {
+            return 0u64
+        },
+    }
+    let frame_index: u64 = frame.index
+    let frame_ts_sec: u64 = frame.ts_sec
+    let frame_ts_frac: u64 = frame.ts_frac
+    let frame_ts_res: u64 = frame.ts_resolution
+    let frame_orig_len: u64 = frame.orig_len
+    let _written: u64 = port.pool.write_chain(mbuf, frame.data)?
+    let marked: Option<u64> = port.rx.mark_ready(frame_len)
+    let matched: bool = false
+    if marked is .Some(value) {
+        if value == mbuf {
+            matched = true
+        }
+    }
+    if !matched {
+        fail DpdkError {
+            msg: "RX mark_ready did not match empty descriptor",
+        }
+    }
+    peer.meta_present[mbuf] = true
+    peer.meta_index[mbuf] = frame_index
+    peer.meta_ts_sec[mbuf] = frame_ts_sec
+    peer.meta_ts_frac[mbuf] = frame_ts_frac
+    peer.meta_ts_res[mbuf] = frame_ts_res
+    peer.meta_orig_len[mbuf] = frame_orig_len
+    if segments > 1u64 {
+        peer.segmented_frames += 1u64
+    }
+    peer.delivered += 1u64
+    1u64
+}
+
+/// Move pending frames into ready RX descriptors, up to `max_frames` when set.
+pub fn dpdk_peer_deliver(mut peer: DpdkPeer, mut port: DpdkPort, max_frames: Option<u64>) -> u64 fails { DpdkError } {
+    let has_limit: bool = false
+    let limit: u64 = 0u64
+    if max_frames is .Some(value) {
+        dpdk_check_positive("max_frames", value)?
+        has_limit = true
+        limit = value
+    }
+    let delivered: u64 = 0u64
+    let running: bool = true
+    while running {
+        let stop: bool = peer.pending.len() == 0u64
+        if has_limit && delivered >= limit {
+            stop = true
+        }
+        if stop {
+            running = false
+        } else {
+            let got: u64 = dpdk_peer_deliver_one(mut peer, mut port)?
+            if got == 0u64 {
+                running = false
+            } else {
+                delivered += got
+            }
+        }
+    }
+    delivered
+}
+
+/// Return and remove the replay metadata stored for an RX mbuf.
+pub fn dpdk_peer_take_rx_metadata(mut peer: DpdkPeer, mbuf: u64) -> Option<RawFrameMeta> {
+    if mbuf >= peer.meta_present.len() {
+        return .None
+    }
+    if !peer.meta_present[mbuf] {
+        return .None
+    }
+    peer.meta_present[mbuf] = false
+    .Some(RawFrameMeta {
+        index: peer.meta_index[mbuf],
+        ts_sec: peer.meta_ts_sec[mbuf],
+        ts_frac: peer.meta_ts_frac[mbuf],
+        ts_resolution: peer.meta_ts_res[mbuf],
+        orig_len: peer.meta_orig_len[mbuf],
+    })
+}
+
+/// Consume TX descriptors, capture payloads (when enabled) and free mbufs.
+pub fn dpdk_peer_poll_tx(mut peer: DpdkPeer, mut port: DpdkPort, max_frames: Option<u64>) -> u64 fails { DpdkError } {
+    let has_limit: bool = false
+    let limit: u64 = 0u64
+    if max_frames is .Some(value) {
+        dpdk_check_positive("max_frames", value)?
+        has_limit = true
+        limit = value
+    }
+    let consumed: u64 = 0u64
+    let running: bool = true
+    while running {
+        if has_limit && consumed >= limit {
+            running = false
+        } else {
+            let batch: Vec<DpdkDescriptor> = port.tx.dequeue(1u64)?
+            if batch.len() == 0u64 {
+                running = false
+            } else {
+                let descriptor: DpdkDescriptor = batch[0]
+                let payload: Vec<u8> = port.pool.read_chain(descriptor.mbuf, descriptor.length)?
+                let payload_len: u64 = payload.len()
+                if peer.capture_tx {
+                    peer.captured_tx.push(payload)
+                }
+                peer.transmitted_bytes += payload_len
+                port.pool.free_chain(descriptor.mbuf)?
+                peer.tx_consumed += 1u64
+                consumed += 1u64
+            }
+        }
+    }
+    consumed
+}
+
+/// `(mbuf, length)` ownership record for one classified frame.
+@derive(Copy)
+pub struct DpdkInFlight {
+    pub mbuf: u64
+    pub length: u64
+}
+
+/// Frame source over a DPDK port's RX ring, ported from
+/// `firebreak.dpdk.DpdkSource`. Each `receive` pumps the model (peer TX drain
+/// and RX delivery), bursts ready descriptors, copies payloads out of the
+/// pool and records mbuf ownership per frame index for the verdict sink.
+pub struct DpdkSource {
+    pub frames_received: u64
+    pub synthetic_metadata: u64
+    in_flight_index: Vec<u64>
+    in_flight_mbuf: Vec<u64>
+    in_flight_length: Vec<u64>
+    synthetic_index: u64
+}
+
+pub fn new_dpdk_source() -> DpdkSource {
+    DpdkSource {
+        frames_received: 0u64,
+        synthetic_metadata: 0u64,
+        in_flight_index: [],
+        in_flight_mbuf: [],
+        in_flight_length: [],
+        synthetic_index: 0u64,
+    }
+}
+
+pub fn dpdk_source_in_flight(source: DpdkSource) -> u64 {
+    source.in_flight_index.len()
+}
+
+/// True once the peer holds no pending frames and the RX ring has no ready
+/// descriptors.
+pub fn dpdk_source_is_exhausted(port: DpdkPort, peer: DpdkPeer) -> bool {
+    dpdk_peer_frames_pending(peer) == 0u64 && port.rx.ready == 0u64
+}
+
+fn dpdk_source_frame(
+    mut source: DpdkSource,
+    descriptor: DpdkDescriptor,
+    move payload: Vec<u8>,
+    meta: Option<RawFrameMeta>,
+) -> RawFrame {
+    if meta is .Some(frame_meta) {
+        return RawFrame {
+            index: frame_meta.index,
+            ts_sec: frame_meta.ts_sec,
+            ts_frac: frame_meta.ts_frac,
+            ts_resolution: frame_meta.ts_resolution,
+            orig_len: frame_meta.orig_len,
+            data: payload,
+        }
+    }
+    source.synthetic_metadata += 1u64
+    let index: u64 = source.synthetic_index
+    source.synthetic_index += 1u64
+    RawFrame {
+        index: index,
+        ts_sec: 0u64,
+        ts_frac: 0u64,
+        ts_resolution: 1_000_000u64,
+        orig_len: descriptor.length,
+        data: payload,
+    }
+}
+
+/// Burst up to `max_frames` frames out of the DPDK port, mirroring
+/// `DpdkSource.receive`.
+pub fn dpdk_source_receive(
+    mut source: DpdkSource,
+    mut port: DpdkPort,
+    mut peer: DpdkPeer,
+    max_frames: u64,
+) -> Vec<RawFrame> fails { DpdkError } {
+    dpdk_check_positive("max_frames", max_frames)?
+    let _polled: u64 = dpdk_peer_poll_tx(mut peer, mut port, .None)?
+    let _delivered: u64 = dpdk_peer_deliver(mut peer, mut port, .None)?
+    let descriptors: Vec<DpdkDescriptor> = port.rx_burst(max_frames)?
+    let frames: Vec<RawFrame> = []
+    for k in 0..descriptors.len() {
+        let descriptor: DpdkDescriptor = descriptors[k]
+        let payload: Vec<u8> = port.pool.read_chain(descriptor.mbuf, descriptor.length)?
+        let meta: Option<RawFrameMeta> = dpdk_peer_take_rx_metadata(mut peer, descriptor.mbuf)
+        let frame: RawFrame = dpdk_source_frame(mut source, descriptor, move payload, meta)
+        if dpdk_in_flight_contains(source, frame.index) {
+            fail DpdkError {
+                msg: "frame index ${frame.index} is already in flight; frame indexes must be unique while queued",
+            }
+        }
+        source.in_flight_index.push(frame.index)
+        source.in_flight_mbuf.push(descriptor.mbuf)
+        source.in_flight_length.push(descriptor.length)
+        frames.push(frame)
+    }
+    source.frames_received += frames.len()
+    frames
+}
+
+fn dpdk_in_flight_contains(source: DpdkSource, index: u64) -> bool {
+    let found: bool = false
+    for k in 0..source.in_flight_index.len() {
+        if source.in_flight_index[k] == index {
+            found = true
+        }
+    }
+    found
+}
+
+/// Remove and return `(mbuf, length)` for one classified frame.
+pub fn dpdk_source_take_in_flight(mut source: DpdkSource, index: u64) -> Option<DpdkInFlight> {
+    let found: bool = false
+    let at: u64 = 0u64
+    for k in 0..source.in_flight_index.len() {
+        if !found && source.in_flight_index[k] == index {
+            found = true
+            at = k
+        }
+    }
+    if !found {
+        return .None
+    }
+    let mbuf: u64 = source.in_flight_mbuf[at]
+    let length: u64 = source.in_flight_length[at]
+    let _removed_index: Option<u64> = std.Vec.try_remove(mut source.in_flight_index, at)
+    let _removed_mbuf: Option<u64> = std.Vec.try_remove(mut source.in_flight_mbuf, at)
+    let _removed_length: Option<u64> = std.Vec.try_remove(mut source.in_flight_length, at)
+    .Some(DpdkInFlight {
+        mbuf: mbuf,
+        length: length,
+    })
+}
+
+/// Enforcement sink that turns live decisions into mbuf ownership changes on
+/// the modelled port, ported from `firebreak.dpdk.DpdkVerdictSink`:
+/// `pass` bursts the mbuf onto the TX ring (retrying once after draining TX,
+/// then failing closed and freeing the mbuf), `drop` frees the mbuf chain.
+/// With `verdict_enabled` each decision is first published through a
+/// `VerdictShimPath` and enforcement follows the shim's result.
+pub struct DpdkVerdictSink {
+    pub tx_free_thresh: u64
+    pub verdict_enabled: bool
+    pub verdict: VerdictShimPath
+    pub transmitted: u64
+    pub dropped_freed: u64
+    pub tx_full_drops: u64
+    pub tx_headroom_drains: u64
+    pub unmatched_decisions: u64
+    pub logged: u64
+    pub marked: u64
+}
+
+pub fn new_dpdk_verdict_sink(
+    tx_ring_size: u64,
+    tx_free_thresh: u64,
+    verdict_enabled: bool,
+    verdict_slots: u64,
+) -> DpdkVerdictSink fails { DpdkError, XdpActionError } {
+    if tx_free_thresh >= tx_ring_size {
+        fail DpdkError {
+            msg: "tx_free_thresh must be smaller than the TX ring size (${tx_ring_size}), got ${tx_free_thresh}",
+        }
+    }
+    let slots: u64 = if verdict_enabled { verdict_slots } else { 1u64 }
+    let verdict: VerdictShimPath = VerdictShimPath.new(slots)?
+    DpdkVerdictSink {
+        tx_free_thresh: tx_free_thresh,
+        verdict_enabled: verdict_enabled,
+        verdict: verdict,
+        transmitted: 0u64,
+        dropped_freed: 0u64,
+        tx_full_drops: 0u64,
+        tx_headroom_drains: 0u64,
+        unmatched_decisions: 0u64,
+        logged: 0u64,
+        marked: 0u64,
+    }
+}
+
+/// The modelled replay stack: port, simulated peer, frame source and sink.
+pub struct DpdkReplay {
+    pub port: DpdkPort
+    pub peer: DpdkPeer
+    pub source: DpdkSource
+    pub sink: DpdkVerdictSink
+}
+
+pub fn new_dpdk_replay(move port: DpdkPort, move peer: DpdkPeer, move sink: DpdkVerdictSink) -> DpdkReplay {
+    DpdkReplay {
+        port: port,
+        peer: peer,
+        source: new_dpdk_source(),
+        sink: sink,
+    }
+}
+
+/// Apply one live decision to the modelled port, mirroring
+/// `DpdkVerdictSink.emit`.
+pub fn dpdk_replay_emit(mut replay: DpdkReplay, decision: LiveDecision) fails { DpdkError, XdpActionError } {
+    let found: Option<DpdkInFlight> = dpdk_source_take_in_flight(mut replay.source, decision.index)
+    let in_flight: DpdkInFlight = match found {
+        .Some(value) => value,
+        .None => {
+            replay.sink.unmatched_decisions += 1u64
+            return
+        },
+    }
+    let mbuf: u64 = in_flight.mbuf
+    let length: u64 = in_flight.length
+    let passed_flag: bool = decision.action == LIVE_PASS
+    let log_flag: bool = decision.log
+    let mark_flag: bool = decision.mark
+    if replay.sink.verdict_enabled {
+        let shim_result: XdpActionResult = replay.sink.verdict.apply(decision)?
+        passed_flag = shim_result.passed()
+        log_flag = shim_result.log()
+        mark_flag = shim_result.mark()
+    }
+    if passed_flag {
+        let tx_free: u64 = replay.port.tx.free()
+        if replay.sink.tx_free_thresh > 0u64 && tx_free <= replay.sink.tx_free_thresh {
+            let _drained: u64 = dpdk_peer_poll_tx(mut replay.peer, mut replay.port, .None)?
+            replay.sink.tx_headroom_drains += 1u64
+        }
+        let first_batch: Vec<DpdkDescriptor> = [DpdkDescriptor { mbuf: mbuf, length: length }]
+        let accepted: u64 = replay.port.tx_burst(first_batch)?
+        if accepted == 0u64 {
+            let _drained: u64 = dpdk_peer_poll_tx(mut replay.peer, mut replay.port, .None)?
+            let second_batch: Vec<DpdkDescriptor> = [DpdkDescriptor { mbuf: mbuf, length: length }]
+            accepted = replay.port.tx_burst(second_batch)?
+        }
+        if accepted == 1u64 {
+            replay.sink.transmitted += 1u64
+        } else {
+            replay.sink.tx_full_drops += 1u64
+            replay.port.pool.free_chain(mbuf)?
+        }
+    } else {
+        replay.sink.dropped_freed += 1u64
+        replay.port.pool.free_chain(mbuf)?
+    }
+    if log_flag {
+        replay.sink.logged += 1u64
+    }
+    if mark_flag {
+        replay.sink.marked += 1u64
+    }
+}
+
+/// Bounded frame ring plus ingest loop over a `DpdkReplay`, mirroring
+/// `firebreak.ingest.IngestLoop` counters and batching with the DPDK sink
+/// wired in.
+pub struct DpdkLoop {
+    pub replay: DpdkReplay
+    pub path: LivePath
+    pub batch_size: u64
+    pub ring_capacity: u64
+    ring_queue: Vec<RawFrame>
+    pub ring_enqueued: u64
+    pub ring_dequeued: u64
+    pub ring_full_events: u64
+    pub ring_peak_occupancy: u64
+    pub source_frames: u64
+    pub batches_submitted: u64
+    pub frames_submitted: u64
+    pub live_backpressure_retries: u64
+    pub decisions: Vec<LiveDecision>
+}
+
+pub fn new_dpdk_loop(
+    move replay: DpdkReplay,
+    move path: LivePath,
+    ring_capacity: u64,
+    batch_size: u64,
+) -> DpdkLoop fails { DpdkError } {
+    dpdk_check_positive("batch_size", batch_size)?
+    dpdk_check_positive("capacity", ring_capacity)?
+    DpdkLoop {
+        replay: replay,
+        path: path,
+        batch_size: batch_size,
+        ring_capacity: ring_capacity,
+        ring_queue: [],
+        ring_enqueued: 0u64,
+        ring_dequeued: 0u64,
+        ring_full_events: 0u64,
+        ring_peak_occupancy: 0u64,
+        source_frames: 0u64,
+        batches_submitted: 0u64,
+        frames_submitted: 0u64,
+        live_backpressure_retries: 0u64,
+        decisions: [],
+    }
+}
+
+fn dpdk_ring_push(mut pump: DpdkLoop, move frame: RawFrame) -> bool {
+    if pump.ring_queue.len() >= pump.ring_capacity {
+        pump.ring_full_events += 1u64
+        return false
+    }
+    pump.ring_queue.push(frame)
+    pump.ring_enqueued += 1u64
+    if pump.ring_queue.len() > pump.ring_peak_occupancy {
+        pump.ring_peak_occupancy = pump.ring_queue.len()
+    }
+    true
+}
+
+fn dpdk_pop_batch(mut pump: DpdkLoop, max_frames: u64) -> Vec<RawFrame> fails { DpdkError } {
+    dpdk_check_positive("max_frames", max_frames)?
+    let queued: u64 = pump.ring_queue.len()
+    let count: u64 = if max_frames < queued { max_frames } else { queued }
+    let batch: Vec<RawFrame> = []
+    for _k in 0..count {
+        let next: Option<RawFrame> = std.Vec.try_remove(mut pump.ring_queue, 0u64)
+        if next is .Some(frame) {
+            batch.push(frame)
+        }
+    }
+    pump.ring_dequeued += count
+    batch
+}
+
+/// Pull from the DPDK source only into free ring slots; returns frames added.
+fn dpdk_fill_ring(mut pump: DpdkLoop) -> u64 fails { DpdkError } {
+    let added: u64 = 0u64
+    let more: bool = true
+    while more {
+        if dpdk_source_is_exhausted(pump.replay.port, pump.replay.peer) || pump.ring_queue.len() >= pump.ring_capacity {
+            more = false
+        } else {
+            let free: u64 = pump.ring_capacity - pump.ring_queue.len()
+            let frames: Vec<RawFrame> = dpdk_replay_receive(mut pump.replay, free)?
+            let got: u64 = frames.len()
+            if got > free {
+                fail DpdkError {
+                    msg: "source returned ${got} frames for ${free} free ring slots",
+                }
+            }
+            if got == 0u64 {
+                more = false
+            } else {
+                for _k in 0..got {
+                    let next: Option<RawFrame> = std.Vec.try_remove(mut frames, 0u64)
+                    if next is .Some(frame) {
+                        let _pushed: bool = dpdk_ring_push(mut pump, move frame)
+                    }
+                }
+                pump.source_frames += got
+                added += got
+            }
+        }
+    }
+    added
+}
+
+/// Pump the modelled port once (peer TX drain, RX delivery, RX burst) and
+/// record in-flight ownership per frame, mirroring `DpdkSource.receive`.
+pub fn dpdk_replay_receive(mut replay: DpdkReplay, max_frames: u64) -> Vec<RawFrame> fails { DpdkError } {
+    dpdk_source_receive(mut replay.source, mut replay.port, mut replay.peer, max_frames)?
+}
+
+fn dpdk_packets_from_frames(move batch: Vec<RawFrame>) -> Vec<Packet> {
+    let packets: Vec<Packet> = []
+    let count: u64 = batch.len()
+    for _k in 0..count {
+        let next: Option<RawFrame> = std.Vec.try_remove(mut batch, 0u64)
+        if next is .Some(frame) {
+            packets.push(parse_frame(
+                frame.data,
+                frame.index,
+                frame.ts_sec,
+                frame.ts_frac,
+                frame.ts_resolution,
+                frame.orig_len,
+            ))
+        }
+    }
+    packets
+}
+
+fn dpdk_emit_decisions(mut pump: DpdkLoop, move batch: Vec<LiveDecision>) fails { DpdkError, XdpActionError } {
+    let count: u64 = batch.len()
+    for _k in 0..count {
+        let next: Option<LiveDecision> = std.Vec.try_remove(mut batch, 0u64)
+        if next is .Some(decision) {
+            dpdk_replay_emit(mut pump.replay, decision)?
+            pump.decisions.push(decision)
+        }
+    }
+}
+
+fn dpdk_submit_packets(mut pump: DpdkLoop, move packets: Vec<Packet>) fails { DpdkError, XdpActionError } {
+    let rejected: Option<Vec<Packet>> = live_submit(mut pump.path, move packets)
+    if rejected is .Some(returned) {
+        pump.live_backpressure_retries += 1u64
+        let flushed: Vec<LiveDecision> = live_drain(mut pump.path)
+        dpdk_emit_decisions(mut pump, move flushed)?
+        dpdk_submit_packets(mut pump, move returned)?
+    }
+}
+
+/// Submit one batch of raw frames, draining and retrying on live-path queue
+/// backpressure.
+fn dpdk_submit_batch(mut pump: DpdkLoop, move batch: Vec<RawFrame>) fails { DpdkError, XdpActionError } {
+    let frame_count: u64 = batch.len()
+    let packets: Vec<Packet> = dpdk_packets_from_frames(move batch)
+    dpdk_submit_packets(mut pump, move packets)?
+    pump.batches_submitted += 1u64
+    pump.frames_submitted += frame_count
+}
+
+/// One `IngestLoop.run` pass over the DPDK replay, flushing drained decisions
+/// through the verdict sink.
+fn dpdk_loop_pass(mut pump: DpdkLoop) fails { DpdkError, XdpActionError } {
+    let running: bool = true
+    while running {
+        let pulled: u64 = dpdk_fill_ring(mut pump)?
+        let draining: bool = pump.ring_queue.len() > 0u64
+        while draining {
+            let occupancy: u64 = pump.ring_queue.len()
+            let keep_filling: bool = pulled > 0u64
+                && !dpdk_source_is_exhausted(pump.replay.port, pump.replay.peer)
+                && occupancy < pump.ring_capacity
+                && occupancy < pump.batch_size
+            if keep_filling {
+                draining = false
+            } else {
+                let batch: Vec<RawFrame> = dpdk_pop_batch(mut pump, pump.batch_size)?
+                dpdk_submit_batch(mut pump, move batch)?
+                if pump.ring_queue.len() == 0u64 {
+                    draining = false
+                }
+            }
+        }
+        if pump.ring_queue.len() == 0u64 && (dpdk_source_is_exhausted(pump.replay.port, pump.replay.peer) || pulled == 0u64) {
+            running = false
+        }
+    }
+    let final_flush: Vec<LiveDecision> = live_drain(mut pump.path)
+    dpdk_emit_decisions(mut pump, move final_flush)?
+}
+
+/// Run the loop until the source is exhausted, then drain queued TX, matching
+/// `firebreak.dpdk.pump_dpdk`.
+pub fn dpdk_pump(move pump: DpdkLoop) -> DpdkLoop fails { DpdkError, XdpActionError } {
+    let pumping: bool = true
+    while pumping {
+        dpdk_loop_pass(mut pump)?
+        if dpdk_source_is_exhausted(pump.replay.port, pump.replay.peer) {
+            pumping = false
+        }
+    }
+    let draining: bool = true
+    while draining {
+        let consumed: u64 = dpdk_peer_poll_tx(mut pump.replay.peer, mut pump.replay.port, .None)?
+        if consumed == 0u64 {
+            draining = false
+        }
+    }
+    pump
+}
+
+/// Flattened DPDK model configuration and counters, matching the key order of
+/// `firebreak.dpdk.dpdk_metrics` (the `dpdk_*` JSON fields of
+/// `firebreak dpdk-replay --json`).
+@derive(Copy)
+pub struct DpdkModelCounters {
+    pub mbuf_size: u64
+    pub mbuf_segments: u64
+    pub pool_size: u64
+    pub rx_desc_size: u64
+    pub tx_desc_size: u64
+    pub frames_received: u64
+    pub frames_in_flight: u64
+    pub synthetic_metadata: u64
+    pub mbufs_in_use: u64
+    pub mbufs_free: u64
+    pub mbufs_allocated: u64
+    pub mbufs_freed: u64
+    pub mbuf_alloc_failures: u64
+    pub rx_refilled: u64
+    pub rx_consumed: u64
+    pub tx_enqueued: u64
+    pub tx_dequeued: u64
+    pub tx_short_bursts: u64
+    pub tx_full_events: u64
+    pub refill_shortfalls: u64
+    pub rx_burst_packets: u64
+    pub tx_burst_packets: u64
+    pub peer_offered: u64
+    pub peer_delivered: u64
+    pub segmented_frames: u64
+    pub peer_pending: u64
+    pub peer_tx_consumed: u64
+    pub peer_tx_bytes: u64
+    pub peer_rx_missed: u64
+    pub peer_rx_nombuf: u64
+    pub enforced_passed: u64
+    pub enforced_dropped: u64
+    pub tx_full_drops: u64
+    pub tx_headroom_drains: u64
+    pub unmatched_decisions: u64
+    pub logged: u64
+    pub marked: u64
+    pub verdict_map_slots: u64
+    pub verdict_map_overwrites: u64
+    pub verdict_published: u64
+    pub verdict_invalid_decisions: u64
+    pub verdict_fail_closed_drops: u64
+    pub verdict_missing_verdicts: u64
+    pub verdict_stale_verdicts: u64
+    pub verdict_mismatched_verdicts: u64
+    pub verdict_invalid_actions: u64
+}
+
+/// Snapshot the replay counters in `dpdk_metrics` key order.
+pub fn dpdk_model_counters(replay: DpdkReplay) -> DpdkModelCounters {
+    let port: DpdkPort = replay.port
+    let peer: DpdkPeer = replay.peer
+    let source: DpdkSource = replay.source
+    let sink: DpdkVerdictSink = replay.sink
+    let stats: VerdictShimStats = match sink.verdict_enabled {
+        true => sink.verdict.stats(),
+        false => VerdictShimStats {
+            map_slots: 0u64,
+            map_overwrites: 0u64,
+            published: 0u64,
+            invalid_decisions: 0u64,
+            fail_closed_drops: 0u64,
+            missing_verdicts: 0u64,
+            stale_verdicts: 0u64,
+            mismatched_verdicts: 0u64,
+            invalid_actions: 0u64,
+        },
+    }
+    DpdkModelCounters {
+        mbuf_size: port.pool.mbuf_size,
+        mbuf_segments: port.max_segments,
+        pool_size: port.pool.pool_size,
+        rx_desc_size: port.rx.size,
+        tx_desc_size: port.tx.size,
+        frames_received: source.frames_received,
+        frames_in_flight: dpdk_source_in_flight(source),
+        synthetic_metadata: source.synthetic_metadata,
+        mbufs_in_use: port.pool.in_use,
+        mbufs_free: port.pool.free_mbufs(),
+        mbufs_allocated: port.pool.allocated,
+        mbufs_freed: port.pool.freed,
+        mbuf_alloc_failures: port.pool.alloc_failures,
+        rx_refilled: port.rx.refilled,
+        rx_consumed: port.rx.consumed,
+        tx_enqueued: port.tx.enqueued,
+        tx_dequeued: port.tx.dequeued,
+        tx_short_bursts: port.tx.short_bursts,
+        tx_full_events: port.tx.full_events,
+        refill_shortfalls: port.refill_shortfalls,
+        rx_burst_packets: port.rx_burst_packets,
+        tx_burst_packets: port.tx_burst_packets,
+        peer_offered: peer.offered,
+        peer_delivered: peer.delivered,
+        segmented_frames: peer.segmented_frames,
+        peer_pending: dpdk_peer_frames_pending(peer),
+        peer_tx_consumed: peer.tx_consumed,
+        peer_tx_bytes: peer.transmitted_bytes,
+        peer_rx_missed: peer.rx_missed,
+        peer_rx_nombuf: peer.rx_nombuf,
+        enforced_passed: sink.transmitted,
+        enforced_dropped: sink.dropped_freed,
+        tx_full_drops: sink.tx_full_drops,
+        tx_headroom_drains: sink.tx_headroom_drains,
+        unmatched_decisions: sink.unmatched_decisions,
+        logged: sink.logged,
+        marked: sink.marked,
+        verdict_map_slots: stats.map_slots,
+        verdict_map_overwrites: stats.map_overwrites,
+        verdict_published: stats.published,
+        verdict_invalid_decisions: stats.invalid_decisions,
+        verdict_fail_closed_drops: stats.fail_closed_drops,
+        verdict_missing_verdicts: stats.missing_verdicts,
+        verdict_stale_verdicts: stats.stale_verdicts,
+        verdict_mismatched_verdicts: stats.mismatched_verdicts,
+        verdict_invalid_actions: stats.invalid_actions,
+    }
+}
+
+/// `DPDK: ...` summary line of `firebreak dpdk-replay`, matching
+/// `format_dpdk_line`.
+pub fn format_dpdk_line(counters: DpdkModelCounters) -> str {
+    let out = "DPDK: "
+    out.push_u64(counters.frames_received)
+    out.push(" received, ")
+    out.push_u64(counters.enforced_passed)
+    out.push(" transmitted, ")
+    out.push_u64(counters.enforced_dropped)
+    out.push(" dropped, ")
+    out.push_u64(counters.tx_full_drops)
+    out.push(" tx-full drops, ")
+    out.push_u64(counters.mbufs_in_use)
+    out.push(" of ")
+    out.push_u64(counters.pool_size)
+    out.push(" x ")
+    out.push_u64(counters.mbuf_size)
+    out.push("-byte mbufs in use")
+    if counters.segmented_frames != 0u64 {
+        out.push(", ")
+        out.push_u64(counters.segmented_frames)
+        out.push(" segmented")
+    }
+    if counters.tx_headroom_drains != 0u64 {
+        out.push(", ")
+        out.push_u64(counters.tx_headroom_drains)
+        out.push(" tx headroom drains")
+    }
+    out
+}
+
+/// `Verdict shim: ...` summary line, matching `format_verdict_shim_line` for
+/// the `dpdk` prefix.
+pub fn format_dpdk_verdict_shim_line(counters: DpdkModelCounters) -> str {
+    let out = "Verdict shim: "
+    out.push_u64(counters.verdict_map_slots)
+    out.push(" slots, ")
+    out.push_u64(counters.verdict_published)
+    out.push(" published, ")
+    out.push_u64(counters.verdict_map_overwrites)
+    out.push(" overwrites, ")
+    out.push_u64(counters.verdict_invalid_decisions)
+    out.push(" invalid decisions, ")
+    out.push_u64(counters.verdict_fail_closed_drops)
+    out.push(" fail-closed drops (")
+    out.push_u64(counters.verdict_missing_verdicts)
+    out.push(" missing, ")
+    out.push_u64(counters.verdict_stale_verdicts)
+    out.push(" stale, ")
+    out.push_u64(counters.verdict_mismatched_verdicts)
+    out.push(" mismatched, ")
+    out.push_u64(counters.verdict_invalid_actions)
+    out.push(" invalid actions)")
+    out
+}
+
+/// Ingest-loop counters of a DPDK loop, in `firebreak ingest` metric order.
+pub fn dpdk_loop_ingest_counters(pump: DpdkLoop) -> IngestCounters {
+    IngestCounters {
+        ring_capacity: pump.ring_capacity,
+        ring_enqueued: pump.ring_enqueued,
+        ring_dequeued: pump.ring_dequeued,
+        ring_occupancy: pump.ring_queue.len(),
+        ring_peak_occupancy: pump.ring_peak_occupancy,
+        ring_full_events: pump.ring_full_events,
+        source_frames: pump.source_frames,
+        batches_submitted: pump.batches_submitted,
+        frames_submitted: pump.frames_submitted,
+        live_backpressure_retries: pump.live_backpressure_retries,
+    }
+}
+
+/// Text output of `firebreak dpdk-replay`: decision lines, the live-path
+/// metrics block, `Ring:` line, `DPDK:` line and (when the verdict path is
+/// enabled) the `Verdict shim:` line.
+pub fn render_dpdk_replay_text(pump: DpdkLoop) -> str {
+    let out = ""
+    let count: u64 = pump.decisions.len()
+    for i in 0..count {
+        out.push(live_format_decision_text(pump.decisions[i], false))
+        out.push("\n")
+    }
+    if count > 0u64 {
+        out.push("\n")
+    }
+    out.push(live_format_metrics_text(pump.path))
+    let counters: IngestCounters = dpdk_loop_ingest_counters(pump)
+    out.push(ingest_format_ring_line(counters))
+    out.push("\n")
+    let dpdk: DpdkModelCounters = dpdk_model_counters(pump.replay)
+    out.push(format_dpdk_line(dpdk))
+    out.push("\n")
+    if pump.replay.sink.verdict_enabled {
+        out.push(format_dpdk_verdict_shim_line(dpdk))
+        out.push("\n")
+    }
+    out
+}
+
+fn push_dpdk_json_fields(mut out: std.bytes.Bytes, counters: DpdkModelCounters) {
+    out.push_str(",\n  \"dpdk_mbuf_size\": ")
+    out.push_u64(counters.mbuf_size)
+    out.push_str(",\n  \"dpdk_mbuf_segments\": ")
+    out.push_u64(counters.mbuf_segments)
+    out.push_str(",\n  \"dpdk_pool_size\": ")
+    out.push_u64(counters.pool_size)
+    out.push_str(",\n  \"dpdk_rx_desc_size\": ")
+    out.push_u64(counters.rx_desc_size)
+    out.push_str(",\n  \"dpdk_tx_desc_size\": ")
+    out.push_u64(counters.tx_desc_size)
+    out.push_str(",\n  \"dpdk_frames_received\": ")
+    out.push_u64(counters.frames_received)
+    out.push_str(",\n  \"dpdk_frames_in_flight\": ")
+    out.push_u64(counters.frames_in_flight)
+    out.push_str(",\n  \"dpdk_synthetic_metadata\": ")
+    out.push_u64(counters.synthetic_metadata)
+    out.push_str(",\n  \"dpdk_mbufs_in_use\": ")
+    out.push_u64(counters.mbufs_in_use)
+    out.push_str(",\n  \"dpdk_mbufs_free\": ")
+    out.push_u64(counters.mbufs_free)
+    out.push_str(",\n  \"dpdk_mbufs_allocated\": ")
+    out.push_u64(counters.mbufs_allocated)
+    out.push_str(",\n  \"dpdk_mbufs_freed\": ")
+    out.push_u64(counters.mbufs_freed)
+    out.push_str(",\n  \"dpdk_mbuf_alloc_failures\": ")
+    out.push_u64(counters.mbuf_alloc_failures)
+    out.push_str(",\n  \"dpdk_rx_refilled\": ")
+    out.push_u64(counters.rx_refilled)
+    out.push_str(",\n  \"dpdk_rx_consumed\": ")
+    out.push_u64(counters.rx_consumed)
+    out.push_str(",\n  \"dpdk_tx_enqueued\": ")
+    out.push_u64(counters.tx_enqueued)
+    out.push_str(",\n  \"dpdk_tx_dequeued\": ")
+    out.push_u64(counters.tx_dequeued)
+    out.push_str(",\n  \"dpdk_tx_short_bursts\": ")
+    out.push_u64(counters.tx_short_bursts)
+    out.push_str(",\n  \"dpdk_tx_full_events\": ")
+    out.push_u64(counters.tx_full_events)
+    out.push_str(",\n  \"dpdk_refill_shortfalls\": ")
+    out.push_u64(counters.refill_shortfalls)
+    out.push_str(",\n  \"dpdk_rx_burst_packets\": ")
+    out.push_u64(counters.rx_burst_packets)
+    out.push_str(",\n  \"dpdk_tx_burst_packets\": ")
+    out.push_u64(counters.tx_burst_packets)
+    out.push_str(",\n  \"dpdk_peer_offered\": ")
+    out.push_u64(counters.peer_offered)
+    out.push_str(",\n  \"dpdk_peer_delivered\": ")
+    out.push_u64(counters.peer_delivered)
+    out.push_str(",\n  \"dpdk_segmented_frames\": ")
+    out.push_u64(counters.segmented_frames)
+    out.push_str(",\n  \"dpdk_peer_pending\": ")
+    out.push_u64(counters.peer_pending)
+    out.push_str(",\n  \"dpdk_peer_tx_consumed\": ")
+    out.push_u64(counters.peer_tx_consumed)
+    out.push_str(",\n  \"dpdk_peer_tx_bytes\": ")
+    out.push_u64(counters.peer_tx_bytes)
+    out.push_str(",\n  \"dpdk_peer_rx_missed\": ")
+    out.push_u64(counters.peer_rx_missed)
+    out.push_str(",\n  \"dpdk_peer_rx_nombuf\": ")
+    out.push_u64(counters.peer_rx_nombuf)
+    out.push_str(",\n  \"dpdk_enforced_passed\": ")
+    out.push_u64(counters.enforced_passed)
+    out.push_str(",\n  \"dpdk_enforced_dropped\": ")
+    out.push_u64(counters.enforced_dropped)
+    out.push_str(",\n  \"dpdk_tx_full_drops\": ")
+    out.push_u64(counters.tx_full_drops)
+    out.push_str(",\n  \"dpdk_tx_headroom_drains\": ")
+    out.push_u64(counters.tx_headroom_drains)
+    out.push_str(",\n  \"dpdk_unmatched_decisions\": ")
+    out.push_u64(counters.unmatched_decisions)
+    out.push_str(",\n  \"dpdk_logged\": ")
+    out.push_u64(counters.logged)
+    out.push_str(",\n  \"dpdk_marked\": ")
+    out.push_u64(counters.marked)
+    out.push_str(",\n  \"dpdk_verdict_map_slots\": ")
+    out.push_u64(counters.verdict_map_slots)
+    out.push_str(",\n  \"dpdk_verdict_map_overwrites\": ")
+    out.push_u64(counters.verdict_map_overwrites)
+    out.push_str(",\n  \"dpdk_verdict_published\": ")
+    out.push_u64(counters.verdict_published)
+    out.push_str(",\n  \"dpdk_verdict_invalid_decisions\": ")
+    out.push_u64(counters.verdict_invalid_decisions)
+    out.push_str(",\n  \"dpdk_verdict_fail_closed_drops\": ")
+    out.push_u64(counters.verdict_fail_closed_drops)
+    out.push_str(",\n  \"dpdk_verdict_missing_verdicts\": ")
+    out.push_u64(counters.verdict_missing_verdicts)
+    out.push_str(",\n  \"dpdk_verdict_stale_verdicts\": ")
+    out.push_u64(counters.verdict_stale_verdicts)
+    out.push_str(",\n  \"dpdk_verdict_mismatched_verdicts\": ")
+    out.push_u64(counters.verdict_mismatched_verdicts)
+    out.push_str(",\n  \"dpdk_verdict_invalid_actions\": ")
+    out.push_u64(counters.verdict_invalid_actions)
+}
+
+/// JSON output of `firebreak dpdk-replay --json`: same key order and layout as
+/// the Python handler (`engine`, `gpu`, `pcap`, `rules`, `batch_size`, the
+/// `dpdk_*` model counters, ingest ring counters, live-path metrics, then
+/// `decisions`).
+pub fn render_dpdk_replay_json(
+    pump: DpdkLoop,
+    counters: IngestCounters,
+    pcap_path: str,
+    rules_path: str,
+    batch_size: u64,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    let dpdk: DpdkModelCounters = dpdk_model_counters(pump.replay)
+    out.push_str("{\n  \"engine\": \"cpu-live\",\n  \"gpu\": null,\n  \"pcap\": ")
+    push_json_string(mut out, pcap_path)
+    out.push_str(",\n  \"rules\": ")
+    push_json_string(mut out, rules_path)
+    out.push_str(",\n  \"batch_size\": ")
+    out.push_u64(batch_size)
+    push_dpdk_json_fields(mut out, dpdk)
+    out.push_str(",\n  \"ring_capacity\": ")
+    out.push_u64(counters.ring_capacity)
+    out.push_str(",\n  \"ring_enqueued\": ")
+    out.push_u64(counters.ring_enqueued)
+    out.push_str(",\n  \"ring_dequeued\": ")
+    out.push_u64(counters.ring_dequeued)
+    out.push_str(",\n  \"ring_occupancy\": ")
+    out.push_u64(counters.ring_occupancy)
+    out.push_str(",\n  \"ring_peak_occupancy\": ")
+    out.push_u64(counters.ring_peak_occupancy)
+    out.push_str(",\n  \"ring_full_events\": ")
+    out.push_u64(counters.ring_full_events)
+    out.push_str(",\n  \"source_frames\": ")
+    out.push_u64(counters.source_frames)
+    out.push_str(",\n  \"batches_submitted\": ")
+    out.push_u64(counters.batches_submitted)
+    out.push_str(",\n  \"frames_submitted\": ")
+    out.push_u64(counters.frames_submitted)
+    out.push_str(",\n  \"live_backpressure_retries\": ")
+    out.push_u64(counters.live_backpressure_retries)
+    out.push_str(",\n  \"batches\": ")
+    out.push_u64(pump.path.batches)
+    out.push_str(",\n  \"packets\": ")
+    out.push_u64(pump.path.packets)
+    out.push_str(",\n  \"passed\": ")
+    out.push_u64(pump.path.passed)
+    out.push_str(",\n  \"dropped\": ")
+    out.push_u64(pump.path.dropped)
+    out.push_str(",\n  \"logged\": ")
+    out.push_u64(pump.path.logged)
+    out.push_str(",\n  \"marked\": ")
+    out.push_u64(pump.path.marked)
+    out.push_str(",\n  \"fault_batches\": ")
+    out.push_u64(pump.path.fault_batches)
+    out.push_str(",\n  \"fault_packets\": ")
+    out.push_u64(pump.path.fault_packets)
+    out.push_str(",\n  \"recovered_batches\": ")
+    out.push_u64(pump.path.recovered_batches)
+    out.push_str(",\n  \"consecutive_faults\": ")
+    out.push_u64(pump.path.consecutive_faults)
+    out.push_str(",\n  \"max_consecutive_faults\": ")
+    if pump.path.max_consecutive_faults is .Some(limit) {
+        out.push_u64(limit)
+    } else {
+        out.push_str("0")
+    }
+    out.push_str(",\n  \"quarantined\": ")
+    if pump.path.quarantined {
+        out.push_str("1")
+    } else {
+        out.push_str("0")
+    }
+    out.push_str(",\n  \"quarantine_events\": ")
+    out.push_u64(pump.path.quarantine_events)
+    out.push_str(",\n  \"quarantine_batches\": ")
+    out.push_u64(pump.path.quarantine_batches)
+    out.push_str(",\n  \"quarantine_packets\": ")
+    out.push_u64(pump.path.quarantine_packets)
+    out.push_str(",\n  \"quarantine_resets\": ")
+    out.push_u64(pump.path.quarantine_resets)
+    out.push_str(",\n  \"invalid_action_packets\": ")
+    out.push_u64(pump.path.invalid_action_packets)
+    out.push_str(",\n  \"unparsed_frames\": ")
+    out.push_u64(pump.path.unparsed_frames)
+    out.push_str(",\n  \"missing_verdict_packets\": ")
+    out.push_u64(pump.path.missing_verdict_packets)
+    out.push_str(",\n  \"mismatched_verdict_packets\": ")
+    out.push_u64(pump.path.mismatched_verdict_packets)
+    out.push_str(",\n  \"extra_verdicts\": ")
+    out.push_u64(pump.path.extra_verdicts)
+    out.push_str(",\n  \"backpressure_events\": ")
+    out.push_u64(pump.path.backpressure_events)
+    out.push_str(",\n  \"pending_batches\": ")
+    out.push_u64(pump.path.queue.len())
+    out.push_str(",\n  \"max_inflight_batches\": ")
+    out.push_u64(pump.path.max_inflight_batches)
+    out.push_str(",\n  \"policy_generation\": ")
+    out.push_u64(policy_generation(pump.path.engine.policy))
+    out.push_str(",\n  \"policy_reloads\": ")
+    out.push_u64(pump.path.policy_reloads)
+    out.push_str(",\n  \"policy_rollbacks\": ")
+    out.push_u64(pump.path.policy_rollbacks)
+    out.push_str(",\n  \"staged_policy\": ")
+    if pump.path.engine.policy.staged is .Some(_) {
+        out.push_str("1")
+    } else {
+        out.push_str("0")
+    }
+    out.push_str(",\n  \"faults\": ")
+    let fault_count: u64 = pump.path.faults.len()
+    if fault_count == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..fault_count {
+            push_json_live_fault(mut out, pump.path.faults[i])
+            if i + 1u64 < fault_count {
+                out.push_str(",")
+            }
+            out.push_byte(10u8)
+        }
+        out.push_str("  ]")
+    }
+    out.push_str(",\n  \"reloads\": ")
+    push_json_reloads(mut out, pump.path.engine.policy.reloads)
+    out.push_str(",\n  \"decisions\": ")
+    let count: u64 = pump.decisions.len()
+    if count == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..count {
+            push_json_live_decision(mut out, pump.decisions[i])
+            if i + 1u64 < count {
+                out.push_str(",")
+            }
+            out.push_byte(10u8)
+        }
+        out.push_str("  ]")
+    }
+    out.push_str("\n}\n")
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}

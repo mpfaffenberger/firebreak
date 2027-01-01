@@ -225,12 +225,24 @@ fn parse_ipv4(
     parse_l4(move packet, l4, proto)
 }
 
-/// Parses a classic pcap buffer into packets.
+/// One captured frame before protocol parsing, mirroring
+/// `firebreak.pcap.RawFrame`: the link-layer bytes plus capture metadata.
+pub struct RawFrame {
+    pub index: u64
+    pub ts_sec: u64
+    pub ts_frac: u64
+    pub ts_resolution: u64
+    pub orig_len: u64
+    pub data: Vec<u8>
+}
+
+/// Parses a classic pcap buffer into raw frames (link type Ethernet).
 ///
-/// Pcapng and link types other than Ethernet are rejected with a message,
-/// matching the Python reader's scope.
-pub fn parse_pcap_bytes(data: [u8]) -> Vec<Packet> fails { PcapError } {
-    let packets: Vec<Packet> = []
+/// Mirrors `firebreak.pcap.iter_pcap_frames_file`: pcapng, non-Ethernet link
+/// types and truncated records are rejected with the same message scope as
+/// `parse_pcap_bytes`.
+pub fn parse_pcap_frames(data: [u8]) -> Vec<RawFrame> fails { PcapError } {
+    let frames: Vec<RawFrame> = []
     if data.len() < 24u64 {
         fail PcapError { msg: "truncated pcap global header" }
     }
@@ -294,15 +306,39 @@ pub fn parse_pcap_bytes(data: [u8]) -> Vec<Packet> fails { PcapError } {
         }
         let frame: [u8] = data[offset..offset + incl_len]
         offset += incl_len
-        packets.push(parse_frame(
-            frame,
-            index,
-            ts_sec,
-            ts_frac,
-            resolution,
-            orig_len,
-        ))
+        frames.push(RawFrame {
+            index: index,
+            ts_sec: ts_sec,
+            ts_frac: ts_frac,
+            ts_resolution: resolution,
+            orig_len: orig_len,
+            data: frame.to_vec(),
+        })
         index += 1u64
+    }
+    frames
+}
+
+/// Parses a classic pcap buffer into packets.
+///
+/// Pcapng and link types other than Ethernet are rejected with a message,
+/// matching the Python reader's scope.
+pub fn parse_pcap_bytes(data: [u8]) -> Vec<Packet> fails { PcapError } {
+    let frames: Vec<RawFrame> = parse_pcap_frames(data)?
+    let packets: Vec<Packet> = []
+    let count: u64 = frames.len()
+    for _k in 0..count {
+        let next: Option<RawFrame> = std.Vec.try_remove(mut frames, 0u64)
+        if next is .Some(frame) {
+            packets.push(parse_frame(
+                frame.data,
+                frame.index,
+                frame.ts_sec,
+                frame.ts_frac,
+                frame.ts_resolution,
+                frame.orig_len,
+            ))
+        }
     }
     packets
 }

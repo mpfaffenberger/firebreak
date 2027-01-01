@@ -763,3 +763,75 @@ pub fn render_xdp_apply_json(
     out.push_str("\n}\n")
     std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
 }
+
+/// Per-decision verdict-map publish plus kernel-shim apply path, ported from
+/// `firebreak.xdpaction.VerdictShimPath`. Pairs a verdict map, its publisher,
+/// and an action shim so a live sink can publish each decision and immediately
+/// apply that frame's entry through the shim.
+pub struct VerdictShimPath {
+    pub map: XdpVerdictMap
+    pub shim: XdpActionShim
+    pub publisher: VerdictMapSink
+    pub generation: u64
+}
+
+/// Flattened verdict-map, publisher, and shim counters of a
+/// `VerdictShimPath` (unprefixed), matching `VerdictShimPath.stats()`.
+@derive(Copy)
+pub struct VerdictShimStats {
+    pub map_slots: u64
+    pub map_overwrites: u64
+    pub published: u64
+    pub invalid_decisions: u64
+    pub fail_closed_drops: u64
+    pub missing_verdicts: u64
+    pub stale_verdicts: u64
+    pub mismatched_verdicts: u64
+    pub invalid_actions: u64
+}
+
+pub fn VerdictShimPath.new(slots: u64) -> VerdictShimPath fails { XdpActionError } {
+    let map: XdpVerdictMap = XdpVerdictMap.new(slots)?
+    VerdictShimPath {
+        map: map,
+        shim: XdpActionShim.new(),
+        publisher: VerdictMapSink.new(0u64),
+        generation: 0u64,
+    }
+}
+
+/// Publish `decision` stamped with `generation` and apply its entry through
+/// the shim, matching `VerdictShimPath.apply(decision, generation)`.
+pub fn VerdictShimPath.apply_generation(
+    mut path: VerdictShimPath,
+    decision: LiveDecision,
+    generation: u64,
+) -> XdpActionResult fails { XdpActionError } {
+    path.publisher.generation = generation
+    let _slot: u64 = path.publisher.emit(mut path.map, decision)?
+    path.shim.apply(path.map, decision.index, generation)
+}
+
+/// Publish `decision` stamped with the path's own generation and apply its
+/// entry through the shim, matching `VerdictShimPath.apply(decision)`.
+pub fn VerdictShimPath.apply(
+    mut path: VerdictShimPath,
+    decision: LiveDecision,
+) -> XdpActionResult fails { XdpActionError } {
+    let generation: u64 = path.generation
+    path.apply_generation(decision, generation)?
+}
+
+pub fn VerdictShimPath.stats(path: VerdictShimPath) -> VerdictShimStats {
+    VerdictShimStats {
+        map_slots: path.map.slots,
+        map_overwrites: path.map.overwrites,
+        published: path.map.published,
+        invalid_decisions: path.publisher.invalid_decisions,
+        fail_closed_drops: path.shim.fail_closed_drops,
+        missing_verdicts: path.shim.missing_verdicts,
+        stale_verdicts: path.shim.stale_verdicts,
+        mismatched_verdicts: path.shim.mismatched_verdicts,
+        invalid_actions: path.shim.invalid_actions,
+    }
+}
