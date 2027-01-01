@@ -1,0 +1,389 @@
+namespace firebreak
+
+pub struct DpdkQueuePort {
+    pub max_segments: u64
+    pub pool: MbufPool
+    pub rx_queues: u64
+    pub tx_queues: u64
+    pub rx_sizes: Vec<u64>
+    pub rx_heads: Vec<u64>
+    pub rx_tails: Vec<u64>
+    pub rx_ready_counts: Vec<u64>
+    pub rx_marked: Vec<u64>
+    pub rx_refilled: Vec<u64>
+    pub rx_consumed: Vec<u64>
+    pub rx_slot_mbuf: Vec<Vec<u64>>
+    pub rx_slot_length: Vec<Vec<u64>>
+    pub rx_slot_valid: Vec<Vec<bool>>
+    pub rx_slot_ready: Vec<Vec<bool>>
+    pub tx_sizes: Vec<u64>
+    pub tx_heads: Vec<u64>
+    pub tx_tails: Vec<u64>
+    pub tx_enqueued: Vec<u64>
+    pub tx_dequeued: Vec<u64>
+    pub tx_short_bursts: Vec<u64>
+    pub tx_full_events: Vec<u64>
+    pub tx_slot_mbuf: Vec<Vec<u64>>
+    pub tx_slot_length: Vec<Vec<u64>>
+    pub tx_slot_valid: Vec<Vec<bool>>
+    pub rx_burst_packets: Vec<u64>
+    pub tx_burst_packets: Vec<u64>
+    pub refill_shortfalls: Vec<u64>
+}
+
+pub fn new_dpdk_queue_port(
+    mbuf_size: u64,
+    pool_size: u64,
+    rx_queues: u64,
+    rx_desc_size: u64,
+    tx_queues: u64,
+    tx_desc_size: u64,
+    max_segments: u64,
+) -> DpdkQueuePort fails { DpdkError } {
+    let rx_sizes: Vec<u64> = []
+    for _ in 0..rx_queues {
+        rx_sizes.push(rx_desc_size)
+    }
+    let tx_sizes: Vec<u64> = []
+    for _ in 0..tx_queues {
+        tx_sizes.push(tx_desc_size)
+    }
+    new_dpdk_queue_port_sized(
+        mbuf_size,
+        pool_size,
+        rx_queues,
+        move rx_sizes,
+        tx_queues,
+        move tx_sizes,
+        max_segments,
+    )?
+}
+
+pub fn new_dpdk_queue_port_sized(
+    mbuf_size: u64,
+    pool_size: u64,
+    rx_queues: u64,
+    move rx_sizes: Vec<u64>,
+    tx_queues: u64,
+    move tx_sizes: Vec<u64>,
+    max_segments: u64,
+) -> DpdkQueuePort fails { DpdkError } {
+    dpdk_check_positive("rx_queues", rx_queues)?
+    dpdk_check_positive("tx_queues", tx_queues)?
+    dpdk_check_positive("max_segments", max_segments)?
+    if rx_sizes.len() != rx_queues {
+        fail DpdkError {
+            msg: "rx_desc_sizes must have ${rx_queues} entries, got ${rx_sizes.len()}",
+        }
+    }
+    if tx_sizes.len() != tx_queues {
+        fail DpdkError {
+            msg: "tx_desc_sizes must have ${tx_queues} entries, got ${tx_sizes.len()}",
+        }
+    }
+    let pool: MbufPool = new_mbuf_pool(mbuf_size, pool_size)?
+    for q in 0..rx_queues {
+        dpdk_check_power_of_two("rx-${q} size", rx_sizes[q])?
+    }
+    for q in 0..tx_queues {
+        dpdk_check_power_of_two("tx-${q} size", tx_sizes[q])?
+    }
+    let rx_slot_mbuf: Vec<Vec<u64>> = []
+    let rx_slot_length: Vec<Vec<u64>> = []
+    let rx_slot_valid: Vec<Vec<bool>> = []
+    let rx_slot_ready: Vec<Vec<bool>> = []
+    for q in 0..rx_queues {
+        let size: u64 = rx_sizes[q]
+        rx_slot_mbuf.push(Vec.filled<u64>(size, 0u64))
+        rx_slot_length.push(Vec.filled<u64>(size, 0u64))
+        rx_slot_valid.push(Vec.filled<bool>(size, false))
+        rx_slot_ready.push(Vec.filled<bool>(size, false))
+    }
+    let tx_slot_mbuf: Vec<Vec<u64>> = []
+    let tx_slot_length: Vec<Vec<u64>> = []
+    let tx_slot_valid: Vec<Vec<bool>> = []
+    for q in 0..tx_queues {
+        let size: u64 = tx_sizes[q]
+        tx_slot_mbuf.push(Vec.filled<u64>(size, 0u64))
+        tx_slot_length.push(Vec.filled<u64>(size, 0u64))
+        tx_slot_valid.push(Vec.filled<bool>(size, false))
+    }
+    DpdkQueuePort {
+        max_segments: max_segments,
+        pool: pool,
+        rx_queues: rx_queues,
+        tx_queues: tx_queues,
+        rx_sizes: rx_sizes,
+        rx_heads: Vec.filled<u64>(rx_queues, 0u64),
+        rx_tails: Vec.filled<u64>(rx_queues, 0u64),
+        rx_ready_counts: Vec.filled<u64>(rx_queues, 0u64),
+        rx_marked: Vec.filled<u64>(rx_queues, 0u64),
+        rx_refilled: Vec.filled<u64>(rx_queues, 0u64),
+        rx_consumed: Vec.filled<u64>(rx_queues, 0u64),
+        rx_slot_mbuf: rx_slot_mbuf,
+        rx_slot_length: rx_slot_length,
+        rx_slot_valid: rx_slot_valid,
+        rx_slot_ready: rx_slot_ready,
+        tx_sizes: tx_sizes,
+        tx_heads: Vec.filled<u64>(tx_queues, 0u64),
+        tx_tails: Vec.filled<u64>(tx_queues, 0u64),
+        tx_enqueued: Vec.filled<u64>(tx_queues, 0u64),
+        tx_dequeued: Vec.filled<u64>(tx_queues, 0u64),
+        tx_short_bursts: Vec.filled<u64>(tx_queues, 0u64),
+        tx_full_events: Vec.filled<u64>(tx_queues, 0u64),
+        tx_slot_mbuf: tx_slot_mbuf,
+        tx_slot_length: tx_slot_length,
+        tx_slot_valid: tx_slot_valid,
+        rx_burst_packets: Vec.filled<u64>(rx_queues, 0u64),
+        tx_burst_packets: Vec.filled<u64>(tx_queues, 0u64),
+        refill_shortfalls: Vec.filled<u64>(rx_queues, 0u64),
+    }
+}
+
+pub fn DpdkQueuePort.max_frame_bytes(port: DpdkQueuePort) -> u64 {
+    port.pool.mbuf_size * port.max_segments
+}
+
+priv fn mq_check_queue(kind: str, queue: u64, count: u64) fails { DpdkError } {
+    if queue >= count {
+        fail DpdkError {
+            msg: "${kind} queue ${queue} out of range 0..${count - 1u64}",
+        }
+    }
+}
+
+pub fn DpdkQueuePort.tx_queue_for_rx(port: DpdkQueuePort, queue: u64) -> u64 fails { DpdkError } {
+    mq_check_queue("rx", queue, port.rx_queues)?
+    queue % port.tx_queues
+}
+
+pub fn DpdkQueuePort.rx_ring_free(port: DpdkQueuePort, queue: u64) -> u64 fails { DpdkError } {
+    mq_check_queue("rx", queue, port.rx_queues)?
+    let size: u64 = port.rx_sizes[queue]
+    let available: u64 = port.rx_heads[queue] - port.rx_tails[queue]
+    size - available
+}
+
+pub fn DpdkQueuePort.rx_ring_ready(port: DpdkQueuePort, queue: u64) -> u64 fails { DpdkError } {
+    mq_check_queue("rx", queue, port.rx_queues)?
+    port.rx_ready_counts[queue]
+}
+
+pub fn DpdkQueuePort.tx_ring_free(port: DpdkQueuePort, queue: u64) -> u64 fails { DpdkError } {
+    mq_check_queue("tx", queue, port.tx_queues)?
+    let available: u64 = port.tx_heads[queue] - port.tx_tails[queue]
+    port.tx_sizes[queue] - available
+}
+
+priv fn mq_rx_ring_refill(
+    mut port: DpdkQueuePort,
+    queue: u64,
+    mbufs: Vec<u64>,
+) -> u64 {
+    let size: u64 = port.rx_sizes[queue]
+    let available: u64 = port.rx_heads[queue] - port.rx_tails[queue]
+    let free: u64 = size - available
+    let accepted: u64 = if mbufs.len() < free { mbufs.len() } else { free }
+    let mask: u64 = size - 1u64
+    for offset in 0..accepted {
+        let slot: u64 = (port.rx_heads[queue] + offset) & mask
+        port.rx_slot_mbuf[queue][slot] = mbufs[offset]
+        port.rx_slot_length[queue][slot] = 0u64
+        port.rx_slot_valid[queue][slot] = true
+        port.rx_slot_ready[queue][slot] = false
+    }
+    port.rx_heads[queue] += accepted
+    port.rx_refilled[queue] += accepted
+    accepted
+}
+
+priv fn mq_rx_next_empty(port: DpdkQueuePort, queue: u64) -> Option<u64> {
+    let size: u64 = port.rx_sizes[queue]
+    let ready: u64 = port.rx_ready_counts[queue]
+    if ready >= (port.rx_heads[queue] - port.rx_tails[queue]) {
+        return .None
+    }
+    let slot: u64 = (port.rx_tails[queue] + ready) & (size - 1u64)
+    if !port.rx_slot_valid[queue][slot] {
+        return .None
+    }
+    .Some(port.rx_slot_mbuf[queue][slot])
+}
+
+priv fn mq_rx_mark_ready(
+    mut port: DpdkQueuePort,
+    queue: u64,
+    length: u64,
+) -> Option<u64> {
+    let size: u64 = port.rx_sizes[queue]
+    let ready: u64 = port.rx_ready_counts[queue]
+    if ready >= (port.rx_heads[queue] - port.rx_tails[queue]) {
+        return .None
+    }
+    let slot: u64 = (port.rx_tails[queue] + ready) & (size - 1u64)
+    if !port.rx_slot_valid[queue][slot] {
+        return .None
+    }
+    let mbuf: u64 = port.rx_slot_mbuf[queue][slot]
+    port.rx_slot_length[queue][slot] = length
+    port.rx_slot_ready[queue][slot] = true
+    port.rx_ready_counts[queue] += 1u64
+    port.rx_marked[queue] += 1u64
+    .Some(mbuf)
+}
+
+priv fn mq_rx_consume(
+    mut port: DpdkQueuePort,
+    queue: u64,
+    max_count: u64,
+) -> Vec<DpdkDescriptor> {
+    let ready: u64 = port.rx_ready_counts[queue]
+    let count: u64 = if max_count < ready { max_count } else { ready }
+    let out: Vec<DpdkDescriptor> = []
+    if count == 0u64 {
+        return out
+    }
+    let size: u64 = port.rx_sizes[queue]
+    let mask: u64 = size - 1u64
+    for offset in 0..count {
+        let slot: u64 = (port.rx_tails[queue] + offset) & mask
+        let mbuf: u64 = port.rx_slot_mbuf[queue][slot]
+        let length: u64 = port.rx_slot_length[queue][slot]
+        out.push(DpdkDescriptor { mbuf: mbuf, length: length })
+        port.rx_slot_valid[queue][slot] = false
+        port.rx_slot_ready[queue][slot] = false
+    }
+    port.rx_tails[queue] += count
+    port.rx_ready_counts[queue] -= count
+    port.rx_consumed[queue] += count
+    out
+}
+
+pub fn DpdkQueuePort.refill_rx(
+    mut port: DpdkQueuePort,
+    queue: u64,
+    count: u64,
+) -> u64 fails { DpdkError } {
+    mq_check_queue("rx", queue, port.rx_queues)?
+    dpdk_check_positive("count", count)?
+    let free: u64 = port.rx_ring_free(queue)?
+    let wanted: u64 = if count < free { count } else { free }
+    let pool_free: u64 = port.pool.free_mbufs()
+    let available: u64 = if wanted < pool_free { wanted } else { pool_free }
+    if available < wanted {
+        port.refill_shortfalls[queue] += wanted - available
+    }
+    if available == 0u64 {
+        return 0u64
+    }
+    let mbufs: Vec<u64> = []
+    for _ in 0..available {
+        let got: Option<u64> = port.pool.alloc()
+        if got is .Some(mbuf) {
+            mbufs.push(mbuf)
+        }
+    }
+    let accepted: u64 = mq_rx_ring_refill(mut port, queue, mbufs)
+    accepted
+}
+
+pub fn DpdkQueuePort.rx_burst(
+    mut port: DpdkQueuePort,
+    queue: u64,
+    max_packets: u64,
+) -> Vec<DpdkDescriptor> fails { DpdkError } {
+    mq_check_queue("rx", queue, port.rx_queues)?
+    dpdk_check_positive("max_packets", max_packets)?
+    let descriptors: Vec<DpdkDescriptor> = mq_rx_consume(mut port, queue, max_packets)
+    port.rx_burst_packets[queue] += descriptors.len()
+    descriptors
+}
+
+priv fn mq_tx_ring_enqueue(
+    mut port: DpdkQueuePort,
+    queue: u64,
+    descriptors: Vec<DpdkDescriptor>,
+) -> u64 {
+    if descriptors.len() == 0u64 {
+        return 0u64
+    }
+    let size: u64 = port.tx_sizes[queue]
+    let available: u64 = port.tx_heads[queue] - port.tx_tails[queue]
+    let free: u64 = size - available
+    let accepted: u64 = if descriptors.len() < free { descriptors.len() } else { free }
+    let mask: u64 = size - 1u64
+    for offset in 0..accepted {
+        let slot: u64 = (port.tx_heads[queue] + offset) & mask
+        port.tx_slot_mbuf[queue][slot] = descriptors[offset].mbuf
+        port.tx_slot_length[queue][slot] = descriptors[offset].length
+        port.tx_slot_valid[queue][slot] = true
+    }
+    port.tx_heads[queue] += accepted
+    port.tx_enqueued[queue] += accepted
+    if accepted < descriptors.len() {
+        port.tx_short_bursts[queue] += 1u64
+        if accepted == 0u64 {
+            port.tx_full_events[queue] += 1u64
+        }
+    }
+    accepted
+}
+
+pub fn DpdkQueuePort.tx_burst(
+    mut port: DpdkQueuePort,
+    queue: u64,
+    descriptors: Vec<DpdkDescriptor>,
+) -> u64 fails { DpdkError } {
+    mq_check_queue("tx", queue, port.tx_queues)?
+    for i in 0..descriptors.len() {
+        let descriptor: DpdkDescriptor = descriptors[i]
+        if descriptor.mbuf >= port.pool.pool_size {
+            fail DpdkError {
+                msg: "mbuf index ${descriptor.mbuf} out of range",
+            }
+        }
+        let chain: Vec<u64> = port.pool.chain(descriptor.mbuf)?
+        if chain.len() > port.max_segments {
+            fail DpdkError {
+                msg: "TX mbuf chain of ${chain.len()} segments exceeds max_segments ${port.max_segments}",
+            }
+        }
+        let capacity: u64 = chain.len() * port.pool.mbuf_size
+        if descriptor.length > capacity {
+            fail DpdkError {
+                msg: "TX length ${descriptor.length} outside mbuf chain capacity ${capacity}",
+            }
+        }
+    }
+    let accepted: u64 = mq_tx_ring_enqueue(mut port, queue, descriptors)
+    port.tx_burst_packets[queue] += accepted
+    accepted
+}
+
+pub fn DpdkQueuePort.dequeue_tx(
+    mut port: DpdkQueuePort,
+    queue: u64,
+    max_count: u64,
+) -> Vec<DpdkDescriptor> fails { DpdkError } {
+    mq_check_queue("tx", queue, port.tx_queues)?
+    dpdk_check_positive("max_count", max_count)?
+    let available: u64 = port.tx_heads[queue] - port.tx_tails[queue]
+    let count: u64 = if max_count < available { max_count } else { available }
+    let out: Vec<DpdkDescriptor> = []
+    if count == 0u64 {
+        return out
+    }
+    let size: u64 = port.tx_sizes[queue]
+    let mask: u64 = size - 1u64
+    for offset in 0..count {
+        let slot: u64 = (port.tx_tails[queue] + offset) & mask
+        out.push(DpdkDescriptor {
+            mbuf: port.tx_slot_mbuf[queue][slot],
+            length: port.tx_slot_length[queue][slot],
+        })
+        port.tx_slot_valid[queue][slot] = false
+    }
+    port.tx_tails[queue] += count
+    port.tx_dequeued[queue] += count
+    out
+}

@@ -1778,11 +1778,75 @@ slice:
 - `blood check`, `blood test`, `blood lint` and `blood build firebreak.main`
   pass
 
+## Phase 4v - DPDK multi-queue RSS model and `firebreak dpdk-mq-replay` (done)
+
+Ported `firebreak.dpdkqueue` and the `firebreak dpdk-mq-replay` CLI, plus
+`ShardedVerdictMap` / `ShardedActionShim` from `firebreak.xdpaction`:
+
+- `blood/dpdkqueue_model.blood`: `DpdkRss` with the 40-byte default key,
+  Toeplitz hash, IPv4 5-tuple hash input, default/validated RETA and
+  `queue_for_frame` with steered/fallback counters
+- `blood/dpdkqueue_rings.blood`: flattened per-queue `DpdkQueuePort` sharing
+  one `MbufPool`, power-of-two desc validation, RX refill/burst/consume,
+  TX burst/dequeue, per-queue short-burst/full-event/refill-shortfall and
+  burst-packet counters, and TX chain/length validation
+- `blood/dpdkqueue_peer.blood`: `DpdkQueuePeer` offer capacity checks,
+  RSS steering into pending frames, RX ring refill/missed/nombuf accounting,
+  multi-segment mbuf allocation, RX metadata hand-off and TX polling with
+  capture/byte counters
+- `blood/dpdkqueue_source.blood`: round-robin queue bursts, unique
+  in-flight frame indexes, synthetic metadata, `take_in_flight` and
+  source exhaustion over pending and ready descriptors
+- `blood/dpdkqueue_sink.blood`: `DpdkQueueSink` queue affinity, bounded TX
+  headroom drains with retry/full-drop free, fail-closed verdict shim path,
+  unmatched decisions and log/mark enforcement
+- `blood/dpdkqueue_loop.blood`: `DpdkQueueLoop` mirroring `IngestLoop`
+  batching/backpressure retries over the queue source, decision emission
+  through the sink, final TX drain and `pump_dpdk_queues`
+- `blood/dpdkqueue_metrics.blood`, `blood/dpdkqueue_render.blood`,
+  `blood/dpdkqueue_json.blood`: 53 `dpdk_mq_*` fields in Python key order,
+  `queues` RX/TX per-queue documents, text lines, `DPDK-MQ:` summary and the
+  optional `Sharded verdict map:` line
+- `blood/xdpsharded.blood`: `ShardedVerdictMap` (per-RX-queue slot
+  namespaces, overwrite/published counters, reset), `ShardedActionShim`
+  (pass/drop/missing/stale/mismatched/invalid-action/missing-shard
+  fail-closed paths) and `sharded_verdict_metrics`
+- `blood/dpdkqueue_cli.blood`: `firebreak dpdk-mq-replay` with the Python
+  argument forms (`--flag=value`, `-r`), defaults (`rx/tx queues = 2`,
+  `rx/tx desc size = 64`), validation errors and exit codes
+
+Parity verification:
+
+- `blood/parity/make_dpdk_mq_fixtures.py` writes 7 text/`--json` golden
+  cases (default, multi-queue, small ring, jumbo, long, `--flag=value` and
+  TX pressure with verdict-map overwrites)
+- `tests/test_blood_dpdk_mq_replay.py` checks byte-identical (LF-normalized)
+  stdout against the goldens and live Python oracle for extra variants,
+  error exit codes/messages, bad rule/pcap files, `--engine gpu` and
+  unavailable telemetry exports
+- `blood/dpdkqueue_tests.blood` covers RSS hashing/steering, queue port
+  refill/bursts, multi-segment peer delivery, source ordering, sink
+  pass/drop accounting, sharded map isolation/overwrites and sharded shim
+  fail-closed counters
+- `blood check`, `blood test`, `blood lint` and `blood build firebreak.main`
+  pass
+
+Known scope differences for the dpdk-mq-replay slice:
+
+- `--prometheus`, `--dashboard` and `--otlp-file` exports, `--serve` /
+  `--serve-seconds`, `--otlp-endpoint` / `--otlp-header` and `--engine gpu`
+  stay follow-ups; the Blood CLI rejects `--engine gpu` and export flags
+  with exit 2
+- `dpdk-burst`, `dpdk-adapter`, `xdp-adapter` and live DPDK execution stay
+  Python-only
+- usage/argparse preamble wording differs from Python while exit codes,
+  empty stdout and `error: ...` message bodies match
+
 ## Next Blood slices
 
 1. `scan --engine gpu`, `--serve` / `--otlp-endpoint` exporter modes and the GPU stream path
 2. `live-apply --serve` / `--otlp-endpoint` exporters, `ingest --serve` / `--engine gpu`
 3. Executor models and the GPU batch path (`live-apply --engine gpu`, `gpu-parse`, `gpu-classify`, `gpu-bench`, `bench`)
-4. Remaining pump/executor/replay CLIs (`dpdk-mq-replay`, `dpdk-burst`,
-   `dpdk-adapter`, `xdp-adapter`)
+4. Remaining pump/executor/replay CLIs (`dpdk-burst`, `dpdk-adapter`,
+   `xdp-adapter`)
 Until parity is reached the Python tests and benchmarks remain the source of truth for the README.

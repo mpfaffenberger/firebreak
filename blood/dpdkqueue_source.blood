@@ -1,0 +1,190 @@
+namespace firebreak
+
+// Frame source bursting round-robin across a multi-queue DPDK port, ported
+// from `firebreak.dpdkqueue.DpdkQueueSource`.
+
+@derive(Copy)
+pub struct MqInFlight {
+    pub rx_queue: u64
+    pub mbuf: u64
+    pub length: u64
+}
+
+pub struct DpdkQueueSource {
+    pub rx_queues: u64
+    inflight_indices: Vec<u64>
+    inflight_rx_queue: Vec<u64>
+    inflight_mbuf: Vec<u64>
+    inflight_length: Vec<u64>
+    pub synthetic_index: u64
+    pub next_queue: u64
+    pub frames_received: u64
+    pub synthetic_metadata: u64
+    pub frames_by_queue: Vec<u64>
+}
+
+pub fn new_dpdk_queue_source(port: DpdkQueuePort) -> DpdkQueueSource {
+    DpdkQueueSource {
+        rx_queues: port.rx_queues,
+        inflight_indices: [],
+        inflight_rx_queue: [],
+        inflight_mbuf: [],
+        inflight_length: [],
+        synthetic_index: 0u64,
+        next_queue: 0u64,
+        frames_received: 0u64,
+        synthetic_metadata: 0u64,
+        frames_by_queue: Vec.filled<u64>(port.rx_queues, 0u64),
+    }
+}
+
+pub fn DpdkQueueSource.in_flight(source: DpdkQueueSource) -> u64 {
+    source.inflight_indices.len()
+}
+
+pub fn DpdkQueueSource.exhausted(
+    source: DpdkQueueSource,
+    peer: DpdkQueuePeer,
+    port: DpdkQueuePort,
+) -> bool {
+    if peer.frames_pending() != 0u64 {
+        return false
+    }
+    for queue in 0..port.rx_queues {
+        if port.rx_ready_counts[queue] != 0u64 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn mq_source_pump(
+    mut peer: DpdkQueuePeer,
+    mut port: DpdkQueuePort,
+) fails { DpdkError } {
+    let _ignored: u64 = dpdk_queue_peer_poll_tx(mut peer, mut port, .None)?
+    let _delivered: u64 = dpdk_queue_peer_deliver(mut peer, mut port, .None)?
+}
+
+priv fn mq_source_frame_for(
+    mut source: DpdkQueueSource,
+    mut peer: DpdkQueuePeer,
+    mut port: DpdkQueuePort,
+    descriptor: DpdkDescriptor,
+    queue: u64,
+) -> RawFrame fails { DpdkError } {
+    let payload: Vec<u8> = port.pool.read_chain(descriptor.mbuf, descriptor.length)?
+    let meta: Option<RawFrameMeta> = peer.take_rx_metadata(descriptor.mbuf)
+    let frame_index: u64 = 0u64
+    let ts_sec: u64 = 0u64
+    let ts_frac: u64 = 0u64
+    let ts_resolution: u64 = 1_000_000u64
+    let orig_len: u64 = descriptor.length
+    if meta is .Some(m) {
+        frame_index = m.index
+        ts_sec = m.ts_sec
+        ts_frac = m.ts_frac
+        ts_resolution = m.ts_resolution
+        orig_len = m.orig_len
+    } else {
+        source.synthetic_metadata += 1u64
+        frame_index = source.synthetic_index
+        source.synthetic_index += 1u64
+    }
+    let duplicate: bool = false
+    for i in 0..source.inflight_indices.len() {
+        if source.inflight_indices[i] == frame_index {
+            duplicate = true
+        }
+    }
+    if duplicate {
+        fail DpdkError {
+            msg: "frame index ${frame_index} is already in flight; frame indexes must be unique while queued",
+        }
+    }
+    source.inflight_indices.push(frame_index)
+    source.inflight_rx_queue.push(queue)
+    source.inflight_mbuf.push(descriptor.mbuf)
+    source.inflight_length.push(descriptor.length)
+    source.frames_by_queue[queue] += 1u64
+    RawFrame {
+        index: frame_index,
+        ts_sec: ts_sec,
+        ts_frac: ts_frac,
+        ts_resolution: ts_resolution,
+        orig_len: orig_len,
+        data: payload,
+    }
+}
+
+pub fn dpdk_queue_source_receive(
+    mut source: DpdkQueueSource,
+    mut peer: DpdkQueuePeer,
+    mut port: DpdkQueuePort,
+    max_frames: u64,
+) -> Vec<RawFrame> fails { DpdkError } {
+    dpdk_check_positive("max_frames", max_frames)?
+    mq_source_pump(mut peer, mut port)?
+    let frames: Vec<RawFrame> = []
+    let remaining: u64 = max_frames
+    let start: u64 = source.next_queue
+    let more: bool = true
+    while more {
+        if remaining == 0u64 {
+            more = false
+        } else {
+            let progressed: bool = false
+            for offset in 0..port.rx_queues {
+                if remaining > 0u64 {
+                    let queue: u64 = (start + offset) % port.rx_queues
+                    let descriptors: Vec<DpdkDescriptor> = port.rx_burst(queue, remaining)?
+                    if descriptors.len() > 0u64 {
+                        progressed = true
+                        remaining -= descriptors.len()
+                        source.next_queue = (queue + 1u64) % port.rx_queues
+                        for i in 0..descriptors.len() {
+                            let frame: RawFrame = mq_source_frame_for(mut source, mut peer, mut port, descriptors[i], queue)?
+                            frames.push(frame)
+                        }
+                    }
+                }
+            }
+            if !progressed {
+                more = false
+            } else {
+                start = source.next_queue
+            }
+        }
+    }
+    source.frames_received += frames.len()
+    frames
+}
+
+pub fn DpdkQueueSource.take_in_flight(
+    mut source: DpdkQueueSource,
+    index: u64,
+) -> Option<MqInFlight> {
+    let found: bool = false
+    let pos: u64 = 0u64
+    for i in 0..source.inflight_indices.len() {
+        if source.inflight_indices[i] == index {
+            found = true
+            pos = i
+        }
+    }
+    if !found {
+        return .None
+    }
+    let rx_queue: u64 = source.inflight_rx_queue[pos]
+    let mbuf: u64 = source.inflight_mbuf[pos]
+    let length: u64 = source.inflight_length[pos]
+    let _a: Option<u64> = std.Vec.try_remove(mut source.inflight_indices, pos)
+    let _b: Option<u64> = std.Vec.try_remove(mut source.inflight_rx_queue, pos)
+    let _c: Option<u64> = std.Vec.try_remove(mut source.inflight_mbuf, pos)
+    let _d: Option<u64> = std.Vec.try_remove(mut source.inflight_length, pos)
+    .Some(MqInFlight {
+        rx_queue: rx_queue,
+        mbuf: mbuf,
+        length: length,
+    })
+}
