@@ -1,0 +1,401 @@
+namespace firebreak
+
+// In-memory tests for the Blood AF_XDP `poll()`/`sendto()` I/O layer
+// (`xdpio.blood`): `XdpSocketIo` kick/poll/ring/kick_if_needed/stats over a
+// modeled session and scripted boundary. The ring buffer view itself is
+// covered by `xdpring_tests.blood`; the Python-oracle diff lives in the
+// generated `xdpio_parity_tests.blood`.
+
+fn xio_t_plan() -> XdpSocketPlan fails { XdpIoError } {
+    let plan: XdpSocketPlan = try {
+        xdp_socket_plan(
+            2u64,
+            1u64,
+            2048u64,
+            64u64,
+            64u64,
+            64u64,
+            0u64,
+            0u64,
+            XDP_COPY | XDP_USE_NEED_WAKEUP,
+            0u64,
+            0u64,
+            0u64,
+            4096u64,
+        )?
+    } catch {
+        XdpAbiError { msg } => fail XdpIoError { msg: msg },
+    }
+    return plan
+}
+
+fn xio_t_offsets(version: u64) -> XdpMmapOffsets fails { XdpIoError } {
+    let offsets: XdpMmapOffsets = try {
+        xdp_reference_mmap_offsets(version)?
+    } catch {
+        XdpAbiError { msg } => fail XdpIoError { msg: msg },
+    }
+    return offsets
+}
+
+fn xio_t_io(version: u64) -> XdpSocketIo fails { XdpIoError } {
+    let plan: XdpSocketPlan = xio_t_plan()?
+    let offsets: XdpMmapOffsets = xio_t_offsets(version)?
+    let session: XdpIoSession = xdp_io_session(plan, offsets, 11u64)?
+    let boundary: XdpIoBoundary = XdpIoBoundary.new()
+    let io: XdpSocketIo = XdpSocketIo.new(move session, move boundary)
+    return io
+}
+
+fn xio_t_desc(addr: u64, length: u64, options: u64) -> XdpDesc {
+    return XdpDesc {
+        addr: addr,
+        length: length,
+        options: options,
+    }
+}
+
+fn xio_t_some(value: Option<u64>, want: u64) {
+    match value {
+        .Some(found) => {
+            assert found == want
+        },
+        .None => {
+            assert 1u64 == 0u64
+        },
+    }
+}
+
+fn xio_t_none(value: Option<u64>) {
+    match value {
+        .Some(_found) => {
+            assert 1u64 == 0u64
+        },
+        .None => {},
+    }
+}
+
+fn xio_t_peek_expect(peek: XdpRingPeek, start: u64, count: u64) {
+    assert peek.start == start
+    assert peek.count == count
+}
+
+fn xio_t_desc_expect(desc: XdpDesc, addr: u64, length: u64, options: u64) {
+    assert desc.addr == addr
+    assert desc.length == length
+    assert desc.options == options
+}
+
+fn xio_t_io_kick_err(mut io: XdpSocketIo, reason: str) -> str {
+    try {
+        let _record: XdpWakeupRecord = XdpSocketIo.kick(mut io, reason)?
+        return "ok"
+    } catch {
+        XdpIoError { msg } => return msg,
+    }
+}
+
+fn xio_t_io_poll_err(mut io: XdpSocketIo, events: u64, timeout_ms: i64) -> str {
+    try {
+        let _result: XdpPollResult = XdpSocketIo.poll(mut io, events, timeout_ms)?
+        return "ok"
+    } catch {
+        XdpIoError { msg } => return msg,
+    }
+}
+
+fn xio_t_io_ring_err(mut io: XdpSocketIo, name: str) -> str {
+    try {
+        let _attached: bool = XdpSocketIo.ring(mut io, name)?
+        return "ok"
+    } catch {
+        XdpIoError { msg } => return msg,
+    }
+}
+
+fn xio_t_io_kick_if_needed_err(mut io: XdpSocketIo, name: str) -> str {
+    try {
+        let _record: Option<XdpWakeupRecord> = XdpSocketIo.kick_if_needed(mut io, name, .None)?
+        return "ok"
+    } catch {
+        XdpIoError { msg } => return msg,
+    }
+}
+
+fn xio_t_wakeup_reason(value: Option<XdpWakeupRecord>, reason: str) {
+    match value {
+        .Some(record) => {
+            assert record.reason == reason
+        },
+        .None => {
+            assert 1u64 == 0u64
+        },
+    }
+}
+
+fn xio_t_wakeup_none(value: Option<XdpWakeupRecord>) {
+    match value {
+        .Some(_record) => {
+            assert 1u64 == 0u64
+        },
+        .None => {},
+    }
+}
+
+fn xio_t_poll_json_err(r: XdpPollResult) -> str {
+    let out: str = "ok"
+    try {
+        let _json: str = xio_poll_result_json(r)?
+    } catch {
+        XdpIoError { msg } => out = msg,
+    }
+    return out
+}
+
+fn xio_t_set_flags_err(mut io: XdpSocketIo, name: str, value: u64) -> str {
+    let out: str = "ok"
+    try {
+        let _ok: bool = XdpSocketIo.set_ring_flags(mut io, name, value)?
+    } catch {
+        XdpIoError { msg } => out = msg,
+    }
+    return out
+}
+
+test "xdp_io poll result decode and json" {
+    let ready: XdpPollResult = xio_poll_result_new(
+        9u64,
+        POLLIN | POLLOUT,
+        POLLIN | POLLOUT,
+        25i64,
+    )
+    assert xdp_poll_result_ready(ready)
+    assert !xdp_poll_result_timed_out(ready)
+    assert xdp_poll_result_rx_ready(ready)
+    assert xdp_poll_result_tx_ready(ready)
+    assert !xdp_poll_result_error(ready)
+    assert !xdp_poll_result_hangup(ready)
+    assert !xdp_poll_result_invalid(ready)
+    let names: Vec<str> = xdp_poll_result_flag_names(ready)?
+    assert names.len() == 2u64
+    assert names[0] == "POLLIN"
+    assert names[1] == "POLLOUT"
+    assert xio_poll_result_timeout(ready) == 25i64
+    let ready_json: str = xio_poll_result_json(ready)?
+    assert ready_json == "{\"fd\":9,\"events\":5,\"event_names\":[\"POLLIN\",\"POLLOUT\"],\"revents\":5,\"flag_names\":[\"POLLIN\",\"POLLOUT\"],\"timeout_ms\":25,\"timed_out\":false,\"ready\":true,\"rx_ready\":true,\"tx_ready\":true,\"error\":false,\"hangup\":false,\"invalid\":false}"
+
+    let timed_out: XdpPollResult = xio_poll_result_new(9u64, POLLIN, 0u64, 0i64)
+    assert xdp_poll_result_timed_out(timed_out)
+    assert !xdp_poll_result_ready(timed_out)
+    assert xdp_poll_result_flag_names(timed_out)?.len() == 0u64
+
+    let failed: XdpPollResult = xio_poll_result_new(
+        9u64,
+        POLLIN,
+        POLLERR | POLLHUP | POLLNVAL,
+        -1i64,
+    )
+    assert xdp_poll_result_ready(failed)
+    assert xdp_poll_result_error(failed)
+    assert xdp_poll_result_hangup(failed)
+    assert xdp_poll_result_invalid(failed)
+    assert !xdp_poll_result_rx_ready(failed)
+    assert !xdp_poll_result_tx_ready(failed)
+    assert xio_poll_result_timeout(failed) == -1i64
+    let failed_json: str = xio_poll_result_json(failed)?
+    assert failed_json == "{\"fd\":9,\"events\":1,\"event_names\":[\"POLLIN\"],\"revents\":56,\"flag_names\":[\"POLLERR\",\"POLLHUP\",\"POLLNVAL\"],\"timeout_ms\":-1,\"timed_out\":false,\"ready\":true,\"rx_ready\":false,\"tx_ready\":false,\"error\":true,\"hangup\":true,\"invalid\":true}"
+
+    let bad: XdpPollResult = xio_poll_result_new(9u64, POLLIN, 65537u64, 0i64)
+    assert xio_t_poll_json_err(bad) == "bits must be between 0 and 65535, got 65537"
+}
+
+test "xdp_io wakeup record json" {
+    let record: XdpWakeupRecord = XdpWakeupRecord {
+        fd: 11u64,
+        flags: MSG_DONTWAIT,
+        bytes_sent: 0u64,
+        reason: "tx ring",
+    }
+    assert XdpWakeupRecord.to_json(record) == "{\"fd\":11,\"flags\":64,\"bytes_sent\":0,\"reason\":\"tx ring\"}"
+    let quoted: XdpWakeupRecord = XdpWakeupRecord {
+        fd: 3u64,
+        flags: MSG_DONTWAIT,
+        bytes_sent: 2u64,
+        reason: "a\"b\\c",
+    }
+    assert XdpWakeupRecord.to_json(quoted) == "{\"fd\":3,\"flags\":64,\"bytes_sent\":2,\"reason\":\"a\\\"b\\\\c\"}"
+}
+
+test "xdp_io socket kick and poll" {
+    let io: XdpSocketIo = xio_t_io(2u64)?
+    let stats0: str = XdpSocketIo.stats_json(io)?
+    assert stats0 == "{\"fd\":11,\"closed\":false,\"kicks\":0,\"polls\":0,\"timed_out_polls\":0,\"error_polls\":0,\"rings\":[],\"last_kick\":null,\"last_poll\":null}"
+    let record: XdpWakeupRecord = XdpSocketIo.kick_default(mut io)?
+    assert record.fd == 11u64
+    assert record.flags == MSG_DONTWAIT
+    assert record.bytes_sent == 0u64
+    assert record.reason == "wakeup"
+    assert io.kicks == 1u64
+    assert io.wakeups.len() == 1u64
+    assert io.boundary.sendto_calls.len() == 1u64
+    assert io.boundary.sendto_calls[0].fd == 11u64
+    assert io.boundary.sendto_calls[0].flags == MSG_DONTWAIT
+    assert io.boundary.sendto_calls[0].data_len == 0u64
+    assert !io.boundary.sendto_calls[0].has_address
+
+    let timed: XdpPollResult = XdpSocketIo.poll_default(mut io)?
+    assert timed.fd == 11u64
+    assert timed.events == (POLLIN | POLLOUT)
+    assert timed.revents == 0u64
+    assert timed.timeout_ms == 0u64
+    assert xdp_poll_result_timed_out(timed)
+    assert io.polls == 1u64
+    assert io.timed_out_polls == 1u64
+    assert io.error_polls == 0u64
+    assert io.boundary.poll_calls.len() == 1u64
+    assert io.boundary.poll_calls[0].fd == 11u64
+    assert io.boundary.poll_calls[0].events == (POLLIN | POLLOUT)
+    assert io.boundary.poll_calls[0].timeout_ms == 0i64
+
+    io.boundary.poll_revents.push(POLLIN | POLLOUT)
+    io.boundary.poll_revents.push(0u64)
+    io.boundary.poll_revents.push(POLLERR | POLLHUP)
+    let ready: XdpPollResult = XdpSocketIo.poll(mut io, POLLIN | POLLOUT, 10i64)?
+    assert xdp_poll_result_rx_ready(ready)
+    assert xdp_poll_result_tx_ready(ready)
+    assert xio_poll_result_timeout(ready) == 10i64
+    let missed: XdpPollResult = XdpSocketIo.poll(mut io, POLLOUT, 0i64)?
+    assert xdp_poll_result_timed_out(missed)
+    let failed: XdpPollResult = XdpSocketIo.poll(mut io, POLLIN, -1i64)?
+    assert xdp_poll_result_error(failed)
+    assert xdp_poll_result_hangup(failed)
+    assert xio_poll_result_timeout(failed) == -1i64
+    assert io.polls == 4u64
+    assert io.timed_out_polls == 2u64
+    assert io.error_polls == 1u64
+    assert io.boundary.poll_calls.len() == 4u64
+    assert io.boundary.poll_calls[3].timeout_ms == -1i64
+
+    io.boundary.sendto_rc = 4i64
+    let sent: XdpWakeupRecord = XdpSocketIo.kick(mut io, "tx ring")?
+    assert sent.bytes_sent == 4u64
+    assert sent.reason == "tx ring"
+    assert io.kicks == 2u64
+    let last_stats: str = XdpSocketIo.stats_json(io)?
+    assert last_stats == "{\"fd\":11,\"closed\":false,\"kicks\":2,\"polls\":4,\"timed_out_polls\":2,\"error_polls\":1,\"rings\":[],\"last_kick\":{\"fd\":11,\"flags\":64,\"bytes_sent\":4,\"reason\":\"tx ring\"},\"last_poll\":{\"fd\":11,\"events\":1,\"event_names\":[\"POLLIN\"],\"revents\":24,\"flag_names\":[\"POLLERR\",\"POLLHUP\"],\"timeout_ms\":-1,\"timed_out\":false,\"ready\":true,\"rx_ready\":false,\"tx_ready\":false,\"error\":true,\"hangup\":true,\"invalid\":false}}"
+
+    assert xio_t_io_kick_err(mut io, "") == "reason must be a non-empty string"
+    io.boundary.sendto_rc = -2i64
+    assert xio_t_io_kick_err(mut io, "wakeup") == "sendto(AF_XDP kick) returned -2, expected a non-negative byte count"
+    io.boundary.sendto_errno = .Some(11u64)
+    assert xio_t_io_kick_err(mut io, "wakeup") == "sendto(AF_XDP kick) failed: errno 11 (EAGAIN)"
+
+    io.boundary.poll_errno = .Some(22u64)
+    assert xio_t_io_poll_err(mut io, POLLIN, 0i64) == "poll(AF_XDP) failed: errno 22 (EINVAL)"
+    io.boundary.poll_errno = .None
+    io.boundary.poll_revents.push(70000u64)
+    assert xio_t_io_poll_err(mut io, POLLIN, 0i64) == "poll(AF_XDP) returned out-of-range revents 0x11170"
+    assert xio_t_io_poll_err(mut io, 0x0002u64, 0i64) == "events may only request POLLIN and POLLOUT, got 0x2"
+    assert xio_t_io_poll_err(mut io, POLLIN, -2i64) == "timeout_ms must be -1 (block) or 0..2147483647, got -2"
+    assert xio_t_io_poll_err(mut io, POLLIN, 2147483648i64) == "timeout_ms must be -1 (block) or 0..2147483647, got 2147483648"
+}
+
+test "xdp_io socket rings and kick_if_needed" {
+    let io: XdpSocketIo = xio_t_io(2u64)?
+    assert io.rings.len() == 0u64
+    assert XdpSocketIo.ring(mut io, "rx")?
+    assert !XdpSocketIo.ring(mut io, "rx")?
+    assert io.rings.len() == 1u64
+    let rx_stats: str = XdpSocketIo.ring_stats(mut io, "rx")?
+    assert rx_stats == "{\"name\":\"rx\",\"kind\":\"desc\",\"entries\":64,\"producer\":0,\"consumer\":0,\"occupied\":0,\"free\":64,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":0,\"entries_consumed\":0}"
+    assert XdpSocketIo.ring(mut io, "tx")?
+    let start: Option<u64> = XdpSocketIo.ring_reserve(mut io, "tx", 2u64)?
+    xio_t_some(start, 0u64)
+    let descs: Vec<XdpDesc> = []
+    descs.push(xio_t_desc(0x1000u64, 60u64, 0u64))
+    descs.push(xio_t_desc(0x2000u64, 61u64, 0u64))
+    let _w: bool = XdpSocketIo.ring_write_descs(mut io, "tx", 0u64, descs)?
+    let _s: bool = XdpSocketIo.ring_submit(mut io, "tx", 2u64)?
+    let peeked: XdpRingPeek = XdpSocketIo.ring_peek(mut io, "tx", 4u64)?
+    xio_t_peek_expect(peeked, 0u64, 2u64)
+    let read: Vec<XdpDesc> = XdpSocketIo.ring_read_descs(mut io, "tx", 0u64, 2u64)?
+    assert read.len() == 2u64
+    xio_t_desc_expect(read[0], 0x1000u64, 60u64, 0u64)
+    xio_t_desc_expect(read[1], 0x2000u64, 61u64, 0u64)
+    let _rel: bool = XdpSocketIo.ring_release(mut io, "tx", 2u64)?
+    let tx_stats: str = XdpSocketIo.ring_stats(mut io, "tx")?
+    assert tx_stats == "{\"name\":\"tx\",\"kind\":\"desc\",\"entries\":64,\"producer\":2,\"consumer\":2,\"occupied\":0,\"free\":64,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":2,\"entries_consumed\":2}"
+
+    assert XdpSocketIo.ring(mut io, "fill")?
+    let fill_start: Option<u64> = XdpSocketIo.ring_reserve(mut io, "fill", 1u64)?
+    xio_t_some(fill_start, 0u64)
+    let addrs: Vec<u64> = []
+    addrs.push(0x4000u64)
+    let _wa: bool = XdpSocketIo.ring_write_addrs(mut io, "fill", 0u64, addrs)?
+    let _sf: bool = XdpSocketIo.ring_submit(mut io, "fill", 1u64)?
+    let fill_peek: XdpRingPeek = XdpSocketIo.ring_peek(mut io, "fill", 2u64)?
+    xio_t_peek_expect(fill_peek, 0u64, 1u64)
+    let fill_addrs: Vec<u64> = XdpSocketIo.ring_read_addrs(mut io, "fill", 0u64, 1u64)?
+    assert fill_addrs.len() == 1u64
+    assert fill_addrs[0] == 0x4000u64
+    let _rf: bool = XdpSocketIo.ring_release(mut io, "fill", 1u64)?
+    assert XdpSocketIo.ring(mut io, "completion")?
+    let stats: str = XdpSocketIo.stats_json(io)?
+    assert stats == "{\"fd\":11,\"closed\":false,\"kicks\":0,\"polls\":0,\"timed_out_polls\":0,\"error_polls\":0,\"rings\":[\"rx\",\"tx\",\"fill\",\"completion\"],\"last_kick\":null,\"last_poll\":null}"
+    assert xio_t_io_ring_err(mut io, "other") == "unknown ring 'other'; known rx, tx, fill, completion"
+
+    assert !XdpSocketIo.ring_needs_wakeup(mut io, "fill")?
+    let no_reason: Option<str> = .None
+    let none_kick: Option<XdpWakeupRecord> = XdpSocketIo.kick_if_needed(mut io, "fill", no_reason)?
+    xio_t_wakeup_none(none_kick)
+    assert io.boundary.sendto_calls.len() == 0u64
+    let _fl: bool = XdpSocketIo.set_ring_flags(mut io, "fill", XDP_RING_NEED_WAKEUP)?
+    assert XdpSocketIo.ring_needs_wakeup(mut io, "fill")?
+    let needed: Option<XdpWakeupRecord> = XdpSocketIo.kick_if_needed(mut io, "fill", no_reason)?
+    xio_t_wakeup_reason(needed, "fill ring")
+    let custom: Option<str> = .Some("custom wakeup")
+    let needed2: Option<XdpWakeupRecord> = XdpSocketIo.kick_if_needed(mut io, "fill", custom)?
+    xio_t_wakeup_reason(needed2, "custom wakeup")
+    assert io.kicks == 2u64
+    assert io.boundary.sendto_calls.len() == 2u64
+    assert io.boundary.sendto_calls[0].fd == 11u64
+}
+
+test "xdp_io socket v1 flags and closed guards" {
+    let io: XdpSocketIo = xio_t_io(1u64)?
+    assert XdpSocketIo.ring(mut io, "tx")?
+    let flags: Option<u64> = XdpSocketIo.ring_flags(mut io, "tx")?
+    xio_t_none(flags)
+    assert !XdpSocketIo.ring_needs_wakeup(mut io, "tx")?
+    let no_reason: Option<str> = .None
+    let none_kick: Option<XdpWakeupRecord> = XdpSocketIo.kick_if_needed(mut io, "tx", no_reason)?
+    xio_t_wakeup_none(none_kick)
+    assert io.boundary.sendto_calls.len() == 0u64
+    assert xio_t_set_flags_err(mut io, "tx", 1u64) == "tx: this ring layout has no flags field (XDP_MMAP_OFFSETS v1)"
+    assert XdpSocketIo.ring(mut io, "fill")?
+    let fill_start: Option<u64> = XdpSocketIo.ring_reserve(mut io, "fill", 1u64)?
+    xio_t_some(fill_start, 0u64)
+    let addrs: Vec<u64> = []
+    addrs.push(0x1000u64)
+    let _w: bool = XdpSocketIo.ring_write_addrs(mut io, "fill", 0u64, addrs)?
+    let _s: bool = XdpSocketIo.ring_submit(mut io, "fill", 1u64)?
+    let peeked: XdpRingPeek = XdpSocketIo.ring_peek(mut io, "fill", 1u64)?
+    xio_t_peek_expect(peeked, 0u64, 1u64)
+    let v1_stats: str = XdpSocketIo.stats_json(io)?
+    assert v1_stats == "{\"fd\":11,\"closed\":false,\"kicks\":0,\"polls\":0,\"timed_out_polls\":0,\"error_polls\":0,\"rings\":[\"tx\",\"fill\"],\"last_kick\":null,\"last_poll\":null}"
+
+    let closed_io: XdpSocketIo = xio_t_io(2u64)?
+    assert XdpSocketIo.ring(mut closed_io, "rx")?
+    let kicked: XdpWakeupRecord = XdpSocketIo.kick_default(mut closed_io)?
+    assert kicked.reason == "wakeup"
+    let polled: XdpPollResult = XdpSocketIo.poll_default(mut closed_io)?
+    assert xdp_poll_result_timed_out(polled)
+    assert XdpSocketIo.close(mut closed_io)
+    assert closed_io.session.closed
+    assert xio_t_io_kick_err(mut closed_io, "wakeup") == "kick requires an open AF_XDP socket; the session is closed"
+    assert xio_t_io_poll_err(mut closed_io, POLLIN, 0i64) == "poll requires an open AF_XDP socket; the session is closed"
+    assert xio_t_io_ring_err(mut closed_io, "tx") == "ring('tx') requires an open AF_XDP socket; the session is closed"
+    assert xio_t_io_kick_if_needed_err(mut closed_io, "tx") == "ring('tx') requires an open AF_XDP socket; the session is closed"
+    let closed_stats: str = XdpSocketIo.stats_json(closed_io)?
+    assert closed_stats == "{\"fd\":11,\"closed\":true,\"kicks\":1,\"polls\":1,\"timed_out_polls\":1,\"error_polls\":0,\"rings\":[\"rx\"],\"last_kick\":{\"fd\":11,\"flags\":64,\"bytes_sent\":0,\"reason\":\"wakeup\"},\"last_poll\":{\"fd\":11,\"events\":5,\"event_names\":[\"POLLIN\",\"POLLOUT\"],\"revents\":0,\"flag_names\":[],\"timeout_ms\":0,\"timed_out\":true,\"ready\":false,\"rx_ready\":false,\"tx_ready\":false,\"error\":false,\"hangup\":false,\"invalid\":false}}"
+}

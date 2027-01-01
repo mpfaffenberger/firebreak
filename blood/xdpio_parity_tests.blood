@@ -1,0 +1,206 @@
+namespace firebreak
+
+// Python-oracle parity replay for the Blood AF_XDP I/O layer (`xdpio.blood`).
+// Generated from `blood/parity/make_xdp_io_fixtures.py`; the expected
+// transcript is `blood/fixtures/xdp-io.expected.txt`.
+
+fn xiop_t_opt_text(value: Option<u64>) -> str {
+    if value is .Some(found) {
+        return "${found}"
+    }
+    return "none"
+}
+
+fn xiop_t_opt_value(value: Option<u64>) -> u64 {
+    if value is .Some(found) {
+        return found
+    }
+    return 0u64
+}
+
+fn xiop_t_bool_text(value: bool) -> str {
+    if value {
+        return "true"
+    }
+    return "false"
+}
+
+fn xiop_t_flag_text(value: Option<u64>) -> str {
+    if value is .Some(found) {
+        return "${found}"
+    }
+    return "none"
+}
+
+fn xiop_t_wakeup_text(value: Option<XdpWakeupRecord>) -> str {
+    if value is .Some(record) {
+        return XdpWakeupRecord.to_json(record)
+    }
+    return "none"
+}
+
+fn xiop_t_reserve_err(mut io: XdpSocketIo, name: str, count: u64) -> str {
+    let out: str = "ok"
+    try {
+        let _start: Option<u64> = XdpSocketIo.ring_reserve(mut io, name, count)?
+    } catch {
+        XdpIoError { msg } => out = msg,
+    }
+    return out
+}
+
+test "xdp_io python parity transcript" {
+    let lines: Vec<str> = []
+
+    let io: XdpSocketIo = xio_t_io(2u64)?
+    lines.push("== kick ==")
+    lines.push("stats-fresh ${XdpSocketIo.stats_json(io)?}")
+    let record: XdpWakeupRecord = XdpSocketIo.kick_default(mut io)?
+    lines.push("kick-default ${XdpWakeupRecord.to_json(record)}")
+    lines.push("stats-after-kick ${XdpSocketIo.stats_json(io)?}")
+    io.boundary.sendto_rc = 4i64
+    let record2: XdpWakeupRecord = XdpSocketIo.kick(mut io, "tx ring")?
+    lines.push("kick-custom ${XdpWakeupRecord.to_json(record2)}")
+    lines.push("stats-after-custom ${XdpSocketIo.stats_json(io)?}")
+    io.boundary.sendto_rc = 0i64
+    lines.push("kick-empty-reason error ${xio_t_io_kick_err(mut io, "")}")
+    io.boundary.sendto_rc = -2i64
+    lines.push("kick-negative-rc error ${xio_t_io_kick_err(mut io, "wakeup")}")
+    io.boundary.sendto_rc = 0i64
+    io.boundary.sendto_errno = .Some(11u64)
+    lines.push("kick-errno error ${xio_t_io_kick_err(mut io, "wakeup")}")
+    io.boundary.sendto_errno = .None
+
+    let pio: XdpSocketIo = xio_t_io(2u64)?
+    lines.push("== poll ==")
+    let first: XdpPollResult = XdpSocketIo.poll_default(mut pio)?
+    lines.push("poll-default ${xio_poll_result_json(first)?}")
+    lines.push("stats-after-poll-default ${XdpSocketIo.stats_json(pio)?}")
+    pio.boundary.poll_revents.push(POLLIN | POLLOUT)
+    pio.boundary.poll_revents.push(0u64)
+    pio.boundary.poll_revents.push(POLLERR | POLLHUP)
+    let ready: XdpPollResult = XdpSocketIo.poll(mut pio, POLLIN | POLLOUT, 10i64)?
+    lines.push("poll-ready ${xio_poll_result_json(ready)?}")
+    let missed: XdpPollResult = XdpSocketIo.poll(mut pio, POLLOUT, 0i64)?
+    lines.push("poll-missed ${xio_poll_result_json(missed)?}")
+    let failed: XdpPollResult = XdpSocketIo.poll(mut pio, POLLIN, -1i64)?
+    lines.push("poll-error ${xio_poll_result_json(failed)?}")
+    lines.push("stats-after-polls ${XdpSocketIo.stats_json(pio)?}")
+    lines.push("poll-bad-events error ${xio_t_io_poll_err(mut pio, 2u64, 0i64)}")
+    lines.push("poll-timeout-low error ${xio_t_io_poll_err(mut pio, POLLIN | POLLOUT, -2i64)}")
+    lines.push("poll-timeout-high error ${xio_t_io_poll_err(mut pio, POLLIN | POLLOUT, 2147483648i64)}")
+    pio.boundary.poll_errno = .Some(22u64)
+    lines.push("poll-errno error ${xio_t_io_poll_err(mut pio, POLLIN | POLLOUT, 0i64)}")
+    pio.boundary.poll_errno = .None
+    pio.boundary.poll_revents.push(70000u64)
+    lines.push("poll-revents-range error ${xio_t_io_poll_err(mut pio, POLLIN | POLLOUT, 0i64)}")
+    pio.boundary.poll_revents = Vec.new()
+
+    let rio: XdpSocketIo = xio_t_io(2u64)?
+    lines.push("== rings ==")
+    let rx_attached: bool = XdpSocketIo.ring(mut rio, "rx")?
+    assert rx_attached
+    let rx_again: bool = XdpSocketIo.ring(mut rio, "rx")?
+    assert !rx_again
+    lines.push("ring-rx-stats ${XdpSocketIo.ring_stats(mut rio, "rx")?}")
+    let tx_attached: bool = XdpSocketIo.ring(mut rio, "tx")?
+    assert tx_attached
+    lines.push("ring-tx-stats ${XdpSocketIo.ring_stats(mut rio, "tx")?}")
+    let start_opt: Option<u64> = XdpSocketIo.ring_reserve(mut rio, "tx", 2u64)?
+    lines.push("ring-tx-reserve ${xiop_t_opt_text(start_opt)}")
+    let start: u64 = xiop_t_opt_value(start_opt)
+    let descs: Vec<XdpDesc> = []
+    descs.push(xio_t_desc(0x1000u64, 60u64, 0u64))
+    descs.push(xio_t_desc(0x2000u64, 61u64, 0u64))
+    let tx_w: bool = XdpSocketIo.ring_write_descs(mut rio, "tx", start, descs)?
+    assert tx_w
+    let tx_s: bool = XdpSocketIo.ring_submit(mut rio, "tx", 2u64)?
+    assert tx_s
+    let tx_peek: XdpRingPeek = XdpSocketIo.ring_peek(mut rio, "tx", 4u64)?
+    lines.push("ring-tx-peek start=${tx_peek.start} count=${tx_peek.count}")
+    let tx_read: Vec<XdpDesc> = XdpSocketIo.ring_read_descs(mut rio, "tx", tx_peek.start, tx_peek.count)?
+    for i in 0..tx_read.len() {
+        lines.push("desc addr=${tx_read[i].addr} length=${tx_read[i].length} options=${tx_read[i].options}")
+    }
+    let tx_rel: bool = XdpSocketIo.ring_release(mut rio, "tx", 2u64)?
+    assert tx_rel
+    lines.push("ring-tx-stats-after ${XdpSocketIo.ring_stats(mut rio, "tx")?}")
+    lines.push("ring-tx-reserve-zero error ${xiop_t_reserve_err(mut rio, "tx", 0u64)}")
+    let fill_attached: bool = XdpSocketIo.ring(mut rio, "fill")?
+    assert fill_attached
+    lines.push("ring-fill-stats ${XdpSocketIo.ring_stats(mut rio, "fill")?}")
+    let fstart_opt: Option<u64> = XdpSocketIo.ring_reserve(mut rio, "fill", 1u64)?
+    lines.push("ring-fill-reserve ${xiop_t_opt_text(fstart_opt)}")
+    let fstart: u64 = xiop_t_opt_value(fstart_opt)
+    let addrs: Vec<u64> = []
+    addrs.push(0x4000u64)
+    let fill_w: bool = XdpSocketIo.ring_write_addrs(mut rio, "fill", fstart, addrs)?
+    assert fill_w
+    let fill_s: bool = XdpSocketIo.ring_submit(mut rio, "fill", 1u64)?
+    assert fill_s
+    let fill_peek: XdpRingPeek = XdpSocketIo.ring_peek(mut rio, "fill", 2u64)?
+    lines.push("ring-fill-peek start=${fill_peek.start} count=${fill_peek.count}")
+    let fill_addrs: Vec<u64> = XdpSocketIo.ring_read_addrs(mut rio, "fill", fill_peek.start, fill_peek.count)?
+    for i in 0..fill_addrs.len() {
+        lines.push("addr=${fill_addrs[i]}")
+    }
+    let fill_rel: bool = XdpSocketIo.ring_release(mut rio, "fill", 1u64)?
+    assert fill_rel
+    lines.push("ring-fill-stats-after ${XdpSocketIo.ring_stats(mut rio, "fill")?}")
+    let comp_attached: bool = XdpSocketIo.ring(mut rio, "completion")?
+    assert comp_attached
+    lines.push("ring-completion-stats ${XdpSocketIo.ring_stats(mut rio, "completion")?}")
+    lines.push("stats-after-rings ${XdpSocketIo.stats_json(rio)?}")
+    lines.push("ring-unknown error ${xio_t_io_ring_err(mut rio, "other")}")
+
+    let wio: XdpSocketIo = xio_t_io(2u64)?
+    lines.push("== wakeup ==")
+    let wf_attached: bool = XdpSocketIo.ring(mut wio, "fill")?
+    assert wf_attached
+    lines.push("fill-needs-wakeup-before ${xiop_t_bool_text(XdpSocketIo.ring_needs_wakeup(mut wio, "fill")?)}")
+    let no_reason: Option<str> = .None
+    let k0: Option<XdpWakeupRecord> = XdpSocketIo.kick_if_needed(mut wio, "fill", no_reason)?
+    lines.push("kick-if-needed-none ${xiop_t_wakeup_text(k0)}")
+    let wf_set: bool = XdpSocketIo.set_ring_flags(mut wio, "fill", XDP_RING_NEED_WAKEUP)?
+    assert wf_set
+    lines.push("fill-needs-wakeup-after ${xiop_t_bool_text(XdpSocketIo.ring_needs_wakeup(mut wio, "fill")?)}")
+    let k1: Option<XdpWakeupRecord> = XdpSocketIo.kick_if_needed(mut wio, "fill", no_reason)?
+    lines.push("kick-if-needed-default ${xiop_t_wakeup_text(k1)}")
+    let custom: Option<str> = .Some("custom wakeup")
+    let k2: Option<XdpWakeupRecord> = XdpSocketIo.kick_if_needed(mut wio, "fill", custom)?
+    lines.push("kick-if-needed-custom ${xiop_t_wakeup_text(k2)}")
+    lines.push("stats-after-wakeup ${XdpSocketIo.stats_json(wio)?}")
+
+    let vio: XdpSocketIo = xio_t_io(1u64)?
+    lines.push("== v1 ==")
+    let vt_attached: bool = XdpSocketIo.ring(mut vio, "tx")?
+    assert vt_attached
+    lines.push("v1-tx-flags ${xiop_t_flag_text(XdpSocketIo.ring_flags(mut vio, "tx")?)}")
+    lines.push("v1-tx-needs-wakeup ${xiop_t_bool_text(XdpSocketIo.ring_needs_wakeup(mut vio, "tx")?)}")
+    let vk: Option<XdpWakeupRecord> = XdpSocketIo.kick_if_needed(mut vio, "tx", no_reason)?
+    lines.push("v1-kick-if-needed ${xiop_t_wakeup_text(vk)}")
+    lines.push("v1-set-flags error ${xio_t_set_flags_err(mut vio, "tx", 1u64)}")
+    lines.push("v1-stats ${XdpSocketIo.stats_json(vio)?}")
+
+    let cio: XdpSocketIo = xio_t_io(2u64)?
+    lines.push("== closed ==")
+    let _ck: XdpWakeupRecord = XdpSocketIo.kick_default(mut cio)?
+    let _cp: XdpPollResult = XdpSocketIo.poll_default(mut cio)?
+    let cr: bool = XdpSocketIo.ring(mut cio, "rx")?
+    assert cr
+    let cc: bool = XdpSocketIo.close(mut cio)
+    assert cc
+    lines.push("closed-kick error ${xio_t_io_kick_err(mut cio, "wakeup")}")
+    lines.push("closed-poll error ${xio_t_io_poll_err(mut cio, POLLIN | POLLOUT, 0i64)}")
+    lines.push("closed-ring error ${xio_t_io_ring_err(mut cio, "tx")}")
+    lines.push("closed-kick-if-needed error ${xio_t_io_kick_if_needed_err(mut cio, "tx")}")
+    lines.push("closed-stats ${XdpSocketIo.stats_json(cio)?}")
+
+    let joined: str = ""
+    for i in 0..lines.len() {
+        joined.push(lines[i])
+        joined.push("\n")
+    }
+    let expected: str = "== kick ==\nstats-fresh {\"fd\":11,\"closed\":false,\"kicks\":0,\"polls\":0,\"timed_out_polls\":0,\"error_polls\":0,\"rings\":[],\"last_kick\":null,\"last_poll\":null}\nkick-default {\"fd\":11,\"flags\":64,\"bytes_sent\":0,\"reason\":\"wakeup\"}\nstats-after-kick {\"fd\":11,\"closed\":false,\"kicks\":1,\"polls\":0,\"timed_out_polls\":0,\"error_polls\":0,\"rings\":[],\"last_kick\":{\"fd\":11,\"flags\":64,\"bytes_sent\":0,\"reason\":\"wakeup\"},\"last_poll\":null}\nkick-custom {\"fd\":11,\"flags\":64,\"bytes_sent\":4,\"reason\":\"tx ring\"}\nstats-after-custom {\"fd\":11,\"closed\":false,\"kicks\":2,\"polls\":0,\"timed_out_polls\":0,\"error_polls\":0,\"rings\":[],\"last_kick\":{\"fd\":11,\"flags\":64,\"bytes_sent\":4,\"reason\":\"tx ring\"},\"last_poll\":null}\nkick-empty-reason error reason must be a non-empty string\nkick-negative-rc error sendto(AF_XDP kick) returned -2, expected a non-negative byte count\nkick-errno error sendto(AF_XDP kick) failed: errno 11 (EAGAIN)\n== poll ==\npoll-default {\"fd\":11,\"events\":5,\"event_names\":[\"POLLIN\",\"POLLOUT\"],\"revents\":0,\"flag_names\":[],\"timeout_ms\":0,\"timed_out\":true,\"ready\":false,\"rx_ready\":false,\"tx_ready\":false,\"error\":false,\"hangup\":false,\"invalid\":false}\nstats-after-poll-default {\"fd\":11,\"closed\":false,\"kicks\":0,\"polls\":1,\"timed_out_polls\":1,\"error_polls\":0,\"rings\":[],\"last_kick\":null,\"last_poll\":{\"fd\":11,\"events\":5,\"event_names\":[\"POLLIN\",\"POLLOUT\"],\"revents\":0,\"flag_names\":[],\"timeout_ms\":0,\"timed_out\":true,\"ready\":false,\"rx_ready\":false,\"tx_ready\":false,\"error\":false,\"hangup\":false,\"invalid\":false}}\npoll-ready {\"fd\":11,\"events\":5,\"event_names\":[\"POLLIN\",\"POLLOUT\"],\"revents\":5,\"flag_names\":[\"POLLIN\",\"POLLOUT\"],\"timeout_ms\":10,\"timed_out\":false,\"ready\":true,\"rx_ready\":true,\"tx_ready\":true,\"error\":false,\"hangup\":false,\"invalid\":false}\npoll-missed {\"fd\":11,\"events\":4,\"event_names\":[\"POLLOUT\"],\"revents\":0,\"flag_names\":[],\"timeout_ms\":0,\"timed_out\":true,\"ready\":false,\"rx_ready\":false,\"tx_ready\":false,\"error\":false,\"hangup\":false,\"invalid\":false}\npoll-error {\"fd\":11,\"events\":1,\"event_names\":[\"POLLIN\"],\"revents\":24,\"flag_names\":[\"POLLERR\",\"POLLHUP\"],\"timeout_ms\":-1,\"timed_out\":false,\"ready\":true,\"rx_ready\":false,\"tx_ready\":false,\"error\":true,\"hangup\":true,\"invalid\":false}\nstats-after-polls {\"fd\":11,\"closed\":false,\"kicks\":0,\"polls\":4,\"timed_out_polls\":2,\"error_polls\":1,\"rings\":[],\"last_kick\":null,\"last_poll\":{\"fd\":11,\"events\":1,\"event_names\":[\"POLLIN\"],\"revents\":24,\"flag_names\":[\"POLLERR\",\"POLLHUP\"],\"timeout_ms\":-1,\"timed_out\":false,\"ready\":true,\"rx_ready\":false,\"tx_ready\":false,\"error\":true,\"hangup\":true,\"invalid\":false}}\npoll-bad-events error events may only request POLLIN and POLLOUT, got 0x2\npoll-timeout-low error timeout_ms must be -1 (block) or 0..2147483647, got -2\npoll-timeout-high error timeout_ms must be -1 (block) or 0..2147483647, got 2147483648\npoll-errno error poll(AF_XDP) failed: errno 22 (EINVAL)\npoll-revents-range error poll(AF_XDP) returned out-of-range revents 0x11170\n== rings ==\nring-rx-stats {\"name\":\"rx\",\"kind\":\"desc\",\"entries\":64,\"producer\":0,\"consumer\":0,\"occupied\":0,\"free\":64,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":0,\"entries_consumed\":0}\nring-tx-stats {\"name\":\"tx\",\"kind\":\"desc\",\"entries\":64,\"producer\":0,\"consumer\":0,\"occupied\":0,\"free\":64,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":0,\"entries_consumed\":0}\nring-tx-reserve 0\nring-tx-peek start=0 count=2\ndesc addr=4096 length=60 options=0\ndesc addr=8192 length=61 options=0\nring-tx-stats-after {\"name\":\"tx\",\"kind\":\"desc\",\"entries\":64,\"producer\":2,\"consumer\":2,\"occupied\":0,\"free\":64,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":2,\"entries_consumed\":2}\nring-tx-reserve-zero error count must be at least 1, got 0\nring-fill-stats {\"name\":\"fill\",\"kind\":\"addr\",\"entries\":64,\"producer\":0,\"consumer\":0,\"occupied\":0,\"free\":64,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":0,\"entries_consumed\":0}\nring-fill-reserve 0\nring-fill-peek start=0 count=1\naddr=16384\nring-fill-stats-after {\"name\":\"fill\",\"kind\":\"addr\",\"entries\":64,\"producer\":1,\"consumer\":1,\"occupied\":0,\"free\":64,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":1,\"entries_consumed\":1}\nring-completion-stats {\"name\":\"completion\",\"kind\":\"addr\",\"entries\":64,\"producer\":0,\"consumer\":0,\"occupied\":0,\"free\":64,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":0,\"entries_consumed\":0}\nstats-after-rings {\"fd\":11,\"closed\":false,\"kicks\":0,\"polls\":0,\"timed_out_polls\":0,\"error_polls\":0,\"rings\":[\"rx\",\"tx\",\"fill\",\"completion\"],\"last_kick\":null,\"last_poll\":null}\nring-unknown error unknown ring 'other'; known rx, tx, fill, completion\n== wakeup ==\nfill-needs-wakeup-before false\nkick-if-needed-none none\nfill-needs-wakeup-after true\nkick-if-needed-default {\"fd\":11,\"flags\":64,\"bytes_sent\":0,\"reason\":\"fill ring\"}\nkick-if-needed-custom {\"fd\":11,\"flags\":64,\"bytes_sent\":0,\"reason\":\"custom wakeup\"}\nstats-after-wakeup {\"fd\":11,\"closed\":false,\"kicks\":2,\"polls\":0,\"timed_out_polls\":0,\"error_polls\":0,\"rings\":[\"fill\"],\"last_kick\":{\"fd\":11,\"flags\":64,\"bytes_sent\":0,\"reason\":\"custom wakeup\"},\"last_poll\":null}\n== v1 ==\nv1-tx-flags none\nv1-tx-needs-wakeup false\nv1-kick-if-needed none\nv1-set-flags error tx: this ring layout has no flags field (XDP_MMAP_OFFSETS v1)\nv1-stats {\"fd\":11,\"closed\":false,\"kicks\":0,\"polls\":0,\"timed_out_polls\":0,\"error_polls\":0,\"rings\":[\"tx\"],\"last_kick\":null,\"last_poll\":null}\n== closed ==\nclosed-kick error kick requires an open AF_XDP socket; the session is closed\nclosed-poll error poll requires an open AF_XDP socket; the session is closed\nclosed-ring error ring('tx') requires an open AF_XDP socket; the session is closed\nclosed-kick-if-needed error ring('tx') requires an open AF_XDP socket; the session is closed\nclosed-stats {\"fd\":11,\"closed\":true,\"kicks\":1,\"polls\":1,\"timed_out_polls\":1,\"error_polls\":0,\"rings\":[\"rx\"],\"last_kick\":{\"fd\":11,\"flags\":64,\"bytes_sent\":0,\"reason\":\"wakeup\"},\"last_poll\":{\"fd\":11,\"events\":5,\"event_names\":[\"POLLIN\",\"POLLOUT\"],\"revents\":0,\"flag_names\":[],\"timeout_ms\":0,\"timed_out\":true,\"ready\":false,\"rx_ready\":false,\"tx_ready\":false,\"error\":false,\"hangup\":false,\"invalid\":false}}\n"
+    assert joined == expected
+}

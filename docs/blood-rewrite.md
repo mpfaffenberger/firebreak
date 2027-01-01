@@ -1960,6 +1960,45 @@ Known scope differences for the program-path slice:
 - `ReloadableProgramVerdictPath` and `program_session_loader` remain
   follow-ups
 
+## Phase 4z — AF_XDP poll()/sendto() wakeup I/O layer (done)
+
+Ported the modeled `firebreak.xdpio.XdpSocketIo` layer on top of the
+`blood/xdpring.blood` ring view:
+
+- `blood/xdpio.blood`: `XdpWakeupRecord` and `XdpSocketIo` (`kick` /
+  `kick_default`, `poll` / `poll_default`, `ring(name)`, ring pass-through
+  ops for reserve/write/submit/peek/read/release/flags/needs_wakeup/
+  `ring_stats`, `kick_if_needed`, `stats_json`), `XdpIoSession` (modeled open
+  socket session from a `XdpSocketPlan` + `XdpMmapOffsets` + fd with
+  `xdp_plan_mmap_regions` lengths) and scripted `XdpIoBoundary` (queued poll
+  revents, injected poll/sendto errno and sendto rc, recorded calls)
+- poll result JSON (`XdpPollResult.to_dict()` key order, `timeout_ms = -1`
+  stored as `u64::MAX` in the shared ring struct and rendered back as `-1`)
+  and ring stats JSON on top of the existing `xdpring` types, with the same
+  validation errors as Python (POLLIN/POLLOUT-only events, timeout range,
+  out-of-range revents, closed-session guards, unknown ring names, `kick()`
+  empty reason/negative rc, syscall errno text)
+- `blood/parity/make_xdp_io_fixtures.py` drives `firebreak.xdpio` over
+  `firebreak.xdpexec.execute_xdp_socket` with a scripted fake syscall and
+  writes `blood/fixtures/xdp-io.expected.txt`;
+  `blood/xdpio_parity_tests.blood` replays the scenario and asserts the same
+  transcript; `blood/xdpio_tests.blood` covers the same paths in memory;
+  `tests/test_blood_xdpio.py` checks the oracle transcript, coverage
+  fragments, the embedded parity transcript and `blood test`
+- `blood check`, `blood test`, `blood lint` and `blood build firebreak.main`
+  pass
+
+Known scope differences for the xdpio slice:
+
+- Blood has no libc `poll()`/`sendto()`/`mmap`, so `LinuxXdpIoSyscall` stays
+  Python-only and ring views are zeroed owned buffers sized from the plan
+  instead of kernel mappings
+- `XdpPollResult.timeout_ms` stays `u64` in the shared `xdpring` struct
+  (`-1` modelled as `u64::MAX` and rendered as `-1`)
+- Python's `events < 0` / non-integer / `bool` validation paths are typed
+  away in Blood; `events` is a `u64` bitmask and `timeout_ms` an `i64`
+- syscall error text keeps the portable `<op> failed: errno <n> (<NAME>)`
+  form and omits the host libc `strerror` suffix
 
 ## Next Blood slices
 

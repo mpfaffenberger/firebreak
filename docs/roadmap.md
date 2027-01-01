@@ -431,8 +431,8 @@ follow-ups.
       `XDP_MMAP_OFFSETS` counters/flags, reserve/write/submit/peek/read/
       release, `pack_pollfd`/`unpack_pollfd`/`poll_flag_names`/
       `XdpPollResult`) with a Python oracle transcript fixture and
-      in-memory Blood tests; `XdpSocketIo`/`SimulatedXdpKernel` stay
-      Python-only.
+      in-memory Blood tests; `XdpSocketIo`/`SimulatedXdpKernel` were
+      ported next and the libc syscall boundary stays Python-only.
 - [x] `firebreak dpdk-replay` modelled DPDK data plane in `blood/dpdkport.blood` (`MbufPool`, `DpdkRxRing`, `DpdkTxRing`, `DpdkPort`, `DpdkPeer`, `DpdkSource`, `DpdkVerdictSink`, `DpdkLoop` and `dpdk_pump`, `dpdk_model_counters` text and `--json` output, `firebreak_dpdk_*` Prometheus/dashboard/OTLP family, `VerdictShimPath` in `blood/xdpaction.blood`, `RawFrame` / `parse_pcap_frames` in `blood/pcap.blood`) with Python differential fixtures and in-memory Blood tests; `dpdk-mq-replay`, `dpdk-burst`, `dpdk-adapter` and live `dpdk-exec` stay Python-only for now.
 - [x] `firebreak xdp-replay` AF_XDP UMEM/ring/socket peer replay in
       `blood/xdp.blood` (`XdpRing`, `XdpUmem`, `XdpSocket`, `XdpPeer`,
@@ -465,6 +465,13 @@ follow-ups.
       `metrics scrape endpoint:` stderr line) with Python differential
       CLI/HTTP tests and in-memory Blood tests; `--otlp-endpoint` and the
       not-yet-ported CLIs stay Python-only.
+- [x] AF_XDP `poll()`/`sendto()` wakeup I/O layer in `blood/xdpio.blood`
+      (`XdpSocketIo` kick/poll/ring/kick_if_needed/stats over the
+      `xdpring` ring view, `XdpWakeupRecord`, `XdpPollResult` JSON, modeled
+      `XdpIoSession` and scripted `XdpIoBoundary`) with a Python oracle
+      transcript fixture (`blood/fixtures/xdp-io.expected.txt`) and
+      in-memory Blood tests; the libc `LinuxXdpIoSyscall` boundary stays
+      Python-only.
 - [ ] Live-path telemetry exports (`--prometheus`/`--dashboard`/`--otlp-file`),
       `ingest --engine gpu`, executor models and the GPU batch path.
 - [ ] `--otlp-endpoint` exporters, executor models and the GPU batch path.
