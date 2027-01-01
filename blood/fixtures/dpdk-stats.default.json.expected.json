@@ -1,0 +1,62 @@
+{
+  "port_id": 0,
+  "plan": {
+    "port_id": 0,
+    "reset_stats": false,
+    "link_nowait": false,
+    "abi": {
+      "eth_stats_size": 704,
+      "queue_stat_counters": 16,
+      "scalar_fields": [
+        "ipackets",
+        "opackets",
+        "ibytes",
+        "obytes",
+        "imissed",
+        "ierrors",
+        "oerrors",
+        "rx_nombuf"
+      ],
+      "queue_fields": [
+        "q_ipackets",
+        "q_opackets",
+        "q_ibytes",
+        "q_obytes",
+        "q_errors"
+      ],
+      "eth_link_size": 8
+    },
+    "steps": [
+      {
+        "function": "rte_eth_stats_get",
+        "arguments": {
+          "port_id": 0,
+          "stats_bytes": 704,
+          "queue_stat_counters": 16
+        },
+        "description": "read 704-byte rte_eth_stats from port 0 (8 scalars + 5x16 per-queue counters)"
+      },
+      {
+        "function": "rte_eth_link_get",
+        "arguments": {
+          "port_id": 0,
+          "link_bytes": 8
+        },
+        "description": "read rte_eth_link (waits for link status) on port 0"
+      }
+    ],
+    "summary": {
+      "port_id": 0,
+      "steps": 2,
+      "reset_stats": false,
+      "link_nowait": false,
+      "stats_bytes": 704,
+      "link_bytes": 8
+    }
+  },
+  "stats": null,
+  "stats_previous": null,
+  "stats_delta": null,
+  "link": null,
+  "monitor": null
+}

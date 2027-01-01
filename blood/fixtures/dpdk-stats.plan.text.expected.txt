@@ -1,0 +1,4 @@
+DPDK port stats plan: port 3, 3 step(s) (rte_eth_stats 704 bytes, rte_eth_link 8 bytes)
+  1. rte_eth_stats_reset(port_id=3) - reset statistics counters on port 3
+  2. rte_eth_stats_get(port_id=3, stats_bytes=704, queue_stat_counters=16) - read 704-byte rte_eth_stats from port 3 (8 scalars + 5x16 per-queue counters)
+  3. rte_eth_link_get_nowait(port_id=3, link_bytes=8) - read rte_eth_link without waiting for link-up on port 3

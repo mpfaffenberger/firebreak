@@ -257,6 +257,7 @@ fn sort_reload_specs(mut specs: Vec<ReloadSpec>) {
 fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(
         "usage: firebreak pcap --rules RULES.yaml [--json] [--reload INDEX=FILE]... PCAPFILE\n       firebreak flows [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak nat --nat NAT.yaml [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak stream-scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak rulepack list|show|validate [--packs DIR] [--json] [NAME]\n       firebreak bench-suite --suite SUITE.yaml [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE]\n       firebreak bench --rules RULES.yaml [--repeat N] [--warmup N] [--json] PCAPFILE\n       firebreak live-apply --rules RULES.yaml [--engine cpu] [--batch-size N] [--max-inflight N] [--quarantine-after N] [--reload INDEX=FILE]... [--json] PCAPFILE\n       firebreak dpdk-rss [--port N] [--rss-key HEX | --key-seed TEXT | --random-key] [--rss-hash FLAGS] [--rss-caps FLAGS] [--json]\n       firebreak dpdk-reta [--port N] [--rx-queues N] [--reta-size N] [--entries Q,Q,... | --weights W,W,...] [--json]
+       firebreak dpdk-stats [--port N] [--reset-stats] [--link-nowait] [--stats-hex HEX] [--stats-prev-hex HEX] [--link-hex HEX] [--expected-speed MBPS] [--require-full-duplex] [--json]
        firebreak bpf-plan [--ifindex N] [--map-slots N] [--value-size N] [--map-flags FLAGS] [--map-name NAME] [--program FILE] [--insn-count N] [--license TEXT] [--prog-name NAME] [--prog-flags FLAGS] [--insns-addr ADDR] [--license-addr ADDR] [--json]
        firebreak xdp-config [--ifindex N] [--queue N] [--chunk-size N] [--chunks N] [--headroom N] [--rx-ring-size N] [--tx-ring-size N] [--umem-addr ADDR] [--page-size N] [--bind-flags FLAGS] [--shared-umem-fd FD] [--umem-flags FLAGS] [--tx-metadata-len N] [--umem-reg-version 1|2] [--json]"
     )
@@ -2755,6 +2756,9 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, s
     if args[0] == "dpdk-reta" {
         return run_dpdk_reta(args)?
     }
+    if args[0] == "dpdk-stats" {
+        return run_dpdk_stats(args)?
+    }
     if args[0] == "bench" {
         return run_bench(args)?
     }
@@ -3861,6 +3865,249 @@ fn run_live_apply(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fail
         render_live_json(path, pcap_file, rules_file, batch_size, decisions)
     } else {
         render_live_text(path, decisions, spec_count > 0u64)
+    }
+    std.sys.Stdio.write_out(text) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "failed to write output",
+            code: 1u8,
+        },
+    }
+    0u8
+}
+
+fn ds_cli_uint(text: str, flag: str, positive: bool) -> u64 fails { CliError } {
+    let trimmed: str = std.text.trim(text)
+    let negative: bool = false
+    let body: str = trimmed
+    if body.len() > 0u64 && (body.byte(0) == '+' || body.byte(0) == '-') {
+        negative = body.byte(0) == '-'
+        body = body[1u64..body.len()].clone()
+    }
+    let ok: bool = body.len() > 0u64
+    if ok {
+        for i in 0..body.len() {
+            if !std.text.is_ascii_digit(body.byte(i)) {
+                ok = false
+            }
+        }
+    }
+    let parsed: u64 = 0u64
+    if ok && !negative {
+        parsed = std.text.parse_u64(body) catch {
+            std.Malformed { .. } => fail CliError {
+                msg: "argument ${flag}: expected a ${ds_cli_uint_kind(positive)} integer, got ${py_repr(text)}",
+                code: 2u8,
+            },
+            std.Overflow { .. } => fail CliError {
+                msg: "argument ${flag}: expected a ${ds_cli_uint_kind(positive)} integer, got ${py_repr(text)}",
+                code: 2u8,
+            },
+        }
+    }
+    if ok && negative && body == "0" {
+        parsed = 0u64
+    } else if !ok || negative {
+        fail CliError {
+            msg: "argument ${flag}: expected a ${ds_cli_uint_kind(positive)} integer, got ${py_repr(text)}",
+            code: 2u8,
+        }
+    }
+    if positive && parsed < 1u64 {
+        fail CliError {
+            msg: "argument ${flag}: expected a ${ds_cli_uint_kind(positive)} integer, got ${py_repr(text)}",
+            code: 2u8,
+        }
+    }
+    parsed
+}
+
+fn ds_cli_uint_kind(positive: bool) -> str {
+    if positive {
+        "positive"
+    } else {
+        "non-negative"
+    }
+}
+
+fn ds_parse_hex_bytes(value: str, flag: str) -> Vec<u8> fails { CliError } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(value.len())
+    let pending: u64 = 0u64
+    let hi: u8 = 0u8
+    for i in 0..value.len() {
+        let b: u8 = value.byte(i)
+        let ws: bool = b == 32u8 || b == 9u8 || b == 10u8 || b == 11u8 || b == 12u8 || b == 13u8
+        if !ws {
+            match std.enc.hex_nibble(b) {
+                .Some(n) => {
+                    if pending == 0u64 {
+                        hi = n
+                        pending = 1u64
+                    } else {
+                        out.push((hi << 4) | n)
+                        pending = 0u64
+                    }
+                },
+                .None => fail CliError {
+                    msg: "${flag} must be hex bytes: non-hexadecimal number found in fromhex() arg at position ${i}",
+                    code: 2u8,
+                },
+            }
+        }
+    }
+    if pending != 0u64 {
+        fail CliError {
+            msg: "${flag} must be hex bytes: non-hexadecimal number found in fromhex() arg at position ${value.len()}",
+            code: 2u8,
+        }
+    }
+    out
+}
+
+pub fn run_dpdk_stats(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { CliError } {
+    let port: u64 = 0u64
+    let reset_stats: bool = false
+    let link_nowait: bool = false
+    let stats_hex: Option<str> = .None
+    let prev_hex: Option<str> = .None
+    let link_hex: Option<str> = .None
+    let expected_speed: Option<u64> = .None
+    let require_full_duplex: bool = false
+    let want_json: bool = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--port" || arg.starts_with("--port=") {
+            let value: str = ""
+            if arg == "--port" {
+                if i + 1u64 >= args.len() {
+                    usage()
+                    return 2u8
+                }
+                i += 1u64
+                value = args[i].clone()
+            } else {
+                value = arg[7u64..arg.len()].clone()
+            }
+            port = ds_cli_uint(value, "--port", false)?
+            i += 1u64
+        } else if arg == "--stats-hex" || arg.starts_with("--stats-hex=") {
+            let value: str = ""
+            if arg == "--stats-hex" {
+                if i + 1u64 >= args.len() {
+                    usage()
+                    return 2u8
+                }
+                i += 1u64
+                value = args[i].clone()
+            } else {
+                value = arg[12u64..arg.len()].clone()
+            }
+            stats_hex = .Some(value)
+            i += 1u64
+        } else if arg == "--stats-prev-hex" || arg.starts_with("--stats-prev-hex=") {
+            let value: str = ""
+            if arg == "--stats-prev-hex" {
+                if i + 1u64 >= args.len() {
+                    usage()
+                    return 2u8
+                }
+                i += 1u64
+                value = args[i].clone()
+            } else {
+                value = arg[17u64..arg.len()].clone()
+            }
+            prev_hex = .Some(value)
+            i += 1u64
+        } else if arg == "--link-hex" || arg.starts_with("--link-hex=") {
+            let value: str = ""
+            if arg == "--link-hex" {
+                if i + 1u64 >= args.len() {
+                    usage()
+                    return 2u8
+                }
+                i += 1u64
+                value = args[i].clone()
+            } else {
+                value = arg[11u64..arg.len()].clone()
+            }
+            link_hex = .Some(value)
+            i += 1u64
+        } else if arg == "--expected-speed" || arg.starts_with("--expected-speed=") {
+            let value: str = ""
+            if arg == "--expected-speed" {
+                if i + 1u64 >= args.len() {
+                    usage()
+                    return 2u8
+                }
+                i += 1u64
+                value = args[i].clone()
+            } else {
+                value = arg[17u64..arg.len()].clone()
+            }
+            expected_speed = .Some(ds_cli_uint(value, "--expected-speed", true)?)
+            i += 1u64
+        } else if arg == "--reset-stats" {
+            reset_stats = true
+            i += 1u64
+        } else if arg == "--link-nowait" {
+            link_nowait = true
+            i += 1u64
+        } else if arg == "--require-full-duplex" {
+            require_full_duplex = true
+            i += 1u64
+        } else if arg == "--json" {
+            want_json = true
+            i += 1u64
+        } else {
+            usage()
+            return 2u8
+        }
+    }
+
+    let plan: DpdkStatsPlan = new_dpdk_stats_plan(port, reset_stats, link_nowait) catch {
+        DpdkStatsError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    let stats_opt: Option<EthStats> = .None
+    if stats_hex is .Some(raw_stats) {
+        let stats_bytes: Vec<u8> = ds_parse_hex_bytes(raw_stats, "--stats-hex")?
+        let unpacked: EthStats = unpack_eth_stats(stats_bytes) catch {
+            DpdkStatsError { msg } => fail CliError { msg: msg, code: 2u8 },
+        }
+        stats_opt = .Some(unpacked)
+    }
+    let previous_opt: Option<EthStats> = .None
+    if prev_hex is .Some(raw_prev) {
+        let prev_bytes: Vec<u8> = ds_parse_hex_bytes(raw_prev, "--stats-prev-hex")?
+        let unpacked_prev: EthStats = unpack_eth_stats(prev_bytes) catch {
+            DpdkStatsError { msg } => fail CliError { msg: msg, code: 2u8 },
+        }
+        previous_opt = .Some(unpacked_prev)
+    }
+    let link_opt: Option<EthLink> = .None
+    if link_hex is .Some(raw_link) {
+        let link_bytes: Vec<u8> = ds_parse_hex_bytes(raw_link, "--link-hex")?
+        let unpacked_link: EthLink = unpack_eth_link(link_bytes) catch {
+            DpdkStatsError { msg } => fail CliError { msg: msg, code: 2u8 },
+        }
+        link_opt = .Some(unpacked_link)
+    }
+
+    let doc: DpdkStatsDocument = describe_dpdk_stats(
+        plan,
+        stats_opt,
+        previous_opt,
+        link_opt,
+        expected_speed,
+        require_full_duplex,
+    ) catch {
+        DpdkStatsError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    let text: str = if want_json {
+        render_dpdk_stats_json(doc)
+    } else {
+        let text_out: str = render_dpdk_stats_text(doc)
+        text_out.push("\n")
+        text_out
     }
     std.sys.Stdio.write_out(text) catch {
         std.sys.IoError { .. } => fail CliError {

@@ -1,0 +1,1458 @@
+namespace firebreak
+
+/// Raised when a DPDK port statistics/link model, plan or monitor fails
+/// validation.
+pub struct DpdkStatsError {
+    pub msg: str,
+}
+
+pub const RTE_ETHDEV_QUEUE_STAT_CNTRS: u64 = 16
+
+/// `struct rte_eth_stats` size: 8 scalars + 5x16 per-queue u64 counters.
+pub const ETH_STATS_SIZE: u64 = 704
+
+/// `struct rte_eth_link` size: u32 speed, u16 flags, 2 padding bytes.
+pub const ETH_LINK_SIZE: u64 = 8
+
+pub const LINK_DUPLEX_HALF: u64 = 0
+pub const LINK_DUPLEX_FULL: u64 = 1
+pub const LINK_DOWN: u64 = 0
+pub const LINK_UP: u64 = 1
+pub const LINK_FIXED: u64 = 0
+pub const LINK_AUTONEG: u64 = 1
+
+/// Health codes mirroring Python's `HEALTH_*` strings.
+pub const HEALTH_UNKNOWN: u64 = 0
+pub const HEALTH_UP: u64 = 1
+pub const HEALTH_DOWN: u64 = 2
+pub const HEALTH_DEGRADED: u64 = 3
+
+/// Names of the eight `rte_eth_stats` scalar counters, in ABI order.
+pub fn stats_scalar_names() -> Vec<str> {
+    let names: Vec<str> = [
+        "ipackets",
+        "opackets",
+        "ibytes",
+        "obytes",
+        "imissed",
+        "ierrors",
+        "oerrors",
+        "rx_nombuf",
+    ]
+    names
+}
+
+/// Names of the five `rte_eth_stats` per-queue counter arrays, in ABI order.
+pub fn stats_queue_names() -> Vec<str> {
+    let names: Vec<str> = [
+        "q_ipackets",
+        "q_opackets",
+        "q_ibytes",
+        "q_obytes",
+        "q_errors",
+    ]
+    names
+}
+
+/// DPDK `RTE_ETH_SPEED_NUM_*` values in Mbps, in table order.
+pub fn link_speed_values() -> Vec<u64> {
+    let values: Vec<u64> = [
+        0u64,
+        10u64,
+        100u64,
+        1000u64,
+        2500u64,
+        5000u64,
+        10000u64,
+        25000u64,
+        40000u64,
+        50000u64,
+        100000u64,
+        200000u64,
+        250000u64,
+        400000u64,
+        800000u64,
+    ]
+    values
+}
+
+/// Short names for `link_speed_values()`, in table order.
+pub fn link_speed_names() -> Vec<str> {
+    let names: Vec<str> = [
+        "none",
+        "10M",
+        "100M",
+        "1G",
+        "2.5G",
+        "5G",
+        "10G",
+        "25G",
+        "40G",
+        "50G",
+        "100G",
+        "200G",
+        "250G",
+        "400G",
+        "800G",
+    ]
+    names
+}
+
+/// Short name for an `rte_eth_link` speed, or None when unknown.
+pub fn link_speed_name(speed: u64) -> Option<str> {
+    let values: Vec<u64> = link_speed_values()
+    let names: Vec<str> = link_speed_names()
+    let found: Option<str> = .None
+    for i in 0..values.len() {
+        if values[i] == speed {
+            found = .Some(names[i].clone())
+        }
+    }
+    found
+}
+
+/// Health state name for a `HEALTH_*` code.
+pub fn health_name(code: u64) -> str {
+    if code == HEALTH_UP {
+        "up"
+    } else if code == HEALTH_DOWN {
+        "down"
+    } else if code == HEALTH_DEGRADED {
+        "degraded"
+    } else {
+        "unknown"
+    }
+}
+
+priv fn ds_speed_list_text(positive_only: bool) -> str {
+    let values: Vec<u64> = link_speed_values()
+    let out = ""
+    for i in 0..values.len() {
+        if !positive_only || values[i] > 0u64 {
+            if out.len() > 0u64 {
+                out.push(", ")
+            }
+            out.push_u64(values[i])
+        }
+    }
+    out
+}
+
+priv fn ds_check_speed(value: u64) -> () fails { DpdkStatsError } {
+    if link_speed_name(value) is .None {
+        fail DpdkStatsError {
+            msg: "speed must be a known rte_eth_link speed (${ds_speed_list_text(false)}), got ${value}",
+        }
+    }
+}
+
+/// Modelled `struct rte_eth_stats` (704 bytes little-endian).
+@derive(Copy)
+pub struct EthStats {
+    pub ipackets: u64,
+    pub opackets: u64,
+    pub ibytes: u64,
+    pub obytes: u64,
+    pub imissed: u64,
+    pub ierrors: u64,
+    pub oerrors: u64,
+    pub rx_nombuf: u64,
+    pub q_ipackets: [u64; 16],
+    pub q_opackets: [u64; 16],
+    pub q_ibytes: [u64; 16],
+    pub q_obytes: [u64; 16],
+    pub q_errors: [u64; 16],
+}
+
+pub fn zero_eth_stats() -> EthStats {
+    EthStats {
+        ipackets: 0u64,
+        opackets: 0u64,
+        ibytes: 0u64,
+        obytes: 0u64,
+        imissed: 0u64,
+        ierrors: 0u64,
+        oerrors: 0u64,
+        rx_nombuf: 0u64,
+        q_ipackets: [0u64; 16],
+        q_opackets: [0u64; 16],
+        q_ibytes: [0u64; 16],
+        q_obytes: [0u64; 16],
+        q_errors: [0u64; 16],
+    }
+}
+
+pub fn eth_stats_error_total(stats: EthStats) -> u64 {
+    stats.ierrors + stats.oerrors
+}
+
+pub fn eth_stats_drop_total(stats: EthStats) -> u64 {
+    stats.imissed + stats.rx_nombuf
+}
+
+pub fn stats_scalar_at(stats: EthStats, index: u64) -> u64 {
+    if index == 0u64 {
+        stats.ipackets
+    } else if index == 1u64 {
+        stats.opackets
+    } else if index == 2u64 {
+        stats.ibytes
+    } else if index == 3u64 {
+        stats.obytes
+    } else if index == 4u64 {
+        stats.imissed
+    } else if index == 5u64 {
+        stats.ierrors
+    } else if index == 6u64 {
+        stats.oerrors
+    } else {
+        stats.rx_nombuf
+    }
+}
+
+pub fn stats_queue_at(stats: EthStats, index: u64) -> [u64; 16] {
+    if index == 0u64 {
+        stats.q_ipackets
+    } else if index == 1u64 {
+        stats.q_opackets
+    } else if index == 2u64 {
+        stats.q_ibytes
+    } else if index == 3u64 {
+        stats.q_obytes
+    } else {
+        stats.q_errors
+    }
+}
+
+priv fn ds_with_stats_scalar(stats: EthStats, index: u64, value: u64) -> EthStats {
+    if index == 0u64 {
+        EthStats { ipackets: value, ..stats }
+    } else if index == 1u64 {
+        EthStats { opackets: value, ..stats }
+    } else if index == 2u64 {
+        EthStats { ibytes: value, ..stats }
+    } else if index == 3u64 {
+        EthStats { obytes: value, ..stats }
+    } else if index == 4u64 {
+        EthStats { imissed: value, ..stats }
+    } else if index == 5u64 {
+        EthStats { ierrors: value, ..stats }
+    } else if index == 6u64 {
+        EthStats { oerrors: value, ..stats }
+    } else {
+        EthStats { rx_nombuf: value, ..stats }
+    }
+}
+
+priv fn ds_with_stats_queue(stats: EthStats, index: u64, values: [u64; 16]) -> EthStats {
+    if index == 0u64 {
+        EthStats { q_ipackets: values, ..stats }
+    } else if index == 1u64 {
+        EthStats { q_opackets: values, ..stats }
+    } else if index == 2u64 {
+        EthStats { q_ibytes: values, ..stats }
+    } else if index == 3u64 {
+        EthStats { q_obytes: values, ..stats }
+    } else {
+        EthStats { q_errors: values, ..stats }
+    }
+}
+
+/// Encode `EthStats` as a 704-byte little-endian `struct rte_eth_stats`.
+pub fn pack_eth_stats(stats: EthStats) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(ETH_STATS_SIZE)
+    for i in 0..8u64 {
+        out.push_u64_le(stats_scalar_at(stats, i))
+    }
+    for index in 0..5u64 {
+        let values: [u64; 16] = stats_queue_at(stats, index)
+        for i in 0..16u64 {
+            out.push_u64_le(values[i])
+        }
+    }
+    std.bytes.Bytes.into_vec(out)
+}
+
+priv fn ds_read_u64_le(data: [u8], at: u64) -> u64 {
+    let value: u64 = 0
+    for i in 0..8u64 {
+        value |= data[at + i].to_u64() << (i * 8u64)
+    }
+    value
+}
+
+/// Decode 704 `struct rte_eth_stats` bytes into `EthStats`.
+pub fn unpack_eth_stats(data: [u8]) -> EthStats fails { DpdkStatsError } {
+    if data.len() != ETH_STATS_SIZE {
+        fail DpdkStatsError {
+            msg: "rte_eth_stats payload must be ${ETH_STATS_SIZE} bytes, got ${data.len()}",
+        }
+    }
+    let stats = zero_eth_stats()
+    for i in 0..8u64 {
+        stats = ds_with_stats_scalar(stats, i, ds_read_u64_le(data, i * 8u64))
+    }
+    for index in 0..5u64 {
+        let values: [u64; 16] = [0u64; 16]
+        for i in 0..16u64 {
+            let at: u64 = (8u64 + index * 16u64 + i) * 8u64
+            values[i] = ds_read_u64_le(data, at)
+        }
+        stats = ds_with_stats_queue(stats, index, values)
+    }
+    stats
+}
+
+/// True when every counter in `current` is at least its value in `previous`.
+pub fn stats_monotonic(previous: EthStats, current: EthStats) -> bool {
+    let ok: bool = true
+    for i in 0..8u64 {
+        if stats_scalar_at(current, i) < stats_scalar_at(previous, i) {
+            ok = false
+        }
+    }
+    for index in 0..5u64 {
+        let before: [u64; 16] = stats_queue_at(previous, index)
+        let after: [u64; 16] = stats_queue_at(current, index)
+        for i in 0..16u64 {
+            if after[i] < before[i] {
+                ok = false
+            }
+        }
+    }
+    ok
+}
+
+/// Per-counter increments from `previous` to `current`, rejecting any
+/// counter that decreased (a stats reset or fresh snapshot baseline).
+pub fn stats_delta(previous: EthStats, current: EthStats) -> EthStats fails { DpdkStatsError } {
+    let names: Vec<str> = stats_scalar_names()
+    let out = zero_eth_stats()
+    for i in 0..8u64 {
+        let before: u64 = stats_scalar_at(previous, i)
+        let after: u64 = stats_scalar_at(current, i)
+        if after < before {
+            fail DpdkStatsError {
+                msg: "${names[i]} decreased from ${before} to ${after} (statistics reset?)",
+            }
+        }
+        out = ds_with_stats_scalar(out, i, after - before)
+    }
+    let qnames: Vec<str> = stats_queue_names()
+    for index in 0..5u64 {
+        let before: [u64; 16] = stats_queue_at(previous, index)
+        let after: [u64; 16] = stats_queue_at(current, index)
+        let deltas: [u64; 16] = [0u64; 16]
+        for i in 0..16u64 {
+            if after[i] < before[i] {
+                fail DpdkStatsError {
+                    msg: "${qnames[index]}[${i}] decreased from ${before[i]} to ${after[i]} (statistics reset?)",
+                }
+            }
+            deltas[i] = after[i] - before[i]
+        }
+        out = ds_with_stats_queue(out, index, deltas)
+    }
+    out
+}
+
+/// Modelled `struct rte_eth_link` (8 bytes little-endian).
+@derive(Copy, Eq)
+pub struct EthLink {
+    pub speed: u64,
+    pub duplex: u64,
+    pub autoneg: bool,
+    pub up: bool,
+}
+
+pub fn default_eth_link() -> EthLink {
+    EthLink {
+        speed: 0u64,
+        duplex: LINK_DUPLEX_HALF,
+        autoneg: false,
+        up: false,
+    }
+}
+
+priv fn new_eth_link(
+    speed: u64,
+    duplex: u64,
+    autoneg: bool,
+    up: bool,
+) -> EthLink fails { DpdkStatsError } {
+    ds_check_speed(speed)?
+    if duplex != LINK_DUPLEX_HALF && duplex != LINK_DUPLEX_FULL {
+        fail DpdkStatsError {
+            msg: "duplex must be 'half' or 'full', got ${duplex}",
+        }
+    }
+    EthLink { speed: speed, duplex: duplex, autoneg: autoneg, up: up }
+}
+
+pub fn eth_link_duplex_name(link: EthLink) -> str {
+    if link.duplex == LINK_DUPLEX_FULL {
+        "full"
+    } else {
+        "half"
+    }
+}
+
+pub fn eth_link_speed_name(link: EthLink) -> str {
+    link_speed_name(link.speed) ?? "none"
+}
+
+/// Encode `EthLink` as an 8-byte little-endian `struct rte_eth_link`.
+pub fn pack_eth_link(link: EthLink) -> Vec<u8> {
+    let flags: u64 = 0
+    if link.duplex == LINK_DUPLEX_FULL {
+        flags |= 1u64
+    }
+    if link.autoneg {
+        flags |= 2u64
+    }
+    if link.up {
+        flags |= 4u64
+    }
+    let out = std.bytes.Bytes.with_capacity(ETH_LINK_SIZE)
+    out.push_byte((link.speed & 0xffu64).to_u8())
+    out.push_byte(((link.speed >> 8u64) & 0xffu64).to_u8())
+    out.push_byte(((link.speed >> 16u64) & 0xffu64).to_u8())
+    out.push_byte(((link.speed >> 24u64) & 0xffu64).to_u8())
+    out.push_byte((flags & 0xffu64).to_u8())
+    out.push_byte(((flags >> 8u64) & 0xffu64).to_u8())
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    std.bytes.Bytes.into_vec(out)
+}
+
+/// Decode 8 `struct rte_eth_link` bytes into `EthLink`.
+pub fn unpack_eth_link(data: [u8]) -> EthLink fails { DpdkStatsError } {
+    if data.len() != ETH_LINK_SIZE {
+        fail DpdkStatsError {
+            msg: "rte_eth_link payload must be ${ETH_LINK_SIZE} bytes, got ${data.len()}",
+        }
+    }
+    let speed: u64 = data[0u64].to_u64()
+        | (data[1u64].to_u64() << 8u64)
+        | (data[2u64].to_u64() << 16u64)
+        | (data[3u64].to_u64() << 24u64)
+    let flags: u64 = data[4u64].to_u64() | (data[5u64].to_u64() << 8u64)
+    let unknown: u64 = flags & ~7u64
+    if unknown != 0u64 {
+        fail DpdkStatsError {
+            msg: "unknown rte_eth_link flag bits ${hex_u64(unknown)}",
+        }
+    }
+    ds_check_speed(speed)?
+    let duplex: u64 = if flags & 1u64 != 0u64 {
+        LINK_DUPLEX_FULL
+    } else {
+        LINK_DUPLEX_HALF
+    }
+    EthLink {
+        speed: speed,
+        duplex: duplex,
+        autoneg: flags & 2u64 != 0u64,
+        up: flags & 4u64 != 0u64,
+    }
+}
+
+/// One ordered DPDK call in a stats/link plan (mirrors
+/// `firebreak.dpdkinit.DpdkInitStep`).
+pub struct DpdkInitStep {
+    pub function: str,
+    pub arguments: Vec<StepArgument>,
+    pub description: str,
+}
+
+/// One named argument of a `DpdkInitStep`.
+pub struct StepArgument {
+    pub name: str,
+    pub value: u64,
+}
+
+/// Ordered stats/link read calls for one DPDK port.
+@derive(Copy, Eq)
+pub struct DpdkStatsPlan {
+    pub port_id: u64,
+    pub reset_stats: bool,
+    pub link_nowait: bool,
+}
+
+priv fn new_dpdk_stats_plan(
+    port_id: u64,
+    reset_stats: bool,
+    link_nowait: bool,
+) -> DpdkStatsPlan fails { DpdkStatsError } {
+    if port_id >= RTE_MAX_PORTS {
+        fail DpdkStatsError {
+            msg: "port_id must be below ${RTE_MAX_PORTS}, got ${port_id}",
+        }
+    }
+    DpdkStatsPlan {
+        port_id: port_id,
+        reset_stats: reset_stats,
+        link_nowait: link_nowait,
+    }
+}
+
+/// Ordered read steps rendered from `plan`.
+pub fn stats_plan_steps(plan: DpdkStatsPlan) -> Vec<DpdkInitStep> {
+    let steps: Vec<DpdkInitStep> = []
+    if plan.reset_stats {
+        let reset_args: Vec<StepArgument> = [
+            StepArgument { name: "port_id", value: plan.port_id },
+        ]
+        let reset_desc = "reset statistics counters on port "
+        reset_desc.push_u64(plan.port_id)
+        steps.push(DpdkInitStep {
+            function: "rte_eth_stats_reset",
+            arguments: reset_args,
+            description: reset_desc,
+        })
+    }
+    let get_args: Vec<StepArgument> = [
+        StepArgument { name: "port_id", value: plan.port_id },
+        StepArgument { name: "stats_bytes", value: ETH_STATS_SIZE },
+        StepArgument {
+            name: "queue_stat_counters",
+            value: RTE_ETHDEV_QUEUE_STAT_CNTRS,
+        },
+    ]
+    let get_desc = "read "
+    get_desc.push_u64(ETH_STATS_SIZE)
+    get_desc.push("-byte rte_eth_stats from port ")
+    get_desc.push_u64(plan.port_id)
+    get_desc.push(" (8 scalars + 5x")
+    get_desc.push_u64(RTE_ETHDEV_QUEUE_STAT_CNTRS)
+    get_desc.push(" per-queue counters)")
+    steps.push(DpdkInitStep {
+        function: "rte_eth_stats_get",
+        arguments: get_args,
+        description: get_desc,
+    })
+    let link_args: Vec<StepArgument> = [
+        StepArgument { name: "port_id", value: plan.port_id },
+        StepArgument { name: "link_bytes", value: ETH_LINK_SIZE },
+    ]
+    let link_desc: str = if plan.link_nowait {
+        "read rte_eth_link without waiting for link-up"
+    } else {
+        "read rte_eth_link (waits for link status)"
+    }
+    link_desc.push(" on port ")
+    link_desc.push_u64(plan.port_id)
+    let link_fn: str = if plan.link_nowait {
+        "rte_eth_link_get_nowait"
+    } else {
+        "rte_eth_link_get"
+    }
+    steps.push(DpdkInitStep {
+        function: link_fn,
+        arguments: link_args,
+        description: link_desc,
+    })
+    steps
+}
+
+/// Result of one `PortHealthMonitor.observe` poll.
+pub struct PortObservation {
+    pub poll: u64,
+    pub link: EthLink,
+    pub health: u64,
+    pub changed: bool,
+    pub events: Vec<str>,
+    pub has_delta: bool,
+    pub stats_delta: EthStats,
+}
+
+/// One poll-indexed monitor event.
+pub struct MonitorEvent {
+    pub poll: u64,
+    pub event: str,
+    pub detail: str,
+}
+
+/// Folds polled link/stats snapshots into a fail-closed health state.
+pub struct PortHealthMonitor {
+    pub port_id: u64,
+    pub expected_speed: Option<u64>,
+    pub require_full_duplex: bool,
+    pub polls: u64,
+    pub link_up_polls: u64,
+    pub link_down_polls: u64,
+    pub degraded_polls: u64,
+    pub up_transitions: u64,
+    pub down_transitions: u64,
+    pub speed_changes: u64,
+    pub duplex_changes: u64,
+    pub autoneg_changes: u64,
+    pub stats_resets: u64,
+    pub health: u64,
+    pub has_link: bool,
+    pub link: EthLink,
+    pub has_stats: bool,
+    pub stats: EthStats,
+    pub has_delta: bool,
+    pub last_delta: EthStats,
+    pub events: Vec<MonitorEvent>,
+}
+
+pub fn PortHealthMonitor.new(
+    port_id: u64,
+    expected_speed: Option<u64>,
+    require_full_duplex: bool,
+) -> PortHealthMonitor fails { DpdkStatsError } {
+    if port_id >= RTE_MAX_PORTS {
+        fail DpdkStatsError {
+            msg: "port_id must be below ${RTE_MAX_PORTS}, got ${port_id}",
+        }
+    }
+    if expected_speed is .Some(speed) {
+        if speed == 0u64 || link_speed_name(speed) is .None {
+            fail DpdkStatsError {
+                msg: "expected_speed must be a positive known speed (${ds_speed_list_text(true)}), got ${speed}",
+            }
+        }
+    }
+    PortHealthMonitor {
+        port_id: port_id,
+        expected_speed: expected_speed,
+        require_full_duplex: require_full_duplex,
+        polls: 0u64,
+        link_up_polls: 0u64,
+        link_down_polls: 0u64,
+        degraded_polls: 0u64,
+        up_transitions: 0u64,
+        down_transitions: 0u64,
+        speed_changes: 0u64,
+        duplex_changes: 0u64,
+        autoneg_changes: 0u64,
+        stats_resets: 0u64,
+        health: HEALTH_UNKNOWN,
+        has_link: false,
+        link: default_eth_link(),
+        has_stats: false,
+        stats: zero_eth_stats(),
+        has_delta: false,
+        last_delta: zero_eth_stats(),
+        events: [],
+    }
+}
+
+pub fn PortHealthMonitor.accepting(monitor: PortHealthMonitor) -> bool {
+    monitor.health == HEALTH_UP
+}
+
+pub fn PortHealthMonitor.expected_speed_name(monitor: PortHealthMonitor) -> Option<str> {
+    if monitor.expected_speed is .Some(speed) {
+        link_speed_name(speed)
+    } else {
+        .None
+    }
+}
+
+/// Health verdict for one link, without mutating monitor state.
+pub fn PortHealthMonitor.evaluate(
+    monitor: PortHealthMonitor,
+    link: EthLink,
+) -> u64 {
+    if !link.up {
+        return HEALTH_DOWN
+    }
+    if monitor.expected_speed is .Some(speed) {
+        if link.speed != speed {
+            return HEALTH_DEGRADED
+        }
+    }
+    if monitor.require_full_duplex && link.duplex != LINK_DUPLEX_FULL {
+        return HEALTH_DEGRADED
+    }
+    HEALTH_UP
+}
+
+priv fn ds_link_up_detail(link: EthLink) -> str {
+    let autoneg_text: str = if link.autoneg { "on" } else { "off" }
+    let detail = "speed="
+    detail.push(eth_link_speed_name(link))
+    detail.push(" duplex=")
+    detail.push(eth_link_duplex_name(link))
+    detail.push(" autoneg=")
+    detail.push(autoneg_text)
+    detail
+}
+
+/// Fold one polled link (and optional stats snapshot) into the monitor.
+pub fn PortHealthMonitor.observe(
+    mut monitor: PortHealthMonitor,
+    link: EthLink,
+    stats: Option<EthStats>,
+) -> PortObservation {
+    monitor.polls += 1u64
+    let event_names: Vec<str> = []
+    let event_details: Vec<str> = []
+    let previous_link: EthLink = monitor.link
+    let had_link: bool = monitor.has_link
+    if !had_link {
+        if link.up {
+            monitor.up_transitions += 1u64
+            event_names.push("link-up")
+            event_details.push(ds_link_up_detail(link))
+        } else {
+            monitor.down_transitions += 1u64
+            event_names.push("link-down")
+            event_details.push("no link at first poll")
+        }
+    } else {
+        if previous_link.up != link.up {
+            if link.up {
+                monitor.up_transitions += 1u64
+                event_names.push("link-up")
+                event_details.push(ds_link_up_detail(link))
+            } else {
+                monitor.down_transitions += 1u64
+                event_names.push("link-down")
+                let detail = "previous speed="
+                detail.push(eth_link_speed_name(previous_link))
+                event_details.push(detail)
+            }
+        }
+        if previous_link.speed != link.speed {
+            monitor.speed_changes += 1u64
+            event_names.push("speed-change")
+            let detail = eth_link_speed_name(previous_link)
+            detail.push(" -> ")
+            detail.push(eth_link_speed_name(link))
+            event_details.push(detail)
+        }
+        if previous_link.duplex != link.duplex {
+            monitor.duplex_changes += 1u64
+            event_names.push("duplex-change")
+            let detail = eth_link_duplex_name(previous_link)
+            detail.push(" -> ")
+            detail.push(eth_link_duplex_name(link))
+            event_details.push(detail)
+        }
+        if previous_link.autoneg != link.autoneg {
+            monitor.autoneg_changes += 1u64
+            event_names.push("autoneg-change")
+            let before_text: str = if previous_link.autoneg { "on" } else { "off" }
+            let after_text: str = if link.autoneg { "on" } else { "off" }
+            let detail = before_text
+            detail.push(" -> ")
+            detail.push(after_text)
+            event_details.push(detail)
+        }
+    }
+    let health: u64 = monitor.evaluate(link)
+    let delta: EthStats = zero_eth_stats()
+    let has_delta: bool = false
+    if stats is .Some(current) {
+        if monitor.has_stats {
+            if stats_monotonic(monitor.stats, current) {
+                delta = stats_delta(monitor.stats, current) catch {
+                    DpdkStatsError { .. } => zero_eth_stats(),
+                }
+                has_delta = true
+            } else {
+                monitor.stats_resets += 1u64
+                event_names.push("stats-reset")
+                event_details.push("counter decreased; baseline re-armed")
+            }
+        }
+        monitor.stats = current
+        monitor.has_stats = true
+    }
+    let health_changed: bool = health != monitor.health
+    monitor.health = health
+    monitor.link = link
+    monitor.has_link = true
+    monitor.last_delta = delta
+    monitor.has_delta = has_delta
+    if link.up {
+        monitor.link_up_polls += 1u64
+    } else {
+        monitor.link_down_polls += 1u64
+    }
+    if health == HEALTH_DEGRADED {
+        monitor.degraded_polls += 1u64
+    }
+    for i in 0..event_names.len() {
+        monitor.events.push(MonitorEvent {
+            poll: monitor.polls,
+            event: event_names[i].clone(),
+            detail: event_details[i].clone(),
+        })
+    }
+    let changed: bool = !had_link
+        || previous_link != link
+        || health_changed
+        || event_names.len() > 0u64
+    PortObservation {
+        poll: monitor.polls,
+        link: link,
+        health: health,
+        changed: changed,
+        events: event_names,
+        has_delta: has_delta,
+        stats_delta: delta,
+    }
+}
+
+/// Stats plan plus decoded snapshots and the single-poll monitor document.
+pub struct DpdkStatsDocument {
+    pub plan: DpdkStatsPlan,
+    pub has_stats: bool,
+    pub stats: EthStats,
+    pub has_previous: bool,
+    pub previous_stats: EthStats,
+    pub has_delta: bool,
+    pub delta: EthStats,
+    pub has_link: bool,
+    pub link: EthLink,
+    pub has_monitor: bool,
+    pub monitor: PortHealthMonitor,
+}
+
+/// Render the stats plan plus any decoded snapshots as one document.
+pub fn describe_dpdk_stats(
+    plan: DpdkStatsPlan,
+    stats_opt: Option<EthStats>,
+    previous_opt: Option<EthStats>,
+    link_opt: Option<EthLink>,
+    expected_speed: Option<u64>,
+    require_full_duplex: bool,
+) -> DpdkStatsDocument fails { DpdkStatsError } {
+    let stats: EthStats = zero_eth_stats()
+    let has_stats: bool = false
+    if stats_opt is .Some(s) {
+        stats = s
+        has_stats = true
+    }
+    let previous: EthStats = zero_eth_stats()
+    let has_previous: bool = false
+    if previous_opt is .Some(p) {
+        previous = p
+        has_previous = true
+    }
+    if has_previous && !has_stats {
+        fail DpdkStatsError { msg: "previous_stats requires stats" }
+    }
+    let link: EthLink = default_eth_link()
+    let has_link: bool = false
+    if link_opt is .Some(l) {
+        link = l
+        has_link = true
+    }
+    if !has_link && (expected_speed.is_some() || require_full_duplex) {
+        fail DpdkStatsError {
+            msg: "expected_speed and require_full_duplex require a link",
+        }
+    }
+    let delta: EthStats = zero_eth_stats()
+    let has_delta: bool = false
+    if has_previous && has_stats {
+        delta = stats_delta(previous, stats)?
+        has_delta = true
+    }
+    let monitor: PortHealthMonitor = PortHealthMonitor.new(
+        plan.port_id,
+        expected_speed,
+        require_full_duplex,
+    )?
+    if has_link {
+        let stats_arg: Option<EthStats> = if has_stats {
+            .Some(stats)
+        } else {
+            .None
+        }
+        let _observation = monitor.observe(link, stats_arg)
+    }
+    DpdkStatsDocument {
+        plan: plan,
+        has_stats: has_stats,
+        stats: stats,
+        has_previous: has_previous,
+        previous_stats: previous,
+        has_delta: has_delta,
+        delta: delta,
+        has_link: has_link,
+        link: link,
+        has_monitor: has_link,
+        monitor: monitor,
+    }
+}
+
+/// Join the human-readable stats plan/snapshot report lines with newlines.
+pub fn render_dpdk_stats_text(doc: DpdkStatsDocument) -> str {
+    let lines: Vec<str> = format_dpdk_stats_lines(doc)
+    std.text.join(lines, "\n")
+}
+
+/// Human-readable lines mirroring `format_dpdk_stats_lines`.
+pub fn format_dpdk_stats_lines(doc: DpdkStatsDocument) -> Vec<str> {
+    let lines: Vec<str> = []
+    let plan: DpdkStatsPlan = doc.plan
+    let steps: Vec<DpdkInitStep> = stats_plan_steps(plan)
+    let header = "DPDK port stats plan: port "
+    header.push_u64(plan.port_id)
+    header.push(", ")
+    header.push_u64(steps.len())
+    header.push(" step(s) (rte_eth_stats ")
+    header.push_u64(ETH_STATS_SIZE)
+    header.push(" bytes, rte_eth_link ")
+    header.push_u64(ETH_LINK_SIZE)
+    header.push(" bytes)")
+    lines.push(header)
+    for i in 0..steps.len() {
+        lines.push(ds_format_step_line(steps[i], i + 1u64))
+    }
+    if doc.has_stats {
+        lines.push(ds_format_scalar_line("stats: ", doc.stats, false))
+        ds_push_queue_text_lines(mut lines, doc.stats, false)
+    }
+    if doc.has_delta {
+        lines.push(ds_format_scalar_line("delta: ", doc.delta, true))
+        ds_push_queue_text_lines(mut lines, doc.delta, true)
+    }
+    if doc.has_link {
+        let state: str = if doc.link.up { "up" } else { "down" }
+        let autoneg: str = if doc.link.autoneg { "on" } else { "off" }
+        let line = "link: "
+        line.push(state)
+        line.push(", speed=")
+        line.push(eth_link_speed_name(doc.link))
+        line.push(", duplex=")
+        line.push(eth_link_duplex_name(doc.link))
+        line.push(", autoneg=")
+        line.push(autoneg)
+        lines.push(line)
+    }
+    if doc.has_monitor {
+        let verdict: str = if doc.monitor.accepting() {
+            "accepting"
+        } else {
+            "fail-closed"
+        }
+        let line = "health: "
+        line.push(health_name(doc.monitor.health))
+        line.push(" (")
+        line.push(verdict)
+        line.push(")")
+        lines.push(line)
+        for i in 0..doc.monitor.events.len() {
+            let event_line = "  event poll "
+            event_line.push_u64(doc.monitor.events[i].poll)
+            event_line.push(": ")
+            event_line.push(doc.monitor.events[i].event)
+            event_line.push(" (")
+            event_line.push(doc.monitor.events[i].detail)
+            event_line.push(")")
+            lines.push(event_line)
+        }
+    }
+    lines
+}
+
+fn ds_format_step_line(step: DpdkInitStep, index: u64) -> str {
+    let line = "  "
+    line.push_u64(index)
+    line.push(". ")
+    line.push(step.function)
+    line.push("(")
+    for j in 0..step.arguments.len() {
+        if j > 0u64 {
+            line.push(", ")
+        }
+        line.push(step.arguments[j].name)
+        line.push("=")
+        line.push_u64(step.arguments[j].value)
+    }
+    line.push(") - ")
+    line.push(step.description)
+    line
+}
+
+fn ds_format_scalar_line(label: str, stats: EthStats, signed: bool) -> str {
+    let line: str = label.clone()
+    let names: Vec<str> = stats_scalar_names()
+    for i in 0..8u64 {
+        if i > 0u64 {
+            line.push(" ")
+        }
+        line.push(names[i])
+        line.push("=")
+        if signed {
+            line.push("+")
+        }
+        line.push_u64(stats_scalar_at(stats, i))
+    }
+    line.push(" errors=")
+    if signed {
+        line.push("+")
+    }
+    line.push_u64(eth_stats_error_total(stats))
+    line.push(" drops=")
+    if signed {
+        line.push("+")
+    }
+    line.push_u64(eth_stats_drop_total(stats))
+    line
+}
+
+fn ds_push_queue_text_lines(
+    mut lines: Vec<str>,
+    stats: EthStats,
+    signed: bool,
+) {
+    let qnames: Vec<str> = stats_queue_names()
+    for index in 0..5u64 {
+        let values: [u64; 16] = stats_queue_at(stats, index)
+        let any: bool = false
+        for i in 0..16u64 {
+            if values[i] > 0u64 {
+                any = true
+            }
+        }
+        if any {
+            let line = "  "
+            line.push(qnames[index])
+            line.push(": ")
+            let first: bool = true
+            for i in 0..16u64 {
+                if values[i] > 0u64 {
+                    if !first {
+                        line.push(", ")
+                    }
+                    first = false
+                    line.push_u64(i)
+                    line.push("=")
+                    if signed {
+                        line.push("+")
+                    }
+                    line.push_u64(values[i])
+                }
+            }
+            lines.push(line)
+        }
+    }
+}
+
+/// Two-space pretty JSON for the document, ending with a newline.
+pub fn render_dpdk_stats_json(doc: DpdkStatsDocument) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n")
+    out.push_str("  \"port_id\": ")
+    out.push_u64(doc.plan.port_id)
+    out.push_str(",\n")
+    out.push_str("  \"plan\": ")
+    ds_push_plan_json(mut out, doc.plan, 2u64)
+    out.push_str(",\n")
+    out.push_str("  \"stats\": ")
+    if doc.has_stats {
+        ds_push_stats_json(mut out, doc.stats, 2u64)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\n")
+    out.push_str("  \"stats_previous\": ")
+    if doc.has_previous {
+        ds_push_stats_json(mut out, doc.previous_stats, 2u64)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\n")
+    out.push_str("  \"stats_delta\": ")
+    if doc.has_delta {
+        ds_push_stats_json(mut out, doc.delta, 2u64)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\n")
+    out.push_str("  \"link\": ")
+    if doc.has_link {
+        ds_push_link_json(mut out, doc.link, 2u64)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\n")
+    out.push_str("  \"monitor\": ")
+    if doc.has_monitor {
+        ds_push_monitor_json(mut out, doc.monitor, 2u64)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str("\n}\n")
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}
+
+fn ds_push_bool(mut out: std.bytes.Bytes, value: bool) {
+    if value {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+}
+
+fn ds_push_u64_option(mut out: std.bytes.Bytes, value: Option<u64>) {
+    if value is .Some(v) {
+        out.push_u64(v)
+    } else {
+        out.push_str("null")
+    }
+}
+
+fn ds_push_str_option(mut out: std.bytes.Bytes, value: Option<str>) {
+    if value is .Some(v) {
+        push_json_string(mut out, v)
+    } else {
+        out.push_str("null")
+    }
+}
+
+fn ds_push_queue_json(mut out: std.bytes.Bytes, values: [u64; 16], base: u64) {
+    out.push_str("[\n")
+    for i in 0..16u64 {
+        push_spaces(mut out, base + 2u64)
+        out.push_u64(values[i])
+        if i + 1u64 < 16u64 {
+            out.push_str(",\n")
+        } else {
+            out.push_str("\n")
+        }
+    }
+    push_spaces(mut out, base)
+    out.push_str("]")
+}
+
+fn ds_push_string_list_json(mut out: std.bytes.Bytes, values: Vec<str>, base: u64) {
+    if values.len() == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..values.len() {
+            push_spaces(mut out, base + 2u64)
+            push_json_string(mut out, values[i])
+            if i + 1u64 < values.len() {
+                out.push_str(",\n")
+            } else {
+                out.push_str("\n")
+            }
+        }
+        push_spaces(mut out, base)
+        out.push_str("]")
+    }
+}
+
+fn ds_push_stats_json(mut out: std.bytes.Bytes, stats: EthStats, base: u64) {
+    let pad: u64 = base + 2u64
+    let names: Vec<str> = stats_scalar_names()
+    let qnames: Vec<str> = stats_queue_names()
+    out.push_str("{\n")
+    for i in 0..8u64 {
+        push_spaces(mut out, pad)
+        push_json_string(mut out, names[i])
+        out.push_str(": ")
+        out.push_u64(stats_scalar_at(stats, i))
+        out.push_str(",\n")
+    }
+    for index in 0..5u64 {
+        push_spaces(mut out, pad)
+        push_json_string(mut out, qnames[index])
+        out.push_str(": ")
+        ds_push_queue_json(mut out, stats_queue_at(stats, index), pad)
+        out.push_str(",\n")
+    }
+    push_spaces(mut out, pad)
+    out.push_str("\"error_total\": ")
+    out.push_u64(eth_stats_error_total(stats))
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"drop_total\": ")
+    out.push_u64(eth_stats_drop_total(stats))
+    out.push_str("\n")
+    push_spaces(mut out, base)
+    out.push_str("}")
+}
+
+fn ds_push_link_json(mut out: std.bytes.Bytes, link: EthLink, base: u64) {
+    let pad: u64 = base + 2u64
+    out.push_str("{\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"speed\": ")
+    out.push_u64(link.speed)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"speed_name\": ")
+    push_json_string(mut out, eth_link_speed_name(link))
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"duplex\": ")
+    push_json_string(mut out, eth_link_duplex_name(link))
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"autoneg\": ")
+    ds_push_bool(mut out, link.autoneg)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"up\": ")
+    ds_push_bool(mut out, link.up)
+    out.push_str("\n")
+    push_spaces(mut out, base)
+    out.push_str("}")
+}
+
+fn ds_push_step_json(mut out: std.bytes.Bytes, step: DpdkInitStep, base: u64) {
+    let pad: u64 = base + 2u64
+    let arg_pad: u64 = base + 4u64
+    out.push_str("{\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"function\": ")
+    push_json_string(mut out, step.function)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"arguments\": ")
+    if step.arguments.len() == 0u64 {
+        out.push_str("{}")
+    } else {
+        out.push_str("{\n")
+        for j in 0..step.arguments.len() {
+            push_spaces(mut out, arg_pad)
+            push_json_string(mut out, step.arguments[j].name)
+            out.push_str(": ")
+            out.push_u64(step.arguments[j].value)
+            if j + 1u64 < step.arguments.len() {
+                out.push_str(",\n")
+            } else {
+                out.push_str("\n")
+            }
+        }
+        push_spaces(mut out, pad)
+        out.push_str("}")
+    }
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"description\": ")
+    push_json_string(mut out, step.description)
+    out.push_str("\n")
+    push_spaces(mut out, base)
+    out.push_str("}")
+}
+
+fn ds_push_plan_json(mut out: std.bytes.Bytes, plan: DpdkStatsPlan, base: u64) {
+    let pad: u64 = base + 2u64
+    let abi_pad: u64 = pad + 2u64
+    let steps: Vec<DpdkInitStep> = stats_plan_steps(plan)
+    out.push_str("{\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"port_id\": ")
+    out.push_u64(plan.port_id)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"reset_stats\": ")
+    ds_push_bool(mut out, plan.reset_stats)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"link_nowait\": ")
+    ds_push_bool(mut out, plan.link_nowait)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"abi\": {\n")
+    push_spaces(mut out, abi_pad)
+    out.push_str("\"eth_stats_size\": ")
+    out.push_u64(ETH_STATS_SIZE)
+    out.push_str(",\n")
+    push_spaces(mut out, abi_pad)
+    out.push_str("\"queue_stat_counters\": ")
+    out.push_u64(RTE_ETHDEV_QUEUE_STAT_CNTRS)
+    out.push_str(",\n")
+    push_spaces(mut out, abi_pad)
+    out.push_str("\"scalar_fields\": ")
+    ds_push_string_list_json(mut out, stats_scalar_names(), abi_pad)
+    out.push_str(",\n")
+    push_spaces(mut out, abi_pad)
+    out.push_str("\"queue_fields\": ")
+    ds_push_string_list_json(mut out, stats_queue_names(), abi_pad)
+    out.push_str(",\n")
+    push_spaces(mut out, abi_pad)
+    out.push_str("\"eth_link_size\": ")
+    out.push_u64(ETH_LINK_SIZE)
+    out.push_str("\n")
+    push_spaces(mut out, pad)
+    out.push_str("},\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"steps\": ")
+    if steps.len() == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..steps.len() {
+            push_spaces(mut out, pad + 2u64)
+            ds_push_step_json(mut out, steps[i], pad + 2u64)
+            if i + 1u64 < steps.len() {
+                out.push_str(",\n")
+            } else {
+                out.push_str("\n")
+            }
+        }
+        push_spaces(mut out, pad)
+        out.push_str("]")
+    }
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"summary\": {\n")
+    push_spaces(mut out, abi_pad)
+    out.push_str("\"port_id\": ")
+    out.push_u64(plan.port_id)
+    out.push_str(",\n")
+    push_spaces(mut out, abi_pad)
+    out.push_str("\"steps\": ")
+    out.push_u64(steps.len())
+    out.push_str(",\n")
+    push_spaces(mut out, abi_pad)
+    out.push_str("\"reset_stats\": ")
+    ds_push_bool(mut out, plan.reset_stats)
+    out.push_str(",\n")
+    push_spaces(mut out, abi_pad)
+    out.push_str("\"link_nowait\": ")
+    ds_push_bool(mut out, plan.link_nowait)
+    out.push_str(",\n")
+    push_spaces(mut out, abi_pad)
+    out.push_str("\"stats_bytes\": ")
+    out.push_u64(ETH_STATS_SIZE)
+    out.push_str(",\n")
+    push_spaces(mut out, abi_pad)
+    out.push_str("\"link_bytes\": ")
+    out.push_u64(ETH_LINK_SIZE)
+    out.push_str("\n")
+    push_spaces(mut out, pad)
+    out.push_str("}\n")
+    push_spaces(mut out, base)
+    out.push_str("}")
+}
+
+fn ds_push_monitor_json(mut out: std.bytes.Bytes, monitor: PortHealthMonitor, base: u64) {
+    let pad: u64 = base + 2u64
+    let event_pad: u64 = pad + 2u64
+    let event_field_pad: u64 = event_pad + 2u64
+    out.push_str("{\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"port_id\": ")
+    out.push_u64(monitor.port_id)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"expected_speed\": ")
+    ds_push_u64_option(mut out, monitor.expected_speed)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"expected_speed_name\": ")
+    if monitor.expected_speed is .Some(speed) {
+        ds_push_str_option(mut out, link_speed_name(speed))
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"require_full_duplex\": ")
+    ds_push_bool(mut out, monitor.require_full_duplex)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"polls\": ")
+    out.push_u64(monitor.polls)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"health\": ")
+    push_json_string(mut out, health_name(monitor.health))
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"accepting\": ")
+    ds_push_bool(mut out, monitor.accepting())
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"link_up_polls\": ")
+    out.push_u64(monitor.link_up_polls)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"link_down_polls\": ")
+    out.push_u64(monitor.link_down_polls)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"degraded_polls\": ")
+    out.push_u64(monitor.degraded_polls)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"up_transitions\": ")
+    out.push_u64(monitor.up_transitions)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"down_transitions\": ")
+    out.push_u64(monitor.down_transitions)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"speed_changes\": ")
+    out.push_u64(monitor.speed_changes)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"duplex_changes\": ")
+    out.push_u64(monitor.duplex_changes)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"autoneg_changes\": ")
+    out.push_u64(monitor.autoneg_changes)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"stats_resets\": ")
+    out.push_u64(monitor.stats_resets)
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"link\": ")
+    if monitor.has_link {
+        ds_push_link_json(mut out, monitor.link, pad)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"stats_delta\": ")
+    if monitor.has_delta {
+        ds_push_stats_json(mut out, monitor.last_delta, pad)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\n")
+    push_spaces(mut out, pad)
+    out.push_str("\"events\": ")
+    if monitor.events.len() == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..monitor.events.len() {
+            push_spaces(mut out, event_pad)
+            out.push_str("{\n")
+            push_spaces(mut out, event_field_pad)
+            out.push_str("\"poll\": ")
+            out.push_u64(monitor.events[i].poll)
+            out.push_str(",\n")
+            push_spaces(mut out, event_field_pad)
+            out.push_str("\"event\": ")
+            push_json_string(mut out, monitor.events[i].event)
+            out.push_str(",\n")
+            push_spaces(mut out, event_field_pad)
+            out.push_str("\"detail\": ")
+            push_json_string(mut out, monitor.events[i].detail)
+            out.push_str("\n")
+            push_spaces(mut out, event_pad)
+            out.push_str("}")
+            if i + 1u64 < monitor.events.len() {
+                out.push_str(",\n")
+            } else {
+                out.push_str("\n")
+            }
+        }
+        push_spaces(mut out, pad)
+        out.push_str("]")
+    }
+    out.push_str("\n")
+    push_spaces(mut out, base)
+    out.push_str("}")
+}
