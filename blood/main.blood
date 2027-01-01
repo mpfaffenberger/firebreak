@@ -256,7 +256,7 @@ fn sort_reload_specs(mut specs: Vec<ReloadSpec>) {
 
 fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(
-        "usage: firebreak pcap --rules RULES.yaml [--json] [--reload INDEX=FILE]... PCAPFILE\n       firebreak flows [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak nat --nat NAT.yaml [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak stream-scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak rulepack list|show|validate [--packs DIR] [--json] [NAME]\n       firebreak bench-suite --suite SUITE.yaml [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE]\n       firebreak bench --rules RULES.yaml [--repeat N] [--warmup N] [--json] PCAPFILE\n       firebreak live-apply --rules RULES.yaml [--engine cpu] [--batch-size N] [--max-inflight N] [--quarantine-after N] [--reload INDEX=FILE]... [--json] PCAPFILE\n       firebreak dpdk-rss [--port N] [--rss-key HEX | --key-seed TEXT | --random-key] [--rss-hash FLAGS] [--rss-caps FLAGS] [--json]\n       firebreak dpdk-reta [--port N] [--rx-queues N] [--reta-size N] [--entries Q,Q,... | --weights W,W,...] [--json]
+        "usage: firebreak pcap --rules RULES.yaml [--json] [--reload INDEX=FILE]... PCAPFILE\n       firebreak flows [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak nat --nat NAT.yaml [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak stream-scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak rulepack list|show|validate [--packs DIR] [--json] [NAME]\n       firebreak bench-suite --suite SUITE.yaml [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE]\n       firebreak bench --rules RULES.yaml [--repeat N] [--warmup N] [--json] PCAPFILE\n       firebreak live-apply --rules RULES.yaml [--engine cpu] [--batch-size N] [--max-inflight N] [--quarantine-after N] [--reload INDEX=FILE]... [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE\n       firebreak dpdk-rss [--port N] [--rss-key HEX | --key-seed TEXT | --random-key] [--rss-hash FLAGS] [--rss-caps FLAGS] [--json]\n       firebreak dpdk-reta [--port N] [--rx-queues N] [--reta-size N] [--entries Q,Q,... | --weights W,W,...] [--json]
        firebreak dpdk-plan [--lcores L] [--channels N] [--socket-mem MB] [--prefix P] [--iova-mode pa|va] [--hugepage-dir DIR] [--allow-device BDF]... [--block-device BDF]... [--vdev DEV]... [--no-huge] [--log-level LVL]
                             [--mempool-name NAME] [--mbufs N] [--mbuf-cache N] [--data-room N] [--mbuf-priv N] [--mempool-socket ID] [--port N] [--mtu N] [--promiscuous]
                             [--rx-queues N] [--tx-queues N] [--rx-desc N] [--tx-desc N] [--rx-offloads FLAGS] [--tx-offloads FLAGS] [--rss] [--rss-hash FLAGS] [--rss-key HEX] [--port-socket ID] [--json]
@@ -3815,7 +3815,7 @@ fn parse_live_positive(raw: str, flag: str) -> u64 fails { CliError } {
 
 /// CPU fail-closed live path: feed pcap frames through the bounded live path
 /// in batches and print decisions plus metrics, or a `--json` document.
-fn run_live_apply(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+fn run_live_apply(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { CliError } {
     let rules_path: Option<str> = .None
     let pcap_path: Option<str> = .None
     let specs: Vec<ReloadSpec> = []
@@ -3823,6 +3823,9 @@ fn run_live_apply(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fail
     let batch_size: u64 = 256u64
     let max_inflight: u64 = 4u64
     let quarantine_after: Option<u64> = .None
+    let prometheus_path: Option<str> = .None
+    let dashboard_path: Option<str> = .None
+    let otlp_path: Option<str> = .None
     let i: u64 = 1u64
     while i < args.len() {
         let arg: str = args[i]
@@ -3922,6 +3925,42 @@ fn run_live_apply(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fail
             let spec: ReloadSpec = parse_reload_spec(value)?
             specs.push(spec)
             i += 2u64
+        } else if arg == "--prometheus" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            let prom_value: str = args[i + 1u64]
+            if prom_value.len() > 1u64 && prom_value.byte(0) == '-' {
+                usage()
+                return 2u8
+            }
+            prometheus_path = .Some(prom_value.clone())
+            i += 2u64
+        } else if arg == "--dashboard" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            let dash_value: str = args[i + 1u64]
+            if dash_value.len() > 1u64 && dash_value.byte(0) == '-' {
+                usage()
+                return 2u8
+            }
+            dashboard_path = .Some(dash_value.clone())
+            i += 2u64
+        } else if arg == "--otlp-file" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            let otlp_value: str = args[i + 1u64]
+            if otlp_value.len() > 1u64 && otlp_value.byte(0) == '-' {
+                usage()
+                return 2u8
+            }
+            otlp_path = .Some(otlp_value.clone())
+            i += 2u64
         } else if arg == "--json" {
             want_json = true
             i += 1u64
@@ -4011,6 +4050,54 @@ fn run_live_apply(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fail
         batch_size,
         move reloads,
     )
+    if prometheus_path is .Some(prom_file) {
+        if prom_file.len() > 0u64 {
+            let samples: Vec<Metric> = live_path_metrics(path, LIVE_ENGINE, .None)
+            let metrics: str = render_prometheus(samples)
+            std.sys.write_text(prom_file, metrics) catch {
+                std.sys.IoError { .. } => fail CliError {
+                    msg: "cannot write metrics file ${prom_file}",
+                    code: 1u8,
+                },
+            }
+        }
+    }
+    if dashboard_path is .Some(dash_file) {
+        if dash_file.len() > 0u64 {
+            let samples: Vec<Metric> = live_path_metrics(path, LIVE_ENGINE, .None)
+            let now_ns: i64 = std.time.wall_ns()
+            let stamp: std.time.Timestamp = std.time.Timestamp { ns: now_ns }
+            let generated_at: str = std.time.format_civil(
+                std.time.utc(stamp),
+                "%Y-%m-%d %H:%M:%S UTC",
+            )
+            let html: str = render_dashboard(
+                samples,
+                "Firebreak live path",
+                .Some(generated_at),
+            )
+            std.sys.write_text(dash_file, html) catch {
+                std.sys.IoError { .. } => fail CliError {
+                    msg: "cannot write dashboard file ${dash_file}",
+                    code: 1u8,
+                },
+            }
+        }
+    }
+    if otlp_path is .Some(otlp_out) {
+        if otlp_out.len() > 0u64 {
+            let samples: Vec<Metric> = live_path_metrics(path, LIVE_ENGINE, .None)
+            let now_ns: i64 = std.time.wall_ns()
+            let body: str = render_otlp_json(samples, now_ns.to_u64())
+            body.push("\n")
+            std.sys.write_text(otlp_out, body) catch {
+                std.sys.IoError { .. } => fail CliError {
+                    msg: "cannot write OTLP file ${otlp_out}",
+                    code: 1u8,
+                },
+            }
+        }
+    }
     let text: str = if want_json {
         render_live_json(path, pcap_file, rules_file, batch_size, decisions)
     } else {

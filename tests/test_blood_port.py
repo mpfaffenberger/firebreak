@@ -3490,6 +3490,260 @@ def test_blood_cli_live_gpu_engine_is_reported_as_out_of_scope(blood_exe):
         "utf-8", errors="replace"
     )
 
+
+LIVE_TELEMETRY_EXPORTS = (
+    ("prom", "--prometheus", ".expected.prom", _normalize_newlines),
+    ("html", "--dashboard", ".expected.html", _normalize_scan_dashboard),
+    ("otlp", "--otlp-file", ".expected.otlp.json", _normalize_scan_otlp),
+)
+
+
+def _live_export_args(
+    case_args, prom_path, dashboard_path, otlp_path, json_output=False
+):
+    pcap = case_args[0]
+    rest = case_args[1:]
+    args = [
+        "live-apply",
+        "--rules",
+        "blood/fixtures/rules.yaml",
+    ]
+    args.extend(rest)
+    args.extend(
+        [
+            "--prometheus",
+            str(prom_path),
+            "--dashboard",
+            str(dashboard_path),
+            "--otlp-file",
+            str(otlp_path),
+        ]
+    )
+    if json_output:
+        args.append("--json")
+    args.append("blood/fixtures/" + pcap)
+    return args
+
+
+def _live_export_paths(tmp_path, label):
+    return {
+        "prom": tmp_path / f"{label}.prom",
+        "html": tmp_path / f"{label}.html",
+        "otlp": tmp_path / f"{label}.otlp.json",
+    }
+
+
+def _live_export_args_for(case_args, paths, json_output=False):
+    return _live_export_args(
+        case_args,
+        paths["prom"],
+        paths["html"],
+        paths["otlp"],
+        json_output=json_output,
+    )
+
+
+@pytest.mark.parametrize(
+    "name,case_args", LIVE_CASES, ids=[case[0] for case in LIVE_CASES]
+)
+def test_blood_cli_live_telemetry_exports_match_python_reference(
+    name, case_args, tmp_path, blood_exe
+):
+    blood_paths = _live_export_paths(tmp_path, "blood")
+    python_paths = _live_export_paths(tmp_path, "python")
+    blood_result = subprocess.run(
+        [str(blood_exe)]
+        + _live_export_args_for(case_args, blood_paths),
+        cwd=ROOT,
+        capture_output=True,
+    )
+    python_result = subprocess.run(
+        [sys.executable, "-m", "firebreak"]
+        + _live_export_args_for(case_args, python_paths),
+        cwd=ROOT,
+        capture_output=True,
+    )
+    assert blood_result.returncode == 0, blood_result.stderr.decode(
+        "utf-8", errors="replace"
+    )
+    assert python_result.returncode == 0, python_result.stderr.decode(
+        "utf-8", errors="replace"
+    )
+    for kind, _flag, suffix, normalizer in LIVE_TELEMETRY_EXPORTS:
+        expected = _normalize_newlines(
+            (FIXTURES / (name + suffix)).read_text(encoding="utf-8")
+        )
+        blood_raw = blood_paths[kind].read_text(encoding="utf-8")
+        python_raw = python_paths[kind].read_text(encoding="utf-8")
+        assert "\r\n" not in blood_raw
+        assert normalizer(blood_raw) == expected
+        assert normalizer(python_raw) == expected
+        assert normalizer(blood_raw) == normalizer(python_raw)
+    assert blood_paths["prom"].read_text(encoding="utf-8").endswith("\n")
+    assert blood_paths["html"].read_text(encoding="utf-8").endswith("</html>\n")
+    assert blood_paths["otlp"].read_text(encoding="utf-8").endswith("}\n")
+    assert _normalize_newlines(blood_result.stdout.decode("utf-8")) == (
+        _normalize_newlines(python_result.stdout.decode("utf-8"))
+    )
+
+
+def test_blood_cli_live_all_exports_with_json_match_python_reference(
+    tmp_path, blood_exe
+):
+    case_args = ["sample-us.pcap"]
+    results = {}
+    paths_by_label = {}
+    for label, prefix in (
+        ("blood", [str(blood_exe)]),
+        ("python", [sys.executable, "-m", "firebreak"]),
+    ):
+        paths = _live_export_paths(tmp_path, label)
+        paths_by_label[label] = paths
+        results[label] = subprocess.run(
+            prefix
+            + _live_export_args_for(case_args, paths, json_output=True),
+            cwd=ROOT,
+            capture_output=True,
+        )
+    for label in ("blood", "python"):
+        assert results[label].returncode == 0, results[label].stderr.decode(
+            "utf-8", errors="replace"
+        )
+        assert _normalize_newlines(results[label].stdout.decode("utf-8")) == (
+            _live_expected("sample-us.live", True)
+        )
+        paths = paths_by_label[label]
+        for kind, _flag, suffix, normalizer in LIVE_TELEMETRY_EXPORTS:
+            expected = _normalize_newlines(
+                (FIXTURES / ("sample-us.live" + suffix)).read_text(
+                    encoding="utf-8"
+                )
+            )
+            assert normalizer(paths[kind].read_text(encoding="utf-8")) == (
+                expected
+            )
+
+
+def test_blood_cli_live_export_errors_match_python(tmp_path, blood_exe):
+    rules = "blood/fixtures/rules.yaml"
+    pcap = "blood/fixtures/sample-us.pcap"
+    missing = str(tmp_path / "missing")
+    cases = [
+        (
+            ["live-apply", "--rules", rules, "--prometheus", missing + "/m.prom", pcap],
+            1,
+            "cannot write metrics file",
+        ),
+        (
+            [
+                "live-apply",
+                "--rules",
+                rules,
+                "--dashboard",
+                missing + "/dash.html",
+                pcap,
+            ],
+            1,
+            "cannot write dashboard file",
+        ),
+        (
+            [
+                "live-apply",
+                "--rules",
+                rules,
+                "--otlp-file",
+                missing + "/otlp.json",
+                pcap,
+            ],
+            1,
+            "cannot write OTLP file",
+        ),
+        (["live-apply", "--rules", rules, "--prometheus"], 2, "usage:"),
+        (
+            [
+                "live-apply",
+                "--rules",
+                rules,
+                "--prometheus",
+                "--json",
+                pcap,
+            ],
+            2,
+            "usage:",
+        ),
+        (["live-apply", "--rules", rules, "--dashboard"], 2, "usage:"),
+        (
+            [
+                "live-apply",
+                "--rules",
+                rules,
+                "--dashboard",
+                "--json",
+                pcap,
+            ],
+            2,
+            "usage:",
+        ),
+        (["live-apply", "--rules", rules, "--otlp-file"], 2, "usage:"),
+        (
+            [
+                "live-apply",
+                "--rules",
+                rules,
+                "--otlp-file",
+                "--json",
+                pcap,
+            ],
+            2,
+            "usage:",
+        ),
+    ]
+    for args, expected_code, fragment in cases:
+        blood_result = subprocess.run(
+            [str(blood_exe)] + args, cwd=ROOT, capture_output=True
+        )
+        python_result = subprocess.run(
+            [sys.executable, "-m", "firebreak"] + args,
+            cwd=ROOT,
+            capture_output=True,
+        )
+        assert blood_result.returncode == expected_code, args
+        assert python_result.returncode == expected_code, args
+        assert blood_result.stdout == b"", args
+        assert python_result.stdout == b"", args
+        assert fragment in blood_result.stderr.decode(
+            "utf-8", errors="replace"
+        ), args
+        assert fragment in python_result.stderr.decode(
+            "utf-8", errors="replace"
+        ), args
+
+
+def test_blood_cli_live_empty_export_paths_are_skipped_like_python(blood_exe):
+    for prefix in ([str(blood_exe)], [sys.executable, "-m", "firebreak"]):
+        result = subprocess.run(
+            prefix
+            + [
+                "live-apply",
+                "--rules",
+                "blood/fixtures/rules.yaml",
+                "--prometheus",
+                "",
+                "--dashboard",
+                "",
+                "--otlp-file",
+                "",
+                "blood/fixtures/sample-us.pcap",
+            ],
+            cwd=ROOT,
+            capture_output=True,
+        )
+        assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+        assert _normalize_newlines(result.stdout.decode("utf-8")) == (
+            _live_expected("sample-us.live", False)
+        )
+
+
 DPDK_RSS_CASES = [
     ([], "dpdk-rss.default"),
     (["--key-seed", "rotate-2026", "--port", "2"], "dpdk-rss.seed"),

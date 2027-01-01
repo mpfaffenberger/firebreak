@@ -1,0 +1,87 @@
+# HELP firebreak_live_batches_total Batches processed by the live path.
+# TYPE firebreak_live_batches_total counter
+firebreak_live_batches_total{engine="cpu-live"} 0
+# HELP firebreak_live_packets_total Frames submitted to the live path.
+# TYPE firebreak_live_packets_total counter
+firebreak_live_packets_total{engine="cpu-live"} 0
+# HELP firebreak_live_passed_total Decisions that passed the frame.
+# TYPE firebreak_live_passed_total counter
+firebreak_live_passed_total{engine="cpu-live"} 0
+# HELP firebreak_live_dropped_total Decisions that dropped the frame, including fail-closed drops.
+# TYPE firebreak_live_dropped_total counter
+firebreak_live_dropped_total{engine="cpu-live"} 0
+# HELP firebreak_live_logged_total Decisions with the log flag set, including fail-closed drops.
+# TYPE firebreak_live_logged_total counter
+firebreak_live_logged_total{engine="cpu-live"} 0
+# HELP firebreak_live_marked_total Decisions with the mark flag set.
+# TYPE firebreak_live_marked_total counter
+firebreak_live_marked_total{engine="cpu-live"} 0
+# HELP firebreak_live_fault_batches_total Batches dropped because the classifier raised.
+# TYPE firebreak_live_fault_batches_total counter
+firebreak_live_fault_batches_total{engine="cpu-live"} 0
+# HELP firebreak_live_fault_packets_total Frames dropped because the classifier raised.
+# TYPE firebreak_live_fault_packets_total counter
+firebreak_live_fault_packets_total{engine="cpu-live"} 0
+# HELP firebreak_live_recovered_batches_total Successful batches processed after the first classifier fault.
+# TYPE firebreak_live_recovered_batches_total counter
+firebreak_live_recovered_batches_total{engine="cpu-live"} 0
+# HELP firebreak_live_consecutive_faults Consecutive classifier faults since the last successful batch.
+# TYPE firebreak_live_consecutive_faults gauge
+firebreak_live_consecutive_faults{engine="cpu-live"} 0
+# HELP firebreak_live_max_consecutive_faults Consecutive classifier faults that trigger quarantine (0 = disabled).
+# TYPE firebreak_live_max_consecutive_faults gauge
+firebreak_live_max_consecutive_faults{engine="cpu-live"} 0
+# HELP firebreak_live_quarantined Whether the live path is latched in fail-closed quarantine (1 = yes, 0 = no).
+# TYPE firebreak_live_quarantined gauge
+firebreak_live_quarantined{engine="cpu-live"} 0
+# HELP firebreak_live_quarantine_events_total Times the live path latched into classifier-fault quarantine.
+# TYPE firebreak_live_quarantine_events_total counter
+firebreak_live_quarantine_events_total{engine="cpu-live"} 0
+# HELP firebreak_live_quarantine_batches_total Batches dropped because the live path was quarantined.
+# TYPE firebreak_live_quarantine_batches_total counter
+firebreak_live_quarantine_batches_total{engine="cpu-live"} 0
+# HELP firebreak_live_quarantine_packets_total Frames dropped because the live path was quarantined.
+# TYPE firebreak_live_quarantine_packets_total counter
+firebreak_live_quarantine_packets_total{engine="cpu-live"} 0
+# HELP firebreak_live_quarantine_resets_total Times the live path quarantine latch was cleared.
+# TYPE firebreak_live_quarantine_resets_total counter
+firebreak_live_quarantine_resets_total{engine="cpu-live"} 0
+# HELP firebreak_live_invalid_action_packets_total Fail-closed drops from unknown or missing verdict actions.
+# TYPE firebreak_live_invalid_action_packets_total counter
+firebreak_live_invalid_action_packets_total{engine="cpu-live"} 0
+# HELP firebreak_live_unparsed_frames_total Fail-closed drops from frames that did not parse as IPv4.
+# TYPE firebreak_live_unparsed_frames_total counter
+firebreak_live_unparsed_frames_total{engine="cpu-live"} 0
+# HELP firebreak_live_missing_verdict_packets_total Fail-closed drops from frames with no verdict.
+# TYPE firebreak_live_missing_verdict_packets_total counter
+firebreak_live_missing_verdict_packets_total{engine="cpu-live"} 0
+# HELP firebreak_live_mismatched_verdict_packets_total Fail-closed drops from verdicts whose index did not match the frame.
+# TYPE firebreak_live_mismatched_verdict_packets_total counter
+firebreak_live_mismatched_verdict_packets_total{engine="cpu-live"} 0
+# HELP firebreak_live_extra_verdicts_total Verdicts beyond the frame count (counted and ignored).
+# TYPE firebreak_live_extra_verdicts_total counter
+firebreak_live_extra_verdicts_total{engine="cpu-live"} 0
+# HELP firebreak_live_backpressure_events_total Submit calls rejected because the queue was full.
+# TYPE firebreak_live_backpressure_events_total counter
+firebreak_live_backpressure_events_total{engine="cpu-live"} 0
+# HELP firebreak_live_pending_batches Batches currently queued in the live path.
+# TYPE firebreak_live_pending_batches gauge
+firebreak_live_pending_batches{engine="cpu-live"} 0
+# HELP firebreak_live_max_inflight_batches Maximum queued batches before backpressure.
+# TYPE firebreak_live_max_inflight_batches gauge
+firebreak_live_max_inflight_batches{engine="cpu-live"} 4
+# HELP firebreak_live_policy_generation Active rule policy generation (0 = not reported).
+# TYPE firebreak_live_policy_generation gauge
+firebreak_live_policy_generation{engine="cpu-live"} 1
+# HELP firebreak_live_policy_reloads_total Rule policy activations performed through the live path.
+# TYPE firebreak_live_policy_reloads_total counter
+firebreak_live_policy_reloads_total{engine="cpu-live"} 0
+# HELP firebreak_live_policy_rollbacks_total Rule policy rollbacks to the previous generation.
+# TYPE firebreak_live_policy_rollbacks_total counter
+firebreak_live_policy_rollbacks_total{engine="cpu-live"} 0
+# HELP firebreak_live_staged_policy Whether a staged rule policy is waiting for activation (1 = yes, 0 = no).
+# TYPE firebreak_live_staged_policy gauge
+firebreak_live_staged_policy{engine="cpu-live"} 0
+# HELP firebreak_build_info Firebreak build information.
+# TYPE firebreak_build_info gauge
+firebreak_build_info{version="0.1.0"} 1

@@ -370,8 +370,11 @@ follow-ups.
       `BPF_MAP_CREATE`/`BPF_PROG_LOAD`/`BPF_LINK_CREATE` syscall preview,
       text/`--json` output) with Python differential fixtures and
       in-memory Blood tests.
-- [ ] Live-path telemetry exports (`--prometheus`/`--dashboard`/`--otlp-file`/
-      `--serve`), `ingest` ingress ring, executor models and the GPU batch path.
+- [x] `live-apply` Prometheus/dashboard/OTLP telemetry exports in
+      `blood/telemetry.blood` (`live_path_metrics`) and `blood/main.blood` with
+      Python-oracle parity fixtures and in-memory Blood tests.
+- [ ] `live-apply --serve` / `--otlp-endpoint` exporters,
+      `ingest` ingress ring, executor models and the GPU batch path.
 
 ## First three tasks
 
