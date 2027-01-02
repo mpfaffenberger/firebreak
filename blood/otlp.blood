@@ -1,0 +1,780 @@
+namespace firebreak
+
+pub const OTLP_CONTENT_TYPE: str = "application/json"
+pub const OTLP_DEFAULT_TIMEOUT_MS: u64 = 10000u64
+const OTLP_ERROR_BODY_LIMIT: u64 = 200u64
+const OTLP_READ_CHUNK: u64 = 65536u64
+const OTLP_MAX_RESPONSE_BYTES: u64 = 67108864u64
+
+/// Failure carried by the OTLP exporter helpers. Validation messages match the
+/// Python `ValueError` / `ArgumentTypeError` text; export messages match
+/// `OtlpExportError`.
+pub struct OtlpError {
+    pub msg: str
+}
+
+/// One extra request header (`--otlp-header NAME=VALUE`).
+pub struct OtlpHeader {
+    pub name: str
+    pub value: str
+}
+
+/// A validated OTLP/HTTP endpoint split into connect and request parts.
+pub struct OtlpEndpoint {
+    pub url: str
+    pub scheme: str
+    pub host: str
+    pub port: Option<u16>
+    pub host_header: str
+    pub target: str
+    pub https: bool
+}
+
+@derive(Copy)
+pub struct OtlpExportResult {
+    pub samples: u64
+    pub status: u16
+}
+
+@derive(Copy)
+struct OtlpParsedHead {
+    status: u16
+    chunked: bool
+    content_length: Option<u64>
+}
+
+struct OtlpCompleteResult {
+    done: bool
+    malformed: bool
+    body: std.bytes.Bytes
+}
+
+struct OtlpChunkedResult {
+    complete: bool
+    malformed: bool
+    body: std.bytes.Bytes
+}
+
+fn otlp_has_crlf(s: str) -> bool {
+    let n: u64 = s.len()
+    for i in 0..n {
+        let c: u8 = s.byte(i)
+        if c == 13u8 || c == 10u8 {
+            return true
+        }
+    }
+    false
+}
+
+fn otlp_find_byte(text: str, target: u8) -> Option<u64> {
+    let n: u64 = text.len()
+    for i in 0..n {
+        if text.byte(i) == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn otlp_find_byte_from(text: str, from: u64, target: u8) -> Option<u64> {
+    let n: u64 = text.len()
+    let i: u64 = from
+    while i < n {
+        if text.byte(i) == target {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn otlp_rfind_byte(text: str, target: u8) -> Option<u64> {
+    let n: u64 = text.len()
+    let i: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        if text.byte(i) == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Lowercased URL scheme, or "" when the text has no valid `scheme:` prefix
+/// (mirrors `urllib.parse.urlsplit` scheme detection).
+fn otlp_url_scheme(text: str) -> str {
+    let n: u64 = text.len()
+    if n == 0u64 {
+        return ""
+    }
+    if !std.text.is_ascii_alpha(text.byte(0u64)) {
+        return ""
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = text.byte(i)
+        if c == 58u8 {
+            return std.text.ascii_lower_str(text[0u64..i].clone())
+        }
+        if c == 47u8 || c == 63u8 || c == 35u8 {
+            return ""
+        }
+        if !(std.text.is_ascii_alnum(c) || c == 43u8 || c == 45u8 || c == 46u8) {
+            return ""
+        }
+        i += 1u64
+    }
+    ""
+}
+
+/// Split and validate an endpoint like `validate_otlp_endpoint` + `urlsplit`:
+/// trims, requires an absolute `http`/`https` URL with a non-empty host.
+pub fn otlp_endpoint_parts(endpoint: str) -> OtlpEndpoint fails { OtlpError } {
+    let text: str = std.text.trim(endpoint)
+    if text.len() == 0u64 {
+        fail OtlpError { msg: "OTLP endpoint must not be empty" }
+    }
+    let scheme: str = otlp_url_scheme(text)
+    if scheme != "http" && scheme != "https" {
+        fail OtlpError {
+            msg: "OTLP endpoint must use http:// or https://, got ${serve_repr(endpoint)}",
+        }
+    }
+    let n: u64 = text.len()
+    let pos: u64 = scheme.len() + 1u64
+    if pos + 1u64 >= n || text.byte(pos) != 47u8 || text.byte(pos + 1u64) != 47u8 {
+        fail OtlpError {
+            msg: "OTLP endpoint must include a host, got ${serve_repr(endpoint)}",
+        }
+    }
+    let netloc_start: u64 = pos + 2u64
+    let scan: u64 = netloc_start
+    while scan < n {
+        let c: u8 = text.byte(scan)
+        if c == 47u8 || c == 63u8 || c == 35u8 {
+            break
+        }
+        scan += 1u64
+    }
+    let netloc: str = text[netloc_start..scan].clone()
+    let hostinfo_start: u64 = match otlp_rfind_byte(netloc, 64u8) {
+        .Some(at) => at + 1u64,
+        .None => 0u64,
+    }
+    let hostinfo: str = netloc[hostinfo_start..netloc.len()].clone()
+    let host_raw: str = ""
+    let port_text: str = ""
+    let explicit_port: bool = false
+    if hostinfo.len() > 0u64 && hostinfo.byte(0u64) == 91u8 {
+        let close: Option<u64> = otlp_find_byte(hostinfo, 93u8)
+        let .Some(close_at) = close else {
+            fail OtlpError { msg: "Invalid IPv6 URL" }
+        }
+        host_raw = hostinfo[1u64..close_at].clone()
+        let rest_start: u64 = close_at + 1u64
+        if rest_start < hostinfo.len() {
+            if hostinfo.byte(rest_start) != 58u8 {
+                fail OtlpError { msg: "Invalid IPv6 URL" }
+            }
+            port_text = hostinfo[rest_start + 1u64..hostinfo.len()].clone()
+            explicit_port = true
+        }
+    } else {
+        let colon: Option<u64> = otlp_find_byte(hostinfo, 58u8)
+        if colon is .Some(colon_at) {
+            host_raw = hostinfo[0u64..colon_at].clone()
+            port_text = hostinfo[colon_at + 1u64..hostinfo.len()].clone()
+            explicit_port = true
+        } else {
+            host_raw = hostinfo.clone()
+        }
+    }
+    let host: str = std.text.ascii_lower_str(host_raw)
+    if host.len() == 0u64 {
+        fail OtlpError {
+            msg: "OTLP endpoint must include a host, got ${serve_repr(endpoint)}",
+        }
+    }
+    let is_https: bool = scheme == "https"
+    let default_port: u16 = if is_https { 443u16 } else { 80u16 }
+    let port: Option<u16> = .None
+    if explicit_port && port_text.len() > 0u64 {
+        let parsed: Option<u16> = try {
+            .Some(std.num.parse_u16(port_text)?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        if parsed is .Some(p) {
+            port = .Some(p)
+        } else {
+            port = .None
+        }
+    } else {
+        port = .Some(default_port)
+    }
+    let target_end: u64 = scan
+    let frag: Option<u64> = otlp_find_byte_from(text, target_end, 35u8)
+    let target_stop: u64 = match frag {
+        .Some(f) => f,
+        .None => n,
+    }
+    let raw_target: str = text[target_end..target_stop].clone()
+    let target: str = if raw_target.len() == 0u64 {
+        "/"
+    } else if raw_target.byte(0u64) == 63u8 {
+        "/${raw_target}"
+    } else {
+        raw_target
+    }
+    OtlpEndpoint {
+        url: text,
+        scheme: scheme,
+        host: host,
+        port: port,
+        host_header: hostinfo,
+        target: target,
+        https: is_https,
+    }
+}
+
+/// `validate_otlp_endpoint`: valid `http`/`https` URL with a host, returned
+/// trimmed.
+pub fn validate_otlp_endpoint(endpoint: str) -> str fails { OtlpError } {
+    let parts: OtlpEndpoint = otlp_endpoint_parts(endpoint)?
+    parts.url
+}
+
+/// `firebreak.cli._header_spec`: split on the first `=`, trim both sides,
+/// reject empty or single-line violations.
+pub fn parse_otlp_header(spec: str) -> OtlpHeader fails { OtlpError } {
+    let eq: Option<u64> = try {
+        .Some(std.text.find(spec, "=")?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    let .Some(at) = eq else {
+        fail OtlpError { msg: "expected NAME=VALUE, got ${serve_repr(spec)}" }
+    }
+    let name: str = std.text.trim(spec[0u64..at].clone())
+    let value: str = std.text.trim(spec[at + 1u64..spec.len()].clone())
+    if name.len() == 0u64 || value.len() == 0u64 {
+        fail OtlpError { msg: "expected NAME=VALUE, got ${serve_repr(spec)}" }
+    }
+    if otlp_has_crlf(name) || otlp_has_crlf(value) {
+        fail OtlpError {
+            msg: "header name and value must be single-line, got ${serve_repr(spec)}",
+        }
+    }
+    OtlpHeader { name: name, value: value }
+}
+
+/// Request headers: `Content-Type: application/json` first, then the extra
+/// headers in insertion order (duplicates update in place, custom
+/// `Content-Type` values are dropped) like the Python `OtlpHttpExporter`.
+pub fn otlp_request_headers(extra: Vec<OtlpHeader>) -> Vec<OtlpHeader> fails { OtlpError } {
+    let out: Vec<OtlpHeader> = []
+    out.push(OtlpHeader {
+        name: "Content-Type",
+        value: OTLP_CONTENT_TYPE,
+    })
+    let count: u64 = extra.len()
+    for i in 0..count {
+        let h: OtlpHeader = extra[i]
+        let name: str = std.text.trim(h.name)
+        if name.len() == 0u64 {
+            fail OtlpError { msg: "header names must be non-empty strings" }
+        }
+        if otlp_has_crlf(h.name) || otlp_has_crlf(h.value) {
+            fail OtlpError { msg: "header names and values must be single-line" }
+        }
+        if std.text.ascii_lower_str(h.name) == "content-type" {
+            continue
+        }
+        let found: Option<u64> = .None
+        for j in 1u64..out.len() {
+            if out[j].name == h.name {
+                found = .Some(j)
+            }
+        }
+        if found is .Some(j) {
+            out[j].value = h.value.clone()
+        } else {
+            out.push(OtlpHeader { name: h.name.clone(), value: h.value.clone() })
+        }
+    }
+    out
+}
+
+/// Request head (request line + headers + blank line) for one OTLP POST.
+pub fn otlp_build_request(endpoint: OtlpEndpoint, headers: Vec<OtlpHeader>, body: str) -> str {
+    let head: str = "POST "
+    head.push(endpoint.target)
+    head.push(" HTTP/1.1\r\nAccept-Encoding: identity\r\nContent-Length: ")
+    head.push_u64(body.len())
+    head.push("\r\nHost: ")
+    head.push(endpoint.host_header)
+    head.push("\r\n")
+    let count: u64 = headers.len()
+    for i in 0..count {
+        head.push(headers[i].name)
+        head.push(": ")
+        head.push(headers[i].value)
+        head.push("\r\n")
+    }
+    head.push("Connection: close\r\n\r\n")
+    head
+}
+
+fn otlp_find_seq(buf: std.bytes.Bytes, from: u64, needle: str) -> Option<u64> {
+    let n: u64 = buf.len()
+    let m: u64 = needle.len()
+    if m == 0u64 || m > n {
+        return .None
+    }
+    if from + m > n {
+        return .None
+    }
+    let limit: u64 = n - m
+    let i: u64 = from
+    while i <= limit {
+        let ok: bool = true
+        let j: u64 = 0u64
+        while j < m {
+            if buf.byte(i + j) != needle.byte(j) {
+                ok = false
+                break
+            }
+            j += 1u64
+        }
+        if ok {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn otlp_parse_status_line(line: str) -> Option<u16> {
+    let parts: Vec<str> = std.text.split_whitespace(line)
+    if parts.len() < 2u64 {
+        return .None
+    }
+    if !parts[0u64].starts_with("HTTP/") {
+        return .None
+    }
+    let code: Option<u64> = try {
+        .Some(std.text.parse_u64(parts[1u64])?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    let .Some(raw) = code else {
+        return .None
+    }
+    if raw < 100u64 || raw > 999u64 {
+        return .None
+    }
+    .Some(raw.to_u16())
+}
+
+fn otlp_parse_head(head: str) -> OtlpParsedHead fails { OtlpError } {
+    let lines: Vec<str> = std.text.split(head, "\n")
+    if lines.len() == 0u64 {
+        fail OtlpError { msg: "malformed HTTP response" }
+    }
+    let status_line: str = std.text.trim_end(lines[0u64])
+    let status: Option<u16> = otlp_parse_status_line(status_line)
+    let some_status: u16 = match status {
+        .Some(code) => code,
+        .None => fail OtlpError { msg: "malformed HTTP status line" },
+    }
+    let chunked: bool = false
+    let content_length: Option<u64> = .None
+    for i in 1u64..lines.len() {
+        let line: str = std.text.trim_end(lines[i])
+        if line.len() == 0u64 {
+            continue
+        }
+        let colon: Option<u64> = otlp_find_byte(line, 58u8)
+        let .Some(at) = colon else {
+            continue
+        }
+        let name: str = std.text.ascii_lower_str(std.text.trim(line[0u64..at].clone()))
+        let value: str = std.text.trim(line[at + 1u64..line.len()].clone())
+        if name == "transfer-encoding" {
+            if std.text.ascii_lower_str(value).contains("chunked") {
+                chunked = true
+            }
+        } else if name == "content-length" {
+            let parsed: Option<u64> = try {
+                .Some(std.text.parse_u64(value)?)
+            } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            let .Some(n) = parsed else {
+                fail OtlpError { msg: "malformed Content-Length header" }
+            }
+            content_length = .Some(n)
+        }
+    }
+    OtlpParsedHead {
+        status: some_status,
+        chunked: chunked,
+        content_length: content_length,
+    }
+}
+
+fn otlp_parse_hex_u64(text: str) -> Option<u64> {
+    if text.len() == 0u64 || text.len() > 16u64 {
+        return .None
+    }
+    let v: u64 = 0u64
+    for i in 0..text.len() {
+        let c: u8 = text.byte(i)
+        let d: u64 = if c >= 48u8 && c <= 57u8 {
+            (c - 48u8).to_u64()
+        } else if c >= 97u8 && c <= 102u8 {
+            (c - 87u8).to_u64()
+        } else if c >= 65u8 && c <= 70u8 {
+            (c - 55u8).to_u64()
+        } else {
+            return .None
+        }
+        v = v * 16u64 + d
+    }
+    .Some(v)
+}
+
+fn otlp_decode_chunked(data: std.bytes.Bytes, from: u64) -> OtlpChunkedResult {
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let pos: u64 = from
+    let n: u64 = data.len()
+    while true {
+        let line_end: Option<u64> = otlp_find_seq(data, pos, "\r\n")
+        let .Some(le) = line_end else {
+            return OtlpChunkedResult { complete: false, malformed: false, body: body }
+        }
+        let line: str = std.text.from_utf8_lossy(std.bytes.Bytes.view_range(data, pos, le))
+        let semi: Option<u64> = otlp_find_byte(line, 59u8)
+        let size_text: str = match semi {
+            .Some(at) => std.text.trim(line[0u64..at].clone()),
+            .None => std.text.trim(line),
+        }
+        let size_opt: Option<u64> = otlp_parse_hex_u64(size_text)
+        let .Some(size) = size_opt else {
+            return OtlpChunkedResult { complete: false, malformed: true, body: body }
+        }
+        let next: u64 = le + 2u64
+        if size == 0u64 {
+            let tpos: u64 = next
+            while true {
+                let tend_opt: Option<u64> = otlp_find_seq(data, tpos, "\r\n")
+                let .Some(tend) = tend_opt else {
+                    return OtlpChunkedResult { complete: false, malformed: false, body: body }
+                }
+                if tend == tpos {
+                    return OtlpChunkedResult { complete: true, malformed: false, body: body }
+                }
+                tpos = tend + 2u64
+            }
+        }
+        if next + size + 2u64 > n {
+            return OtlpChunkedResult { complete: false, malformed: false, body: body }
+        }
+        if data.byte(next + size) != 13u8 || data.byte(next + size + 1u64) != 10u8 {
+            return OtlpChunkedResult { complete: false, malformed: true, body: body }
+        }
+        if size > 0u64 {
+            body.push_bytes(std.bytes.Bytes.view_range(data, next, next + size))
+        }
+        pos = next + size + 2u64
+    }
+    OtlpChunkedResult { complete: false, malformed: false, body: body }
+}
+
+fn otlp_complete(rx: std.bytes.Bytes, body_start: u64, head: OtlpParsedHead, eof: bool) -> OtlpCompleteResult {
+    if head.chunked {
+        let res: OtlpChunkedResult = otlp_decode_chunked(rx, body_start)
+        return OtlpCompleteResult {
+            done: res.complete || res.malformed,
+            malformed: res.malformed,
+            body: res.body,
+        }
+    }
+    if head.content_length is .Some(want) {
+        let have: u64 = rx.len() - body_start
+        if have >= want {
+            let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(want)
+            if want > 0u64 {
+                body.push_bytes(std.bytes.Bytes.view_range(rx, body_start, body_start + want))
+            }
+            return OtlpCompleteResult { done: true, malformed: false, body: body }
+        }
+        return OtlpCompleteResult {
+            done: false,
+            malformed: false,
+            body: std.bytes.Bytes.new(),
+        }
+    }
+    if eof {
+        let have: u64 = rx.len() - body_start
+        let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(have)
+        if have > 0u64 {
+            body.push_bytes(std.bytes.Bytes.view_range(rx, body_start, rx.len()))
+        }
+        return OtlpCompleteResult { done: true, malformed: false, body: body }
+    }
+    OtlpCompleteResult {
+        done: false,
+        malformed: false,
+        body: std.bytes.Bytes.new(),
+    }
+}
+
+fn otlp_truncate_chars(text: str, max_chars: u64) -> str {
+    let n: u64 = text.len()
+    let chars: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if chars >= max_chars {
+            return text[0u64..i].clone()
+        }
+        let c: u8 = text.byte(i)
+        let step: u64 = if c < 128u8 {
+            1u64
+        } else if c < 224u8 {
+            2u64
+        } else if c < 240u8 {
+            3u64
+        } else {
+            4u64
+        }
+        i += step
+        chars += 1u64
+    }
+    text.clone()
+}
+
+/// `OtlpExportError` detail for a non-2xx response: decoded, trimmed body
+/// clipped to 200 characters.
+fn otlp_error_detail(body: std.bytes.Bytes) -> str {
+    if body.len() == 0u64 {
+        return ""
+    }
+    let text: str = std.text.trim(std.text.from_utf8_lossy(std.bytes.Bytes.view_of(body)))
+    if text.len() == 0u64 {
+        return ""
+    }
+    let clipped: str = otlp_truncate_chars(text, OTLP_ERROR_BODY_LIMIT)
+    ": ${clipped}"
+}
+
+fn otlp_resolve(host: str, port: u16, url: str) -> std.sys.SocketAddr fails { OtlpError } {
+    let parsed: Option<std.sys.SocketAddr> = try {
+        .Some(std.sys.SocketAddr.parse_ip(host, port)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    if parsed is .Some(addr) {
+        return addr
+    }
+    if host == "localhost" {
+        return std.sys.SocketAddr.localhost(port)
+    }
+    let hosts: Vec<str> = []
+    hosts.push(host.clone())
+    let list: Vec<std.sys.SocketAddr> = try {
+        std.sys.SocketAddr.from_dns(hosts, port)?
+    } catch {
+        std.Malformed { .. } => [],
+    }
+    for i in 0..list.len() {
+        if list[i].is_v4() {
+            return list[i]
+        }
+    }
+    if list.len() > 0u64 {
+        return list[0u64]
+    }
+    fail OtlpError { msg: "OTLP export to ${url} failed: cannot resolve host ${host}" }
+}
+
+pub struct OtlpPrepared {
+    pub endpoint: OtlpEndpoint
+    pub headers: Vec<OtlpHeader>
+}
+
+/// Validation shared by `otlp_export`: endpoint parts, request headers, the
+/// https guard and the port check. Pure, so it can be tested without a
+/// network layer.
+pub fn otlp_prepare(url: str, extra_headers: Vec<OtlpHeader>) -> OtlpPrepared fails { OtlpError } {
+    let parts: OtlpEndpoint = otlp_endpoint_parts(url)?
+    let headers: Vec<OtlpHeader> = otlp_request_headers(extra_headers)?
+    if parts.https {
+        fail OtlpError {
+            msg: "OTLP export to ${parts.url} failed: https endpoints are not supported in the Blood port",
+        }
+    }
+    if parts.port is .None {
+        fail OtlpError {
+            msg: "OTLP export to ${parts.url} failed: invalid port in endpoint",
+        }
+    }
+    OtlpPrepared { endpoint: parts, headers: headers }
+}
+
+/// POST an OTLP/HTTP JSON body to `url` and return the sample count with the
+/// HTTP status. Non-2xx responses and transport failures fail with the
+/// Python `OtlpExportError` message.
+pub fn otlp_export(
+    samples: u64,
+    url: str,
+    body: str,
+    extra_headers: Vec<OtlpHeader>,
+    timeout_ms: u64,
+) -> OtlpExportResult needs { std.sys.Net, std.sys.Clock } fails { OtlpError } {
+    let prepared: OtlpPrepared = otlp_prepare(url, extra_headers)?
+    let parts: OtlpEndpoint = prepared.endpoint
+    let headers: Vec<OtlpHeader> = prepared.headers
+    let .Some(port) = parts.port else {
+        fail OtlpError { msg: "OTLP export to ${parts.url} failed: invalid port in endpoint" }
+    }
+    let addr: std.sys.SocketAddr = otlp_resolve(parts.host, port, parts.url)?
+    let timeout_ns: i64 = (timeout_ms * 1000000u64).to_i64()
+    let ts: std.os.Timespec = std.os.Timespec {
+        sec: (timeout_ms / 1000u64).to_i64(),
+        nsec: ((timeout_ms % 1000u64) * 1000000u64).to_i64(),
+    }
+    let fd: std.os.Fd = std.sys.Net.connect(addr, .Some(ts)) catch {
+        std.sys.IoError { kind, path: _ } => fail OtlpError {
+            msg: "OTLP export to ${parts.url} failed: ${kind.message()}",
+        },
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let head: str = otlp_build_request(parts, headers, body)
+    let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(head.len() + body.len())
+    tx.push_str(head)
+    tx.push_str(body)
+    let total: u64 = tx.len()
+    let sent: u64 = 0u64
+    let send_deadline: i64 = std.time.wall_ns() + timeout_ns
+    while sent < total {
+        let chunk: Option<u64> = try {
+            .Some(std.sys.Net.send_from(fd, tx, sent)?)
+        } catch {
+            std.sys.IoError { kind, path: _ } => {
+                if kind == .WouldBlock {
+                    .None
+                } else {
+                    fail OtlpError {
+                        msg: "OTLP export to ${parts.url} failed: send failed: ${kind.message()}",
+                    }
+                }
+            },
+        }
+        if chunk is .Some(n) {
+            sent += n
+        } else {
+            if std.time.wall_ns() >= send_deadline {
+                fail OtlpError {
+                    msg: "OTLP export to ${parts.url} failed: timed out sending request",
+                }
+            }
+            std.sys.Clock.sleep(std.time.nanos(1000000u64))
+        }
+    }
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let eof: bool = false
+    let parsed: Option<OtlpParsedHead> = .None
+    let body_start: u64 = 0u64
+    let last: i64 = std.time.wall_ns()
+    while true {
+        if parsed is .Some(h) {
+            let res: OtlpCompleteResult = otlp_complete(rx, body_start, h, eof)
+            if res.malformed {
+                fail OtlpError {
+                    msg: "OTLP export to ${parts.url} failed: malformed chunked response body",
+                }
+            }
+            if res.done {
+                if h.status < 200u16 || h.status >= 300u16 {
+                    let detail: str = otlp_error_detail(res.body)
+                    fail OtlpError {
+                        msg: "OTLP endpoint ${parts.url} returned HTTP ${h.status}${detail}",
+                    }
+                }
+                return OtlpExportResult { samples: samples, status: h.status }
+            }
+        }
+        if eof {
+            fail OtlpError {
+                msg: "OTLP export to ${parts.url} failed: connection closed before the HTTP response completed",
+            }
+        }
+        if rx.len() > OTLP_MAX_RESPONSE_BYTES {
+            fail OtlpError { msg: "OTLP export to ${parts.url} failed: response too large" }
+        }
+        let chunk: Option<u64> = try {
+            .Some(std.sys.Net.recv_upto(fd, mut rx, OTLP_READ_CHUNK)?)
+        } catch {
+            std.sys.IoError { kind, path: _ } => {
+                if kind == .WouldBlock {
+                    .None
+                } else {
+                    fail OtlpError {
+                        msg: "OTLP export to ${parts.url} failed: receive failed: ${kind.message()}",
+                    }
+                }
+            },
+        }
+        if chunk is .Some(got) {
+            if got == 0u64 {
+                eof = true
+            } else {
+                last = std.time.wall_ns()
+                if parsed is .None {
+                    let sep4: Option<u64> = otlp_find_seq(rx, 0u64, "\r\n\r\n")
+                    let sep2: Option<u64> = if sep4 is .None {
+                        otlp_find_seq(rx, 0u64, "\n\n")
+                    } else {
+                        .None
+                    }
+                    let sep: Option<u64> = match (sep4, sep2) {
+                        (.Some(at), _) => .Some(at),
+                        (.None, .Some(at)) => .Some(at),
+                        (.None, .None) => .None,
+                    }
+                    if sep is .Some(at) {
+                        let sep_len: u64 = if sep4 is .Some(_) { 4u64 } else { 2u64 }
+                        let head_text: str = std.text.from_utf8_lossy(
+                            std.bytes.Bytes.view_range(rx, 0u64, at),
+                        )
+                        let h: OtlpParsedHead = otlp_parse_head(head_text) catch {
+                            OtlpError { msg } => fail OtlpError {
+                                msg: "OTLP export to ${parts.url} failed: ${msg}",
+                            },
+                        }
+                        parsed = .Some(h)
+                        body_start = at + sep_len
+                    }
+                }
+            }
+        } else {
+            if std.time.wall_ns() - last >= timeout_ns {
+                fail OtlpError {
+                    msg: "OTLP export to ${parts.url} failed: timed out waiting for response",
+                }
+            }
+            std.sys.Clock.sleep(std.time.nanos(2000000u64))
+        }
+    }
+    OtlpExportResult { samples: samples, status: 0u16 }
+}
