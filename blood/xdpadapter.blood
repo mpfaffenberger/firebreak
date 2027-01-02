@@ -1,0 +1,507 @@
+namespace firebreak
+
+// AF_XDP pump adapter: ports `firebreak.xdpadapter` (`XdpPumpSource`,
+// `XdpPumpSink`, `run_xdp_adapter`) onto the Blood ring pump and the
+// simulated kernel in `xdpsim.blood`.
+//
+// `XdpPumpAdapter` fuses the Python source and sink around one owned
+// `XdpRingPump` (Blood moves the pump into the adapter instead of sharing it
+// between two objects): `receive` is the source side, `emit` is the sink
+// side, and `run_xdp_adapter` drives both with a `LivePath`. The sink's
+// optional verdict path is the ported `VerdictShimPath` (`--verdict-map-slots`
+// model); the reloadable verdict-program path stays a follow-up.
+
+pub struct XdpAdapterError {
+    pub msg: str
+}
+
+/// One received frame's UMEM chunks awaiting the sink's transmit/drop.
+pub struct XdpInFlight {
+    pub index: u64
+    pub segments: Vec<XdpRxSegment>
+}
+
+pub struct XdpPumpAdapter {
+    pub pump: XdpRingPump
+    pub poll_timeout_ms: i64
+    pub poll_events: u64
+    pub idle_polls: Option<u64>
+    pub ts_sec: u64
+    pub ts_resolution: u64
+    pub in_flight: Vec<XdpInFlight>
+    pub next_index: u64
+    pub exhausted: bool
+    pub receives: u64
+    pub frames_received: u64
+    pub segments_received: u64
+    pub segmented_frames: u64
+    pub empty_receives: u64
+    pub idle_streak: u64
+    pub poll_ready: u64
+    pub fill_posted: u64
+    pub completions_recycled: u64
+    pub verdict_enabled: bool
+    pub verdict: VerdictShimPath
+    pub transmitted: u64
+    pub dropped_freed: u64
+    pub tx_full_drops: u64
+    pub unmatched_decisions: u64
+    pub sink_segmented_frames: u64
+    pub logged: u64
+    pub marked: u64
+}
+
+/// Build an adapter around `pump`, validating the source options the way
+/// `XdpPumpSource.__init__` does. `verdict_enabled` maps a verdict shim path
+/// (`verdict_slots` slots) onto the sink; otherwise the sink applies raw
+/// decisions.
+pub fn new_xdp_pump_adapter(
+    move pump: XdpRingPump,
+    poll_timeout_ms: i64,
+    poll_events: u64,
+    idle_polls: Option<u64>,
+    ts_sec: u64,
+    ts_resolution: u64,
+    verdict_enabled: bool,
+    verdict_slots: u64,
+) -> XdpPumpAdapter fails { XdpAdapterError, XdpActionError } {
+    if poll_timeout_ms < -1i64 || poll_timeout_ms > 2147483647i64 {
+        fail XdpAdapterError {
+            msg: "poll_timeout_ms must be -1 (block) or 0..2147483647, got ${poll_timeout_ms}",
+        }
+    }
+    let poll_mask: u64 = POLLIN | POLLOUT
+    if (poll_events | poll_mask) != poll_mask {
+        fail XdpAdapterError {
+            msg: "poll_events may only request POLLIN and POLLOUT, got ${poll_events}",
+        }
+    }
+    if idle_polls is .Some(limit) {
+        if limit < 1u64 {
+            fail XdpAdapterError { msg: "idle_polls must be at least 1, got ${limit}" }
+        }
+    }
+    if ts_resolution < 1u64 {
+        fail XdpAdapterError {
+            msg: "ts_resolution must be a positive integer, got ${ts_resolution}",
+        }
+    }
+    let verdict: VerdictShimPath = if verdict_enabled {
+        VerdictShimPath.new(verdict_slots)?
+    } else {
+        empty_verdict_shim_path()
+    }
+    return XdpPumpAdapter {
+        pump: pump,
+        poll_timeout_ms: poll_timeout_ms,
+        poll_events: poll_events,
+        idle_polls: idle_polls,
+        ts_sec: ts_sec,
+        ts_resolution: ts_resolution,
+        in_flight: Vec.new(),
+        next_index: 0u64,
+        exhausted: false,
+        receives: 0u64,
+        frames_received: 0u64,
+        segments_received: 0u64,
+        segmented_frames: 0u64,
+        empty_receives: 0u64,
+        idle_streak: 0u64,
+        poll_ready: 0u64,
+        fill_posted: 0u64,
+        completions_recycled: 0u64,
+        verdict_enabled: verdict_enabled,
+        verdict: verdict,
+        transmitted: 0u64,
+        dropped_freed: 0u64,
+        tx_full_drops: 0u64,
+        unmatched_decisions: 0u64,
+        sink_segmented_frames: 0u64,
+        logged: 0u64,
+        marked: 0u64,
+    }
+}
+
+pub fn XdpPumpAdapter.source_exhausted(adapter: XdpPumpAdapter) -> bool {
+    return adapter.exhausted || adapter.pump.io.session.closed
+}
+
+pub fn XdpPumpAdapter.in_flight(adapter: XdpPumpAdapter) -> u64 {
+    return adapter.in_flight.len()
+}
+
+/// Remove and return the UMEM segments of `index` (the Python
+/// `take_in_flight`) - `None` when the frame is not in flight.
+pub fn XdpPumpAdapter.take_in_flight(
+    mut adapter: XdpPumpAdapter,
+    index: u64,
+) -> Option<Vec<XdpRxSegment>> {
+    let i: u64 = 0u64
+    while i < adapter.in_flight.len() {
+        if adapter.in_flight[i].index == index {
+            let entry: Option<XdpInFlight> = std.Vec.try_remove(mut adapter.in_flight, i)
+            if entry is .Some(found) {
+                return .Some(found.segments)
+            }
+            return .None
+        }
+        i += 1u64
+    }
+    return .None
+}
+
+/// Source side: recycle completions, provide FILL chunks, poll, consume up
+/// to `max_frames` RX frames, and record each frame's chunks in flight.
+pub fn XdpPumpAdapter.receive(
+    mut adapter: XdpPumpAdapter,
+    max_frames: u64,
+) -> Vec<RawFrame> fails { XdpAdapterError, XdpIoError } {
+    if max_frames < 1u64 {
+        fail XdpAdapterError { msg: "max_frames must be at least 1, got ${max_frames}" }
+    }
+    if adapter.source_exhausted() {
+        if adapter.pump.io.session.closed {
+            adapter.exhausted = true
+        }
+        let empty: Vec<RawFrame> = []
+        return empty
+    }
+    adapter.receives += 1u64
+    let recycled: u64 = XdpRingPump.recycle_completions(mut adapter.pump)?
+    adapter.completions_recycled += recycled
+    let fill_entries: u64 = sim_ring_entries(adapter.pump.io, "fill")?
+    let posted: u64 = XdpRingPump.provide_fill(mut adapter.pump, fill_entries)?
+    adapter.fill_posted += posted
+    let result: XdpPollResult = XdpRingPump.poll(
+        mut adapter.pump,
+        adapter.poll_timeout_ms,
+        adapter.poll_events,
+    )?
+    let flags: Vec<str> = []
+    if xdp_poll_result_error(result) {
+        flags.push("POLLERR")
+    }
+    if xdp_poll_result_hangup(result) {
+        flags.push("POLLHUP")
+    }
+    if xdp_poll_result_invalid(result) {
+        flags.push("POLLNVAL")
+    }
+    if flags.len() > 0u64 {
+        let names = ""
+        for i in 0..flags.len() {
+            if i > 0u64 {
+                names.push(", ")
+            }
+            names.push(flags[i])
+        }
+        fail XdpAdapterError {
+            msg: "AF_XDP poll reported ${names} on fd ${result.fd}",
+        }
+    }
+    if xdp_poll_result_ready(result) {
+        adapter.poll_ready += 1u64
+    }
+    let rxs: Vec<XdpRxFrame> = XdpRingPump.consume_rx(mut adapter.pump, max_frames)?
+    let frames: Vec<RawFrame> = []
+    for i in 0..rxs.len() {
+        let rx: XdpRxFrame = rxs[i]
+        let data: Vec<u8> = []
+        for j in 0..rx.data.len() {
+            data.push(rx.data[j])
+        }
+        let index: u64 = adapter.next_index
+        adapter.next_index += 1u64
+        let orig_len: u64 = data.len()
+        frames.push(RawFrame {
+            index: index,
+            ts_sec: adapter.ts_sec,
+            ts_frac: 0u64,
+            ts_resolution: adapter.ts_resolution,
+            orig_len: orig_len,
+            data: data,
+        })
+        let segments: Vec<XdpRxSegment> = []
+        for j in 0..rx.segments.len() {
+            segments.push(XdpRxSegment {
+                addr: rx.segments[j].addr,
+                length: rx.segments[j].length,
+                options: rx.segments[j].options,
+            })
+        }
+        let segment_count: u64 = segments.len()
+        adapter.in_flight.push(XdpInFlight { index: index, segments: segments })
+        adapter.segments_received += segment_count
+        if segment_count > 1u64 {
+            adapter.segmented_frames += 1u64
+        }
+    }
+    adapter.frames_received += frames.len()
+    if frames.len() > 0u64 {
+        adapter.idle_streak = 0u64
+    } else {
+        adapter.empty_receives += 1u64
+        adapter.idle_streak += 1u64
+        if adapter.idle_polls is .Some(limit) {
+            if adapter.idle_streak >= limit {
+                adapter.exhausted = true
+            }
+        }
+    }
+    return frames
+}
+
+fn xdp_adapter_transmit(
+    mut adapter: XdpPumpAdapter,
+    segments: Vec<XdpRxSegment>,
+) -> bool fails { XdpIoError } {
+    if segments.len() == 1u64 {
+        let segment: XdpRxSegment = segments[0]
+        return XdpRingPump.transmit(mut adapter.pump, segment.addr, segment.length, 0u64)?
+    }
+    let chunks: Vec<XdpTxChunk> = []
+    for i in 0..segments.len() {
+        chunks.push(XdpTxChunk {
+            addr: segments[i].addr,
+            length: segments[i].length,
+        })
+    }
+    return XdpRingPump.transmit_chunks(mut adapter.pump, chunks)?
+}
+
+/// Sink side: apply the decision (through the verdict shim path when enabled)
+/// to the in-flight chunks of `decision.index`.
+pub fn XdpPumpAdapter.emit(
+    mut adapter: XdpPumpAdapter,
+    decision: LiveDecision,
+) -> bool fails { XdpIoError, XdpActionError } {
+    let entry: Option<Vec<XdpRxSegment>> = adapter.take_in_flight(decision.index)
+    if entry is .None {
+        adapter.unmatched_decisions += 1u64
+        return true
+    }
+    let segments: Vec<XdpRxSegment> = if entry is .Some(found) { found } else { Vec.new() }
+    let addresses: Vec<u64> = []
+    for i in 0..segments.len() {
+        addresses.push(segments[i].addr)
+    }
+    if segments.len() > 1u64 {
+        adapter.sink_segmented_frames += 1u64
+    }
+    let passed: bool = decision.action == LIVE_PASS
+    let log: bool = decision.log
+    let mark: bool = decision.mark
+    let passed_value: bool = passed
+    let log_value: bool = log
+    let mark_value: bool = mark
+    if adapter.verdict_enabled {
+        let result: XdpActionResult = if decision.generation is .Some(generation) {
+            VerdictShimPath.apply_generation(mut adapter.verdict, decision, generation)?
+        } else {
+            VerdictShimPath.apply(mut adapter.verdict, decision)?
+        }
+        passed_value = result.passed()
+        log_value = result.log()
+        mark_value = result.mark()
+    }
+    if passed_value {
+        let sent: bool = xdp_adapter_transmit(mut adapter, segments)?
+        if !sent {
+            let _recycled: u64 = XdpRingPump.recycle_completions(mut adapter.pump)?
+            sent = xdp_adapter_transmit(mut adapter, segments)?
+        }
+        if sent {
+            adapter.transmitted += 1u64
+        } else {
+            adapter.tx_full_drops += 1u64
+            let _released: bool = XdpRingPump.release_chunks(mut adapter.pump, addresses)?
+        }
+    } else {
+        adapter.dropped_freed += 1u64
+        let _released: bool = XdpRingPump.release_chunks(mut adapter.pump, addresses)?
+    }
+    if log_value {
+        adapter.logged += 1u64
+    }
+    if mark_value {
+        adapter.marked += 1u64
+    }
+    return true
+}
+
+/// Compact JSON for `XdpPumpSource.stats()` (key order preserved).
+pub fn XdpPumpAdapter.source_stats_json(adapter: XdpPumpAdapter) -> str {
+    let receives: u64 = adapter.receives
+    let frames_received: u64 = adapter.frames_received
+    let segments_received: u64 = adapter.segments_received
+    let segmented_frames: u64 = adapter.segmented_frames
+    let empty_receives: u64 = adapter.empty_receives
+    let idle_streak: u64 = adapter.idle_streak
+    let idle_polls: str = sim_opt_u64_json(adapter.idle_polls)
+    let poll_timeout_ms: i64 = adapter.poll_timeout_ms
+    let poll_events: u64 = adapter.poll_events
+    let poll_ready: u64 = adapter.poll_ready
+    let fill_posted: u64 = adapter.fill_posted
+    let completions_recycled: u64 = adapter.completions_recycled
+    let in_flight: u64 = adapter.in_flight.len()
+    let exhausted: str = sim_bool_text(adapter.source_exhausted())
+    let closed: str = sim_bool_text(adapter.pump.io.session.closed)
+    return "{\"receives\":${receives},\"frames_received\":${frames_received},\"segments_received\":${segments_received},\"segmented_frames\":${segmented_frames},\"empty_receives\":${empty_receives},\"idle_streak\":${idle_streak},\"idle_polls\":${idle_polls},\"poll_timeout_ms\":${poll_timeout_ms},\"poll_events\":${poll_events},\"poll_ready\":${poll_ready},\"fill_posted\":${fill_posted},\"completions_recycled\":${completions_recycled},\"in_flight\":${in_flight},\"exhausted\":${exhausted},\"closed\":${closed}}"
+}
+
+/// Compact JSON for `XdpPumpSink.metrics()` (key order preserved).
+pub fn XdpPumpAdapter.metrics_json(adapter: XdpPumpAdapter) -> str {
+    let transmitted: u64 = adapter.transmitted
+    let dropped_freed: u64 = adapter.dropped_freed
+    let tx_full_drops: u64 = adapter.tx_full_drops
+    let unmatched_decisions: u64 = adapter.unmatched_decisions
+    let segmented_frames: u64 = adapter.sink_segmented_frames
+    let logged: u64 = adapter.logged
+    let marked: u64 = adapter.marked
+    let map_slots: u64 = 0u64
+    let map_overwrites: u64 = 0u64
+    let published: u64 = 0u64
+    let invalid_decisions: u64 = 0u64
+    let fail_closed_drops: u64 = 0u64
+    let missing_verdicts: u64 = 0u64
+    let stale_verdicts: u64 = 0u64
+    let mismatched_verdicts: u64 = 0u64
+    let invalid_actions: u64 = 0u64
+    if adapter.verdict_enabled {
+        let stats: VerdictShimStats = VerdictShimPath.stats(adapter.verdict)
+        map_slots = stats.map_slots
+        map_overwrites = stats.map_overwrites
+        published = stats.published
+        invalid_decisions = stats.invalid_decisions
+        fail_closed_drops = stats.fail_closed_drops
+        missing_verdicts = stats.missing_verdicts
+        stale_verdicts = stats.stale_verdicts
+        mismatched_verdicts = stats.mismatched_verdicts
+        invalid_actions = stats.invalid_actions
+    }
+    return "{\"adapter_transmitted\":${transmitted},\"adapter_dropped_freed\":${dropped_freed},\"adapter_tx_full_drops\":${tx_full_drops},\"adapter_unmatched_decisions\":${unmatched_decisions},\"adapter_segmented_frames\":${segmented_frames},\"adapter_logged\":${logged},\"adapter_marked\":${marked},\"adapter_verdict_map_slots\":${map_slots},\"adapter_verdict_map_overwrites\":${map_overwrites},\"adapter_verdict_published\":${published},\"adapter_verdict_invalid_decisions\":${invalid_decisions},\"adapter_verdict_fail_closed_drops\":${fail_closed_drops},\"adapter_verdict_missing_verdicts\":${missing_verdicts},\"adapter_verdict_stale_verdicts\":${stale_verdicts},\"adapter_verdict_mismatched_verdicts\":${mismatched_verdicts},\"adapter_verdict_invalid_actions\":${invalid_actions}}"
+}
+
+fn xdp_emit_decisions(
+    mut adapter: XdpPumpAdapter,
+    mut decisions: Vec<LiveDecision>,
+    move batch: Vec<LiveDecision>,
+) fails { XdpIoError, XdpActionError } {
+    let count: u64 = batch.len()
+    for _k in 0..count {
+        let next: Option<LiveDecision> = std.Vec.try_remove(mut batch, 0u64)
+        if next is .Some(decision) {
+            let _: bool = adapter.emit(decision)?
+            decisions.push(decision)
+        }
+    }
+}
+
+fn xdp_packets_from_frames(move batch: Vec<RawFrame>) -> Vec<Packet> {
+    let packets: Vec<Packet> = []
+    let count: u64 = batch.len()
+    for _k in 0..count {
+        let next: Option<RawFrame> = std.Vec.try_remove(mut batch, 0u64)
+        if next is .Some(frame) {
+            packets.push(packet_from_raw_frame(frame))
+        }
+    }
+    return packets
+}
+
+fn xdp_submit_packets(
+    mut adapter: XdpPumpAdapter,
+    mut path: LivePath,
+    mut decisions: Vec<LiveDecision>,
+    move packets: Vec<Packet>,
+) fails { XdpIoError, XdpActionError } {
+    let rejected: Option<Vec<Packet>> = live_submit(mut path, move packets)
+    if rejected is .Some(returned) {
+        let flushed: Vec<LiveDecision> = live_drain(mut path)
+        xdp_emit_decisions(mut adapter, mut decisions, move flushed)?
+        xdp_submit_packets(mut adapter, mut path, mut decisions, move returned)?
+    }
+}
+
+/// Drive `path` from the adapter until the source is exhausted or
+/// `max_polls` receives have run, draining decisions into the sink (and the
+/// returned list) with the same reload ordering as `live_run` / Python
+/// `run_xdp_adapter`.
+pub fn run_xdp_adapter(
+    mut adapter: XdpPumpAdapter,
+    mut path: LivePath,
+    batch_size: u64,
+    max_polls: Option<u64>,
+    move reloads: Vec<LiveReload>,
+) -> Vec<LiveDecision> fails { XdpAdapterError, XdpIoError, XdpActionError } {
+    if batch_size < 1u64 {
+        fail XdpAdapterError { msg: "batch_size must be at least 1, got ${batch_size}" }
+    }
+    if max_polls is .Some(limit) {
+        if limit < 1u64 {
+            fail XdpAdapterError { msg: "max_polls must be at least 1, got ${limit}" }
+        }
+    }
+    live_sort_reloads(mut reloads)
+    let decisions: Vec<LiveDecision> = []
+    let receives: u64 = 0u64
+    let received_frames: u64 = 0u64
+    let running: bool = true
+    while running {
+        if adapter.source_exhausted() {
+            break
+        }
+        let within_limit: bool = true
+        if max_polls is .Some(limit) {
+            if receives >= limit {
+                within_limit = false
+            }
+        }
+        if !within_limit {
+            break
+        }
+        receives += 1u64
+        let frames: Vec<RawFrame> = adapter.receive(batch_size)?
+        if frames.len() == 0u64 {
+            continue
+        }
+        received_frames += frames.len()
+        let last_index: u64 = frames[frames.len() - 1u64].index
+        let due: Vec<LiveReload> = []
+        while reloads.len() > 0u64 && reloads[0].index <= last_index {
+            let item: Option<LiveReload> = std.Vec.try_remove(mut reloads, 0u64)
+            if item is .Some(loaded) {
+                due.push(loaded)
+            }
+        }
+        if due.len() > 0u64 {
+            let flushed: Vec<LiveDecision> = live_drain(mut path)
+            xdp_emit_decisions(mut adapter, mut decisions, move flushed)?
+            while due.len() > 0u64 {
+                let next: Option<LiveReload> = std.Vec.try_remove(mut due, 0u64)
+                if next is .Some(loaded) {
+                    let _staged: u64 = live_stage(
+                        mut path,
+                        move loaded.ruleset,
+                        clone_opt_str(loaded.source),
+                    )
+                    let _activated: Option<u64> = live_activate(mut path)
+                }
+            }
+        }
+        let packets: Vec<Packet> = xdp_packets_from_frames(move frames)
+        xdp_submit_packets(mut adapter, mut path, mut decisions, move packets)?
+        let flushed: Vec<LiveDecision> = live_drain(mut path)
+        xdp_emit_decisions(mut adapter, mut decisions, move flushed)?
+    }
+    let flushed: Vec<LiveDecision> = live_drain(mut path)
+    xdp_emit_decisions(mut adapter, mut decisions, move flushed)?
+    if reloads.len() > 0u64 {
+        let pending_index: u64 = reloads[0].index
+        let frame_label: str = if received_frames == 1u64 { "frame" } else { "frames" }
+        fail XdpAdapterError {
+            msg: "reload index ${pending_index} is out of range for ${received_frames} received ${frame_label}",
+        }
+    }
+    return decisions
+}

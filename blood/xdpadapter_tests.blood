@@ -1,0 +1,373 @@
+namespace firebreak
+
+// Focused tests for the Blood AF_XDP simulated kernel (`xdpsim.blood`) and
+// pump adapter (`xdpadapter.blood`): segment_bytes RX splitting, multi-buffer
+// TX capture, tx-ring backpressure, manual kernel service, kernel TX chain
+// errors, idle-polls exhaustion, verdict shim fail-closed actions, and
+// `run_xdp_adapter` max_polls limits.
+
+priv fn xdt_plan(
+    chunk_count: u64,
+    rx_ring: u64,
+    tx_ring: u64,
+    bind_flags: u64,
+) -> XdpSocketPlan fails { XdpIoError } {
+    let plan: XdpSocketPlan = try {
+        xdp_socket_plan(
+            2u64,
+            0u64,
+            2048u64,
+            chunk_count,
+            rx_ring,
+            tx_ring,
+            0u64,
+            1048576u64,
+            bind_flags,
+            0u64,
+            0u64,
+            0u64,
+            4096u64,
+        )?
+    } catch {
+        XdpAbiError { msg } => fail XdpIoError { msg: msg },
+    }
+    return plan
+}
+
+priv fn xdt_bytes(text: str) -> Vec<u8> {
+    return std.bytes.of_str(text)
+}
+
+priv fn xdt_hex_value(c: u8) -> u64 {
+    if c >= 48u8 && c <= 57u8 {
+        return c.to_u64() - 48u64
+    }
+    if c >= 97u8 && c <= 102u8 {
+        return c.to_u64() - 87u64
+    }
+    return c.to_u64() - 55u64
+}
+
+priv fn xdt_hex_bytes(hex: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let raw: Vec<u8> = std.bytes.of_str(hex)
+    let i: u64 = 0u64
+    while i + 1u64 < raw.len() {
+        let value: u64 = xdt_hex_value(raw[i]) * 16u64 + xdt_hex_value(raw[i + 1u64])
+        out.push(value.to_u8())
+        i += 2u64
+    }
+    return out
+}
+
+priv fn xdt_rules() -> str {
+    return "default_action: drop\nrules:\n  - name: allow-web\n    action: accept\n    protocol: tcp\n    dst_port: 80\n  - name: dns-mark\n    action: mark\n    protocol: udp\n    dst_port: 53\n  - name: log-icmp\n    action: log\n    protocol: icmp\n"
+}
+
+priv fn xdt_decision(index: u64, action: u8, verdict_action: Option<u8>) -> LiveDecision {
+    return LiveDecision {
+        index: index,
+        action: action,
+        verdict_action: verdict_action,
+        rule: .None,
+        generation: .None,
+        log: false,
+        mark: false,
+        reason: REASON_DEFAULT,
+    }
+}
+
+test "xdp adapter segments rx frames and frees them on drop" {
+    let plan: XdpSocketPlan = xdt_plan(8u64, 8u64, 4u64, XDP_COPY | XDP_USE_SG)?
+    let frames: Vec<Vec<u8>> = []
+    let empty: Vec<u8> = []
+    frames.push(empty)
+    frames.push(xdt_bytes("abcdef"))
+    frames.push(xdt_bytes("12345678"))
+    let io: XdpSocketIo = sim_xdp_io_new(plan, move frames, .Some(4u64))?
+    let pump: XdpRingPump = XdpRingPump.new(move io)?
+    let adapter: XdpPumpAdapter = new_xdp_pump_adapter(
+        move pump,
+        0i64,
+        POLLIN,
+        .Some(1u64),
+        0u64,
+        1000000u64,
+        false,
+        0u64,
+    )?
+    let got: Vec<RawFrame> = adapter.receive(8u64)?
+    assert got.len() == 3u64
+    assert got[0].data.len() == 0u64
+    assert got[1].data.len() == 6u64
+    assert got[2].data.len() == 8u64
+    assert adapter.segments_received == 5u64
+    assert adapter.segmented_frames == 2u64
+    assert adapter.in_flight() == 3u64
+    let _: bool = adapter.emit(xdt_decision(0u64, LIVE_DROP, .None))?
+    let _: bool = adapter.emit(xdt_decision(1u64, LIVE_DROP, .None))?
+    let _: bool = adapter.emit(xdt_decision(2u64, LIVE_DROP, .None))?
+    assert adapter.in_flight() == 0u64
+    assert adapter.dropped_freed == 3u64
+    assert adapter.unmatched_decisions == 0u64
+    let kernel: SimXdpKernel = adapter.pump.io.sim
+    assert kernel.rx_segments_delivered == 5u64
+    assert kernel.delivered == 3u64
+    assert kernel.segmented_frames == 2u64
+    assert kernel.completions_posted == 0u64
+}
+
+test "xdp adapter segmented tx captures frame and handles tx backpressure" {
+    let plan_ok: XdpSocketPlan = xdt_plan(8u64, 4u64, 4u64, XDP_COPY | XDP_USE_SG)?
+    let frames_ok: Vec<Vec<u8>> = []
+    frames_ok.push(xdt_bytes("abcdef"))
+    let io_ok: XdpSocketIo = sim_xdp_io_new(plan_ok, move frames_ok, .Some(4u64))?
+    let pump_ok: XdpRingPump = XdpRingPump.new(move io_ok)?
+    let adapter_ok: XdpPumpAdapter = new_xdp_pump_adapter(
+        move pump_ok,
+        0i64,
+        POLLIN,
+        .Some(1u64),
+        0u64,
+        1000000u64,
+        false,
+        0u64,
+    )?
+    let got: Vec<RawFrame> = adapter_ok.receive(4u64)?
+    assert got.len() == 1u64
+    let _: bool = adapter_ok.emit(xdt_decision(0u64, LIVE_PASS, .None))?
+    assert adapter_ok.transmitted == 1u64
+    assert adapter_ok.sink_segmented_frames == 1u64
+    let kernel_ok: SimXdpKernel = adapter_ok.pump.io.sim
+    assert kernel_ok.tx_consumed == 2u64
+    assert kernel_ok.tx_segmented_frames == 1u64
+    assert kernel_ok.captured_tx.len() == 1u64
+    assert sim_xdp_kernel_captured_tx_hex_json(kernel_ok) == "[\"616263646566\"]"
+
+    let plan_small: XdpSocketPlan = xdt_plan(8u64, 4u64, 1u64, XDP_COPY | XDP_USE_SG)?
+    let frames_small: Vec<Vec<u8>> = []
+    frames_small.push(xdt_bytes("abcdef"))
+    let io_small: XdpSocketIo = sim_xdp_io_new(plan_small, move frames_small, .Some(4u64))?
+    let pump_small: XdpRingPump = XdpRingPump.new(move io_small)?
+    let adapter_small: XdpPumpAdapter = new_xdp_pump_adapter(
+        move pump_small,
+        0i64,
+        POLLIN,
+        .Some(1u64),
+        0u64,
+        1000000u64,
+        false,
+        0u64,
+    )?
+    let got_small: Vec<RawFrame> = adapter_small.receive(4u64)?
+    assert got_small.len() == 1u64
+    let _: bool = adapter_small.emit(xdt_decision(0u64, LIVE_PASS, .None))?
+    assert adapter_small.transmitted == 0u64
+    assert adapter_small.tx_full_drops == 1u64
+    assert adapter_small.in_flight() == 0u64
+    assert adapter_small.metrics_json().contains("\"adapter_tx_full_drops\":1")
+}
+
+test "xdp sim kernel manual service and readiness" {
+    let plan: XdpSocketPlan = xdt_plan(8u64, 4u64, 4u64, XDP_COPY)?
+    let frames: Vec<Vec<u8>> = []
+    frames.push(xdt_bytes("ping"))
+    let io: XdpSocketIo = sim_xdp_io_new(plan, move frames, .None)?
+    let pump: XdpRingPump = XdpRingPump.new(move io)?
+    pump.io.sim.auto_service = false
+    let posted: u64 = pump.provide_fill(4u64)?
+    assert posted == 4u64
+    assert pump.io.sim.kicks == 1u64
+    assert pump.io.sim.delivered == 0u64
+    assert sim_xdp_kernel_frames_pending(pump.io.sim) == 1u64
+    assert sim_xdp_kernel_ready(mut pump.io)?
+    let _: bool = sim_xdp_kernel_service(mut pump.io)?
+    assert pump.io.sim.delivered == 1u64
+    assert pump.io.sim.completions_posted == 0u64
+    assert sim_xdp_kernel_ready(mut pump.io)?
+    let rx_frames: Vec<XdpRxFrame> = pump.consume_rx(4u64)?
+    assert rx_frames.len() == 1u64
+    assert rx_frames[0].data.len() == 4u64
+    assert !sim_xdp_kernel_ready(mut pump.io)?
+    assert pump.io.sim.polls == 0u64
+}
+
+test "xdp sim kernel tx chain errors surface as io errors" {
+    let plan: XdpSocketPlan = xdt_plan(8u64, 4u64, 4u64, XDP_COPY)?
+    let frames: Vec<Vec<u8>> = []
+    let io: XdpSocketIo = sim_xdp_io_new(plan, move frames, .None)?
+    let pump: XdpRingPump = XdpRingPump.new(move io)?
+    let _posted: u64 = pump.provide_fill(4u64)?
+    let start: Option<u64> = XdpSocketIo.ring_reserve(mut pump.io, "tx", 1u64)?
+    let start_value: u64 = if start is .Some(value) { value } else { 0u64 }
+    let descs: Vec<XdpDesc> = []
+    descs.push(XdpDesc { addr: 0u64, length: 4u64, options: XDP_PKT_CONTD })
+    let _: bool = XdpSocketIo.ring_write_descs(mut pump.io, "tx", start_value, descs)?
+    let _: bool = XdpSocketIo.ring_submit(mut pump.io, "tx", 1u64)?
+    let msg: str = try {
+        let _record = XdpSocketIo.kick(mut pump.io, "tx")?
+        "<ok>"
+    } catch {
+        XdpIoError { msg } => msg,
+    }
+    assert msg == "TX descriptor sets XDP_PKT_CONTD but bind_flags does not include XDP_USE_SG"
+    assert pump.io.sim.kicks == 2u64
+
+    let plan_sg: XdpSocketPlan = xdt_plan(8u64, 4u64, 4u64, XDP_COPY | XDP_USE_SG)?
+    let frames_sg: Vec<Vec<u8>> = []
+    let io_sg: XdpSocketIo = sim_xdp_io_new(plan_sg, move frames_sg, .None)?
+    let pump_sg: XdpRingPump = XdpRingPump.new(move io_sg)?
+    let _posted_sg: u64 = pump_sg.provide_fill(4u64)?
+    let start_sg: Option<u64> = XdpSocketIo.ring_reserve(mut pump_sg.io, "tx", 1u64)?
+    let start_sg_value: u64 = if start_sg is .Some(value) { value } else { 0u64 }
+    let descs_sg: Vec<XdpDesc> = []
+    descs_sg.push(XdpDesc { addr: 0u64, length: 4u64, options: XDP_PKT_CONTD })
+    let _: bool = XdpSocketIo.ring_write_descs(mut pump_sg.io, "tx", start_sg_value, descs_sg)?
+    let _: bool = XdpSocketIo.ring_submit(mut pump_sg.io, "tx", 1u64)?
+    let msg_sg: str = try {
+        let _record = XdpSocketIo.kick(mut pump_sg.io, "tx")?
+        "<ok>"
+    } catch {
+        XdpIoError { msg } => msg,
+    }
+    assert msg_sg == "incomplete multi-buffer TX chain in simulated kernel"
+    assert pump_sg.io.sim.pending_completions.len() == 1u64
+}
+
+test "xdp adapter idle polls unset never exhausts and max_polls limits the run" {
+    let plan: XdpSocketPlan = xdt_plan(8u64, 4u64, 4u64, XDP_COPY)?
+    let frames: Vec<Vec<u8>> = []
+    frames.push(xdt_hex_bytes("02000000000202000000000108004500002800010000400600000a0000010a0000029c40005000000000000000005002000000000000"))
+    let io: XdpSocketIo = sim_xdp_io_new(plan, move frames, .None)?
+    let pump: XdpRingPump = XdpRingPump.new(move io)?
+    let adapter: XdpPumpAdapter = new_xdp_pump_adapter(
+        move pump,
+        0i64,
+        POLLIN,
+        .None,
+        0u64,
+        1000000u64,
+        false,
+        0u64,
+    )?
+    let got: Vec<RawFrame> = adapter.receive(2u64)?
+    assert got.len() == 1u64
+    let _: bool = adapter.emit(xdt_decision(0u64, LIVE_DROP, .None))?
+    let empty_one: Vec<RawFrame> = adapter.receive(2u64)?
+    assert empty_one.len() == 0u64
+    let empty_two: Vec<RawFrame> = adapter.receive(2u64)?
+    assert empty_two.len() == 0u64
+    assert !adapter.source_exhausted()
+    assert adapter.empty_receives == 2u64
+    assert adapter.idle_streak == 2u64
+
+    let plan_mp: XdpSocketPlan = xdt_plan(8u64, 4u64, 4u64, XDP_COPY)?
+    let frames_mp: Vec<Vec<u8>> = []
+    frames_mp.push(xdt_hex_bytes("02000000000202000000000108004500002800010000400600000a0000010a0000029c40005000000000000000005002000000000000"))
+    frames_mp.push(xdt_hex_bytes("02000000000202000000000108004500002800010000400600000a0000010a0000029c40001700000000000000005002000000000000"))
+    frames_mp.push(xdt_hex_bytes("02000000000202000000000108004500001c00010000401100000a0000010a00000214e9003500080000"))
+    let io_mp: XdpSocketIo = sim_xdp_io_new(plan_mp, move frames_mp, .None)?
+    let pump_mp: XdpRingPump = XdpRingPump.new(move io_mp)?
+    let adapter_mp: XdpPumpAdapter = new_xdp_pump_adapter(
+        move pump_mp,
+        0i64,
+        POLLIN,
+        .Some(1u64),
+        0u64,
+        1000000u64,
+        false,
+        0u64,
+    )?
+    let ruleset_mp: RuleSet = try {
+        parse_rules_text(xdt_rules(), "rules.yaml")?
+    } catch {
+        RuleError { msg } => fail XdpAdapterError { msg: msg },
+    }
+    let path_mp: LivePath = new_live_path(move ruleset_mp, 2u64, .None)
+    let no_reloads_mp: Vec<LiveReload> = []
+    let decisions_mp: Vec<LiveDecision> = run_xdp_adapter(
+        mut adapter_mp,
+        mut path_mp,
+        2u64,
+        .Some(1u64),
+        move no_reloads_mp,
+    )?
+    assert decisions_mp.len() == 2u64
+    assert adapter_mp.receives == 1u64
+    assert !adapter_mp.source_exhausted()
+    assert adapter_mp.transmitted == 1u64
+    assert adapter_mp.dropped_freed == 1u64
+
+    let no_reloads_mp2: Vec<LiveReload> = []
+    let msg_zero: str = try {
+        let _decisions: Vec<LiveDecision> = run_xdp_adapter(
+            mut adapter_mp,
+            mut path_mp,
+            2u64,
+            .Some(0u64),
+            move no_reloads_mp2,
+        )?
+        "<ok>"
+    } catch {
+        XdpAdapterError { msg } => msg,
+        XdpIoError { msg } => msg,
+        XdpActionError { msg } => msg,
+    }
+    assert msg_zero == "max_polls must be at least 1, got 0"
+}
+
+test "xdp adapter verdict shim fails closed on invalid decision action" {
+    let plan: XdpSocketPlan = xdt_plan(8u64, 4u64, 4u64, XDP_COPY)?
+    let frames: Vec<Vec<u8>> = []
+    frames.push(xdt_hex_bytes("02000000000202000000000108004500002800010000400600000a0000010a0000029c40005000000000000000005002000000000000"))
+    frames.push(xdt_hex_bytes("02000000000202000000000108004500002800010000400600000a0000010a0000029c40001700000000000000005002000000000000"))
+    let io: XdpSocketIo = sim_xdp_io_new(plan, move frames, .None)?
+    let pump: XdpRingPump = XdpRingPump.new(move io)?
+    let adapter: XdpPumpAdapter = new_xdp_pump_adapter(
+        move pump,
+        0i64,
+        POLLIN,
+        .Some(1u64),
+        0u64,
+        1000000u64,
+        true,
+        4u64,
+    )?
+    let got: Vec<RawFrame> = adapter.receive(4u64)?
+    assert got.len() == 2u64
+    let _: bool = adapter.emit(xdt_decision(0u64, 2u8, .None))?
+    let _: bool = adapter.emit(xdt_decision(1u64, LIVE_PASS, .None))?
+    assert adapter.dropped_freed == 1u64
+    assert adapter.transmitted == 1u64
+    assert adapter.logged == 1u64
+    assert adapter.marked == 0u64
+    assert adapter.unmatched_decisions == 0u64
+    assert adapter.in_flight() == 0u64
+    assert adapter.metrics_json().contains("\"adapter_verdict_published\":2")
+    assert adapter.metrics_json().contains("\"adapter_verdict_invalid_decisions\":1")
+    assert adapter.metrics_json().contains("\"adapter_verdict_invalid_actions\":0")
+}
+
+test "xdp adapter rejects verdict map without slots" {
+    let plan: XdpSocketPlan = xdt_plan(8u64, 4u64, 4u64, XDP_COPY)?
+    let frames: Vec<Vec<u8>> = []
+    let io: XdpSocketIo = sim_xdp_io_new(plan, move frames, .None)?
+    let pump: XdpRingPump = XdpRingPump.new(move io)?
+    let msg: str = try {
+        let _adapter: XdpPumpAdapter = new_xdp_pump_adapter(
+            move pump,
+            0i64,
+            POLLIN,
+            .None,
+            0u64,
+            1000000u64,
+            true,
+            0u64,
+        )?
+        "<ok>"
+    } catch {
+        XdpAdapterError { msg } => msg,
+        XdpActionError { msg } => msg,
+    }
+    assert msg == "slots must be at least 1, got 0"
+}

@@ -1,0 +1,504 @@
+namespace firebreak
+
+// Simulated AF_XDP kernel for offline socket, pump, and adapter runs: ports
+// the modeled `firebreak.xdpsim.SimulatedXdpKernel` onto the Blood
+// `XdpSocketIo` (the session owns the UMEM byte buffer and the ring views).
+//
+// Blood has no libc `mmap`/`ctypes`: the UMEM is the zeroed session buffer at
+// `plan.umem_addr`, the socket setup syscall sequence is recorded on
+// `sim.calls` when the simulated io is built (`sim_xdp_io_new`), and
+// `XdpSocketIo.kick`/`poll`/`close` hook the simulated kernel whenever
+// `sim.active` is set: each kick drains TX (posting completions) and delivers
+// pending frames on RX through the FILL ring, and `poll` reports readiness
+// from the ring state. Failures share the `XdpIoError` type of `xdpio.blood`
+// with the Python `ValueError` text.
+
+/// AF_XDP socket fd handed out by the Python simulated kernel (`next_fd`).
+pub const SIM_XDP_FD: u64 = 31u64
+
+/// Configured simulated kernel plus its shared rings/UMEM (attached to the
+/// `XdpSocketIo` that `kick`/`poll`/`close` hook).
+pub struct SimXdpKernel {
+    pub active: bool
+    pub segment_bytes: Option<u64>
+    pub frames_queued: u64
+    pub pending: Vec<Vec<u8>>
+    pub captured_tx: Vec<Vec<u8>>
+    pub tx_descriptors: Vec<XdpDesc>
+    pub pending_completions: Vec<u64>
+    pub delivered: u64
+    pub rx_segments_delivered: u64
+    pub segmented_frames: u64
+    pub tx_consumed: u64
+    pub tx_segmented_frames: u64
+    pub completions_posted: u64
+    pub kicks: u64
+    pub polls: u64
+    pub poll_timeouts: u64
+    pub fd: u64
+    pub umem_addr: u64
+    pub umem_length: u64
+    pub auto_service: bool
+    pub closed: bool
+    pub calls: Vec<str>
+}
+
+/// Placeholder kernel state for io objects without a simulated kernel.
+pub fn sim_xdp_kernel_empty() -> SimXdpKernel {
+    return SimXdpKernel {
+        active: false,
+        segment_bytes: .None,
+        frames_queued: 0u64,
+        pending: Vec.new(),
+        captured_tx: Vec.new(),
+        tx_descriptors: Vec.new(),
+        pending_completions: Vec.new(),
+        delivered: 0u64,
+        rx_segments_delivered: 0u64,
+        segmented_frames: 0u64,
+        tx_consumed: 0u64,
+        tx_segmented_frames: 0u64,
+        completions_posted: 0u64,
+        kicks: 0u64,
+        polls: 0u64,
+        poll_timeouts: 0u64,
+        fd: 0u64,
+        umem_addr: 0u64,
+        umem_length: 0u64,
+        auto_service: true,
+        closed: false,
+        calls: Vec.new(),
+    }
+}
+
+/// Modeled kernel state for `plan` and the queued RX `frames`, validating
+/// `segment_bytes` and every frame the way `SimulatedXdpKernel.__init__`
+/// does.
+pub fn sim_xdp_kernel_new(
+    plan: XdpSocketPlan,
+    move frames: Vec<Vec<u8>>,
+    segment_bytes: Option<u64>,
+) -> SimXdpKernel fails { XdpIoError } {
+    if segment_bytes is .Some(seg) {
+        if seg < 1u64 || seg > plan.chunk_size {
+            fail XdpIoError {
+                msg: "segment_bytes must be an integer from 1 to ${plan.chunk_size}, got ${seg}",
+            }
+        }
+        if (plan.bind_flags & XDP_USE_SG) == 0u64 {
+            fail XdpIoError { msg: "segment_bytes requires XDP_USE_SG in bind_flags" }
+        }
+    }
+    let seg_value: u64 = if segment_bytes is .Some(seg) { seg } else { 0u64 }
+    let pending: Vec<Vec<u8>> = []
+    for i in 0..frames.len() {
+        let size: u64 = frames[i].len()
+        if segment_bytes is .None {
+            if size > plan.chunk_size {
+                fail XdpIoError {
+                    msg: "frame of ${size} bytes is larger than the ${plan.chunk_size}-byte UMEM chunk",
+                }
+            }
+        } else {
+            let needed: u64 = 1u64
+            if size > 0u64 {
+                needed = (size + seg_value - 1u64) / seg_value
+            }
+            if needed > plan.chunk_count {
+                fail XdpIoError {
+                    msg: "frame of ${size} bytes needs ${needed} UMEM chunks at ${seg_value} bytes per chunk, but the plan has only ${plan.chunk_count}",
+                }
+            }
+            if needed > plan.rx_ring_size {
+                fail XdpIoError {
+                    msg: "frame of ${size} bytes needs ${needed} RX descriptors, but rx_ring_size is ${plan.rx_ring_size}",
+                }
+            }
+        }
+    }
+    let frame_count: u64 = frames.len()
+    for _k in 0..frame_count {
+        let next: Option<Vec<u8>> = std.Vec.try_remove(mut frames, 0u64)
+        if next is .Some(frame) {
+            pending.push(frame)
+        }
+    }
+    let kernel: SimXdpKernel = sim_xdp_kernel_empty()
+    kernel.active = true
+    kernel.segment_bytes = segment_bytes
+    kernel.frames_queued = pending.len()
+    kernel.pending = pending
+    kernel.fd = SIM_XDP_FD
+    kernel.umem_addr = plan.umem_addr
+    kernel.umem_length = plan.chunk_size * plan.chunk_count
+    return kernel
+}
+
+/// Build an `XdpSocketIo` with the simulated kernel attached, opening the
+/// modeled session at fd 31 with the v2 reference mmap offsets and recording
+/// the Python setup call sequence (`socket`, 5x `setsockopt`, 4x `mmap`,
+/// `bind`).
+pub fn sim_xdp_io_new(
+    plan: XdpSocketPlan,
+    move frames: Vec<Vec<u8>>,
+    segment_bytes: Option<u64>,
+) -> XdpSocketIo fails { XdpIoError } {
+    let kernel: SimXdpKernel = sim_xdp_kernel_new(plan, move frames, segment_bytes)?
+    let offsets: XdpMmapOffsets = try {
+        xdp_reference_mmap_offsets(2u64)?
+    } catch {
+        XdpAbiError { msg } => fail XdpIoError { msg: msg },
+    }
+    let session: XdpIoSession = xdp_io_session(plan, offsets, SIM_XDP_FD)?
+    let boundary: XdpIoBoundary = XdpIoBoundary.new()
+    let io: XdpSocketIo = XdpSocketIo.new(move session, move boundary)
+    io.sim = kernel
+    io.sim.calls.push("socket")
+    let sockopt_calls: Vec<XdpSockoptCall> = try {
+        xdp_plan_setsockopt_calls(plan, 2u64)?
+    } catch {
+        XdpAbiError { msg } => fail XdpIoError { msg: msg },
+    }
+    for _i in 0..sockopt_calls.len() {
+        io.sim.calls.push("setsockopt")
+    }
+    let regions: Vec<XdpMmapRegion> = try {
+        xdp_plan_mmap_regions(plan, offsets)?
+    } catch {
+        XdpAbiError { msg } => fail XdpIoError { msg: msg },
+    }
+    for _i in 0..regions.len() {
+        io.sim.calls.push("mmap")
+    }
+    io.sim.calls.push("bind")
+    return io
+}
+
+fn sim_ring_available(mut io: XdpSocketIo, name: str) -> u64 fails { XdpIoError } {
+    let idx: u64 = xio_ring_index_or_fail(io, name)?
+    let available: u64 = try {
+        xdp_ring_buffer_available(mut io.rings[idx])?
+    } catch {
+        XdpRingError { msg } => fail XdpIoError { msg: msg },
+    }
+    return available
+}
+
+fn sim_ring_free(mut io: XdpSocketIo, name: str) -> u64 fails { XdpIoError } {
+    let idx: u64 = xio_ring_index_or_fail(io, name)?
+    let free: u64 = try {
+        xdp_ring_buffer_free(mut io.rings[idx])?
+    } catch {
+        XdpRingError { msg } => fail XdpIoError { msg: msg },
+    }
+    return free
+}
+
+fn sim_ring_entries(io: XdpSocketIo, name: str) -> u64 fails { XdpIoError } {
+    let idx: u64 = xio_ring_index_or_fail(io, name)?
+    return io.rings[idx].entries
+}
+
+fn sim_read_umem(io: XdpSocketIo, addr: u64, length: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < length {
+        out.push(io.session.umem[addr + i])
+        i += 1u64
+    }
+    return out
+}
+
+fn sim_write_umem(mut io: XdpSocketIo, addr: u64, payload: Vec<u8>) -> u64 {
+    let length: u64 = payload.len()
+    let i: u64 = 0u64
+    while i < length {
+        io.session.umem[addr + i] = payload[i]
+        i += 1u64
+    }
+    return length
+}
+
+/// `SimulatedXdpKernel.ready()`: RX frames queued, completions to recycle, or
+/// a pending frame with FILL slots available to deliver it.
+pub fn sim_xdp_kernel_ready(mut io: XdpSocketIo) -> bool fails { XdpIoError } {
+    if !io.sim.active {
+        return false
+    }
+    let rx_available: u64 = sim_ring_available(mut io, "rx")?
+    if rx_available > 0u64 {
+        return true
+    }
+    let completion_available: u64 = sim_ring_available(mut io, "completion")?
+    if completion_available > 0u64 {
+        return true
+    }
+    if io.sim.pending.len() > 0u64 {
+        let fill_available: u64 = sim_ring_available(mut io, "fill")?
+        if fill_available > 0u64 {
+            return true
+        }
+    }
+    return false
+}
+
+/// `SimulatedXdpKernel.service()`: drain TX into captured frames and
+/// completions, then deliver pending frames on RX.
+pub fn sim_xdp_kernel_service(mut io: XdpSocketIo) -> bool fails { XdpIoError } {
+    if !io.sim.active {
+        fail XdpIoError { msg: "simulated AF_XDP kernel is not attached" }
+    }
+    let _drained: bool = sim_kernel_drain_tx(mut io)?
+    let _delivered: bool = sim_kernel_deliver(mut io)?
+    return true
+}
+
+fn sim_kernel_flush_completions(mut io: XdpSocketIo) -> bool fails { XdpIoError } {
+    while io.sim.pending_completions.len() > 0u64 {
+        let free: u64 = sim_ring_free(mut io, "completion")?
+        if free == 0u64 {
+            break
+        }
+        let start_opt: Option<u64> = XdpSocketIo.ring_reserve(mut io, "completion", 1u64)?
+        if start_opt is .None {
+            break
+        }
+        let start: u64 = if start_opt is .Some(value) { value } else { 0u64 }
+        let popped: Option<u64> = std.Vec.try_remove(mut io.sim.pending_completions, 0u64)
+        if popped is .Some(addr) {
+            let addrs: Vec<u64> = []
+            addrs.push(addr)
+            let _: bool = XdpSocketIo.ring_write_addrs(mut io, "completion", start, addrs)?
+            let _: bool = XdpSocketIo.ring_submit(mut io, "completion", 1u64)?
+            io.sim.completions_posted += 1u64
+        }
+    }
+    return true
+}
+
+fn sim_kernel_drain_tx(mut io: XdpSocketIo) -> bool fails { XdpIoError } {
+    let entries: u64 = sim_ring_entries(io, "tx")?
+    let peek: XdpRingPeek = XdpSocketIo.ring_peek(mut io, "tx", entries)?
+    if peek.count == 0u64 {
+        return true
+    }
+    let count: u64 = peek.count
+    let descs: Vec<XdpDesc> = XdpSocketIo.ring_read_descs(mut io, "tx", peek.start, count)?
+    let _: bool = XdpSocketIo.ring_release(mut io, "tx", count)?
+    let current_parts: Vec<Vec<u8>> = []
+    let current_descriptors: u64 = 0u64
+    for i in 0..count {
+        let desc: XdpDesc = descs[i]
+        if (desc.options & XDP_PKT_CONTD) != 0u64 {
+            if (io.session.plan.bind_flags & XDP_USE_SG) == 0u64 {
+                fail XdpIoError {
+                    msg: "TX descriptor sets XDP_PKT_CONTD but bind_flags does not include XDP_USE_SG",
+                }
+            }
+        }
+        let payload: Vec<u8> = sim_read_umem(io, desc.addr, desc.length)
+        io.sim.tx_descriptors.push(XdpDesc { addr: desc.addr, length: desc.length, options: desc.options })
+        io.sim.tx_consumed += 1u64
+        io.sim.pending_completions.push(desc.addr)
+        current_parts.push(payload)
+        current_descriptors += 1u64
+        if (desc.options & XDP_PKT_CONTD) == 0u64 {
+            let joined: Vec<u8> = []
+            for p in 0..current_parts.len() {
+                for k in 0..current_parts[p].len() {
+                    joined.push(current_parts[p][k])
+                }
+            }
+            io.sim.captured_tx.push(joined)
+            if current_descriptors > 1u64 {
+                io.sim.tx_segmented_frames += 1u64
+            }
+            while current_parts.len() > 0u64 {
+                let _part: Option<Vec<u8>> = std.Vec.try_pop(mut current_parts)
+            }
+            current_descriptors = 0u64
+        }
+    }
+    if current_parts.len() > 0u64 {
+        fail XdpIoError { msg: "incomplete multi-buffer TX chain in simulated kernel" }
+    }
+    let _flushed: bool = sim_kernel_flush_completions(mut io)?
+    return true
+}
+
+fn sim_split_frame(data: Vec<u8>, segment_bytes: Option<u64>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    if segment_bytes is .None {
+        let copy: Vec<u8> = []
+        for i in 0..data.len() {
+            copy.push(data[i])
+        }
+        out.push(copy)
+        return out
+    }
+    let seg: u64 = if segment_bytes is .Some(value) { value } else { 1u64 }
+    if data.len() == 0u64 {
+        let empty: Vec<u8> = []
+        out.push(empty)
+        return out
+    }
+    let offset: u64 = 0u64
+    while offset < data.len() {
+        let part: Vec<u8> = []
+        let end: u64 = data.len()
+        if offset + seg < end {
+            end = offset + seg
+        }
+        let j: u64 = offset
+        while j < end {
+            part.push(data[j])
+            j += 1u64
+        }
+        out.push(part)
+        offset += seg
+    }
+    return out
+}
+
+fn sim_kernel_deliver(mut io: XdpSocketIo) -> bool fails { XdpIoError } {
+    while io.sim.pending.len() > 0u64 {
+        let rx_free: u64 = sim_ring_free(mut io, "rx")?
+        if rx_free == 0u64 {
+            break
+        }
+        let segments: Vec<Vec<u8>> = sim_split_frame(io.sim.pending[0], io.sim.segment_bytes)
+        let need: u64 = segments.len()
+        if rx_free < need {
+            break
+        }
+        let peek: XdpRingPeek = XdpSocketIo.ring_peek(mut io, "fill", need)?
+        if peek.count < need {
+            break
+        }
+        let addresses: Vec<u64> = XdpSocketIo.ring_read_addrs(mut io, "fill", peek.start, need)?
+        let _: bool = XdpSocketIo.ring_release(mut io, "fill", need)?
+        let rx_start_opt: Option<u64> = XdpSocketIo.ring_reserve(mut io, "rx", need)?
+        if rx_start_opt is .None {
+            fail XdpIoError { msg: "RX ring unexpectedly full" }
+        }
+        let rx_start: u64 = if rx_start_opt is .Some(value) { value } else { 0u64 }
+        let descs: Vec<XdpDesc> = []
+        for index in 0..need {
+            let addr: u64 = addresses[index]
+            let segment: Vec<u8> = segments[index]
+            if segment.len() > 0u64 {
+                let _written: u64 = sim_write_umem(mut io, addr, segment)
+            }
+            let options: u64 = 0u64
+            if index < need - 1u64 {
+                options = XDP_PKT_CONTD
+            }
+            descs.push(XdpDesc { addr: addr, length: segment.len(), options: options })
+        }
+        let _: bool = XdpSocketIo.ring_write_descs(mut io, "rx", rx_start, descs)?
+        let _: bool = XdpSocketIo.ring_submit(mut io, "rx", need)?
+        let _popped: Option<Vec<u8>> = std.Vec.try_remove(mut io.sim.pending, 0u64)
+        io.sim.delivered += 1u64
+        io.sim.rx_segments_delivered += need
+        if need > 1u64 {
+            io.sim.segmented_frames += 1u64
+        }
+    }
+    return true
+}
+
+/// Pending (undelivered) frame count of `SimulatedXdpKernel.to_dict()`'s
+/// `frames_pending`.
+pub fn sim_xdp_kernel_frames_pending(kernel: SimXdpKernel) -> u64 {
+    return kernel.pending.len()
+}
+
+fn sim_bool_text(value: bool) -> str {
+    if value {
+        return "true"
+    }
+    return "false"
+}
+
+fn sim_opt_u64_json(value: Option<u64>) -> str {
+    if value is .Some(number) {
+        return "${number}"
+    }
+    return "null"
+}
+
+fn sim_captured_tx_bytes(kernel: SimXdpKernel) -> u64 {
+    let total: u64 = 0u64
+    for i in 0..kernel.captured_tx.len() {
+        total += kernel.captured_tx[i].len()
+    }
+    return total
+}
+
+/// Compact JSON for `SimulatedXdpKernel.stats()` (key order preserved).
+pub fn sim_xdp_kernel_stats_json(kernel: SimXdpKernel) -> str {
+    let frames_queued: u64 = kernel.frames_queued
+    let frames_pending: u64 = sim_xdp_kernel_frames_pending(kernel)
+    let segment_bytes: str = sim_opt_u64_json(kernel.segment_bytes)
+    let delivered: u64 = kernel.delivered
+    let rx_segments_delivered: u64 = kernel.rx_segments_delivered
+    let segmented_frames: u64 = kernel.segmented_frames
+    let tx_consumed: u64 = kernel.tx_consumed
+    let tx_segmented_frames: u64 = kernel.tx_segmented_frames
+    let completions_posted: u64 = kernel.completions_posted
+    let captured_tx_frames: u64 = kernel.captured_tx.len()
+    let captured_tx_bytes: u64 = sim_captured_tx_bytes(kernel)
+    let kicks: u64 = kernel.kicks
+    let polls: u64 = kernel.polls
+    let poll_timeouts: u64 = kernel.poll_timeouts
+    let fd: u64 = kernel.fd
+    let closed: str = sim_bool_text(kernel.closed)
+    let umem_addr: u64 = kernel.umem_addr
+    let umem_length: u64 = kernel.umem_length
+    let calls: u64 = kernel.calls.len()
+    return "{\"frames_queued\":${frames_queued},\"frames_pending\":${frames_pending},\"segment_bytes\":${segment_bytes},\"delivered\":${delivered},\"rx_segments_delivered\":${rx_segments_delivered},\"segmented_frames\":${segmented_frames},\"tx_consumed\":${tx_consumed},\"tx_segmented_frames\":${tx_segmented_frames},\"completions_posted\":${completions_posted},\"captured_tx_frames\":${captured_tx_frames},\"captured_tx_bytes\":${captured_tx_bytes},\"kicks\":${kicks},\"polls\":${polls},\"poll_timeouts\":${poll_timeouts},\"fd\":${fd},\"closed\":${closed},\"umem_addr\":${umem_addr},\"umem_length\":${umem_length},\"calls\":${calls}}"
+}
+
+/// Compact JSON for `SimulatedXdpKernel.to_dict()` (stats plus
+/// `call_names`, key order preserved).
+pub fn sim_xdp_kernel_json(kernel: SimXdpKernel) -> str {
+    let frames_queued: u64 = kernel.frames_queued
+    let frames_pending: u64 = sim_xdp_kernel_frames_pending(kernel)
+    let segment_bytes: str = sim_opt_u64_json(kernel.segment_bytes)
+    let delivered: u64 = kernel.delivered
+    let rx_segments_delivered: u64 = kernel.rx_segments_delivered
+    let segmented_frames: u64 = kernel.segmented_frames
+    let tx_consumed: u64 = kernel.tx_consumed
+    let tx_segmented_frames: u64 = kernel.tx_segmented_frames
+    let completions_posted: u64 = kernel.completions_posted
+    let captured_tx_frames: u64 = kernel.captured_tx.len()
+    let captured_tx_bytes: u64 = sim_captured_tx_bytes(kernel)
+    let kicks: u64 = kernel.kicks
+    let polls: u64 = kernel.polls
+    let poll_timeouts: u64 = kernel.poll_timeouts
+    let fd: u64 = kernel.fd
+    let closed: str = sim_bool_text(kernel.closed)
+    let umem_addr: u64 = kernel.umem_addr
+    let umem_length: u64 = kernel.umem_length
+    let calls: u64 = kernel.calls.len()
+    let call_names: str = xio_json_names(kernel.calls)
+    return "{\"frames_queued\":${frames_queued},\"frames_pending\":${frames_pending},\"segment_bytes\":${segment_bytes},\"delivered\":${delivered},\"rx_segments_delivered\":${rx_segments_delivered},\"segmented_frames\":${segmented_frames},\"tx_consumed\":${tx_consumed},\"tx_segmented_frames\":${tx_segmented_frames},\"completions_posted\":${completions_posted},\"captured_tx_frames\":${captured_tx_frames},\"captured_tx_bytes\":${captured_tx_bytes},\"kicks\":${kicks},\"polls\":${polls},\"poll_timeouts\":${poll_timeouts},\"fd\":${fd},\"closed\":${closed},\"umem_addr\":${umem_addr},\"umem_length\":${umem_length},\"calls\":${calls},\"call_names\":${call_names}}"
+}
+
+/// JSON array of the captured TX frames as lowercase hex strings (Python
+/// `[frame.hex() for frame in kernel.captured_tx]`).
+pub fn sim_xdp_kernel_captured_tx_hex_json(kernel: SimXdpKernel) -> str {
+    let out: str = "["
+    for i in 0..kernel.captured_tx.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push("\"")
+        for j in 0..kernel.captured_tx[i].len() {
+            out.push(pcap_hex_u8(kernel.captured_tx[i][j]))
+        }
+        out.push("\"")
+    }
+    out.push("]")
+    return out
+}

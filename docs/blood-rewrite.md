@@ -2393,10 +2393,67 @@ simulated kernel remain Python-only follow-ups.
 - `blood check`, `blood test`, `blood lint` and
   `blood build firebreak.main` pass
 
+
+## Phase 4ah - AF_XDP simulated kernel and pump adapter (`xdpsim`, `xdpadapter`) (done)
+
+Ported the modeled AF_XDP kernel and the pump adapter on top of the
+`xdpio.blood` / `xdppump.blood` view:
+
+- `blood/xdpsim.blood`: `SimulatedXdpKernel` modeled on `XdpSocketIo` (the
+  session now owns the UMEM byte buffer; `kick` auto-services the rings,
+  `poll` derives readiness from RX/completion/FILL state, `close` records the
+  munmap/close calls). Plan/frame/`segment_bytes` validation, pending frame
+  queue, TX drain with `XDP_PKT_CONTD` chains and the incomplete-chain /
+  missing-`XDP_USE_SG` errors, completion posting, RX segment splitting
+  (empty frame -> one zero-length segment), `ready()` / `service()`, kick/poll
+  accounting and the `stats_json` / `to_dict_json` / captured-TX hex JSON
+- `blood/xdpadapter.blood`: fused `XdpPumpAdapter` (`receive` as the source
+  side: recycle completions, provide FILL, poll with POLLERR/POLLHUP/POLLNVAL
+  errors, consume RX with `next_index` timestamps and in-flight segment
+  bookkeeping, idle-polls exhaustion; `emit` as the sink side: verdict shim
+  apply with decision generation, single-segment transmit with recycle retry,
+  multi-segment `transmit_chunks`, TX-full release, drop release, unmatched
+  decisions, log/mark counters) and `run_xdp_adapter` (batch loop,
+  `max_polls`, stable reload ordering, stage/activate at batch boundaries,
+  submit rejection retry, final drain, out-of-range reload error) plus
+  `source_stats_json` / `metrics_json`
+- `blood/xdpio.blood` / `blood/xdppump.blood`: UMEM moved onto `XdpIoSession`
+  and the simulated kernel hooks added to the modeled io; existing ring pump
+  and io behavior is unchanged when no simulated kernel is attached
+
+Parity verification:
+
+- `blood/parity/make_xdp_adapter_fixtures.py` drives the Python
+  `SimulatedXdpKernel`, `XdpPumpSource`, `XdpPumpSink` and `run_xdp_adapter`
+  through validation errors, source/sink accounting, verdict shim, reloads
+  and the verdict-shimmed run, writing
+  `blood/fixtures/xdp-adapter.expected.txt`
+- `blood/xdpadapter_parity_tests.blood` replays the scenarios through the
+  Blood port and asserts the identical transcript;
+  `blood/xdpadapter_tests.blood` adds `segment_bytes` RX splitting, segmented
+  TX capture, TX-ring backpressure, manual `service()`/readiness, kernel TX
+  chain errors, idle-polls/`max_polls` limits and verdict shim fail-closed
+  decision coverage; `tests/test_blood_xdp_adapter.py` checks the fixture
+  against the oracle, embedded transcript, payload/rules drift and runs
+  `blood test`
+- `blood check`, `blood test` (545 tests), `blood lint` and
+  `blood build firebreak.main` pass
+
+Known scope differences for this slice: the sink supports the ported verdict
+shim path (`VerdictShimPath`); the reloadable verdict-program path
+(`xdpreload.blood`, Phase 4af) is ported but not yet wired into the adapter
+sink, and the `firebreak xdp-adapter` CLI (text/JSON, `--reload`,
+`--segment-bytes`, `--verdict-map-slots`, `--verdict-program`, telemetry
+exports, `--serve`) remains a follow-up. Python has separate ring objects for the kernel side while
+Blood shares the io rings, so the fixture folds the Python kernel ring
+`entries_produced`/`entries_consumed` counters into the pump ring stats (the
+shared producer/consumer/occupied fields already agree). `VerdictShimPath.new`
+slot validation wording stays the already-ported Blood message
+(`slots must be at least 1, got N`).
 ## Next Blood slices
 
 1. `scan --engine gpu` and the GPU stream path
 2. `ingest --engine gpu`
 3. Executor models and the GPU batch path (`live-apply --engine gpu`, `gpu-bench`, `bench`)
-4. Remaining pump/executor/replay CLIs (`xdp-adapter` - its ring packet pump model and reloadable verdict program path are now ported, simulated kernel and adapter CLI still to port)
+4. Remaining pump/executor/replay CLIs (`xdp-adapter` CLI - its ring packet pump, simulated kernel, reloadable verdict program path and adapter source/sink/run loop are ported; the CLI flags, telemetry exports and adapter verdict-program wiring remain)
 Until parity is reached the Python tests and benchmarks remain the source of truth for the README.
