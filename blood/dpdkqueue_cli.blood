@@ -2,7 +2,7 @@ namespace firebreak
 
 /// `firebreak dpdk-mq-replay`: replay a pcap through the multi-queue DPDK
 /// port model, ported from `firebreak.cli._run_dpdk_mq_replay`.
-fn run_dpdk_mq_replay(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { CliError } {
+fn run_dpdk_mq_replay(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net } fails { CliError } {
     let rules_path: Option<str> = .None
     let pcap_path: Option<str> = .None
     let want_json: bool = false
@@ -23,6 +23,10 @@ fn run_dpdk_mq_replay(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, s
     let prometheus_path: Option<str> = .None
     let dashboard_path: Option<str> = .None
     let otlp_path: Option<str> = .None
+    let serve_set: bool = false
+    let serve_host: str = SERVE_DEFAULT_HOST.clone()
+    let serve_port: u16 = 0u16
+    let serve_seconds: Option<u64> = .None
     let i: u64 = 1u64
     while i < args.len() {
         let arg: str = args[i]
@@ -273,6 +277,31 @@ fn run_dpdk_mq_replay(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, s
                 i += 1u64
             }
             otlp_path = .Some(export_value)
+        } else if arg == "--serve" || arg.starts_with("--serve=") {
+            let flag: ServeFlagValue = serve_flag_value(args, i, arg, "--serve")
+            let value: str = match flag.value {
+                .Some(v) => v,
+                .None => fail CliError {
+                    msg: "argument --serve: expected one argument",
+                    code: 2u8,
+                },
+            }
+            let endpoint: ServeEndpoint = parse_serve_endpoint(value)?
+            serve_host = endpoint.host
+            serve_port = endpoint.port
+            serve_set = true
+            if flag.next_i > i + 1u64 { i += 1u64 }
+        } else if arg == "--serve-seconds" || arg.starts_with("--serve-seconds=") {
+            let flag: ServeFlagValue = serve_flag_value(args, i, arg, "--serve-seconds")
+            let value: str = match flag.value {
+                .Some(v) => v,
+                .None => fail CliError {
+                    msg: "argument --serve-seconds: expected one argument",
+                    code: 2u8,
+                },
+            }
+            serve_seconds = .Some(parse_live_positive(value, "--serve-seconds")?)
+            if flag.next_i > i + 1u64 { i += 1u64 }
         } else if arg == "--json" {
             want_json = true
         } else if arg == "-h" || arg == "--help" {
@@ -292,6 +321,10 @@ fn run_dpdk_mq_replay(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, s
     }
     let .Some(pcap_file) = pcap_path else {
         usage()
+        return 2u8
+    }
+    if serve_seconds is .Some(_) && !serve_set {
+        std.sys.Stdio.eprintln("error: --serve-seconds requires --serve")
         return 2u8
     }
     let rules_text: str = std.sys.Fs.read_text(rules_file) catch {
@@ -367,8 +400,10 @@ fn run_dpdk_mq_replay(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, s
     let need_export: bool = prometheus_path is .Some(_)
         || dashboard_path is .Some(_)
         || otlp_path is .Some(_)
+        || serve_set
+    let samples: Vec<Metric> = []
     if need_export {
-        let samples: Vec<Metric> = live_path_metrics(pump.path, LIVE_ENGINE, .None)
+        samples = live_path_metrics(pump.path, LIVE_ENGINE, .None)
         let ingest_samples: Vec<Metric> = ingest_metrics(counters, LIVE_ENGINE, false)
         std.Vec.append_move(mut samples, move ingest_samples)
         let mq: DpdkQueueModelCounters = dpdk_queue_model_counters(
@@ -429,6 +464,18 @@ fn run_dpdk_mq_replay(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, s
         render_dpdk_mq_replay_json(pump, counters, pcap_file, rules_file, batch_size)
     } else {
         render_dpdk_mq_replay_text(pump)
+    }
+    if serve_set {
+        let listener: std.os.Fd = serve_begin(serve_host, serve_port)?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Stdio.write_out(text) catch {
+            std.sys.IoError { .. } => fail CliError {
+                msg: "failed to write output",
+                code: 1u8,
+            },
+        }
+        serve_loop(listener, samples, serve_seconds)
+        return 0u8
     }
     std.sys.Stdio.write_out(text) catch {
         std.sys.IoError { .. } => fail CliError {
