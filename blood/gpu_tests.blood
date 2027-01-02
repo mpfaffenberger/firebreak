@@ -1,0 +1,101 @@
+namespace firebreak
+
+priv fn gpu_t_rules() -> RuleSet fails { RuleError } {
+    parse_rules_text(
+        "default_action: drop\nrules:\n  - name: allow-dns\n    action: accept\n    protocol: udp\n    dst_port: 53\n",
+        "gpu-tests.yaml",
+    )?
+}
+
+test "gpu constants match the Python rule-table layout" {
+    assert GPU_RULE_META_COLUMNS == 12u64
+    assert GPU_COL_ACTION == 0u64
+    assert GPU_COL_PREDICATES == 1u64
+    assert GPU_COL_SRC_NETWORK == 2u64
+    assert GPU_COL_SRC_MASK == 3u64
+    assert GPU_COL_DST_NETWORK == 4u64
+    assert GPU_COL_DST_MASK == 5u64
+    assert GPU_COL_PROTOCOL == 6u64
+    assert GPU_COL_SRC_PORT_LO == 7u64
+    assert GPU_COL_SRC_PORT_HI == 8u64
+    assert GPU_COL_DST_PORT_LO == 9u64
+    assert GPU_COL_DST_PORT_HI == 10u64
+    assert GPU_COL_TCP_FLAGS == 11u64
+    assert GPU_SRC_PREDICATE == 1i64
+    assert GPU_DST_PREDICATE == 2i64
+    assert GPU_PROTOCOL_PREDICATE == 4i64
+    assert GPU_SRC_PORT_PREDICATE == 8i64
+    assert GPU_DST_PORT_PREDICATE == 16i64
+    assert GPU_TCP_FLAGS_PREDICATE == 32i64
+    assert GPU_THREADS_DEFAULT == 256u64
+    assert GPU_UNAVAILABLE_MSG.contains("no CUDA device")
+}
+
+test "gpu empty batch keeps the reference shapes" {
+    let frames: Vec<RawFrame> = []
+    let packed: GpuPackedFrames = gpu_pack_frames(frames)
+    assert packed.count == 0u64
+    assert packed.width == 1u64
+    assert packed.matrix.len() == 0u64
+    assert packed.lengths.len() == 0u64
+
+    let headers: GpuHeaderBatch = gpu_parse_frames(frames)
+    assert headers.count == 0u64
+    assert headers.width == 1u64
+    assert headers.parsed_count == 0u64
+    assert headers.parsed.len() == 0u64
+    assert headers.src_ip.len() == 0u64
+
+    let ruleset: RuleSet = gpu_t_rules()?
+    let verdicts: GpuVerdictBatch = gpu_classify_frames(frames, ruleset)
+    assert verdicts.count == 0u64
+    assert verdicts.default_hits == 0u64
+    assert verdicts.rule_hits.len() == 1u64
+    assert verdicts.rule_hits[0u64] == 0u64
+    assert verdicts.rule_names.len() == 1u64
+    assert verdicts.rule_names[0u64] == "allow-dns"
+    assert verdicts.headers.count == 0u64
+}
+
+test "gpu rule table stores first-match predicates and names" {
+    let ruleset: RuleSet = gpu_t_rules()?
+    let table: GpuRuleTable = gpu_compile_rule_table(ruleset)
+    assert table.rows.len() == 1u64
+    assert table.rule_names.len() == 1u64
+    assert table.rule_names[0u64] == "allow-dns"
+    let row: GpuRuleRow = table.rows[0u64]
+    assert row.action == 0i64
+    assert row.predicates == 20i64
+    assert row.protocol == 17i64
+    assert row.dst_port_lo == 53i64
+    assert row.dst_port_hi == 53i64
+    assert row.src_network == 0i64
+    assert row.src_mask == 0i64
+    assert row.tcp_flags == 0i64
+}
+
+test "gpu zero-length frame stays unparsed and takes the default action" {
+    let data: Vec<u8> = std.enc.hex_decode_vec(
+        "d4c3b2a1020004000000000000000000ffff000001000000e8030000000000000000000000000000"
+    )?
+    let frames: Vec<RawFrame> = parse_pcap_frames(data)?
+    assert frames.len() == 1u64
+    let packed: GpuPackedFrames = gpu_pack_frames(frames)
+    assert packed.count == 1u64
+    assert packed.width == 1u64
+    assert packed.lengths[0u64] == 0u64
+    let batch: GpuHeaderBatch = gpu_parse_frames(frames)
+    assert batch.count == 1u64
+    assert batch.parsed_count == 0u64
+    assert batch.parsed[0u64] == 0u8
+    assert batch.src_port[0u64] == -1i64
+    assert batch.dst_port[0u64] == -1i64
+    assert batch.tcp_flags[0u64] == -1i64
+    let ruleset: RuleSet = gpu_t_rules()?
+    let verdicts: GpuVerdictBatch = gpu_classify_frames(frames, ruleset)
+    assert verdicts.rule_index[0u64] == -1i64
+    assert verdicts.action[0u64] == 1u8
+    assert verdicts.default_hits == 1u64
+    assert verdicts.rule_hits[0u64] == 0u64
+    assert verdicts.flow_hash[0u64] == flow_hash(.Some(0u32), .Some(0u32), .Some(0u8), .None, .None)
+}

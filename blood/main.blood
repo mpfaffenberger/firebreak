@@ -277,7 +277,7 @@ fn usage() needs { std.sys.Stdio } {
        firebreak dpdk-burst --rules RULES.yaml [--engine cpu] [--batch-size N] [--ring-capacity N] [--max-inflight N] [--quarantine-after N] [--mbuf-segments N] [--threads N] [--avail-ports N] [--fault OP[:ERRNO]]... [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT] [--serve-seconds N] --lcores L [--channels N] [--memory-mb MB] [--prefix P] [--iova-mode pa|va] [--hugepage-dir DIR] [--allow-device BDF]... [--block-device BDF]... [--vdev DEV]... [--no-huge] [--log-level LVL] [--mempool-name NAME] [--mbufs N] [--mbuf-cache N] [--data-room N] [--mbuf-priv N] [--mempool-socket ID] [--port N] [--mtu N] [--promiscuous] [--rx-queues N] [--tx-queues N] [--rx-desc N] [--tx-desc N] [--rx-offloads FLAGS] [--tx-offloads FLAGS] [--rss] [--rss-hash FLAGS] [--rss-key HEX] [--port-socket ID] PCAPFILE
        firebreak dpdk-replay --rules RULES.yaml [--engine cpu] [--batch-size N] [--ring-capacity N] [--max-inflight N] [--quarantine-after N] [--verdict-map-slots N] [--mbuf-size N] [--mbuf-segments N] [--pool-size N] [--rx-desc-size N] [--tx-desc-size N] [--tx-free-thresh N] [--threads N] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT] [--serve-seconds N] PCAPFILE
        firebreak dpdk-adapter --rules RULES.yaml [--engine cpu] [--batch-size N] [--max-polls N] [--max-inflight N] [--quarantine-after N] [--reload INDEX=FILE]... [--verdict-map-slots N] [--mbuf-size N] [--mbuf-segments N] [--pool-size N] [--rx-queues N] [--tx-queues N] [--rx-desc-size N] [--tx-desc-size N] [--tx-free-thresh N] [--threads N] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE
-       firebreak doctor [--json] [--require-gpu]"
+       firebreak gpu-parse [--threads N] [--json] PCAPFILE\n       firebreak gpu-classify --rules RULES.yaml [--threads N] [--json] PCAPFILE\n       firebreak doctor [--json] [--require-gpu]"
     )
 }
 
@@ -3069,6 +3069,12 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, s
     }
     if args[0] == "doctor" {
         return run_doctor(args)?
+    }
+    if args[0] == "gpu-parse" {
+        return run_gpu_parse(args)?
+    }
+    if args[0] == "gpu-classify" {
+        return run_gpu_classify(args)?
     }
     if args[0] == "bench-suite" {
         return run_bench_suite(args)?

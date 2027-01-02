@@ -1,0 +1,502 @@
+namespace firebreak
+
+// `firebreak gpu-parse` and `firebreak gpu-classify`: CLI wrappers around the
+// GPU kernel model in gpu.blood, matching the Python reference output byte
+// for byte on a CUDA host (the GPU identity comes from nvidia-smi via
+// detect_gpu; the kernels themselves run as the Blood host model).
+
+fn gpu_endpoint_text(parsed: bool, ip: u32, port: i64) -> str {
+    if !parsed {
+        return "-"
+    }
+    let s: str = ipv4_text(ip)
+    if port >= 0i64 {
+        s.push(":")
+        s.push_u64(port.to_u64())
+    }
+    s
+}
+
+pub fn format_gpu_header_line(frame: RawFrame, batch: GpuHeaderBatch, pos: u64) -> str {
+    let s: str = ""
+    s.push_u64(frame.index)
+    s.push(" ")
+    s.push(raw_frame_timestamp_text(frame))
+    if batch.parsed[pos] == 0u8 {
+        s.push(" unparsed - -> -")
+        return s
+    }
+    s.push(" ")
+    s.push(protocol_name(batch.protocol[pos]))
+    s.push(" ")
+    s.push(gpu_endpoint_text(true, batch.src_ip[pos], batch.src_port[pos]))
+    s.push(" -> ")
+    s.push(gpu_endpoint_text(true, batch.dst_ip[pos], batch.dst_port[pos]))
+    if batch.tcp_flags[pos] >= 0i64 {
+        s.push(" flags=0x")
+        std.text.push_hex_u64(mut s, batch.tcp_flags[pos].to_u64(), 2u64)
+    }
+    s
+}
+
+pub fn format_gpu_verdict_line(
+    frame: RawFrame,
+    ruleset: RuleSet,
+    batch: GpuVerdictBatch,
+    pos: u64,
+) -> str {
+    let s: str = ""
+    s.push_u64(frame.index)
+    s.push(" ")
+    s.push(raw_frame_timestamp_text(frame))
+    s.push(" ")
+    let parsed: bool = batch.headers.parsed[pos] != 0u8
+    if parsed {
+        s.push(protocol_name(batch.headers.protocol[pos]))
+    } else {
+        s.push("unparsed")
+    }
+    s.push(" ")
+    s.push(gpu_endpoint_text(parsed, batch.headers.src_ip[pos], batch.headers.src_port[pos]))
+    s.push(" -> ")
+    s.push(gpu_endpoint_text(parsed, batch.headers.dst_ip[pos], batch.headers.dst_port[pos]))
+    s.push(" ")
+    s.push(action_name(batch.action[pos]))
+    s.push(" ")
+    if batch.rule_index[pos] >= 0i64 {
+        s.push(batch.rule_names[batch.rule_index[pos].to_u64()])
+    } else {
+        s.push("default")
+    }
+    s
+}
+
+pub fn render_gpu_parse_text(
+    frames: Vec<RawFrame>,
+    batch: GpuHeaderBatch,
+    device: Option<str>,
+) -> str {
+    let out: str = ""
+    let count: u64 = frames.len()
+    for pos in 0..count {
+        out.push(format_gpu_header_line(frames[pos], batch, pos))
+        out.push("\n")
+    }
+    if count > 0u64 {
+        out.push("\n")
+    }
+    out.push("GPU: ")
+    if device is .Some(name) {
+        out.push(name)
+    } else {
+        out.push("unknown")
+    }
+    out.push("\nPackets: ")
+    out.push_u64(batch.count)
+    out.push("\nParsed: ")
+    out.push_u64(batch.parsed_count)
+    out.push("\nUnparsed: ")
+    out.push_u64(batch.count - batch.parsed_count)
+    out.push("\n")
+    out
+}
+
+pub fn render_gpu_classify_text(
+    frames: Vec<RawFrame>,
+    ruleset: RuleSet,
+    batch: GpuVerdictBatch,
+    device: Option<str>,
+) -> str {
+    let out: str = ""
+    let count: u64 = frames.len()
+    for pos in 0..count {
+        out.push(format_gpu_verdict_line(frames[pos], ruleset, batch, pos))
+        out.push("\n")
+    }
+    if count > 0u64 {
+        out.push("\n")
+    }
+    out.push("GPU: ")
+    if device is .Some(name) {
+        out.push(name)
+    } else {
+        out.push("unknown")
+    }
+    out.push("\nPackets: ")
+    out.push_u64(batch.count)
+    out.push("\nDefault (")
+    out.push(action_name(ruleset.default_action))
+    out.push("): ")
+    out.push_u64(batch.default_hits)
+    let rule_count: u64 = ruleset.rules.len()
+    for i in 0..rule_count {
+        out.push("\nRule ")
+        out.push(ruleset.rules[i].name)
+        out.push(" (")
+        out.push(action_name(ruleset.rules[i].action))
+        out.push("): ")
+        out.push_u64(batch.rule_hits[i])
+    }
+    out.push("\n")
+    out
+}
+
+priv fn gpu_push_header_json(
+    mut out: std.bytes.Bytes,
+    frame: RawFrame,
+    batch: GpuHeaderBatch,
+    pos: u64,
+) {
+    out.push_str("    {\n      \"index\": ")
+    out.push_u64(frame.index)
+    out.push_str(",\n      \"timestamp\": ")
+    push_json_string(mut out, raw_frame_timestamp_text(frame))
+    out.push_str(",\n      \"parsed\": ")
+    if batch.parsed[pos] == 0u8 {
+        out.push_str("false,\n      \"protocol\": ")
+        push_json_string(mut out, "unparsed")
+        out.push_str(",\n      \"src\": null,\n      \"src_port\": null,\n      \"dst\": null,\n      \"dst_port\": null,\n      \"tcp_flags\": null\n    }")
+        return
+    }
+    out.push_str("true,\n      \"protocol\": ")
+    push_json_string(mut out, protocol_name(batch.protocol[pos]))
+    out.push_str(",\n      \"src\": ")
+    push_json_string(mut out, ipv4_text(batch.src_ip[pos]))
+    out.push_str(",\n      \"src_port\": ")
+    if batch.src_port[pos] < 0i64 {
+        out.push_str("null")
+    } else {
+        out.push_u64(batch.src_port[pos].to_u64())
+    }
+    out.push_str(",\n      \"dst\": ")
+    push_json_string(mut out, ipv4_text(batch.dst_ip[pos]))
+    out.push_str(",\n      \"dst_port\": ")
+    if batch.dst_port[pos] < 0i64 {
+        out.push_str("null")
+    } else {
+        out.push_u64(batch.dst_port[pos].to_u64())
+    }
+    out.push_str(",\n      \"tcp_flags\": ")
+    if batch.tcp_flags[pos] < 0i64 {
+        out.push_str("null")
+    } else {
+        out.push_u64(batch.tcp_flags[pos].to_u64())
+    }
+    out.push_str("\n    }")
+}
+
+priv fn gpu_push_verdict_object(
+    mut out: std.bytes.Bytes,
+    frame: RawFrame,
+    batch: GpuVerdictBatch,
+    pos: u64,
+) {
+    out.push_str("    {\n      \"index\": ")
+    out.push_u64(frame.index)
+    out.push_str(",\n      \"timestamp\": ")
+    push_json_string(mut out, raw_frame_timestamp_text(frame))
+    out.push_str(",\n      \"parsed\": ")
+    if batch.headers.parsed[pos] == 0u8 {
+        out.push_str("false,\n      \"protocol\": ")
+        push_json_string(mut out, "unparsed")
+        out.push_str(",\n      \"src\": null,\n      \"src_port\": null,\n      \"dst\": null,\n      \"dst_port\": null,\n      \"tcp_flags\": null")
+    } else {
+        out.push_str("true,\n      \"protocol\": ")
+        push_json_string(mut out, protocol_name(batch.headers.protocol[pos]))
+        out.push_str(",\n      \"src\": ")
+        push_json_string(mut out, ipv4_text(batch.headers.src_ip[pos]))
+        out.push_str(",\n      \"src_port\": ")
+        if batch.headers.src_port[pos] < 0i64 {
+            out.push_str("null")
+        } else {
+            out.push_u64(batch.headers.src_port[pos].to_u64())
+        }
+        out.push_str(",\n      \"dst\": ")
+        push_json_string(mut out, ipv4_text(batch.headers.dst_ip[pos]))
+        out.push_str(",\n      \"dst_port\": ")
+        if batch.headers.dst_port[pos] < 0i64 {
+            out.push_str("null")
+        } else {
+            out.push_u64(batch.headers.dst_port[pos].to_u64())
+        }
+        out.push_str(",\n      \"tcp_flags\": ")
+        if batch.headers.tcp_flags[pos] < 0i64 {
+            out.push_str("null")
+        } else {
+            out.push_u64(batch.headers.tcp_flags[pos].to_u64())
+        }
+    }
+    out.push_str(",\n      \"action\": ")
+    push_json_string(mut out, action_name(batch.action[pos]))
+    out.push_str(",\n      \"rule\": ")
+    if batch.rule_index[pos] >= 0i64 {
+        push_json_string(mut out, batch.rule_names[batch.rule_index[pos].to_u64()])
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\n      \"flow_hash\": ")
+    push_json_hash(mut out, batch.flow_hash[pos])
+    out.push_str("\n    }")
+}
+
+pub fn render_gpu_parse_json(
+    frames: Vec<RawFrame>,
+    batch: GpuHeaderBatch,
+    device: Option<str>,
+) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\n  \"engine\": \"gpu-header-parser\",\n  \"gpu\": ")
+    if device is .Some(name) {
+        push_json_string(mut out, name)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\n  \"packets\": ")
+    out.push_u64(batch.count)
+    out.push_str(",\n  \"parsed\": ")
+    out.push_u64(batch.parsed_count)
+    out.push_str(",\n  \"unparsed\": ")
+    out.push_u64(batch.count - batch.parsed_count)
+    out.push_str(",\n  \"headers\": ")
+    let count: u64 = frames.len()
+    if count == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for pos in 0..count {
+            gpu_push_header_json(mut out, frames[pos], batch, pos)
+            if pos + 1u64 < count {
+                out.push_str(",")
+            }
+            out.push_str("\n")
+        }
+        out.push_str("  ]")
+    }
+    out.push_str("\n}\n")
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}
+
+pub fn render_gpu_classify_json(
+    frames: Vec<RawFrame>,
+    ruleset: RuleSet,
+    batch: GpuVerdictBatch,
+    device: Option<str>,
+) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\n  \"engine\": \"gpu-classifier\",\n  \"gpu\": ")
+    if device is .Some(name) {
+        push_json_string(mut out, name)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\n  \"packets\": ")
+    out.push_u64(batch.count)
+    out.push_str(",\n  \"default_action\": ")
+    push_json_string(mut out, action_name(ruleset.default_action))
+    out.push_str(",\n  \"default_hits\": ")
+    out.push_u64(batch.default_hits)
+    out.push_str(",\n  \"rules\": ")
+    let rule_count: u64 = ruleset.rules.len()
+    if rule_count == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for index in 0..rule_count {
+            out.push_str("    {\n      \"name\": ")
+            push_json_string(mut out, ruleset.rules[index].name)
+            out.push_str(",\n      \"action\": ")
+            push_json_string(mut out, action_name(ruleset.rules[index].action))
+            out.push_str(",\n      \"hits\": ")
+            out.push_u64(batch.rule_hits[index])
+            out.push_str("\n    }")
+            if index + 1u64 < rule_count {
+                out.push_str(",")
+            }
+            out.push_str("\n")
+        }
+        out.push_str("  ]")
+    }
+    out.push_str(",\n  \"verdicts\": ")
+    let count: u64 = frames.len()
+    if count == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for pos in 0..count {
+            gpu_push_verdict_object(mut out, frames[pos], batch, pos)
+            if pos + 1u64 < count {
+                out.push_str(",")
+            }
+            out.push_str("\n")
+        }
+        out.push_str("  ]")
+    }
+    out.push_str("\n}\n")
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}
+
+pub fn run_gpu_parse(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { CliError } {
+    let pcap_path: Option<str> = .None
+    let want_json: bool = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--json" {
+            want_json = true
+            i += 1u64
+        } else if arg == "--threads" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            let threads_value: str = args[i + 1u64]
+            if threads_value.len() > 1u64 && threads_value.byte(0) == '-' {
+                usage()
+                return 2u8
+            }
+            let _threads: u64 = parse_live_positive(threads_value, "--threads")?
+            i += 2u64
+        } else if arg.len() > 1u64 && arg.byte(0) == '-' {
+            usage()
+            return 2u8
+        } else if pcap_path is .None {
+            pcap_path = .Some(arg.clone())
+            i += 1u64
+        } else {
+            usage()
+            return 2u8
+        }
+    }
+    let .Some(pcap_file) = pcap_path else {
+        usage()
+        return 2u8
+    }
+    let data: Vec<u8> = std.sys.Fs.read(pcap_file) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "cannot read pcap file ${pcap_file}",
+            code: 1u8,
+        },
+    }
+    let frames: Vec<RawFrame> = parse_pcap_frames(data) catch {
+        PcapError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    let gpu: Option<GpuInfo> = detect_gpu()
+    let frame_count: u64 = frames.len()
+    if frame_count > 0u64 && gpu is .None {
+        fail CliError {
+            msg: GPU_UNAVAILABLE_MSG.clone(),
+            code: 2u8,
+        }
+    }
+    let device: Option<str> = if gpu is .Some(info) {
+        .Some(info.name.clone())
+    } else {
+        .None
+    }
+    let batch: GpuHeaderBatch = gpu_parse_frames(frames)
+    let text: str = if want_json {
+        render_gpu_parse_json(frames, batch, device)
+    } else {
+        render_gpu_parse_text(frames, batch, device)
+    }
+    write_stdout(text)?
+    0u8
+}
+
+pub fn run_gpu_classify(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { CliError } {
+    let rules_path: Option<str> = .None
+    let pcap_path: Option<str> = .None
+    let want_json: bool = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--json" {
+            want_json = true
+            i += 1u64
+        } else if arg == "--threads" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            let threads_value: str = args[i + 1u64]
+            if threads_value.len() > 1u64 && threads_value.byte(0) == '-' {
+                usage()
+                return 2u8
+            }
+            let _threads: u64 = parse_live_positive(threads_value, "--threads")?
+            i += 2u64
+        } else if arg == "--rules" || arg == "-r" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            let rules_value: str = args[i + 1u64]
+            if rules_value.len() > 1u64 && rules_value.byte(0) == '-' {
+                usage()
+                return 2u8
+            }
+            rules_path = .Some(rules_value.clone())
+            i += 2u64
+        } else if arg.len() > 1u64 && arg.byte(0) == '-' {
+            usage()
+            return 2u8
+        } else if pcap_path is .None {
+            pcap_path = .Some(arg.clone())
+            i += 1u64
+        } else {
+            usage()
+            return 2u8
+        }
+    }
+    let .Some(rules_file) = rules_path else {
+        usage()
+        return 2u8
+    }
+    let .Some(pcap_file) = pcap_path else {
+        usage()
+        return 2u8
+    }
+    let rules_text: str = std.sys.Fs.read_text(rules_file) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "cannot read rules file ${rules_file}",
+            code: 1u8,
+        },
+        std.Malformed { .. } => fail CliError {
+            msg: "rules file ${rules_file} is not valid UTF-8",
+            code: 1u8,
+        },
+    }
+    let ruleset: RuleSet = parse_rules_text(rules_text, rules_file) catch {
+        RuleError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    let data: Vec<u8> = std.sys.Fs.read(pcap_file) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "cannot read pcap file ${pcap_file}",
+            code: 1u8,
+        },
+    }
+    let frames: Vec<RawFrame> = parse_pcap_frames(data) catch {
+        PcapError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    let gpu: Option<GpuInfo> = detect_gpu()
+    let frame_count: u64 = frames.len()
+    if frame_count > 0u64 && gpu is .None {
+        fail CliError {
+            msg: GPU_UNAVAILABLE_MSG.clone(),
+            code: 2u8,
+        }
+    }
+    let device: Option<str> = if gpu is .Some(info) {
+        .Some(info.name.clone())
+    } else {
+        .None
+    }
+    let batch: GpuVerdictBatch = gpu_classify_frames(frames, ruleset)
+    let text: str = if want_json {
+        render_gpu_classify_json(frames, ruleset, batch, device)
+    } else {
+        render_gpu_classify_text(frames, ruleset, batch, device)
+    }
+    write_stdout(text)?
+    0u8
+}
