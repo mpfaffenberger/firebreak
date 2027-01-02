@@ -1,0 +1,334 @@
+namespace firebreak
+
+fn gpubench_t_parse_error(text: str) -> str {
+    let _sizes: Vec<u64> = gpubench_parse_batch_sizes(text) catch {
+        BenchParamError { msg } => return msg,
+    }
+    ""
+}
+
+fn gpubench_t_split_error(frame_count: u64, batch_size: u64) -> str {
+    let _chunks: Vec<GpuBatchRange> = gpubench_split_batches(frame_count, batch_size) catch {
+        BenchParamError { msg } => return msg,
+    }
+    ""
+}
+
+fn gpubench_t_summary(packets: u64, default_hits: u64, web_hits: u64) -> GpuBenchSummary {
+    let rules: Vec<RuleHitSummary> = []
+    rules.push(RuleHitSummary {
+        name: "allow-web",
+        action: ACTION_ACCEPT,
+        hits: web_hits,
+    })
+    rules.push(RuleHitSummary {
+        name: "allow-dns",
+        action: ACTION_ACCEPT,
+        hits: 2u64,
+    })
+    GpuBenchSummary {
+        packets: packets,
+        default_action: ACTION_DROP,
+        default_hits: default_hits,
+        rules: rules,
+    }
+}
+
+fn gpubench_t_pass(
+    pack: f64,
+    h2d: f64,
+    kernel: f64,
+    d2h: f64,
+    host: f64,
+    total: f64,
+    upload: u64,
+    download: u64,
+    packets: u64,
+) -> GpuPassResult {
+    GpuPassResult {
+        pack_seconds: pack,
+        h2d_seconds: h2d,
+        kernel_seconds: kernel,
+        d2h_seconds: d2h,
+        host_seconds: host,
+        total_seconds: total,
+        upload_bytes: upload,
+        download_bytes: download,
+        summary: gpubench_t_summary(packets, 2u64, 3u64),
+    }
+}
+
+fn gpubench_t_sweep(
+    batch_size: u64,
+    batches: u64,
+    move runs: Vec<GpuPassResult>,
+) -> GpuSweepResult {
+    GpuSweepResult {
+        batch_size: batch_size,
+        batches_per_run: batches,
+        packets: runs[0u64].summary.packets,
+        runs: runs,
+    }
+}
+
+fn gpubench_t_result(move sweeps: Vec<GpuSweepResult>) -> GpuBenchmarkResult {
+    GpuBenchmarkResult {
+        pcap_path: "sample.pcap",
+        rules_path: .Some("rules.yaml"),
+        rules_count: 2u64,
+        default_action: ACTION_DROP,
+        pcap_bytes: 100u64,
+        packets: 7u64,
+        threads_per_block: 128u64,
+        repeats: 2u64,
+        warmup: 1u64,
+        sweeps: sweeps,
+        rule_table_upload_bytes: 192u64,
+        rule_table_upload_seconds: 0.00025,
+        gpu_device: .Some("NVIDIA GeForce RTX 3090"),
+        environment: Environment {
+            firebreak_version: "0.1.0",
+            runtime: "blood",
+            os: "windows",
+            gpu_name: .Some("NVIDIA GeForce RTX 3090"),
+            gpu_driver_version: .Some("556.12"),
+            gpu_compute_capability: .Some("8.6"),
+        },
+    }
+}
+
+fn gpubench_t_two_sweep_result() -> GpuBenchmarkResult {
+    let sweep1_runs: Vec<GpuPassResult> = []
+    sweep1_runs.push(gpubench_t_pass(0.001, 0.002, 0.004, 0.001, 0.0005, 0.0085, 300u64, 154u64, 7u64))
+    sweep1_runs.push(gpubench_t_pass(0.0015, 0.0025, 0.0045, 0.0015, 0.0005, 0.0105, 300u64, 154u64, 7u64))
+    let sweep2_runs: Vec<GpuPassResult> = []
+    sweep2_runs.push(gpubench_t_pass(0.001, 0.003, 0.005, 0.001, 0.001, 0.011, 320u64, 154u64, 7u64))
+    sweep2_runs.push(gpubench_t_pass(0.001, 0.003, 0.005, 0.001, 0.001, 0.011, 320u64, 154u64, 7u64))
+    let sweeps: Vec<GpuSweepResult> = []
+    sweeps.push(gpubench_t_sweep(5u64, 2u64, move sweep1_runs))
+    sweeps.push(gpubench_t_sweep(3u64, 3u64, move sweep2_runs))
+    gpubench_t_result(move sweeps)
+}
+
+test "gpu bench: parse batch sizes accepts comma list" {
+    let sizes: Vec<u64> = gpubench_parse_batch_sizes("256,1024,4096")?
+    assert sizes.len() == 3u64
+    assert sizes[0u64] == 256u64
+    assert sizes[1u64] == 1024u64
+    assert sizes[2u64] == 4096u64
+    let padded: Vec<u64> = gpubench_parse_batch_sizes(" 4 , 8 ")?
+    assert padded.len() == 2u64
+    assert padded[0u64] == 4u64
+    assert padded[1u64] == 8u64
+    let plus: Vec<u64> = gpubench_parse_batch_sizes("+7")?
+    assert plus.len() == 1u64
+    assert plus[0u64] == 7u64
+}
+
+test "gpu bench: parse batch sizes rejects malformed lists" {
+    assert gpubench_t_parse_error("") == "expected comma-separated batch sizes, got ''"
+    assert gpubench_t_parse_error("4,,8") == "expected comma-separated batch sizes, got '4,,8'"
+    assert gpubench_t_parse_error("4,") == "expected comma-separated batch sizes, got '4,'"
+    assert gpubench_t_parse_error("0") == "batch size must be a positive integer, got '0'"
+    assert gpubench_t_parse_error("-1") == "batch size must be a positive integer, got '-1'"
+    assert gpubench_t_parse_error("abc") == "batch size must be a positive integer, got 'abc'"
+    assert gpubench_t_parse_error("4,x") == "batch size must be a positive integer, got 'x'"
+    assert gpubench_t_parse_error("4, 0") == "batch size must be a positive integer, got '0'"
+    assert gpubench_t_parse_error("4,1_0") == "batch size must be a positive integer, got '1_0'"
+}
+
+test "gpu bench: split batches covers consecutive frame ranges" {
+    let chunks: Vec<GpuBatchRange> = gpubench_split_batches(10u64, 4u64)?
+    assert chunks.len() == 3u64
+    assert chunks[0u64].start == 0u64
+    assert chunks[0u64].count == 4u64
+    assert chunks[1u64].start == 4u64
+    assert chunks[1u64].count == 4u64
+    assert chunks[2u64].start == 8u64
+    assert chunks[2u64].count == 2u64
+    let exact: Vec<GpuBatchRange> = gpubench_split_batches(8u64, 8u64)?
+    assert exact.len() == 1u64
+    assert exact[0u64].start == 0u64
+    assert exact[0u64].count == 8u64
+    let odd: Vec<GpuBatchRange> = gpubench_split_batches(10u64, 3u64)?
+    assert odd.len() == 4u64
+    assert odd[3u64].start == 9u64
+    assert odd[3u64].count == 1u64
+    let none: Vec<GpuBatchRange> = gpubench_split_batches(0u64, 4u64)?
+    assert none.len() == 0u64
+}
+
+test "gpu bench: split batches rejects non-positive batch size" {
+    assert gpubench_t_split_error(10u64, 0u64) == "batch_size must be at least 1, got 0"
+}
+
+test "gpu bench: timing stats aggregate each stage" {
+    let result: GpuBenchmarkResult = gpubench_t_two_sweep_result()
+    let sweep: GpuSweepResult = result.sweeps[0u64]
+    let pack: TimingStats = gpubench_timing_stats(sweep.runs, 0u8)
+    assert pack.mean == (0.001 + 0.0015) / 2.0
+    assert pack.min == 0.001
+    assert pack.max == 0.0015
+    let transfer: TimingStats = gpubench_timing_stats(sweep.runs, 5u8)
+    assert transfer.mean == ((0.002 + 0.001) + (0.0025 + 0.0015)) / 2.0
+    assert transfer.min == 0.003
+    assert transfer.max == 0.004
+    let total: TimingStats = gpubench_timing_stats(sweep.runs, 6u8)
+    assert total.mean == (0.0085 + 0.0105) / 2.0
+    assert total.min == 0.0085
+    assert total.max == 0.0105
+    let empty: Vec<GpuPassResult> = []
+    let zero: TimingStats = gpubench_timing_stats(empty, 6u8)
+    assert zero.mean == 0.0
+    assert zero.min == 0.0
+    assert zero.max == 0.0
+}
+
+test "gpu bench: throughput and fractions derive from mean totals" {
+    let result: GpuBenchmarkResult = gpubench_t_two_sweep_result()
+    let sweep: GpuSweepResult = result.sweeps[0u64]
+    let total_mean: f64 = (0.0085 + 0.0105) / 2.0
+    let transfer_mean: f64 = ((0.002 + 0.001) + (0.0025 + 0.0015)) / 2.0
+    let kernel_mean: f64 = (0.004 + 0.0045) / 2.0
+    let tp: GpuBenchThroughput = gpubench_sweep_throughput(sweep)
+    assert tp.packets_per_second == 7.0 / total_mean
+    assert tp.nanoseconds_per_packet == (total_mean / 7.0) * 1000000000.0
+    assert gpubench_sweep_transfer_fraction(sweep) == transfer_mean / total_mean
+    assert gpubench_sweep_kernel_fraction(sweep) == kernel_mean / total_mean
+}
+
+test "gpu bench: zero-duration sweep reports zero throughput" {
+    let runs: Vec<GpuPassResult> = []
+    runs.push(gpubench_t_pass(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0u64, 0u64, 0u64))
+    let sweep: GpuSweepResult = gpubench_t_sweep(4u64, 0u64, move runs)
+    let tp: GpuBenchThroughput = gpubench_sweep_throughput(sweep)
+    assert tp.packets_per_second == 0.0
+    assert tp.nanoseconds_per_packet == 0.0
+    assert gpubench_sweep_transfer_fraction(sweep) == 0.0
+    assert gpubench_sweep_kernel_fraction(sweep) == 0.0
+}
+
+test "gpu bench: best batch size picks highest throughput, first on ties" {
+    let result: GpuBenchmarkResult = gpubench_t_two_sweep_result()
+    let best: Option<u64> = gpubench_best_batch_size(result)
+    let best_ok: bool = false
+    if best is .Some(size) {
+        assert size == 5u64
+        best_ok = true
+    }
+    assert best_ok
+    let runs_a: Vec<GpuPassResult> = []
+    runs_a.push(gpubench_t_pass(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0u64, 0u64, 0u64))
+    let runs_b: Vec<GpuPassResult> = []
+    runs_b.push(gpubench_t_pass(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0u64, 0u64, 0u64))
+    let sweeps: Vec<GpuSweepResult> = []
+    sweeps.push(gpubench_t_sweep(4u64, 0u64, runs_a))
+    sweeps.push(gpubench_t_sweep(8u64, 0u64, runs_b))
+    let zero_result: GpuBenchmarkResult = gpubench_t_result(move sweeps)
+    let zero_best: Option<u64> = gpubench_best_batch_size(zero_result)
+    let zero_ok: bool = false
+    if zero_best is .Some(size) {
+        assert size == 4u64
+        zero_ok = true
+    }
+    assert zero_ok
+}
+
+test "gpu bench: summary match compares every counter field" {
+    let a: GpuBenchSummary = gpubench_t_summary(7u64, 2u64, 3u64)
+    let b: GpuBenchSummary = gpubench_t_summary(7u64, 2u64, 3u64)
+    assert gpubench_summary_matches(a, b)
+    let wrong_packets: GpuBenchSummary = gpubench_t_summary(8u64, 2u64, 3u64)
+    assert !gpubench_summary_matches(a, wrong_packets)
+    let wrong_default: GpuBenchSummary = gpubench_t_summary(7u64, 1u64, 3u64)
+    assert !gpubench_summary_matches(a, wrong_default)
+    let wrong_hits: GpuBenchSummary = gpubench_t_summary(7u64, 2u64, 4u64)
+    assert !gpubench_summary_matches(a, wrong_hits)
+    let other_rules: Vec<RuleHitSummary> = []
+    other_rules.push(RuleHitSummary {
+        name: "allow-web",
+        action: ACTION_ACCEPT,
+        hits: 3u64,
+    })
+    other_rules.push(RuleHitSummary {
+        name: "allow-dns",
+        action: ACTION_DROP,
+        hits: 2u64,
+    })
+    let wrong_action: GpuBenchSummary = GpuBenchSummary {
+        packets: 7u64,
+        default_action: ACTION_DROP,
+        default_hits: 2u64,
+        rules: other_rules,
+    }
+    assert !gpubench_summary_matches(a, wrong_action)
+    let renamed_rules: Vec<RuleHitSummary> = []
+    renamed_rules.push(RuleHitSummary {
+        name: "allow-web",
+        action: ACTION_ACCEPT,
+        hits: 3u64,
+    })
+    renamed_rules.push(RuleHitSummary {
+        name: "allow-other",
+        action: ACTION_ACCEPT,
+        hits: 2u64,
+    })
+    let wrong_name: GpuBenchSummary = GpuBenchSummary {
+        packets: 7u64,
+        default_action: ACTION_DROP,
+        default_hits: 2u64,
+        rules: renamed_rules,
+    }
+    assert !gpubench_summary_matches(a, wrong_name)
+    let one_rule: Vec<RuleHitSummary> = []
+    one_rule.push(RuleHitSummary {
+        name: "allow-web",
+        action: ACTION_ACCEPT,
+        hits: 3u64,
+    })
+    let fewer_rules: GpuBenchSummary = GpuBenchSummary {
+        packets: 7u64,
+        default_action: ACTION_DROP,
+        default_hits: 2u64,
+        rules: one_rule,
+    }
+    assert !gpubench_summary_matches(a, fewer_rules)
+}
+
+test "gpu bench: text labels unknown gpu and absent rules path" {
+    let runs: Vec<GpuPassResult> = []
+    runs.push(gpubench_t_pass(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0u64, 0u64, 0u64))
+    let sweeps: Vec<GpuSweepResult> = []
+    sweeps.push(gpubench_t_sweep(4u64, 0u64, move runs))
+    let result: GpuBenchmarkResult = GpuBenchmarkResult {
+        pcap_path: "empty.pcap",
+        rules_path: .None,
+        rules_count: 1u64,
+        default_action: ACTION_DROP,
+        pcap_bytes: 24u64,
+        packets: 0u64,
+        threads_per_block: 256u64,
+        repeats: 1u64,
+        warmup: 0u64,
+        sweeps: sweeps,
+        rule_table_upload_bytes: 0u64,
+        rule_table_upload_seconds: 0.0,
+        gpu_device: .None,
+        environment: Environment {
+            firebreak_version: "0.1.0",
+            runtime: "blood",
+            os: "windows",
+            gpu_name: .None,
+            gpu_driver_version: .None,
+            gpu_compute_capability: .None,
+        },
+    }
+    let text: str = format_gpu_bench_text(result)
+    assert text == "Engine: gpu-classifier\nGPU: unknown\nPcap: empty.pcap (0 packets, 24 bytes)\nRules: None (1 rules, default drop)\nThreads per block: 256\nRepeats: 1 (warmup 0)\nRule table upload: 0.000 ms (0 bytes)\n\nBatch size 4: 0 batches/run, mean 0.000 ms, 0 packets/s (0 ns/packet)\n  pack 0.000 ms, h2d 0.000 ms, kernel 0.000 ms, d2h 0.000 ms, host 0.000 ms, transfer 0.000 ms\n  transfer 0.0% of total, kernel 0.0% of total, bytes/run upload 0, download 0\n\nBest batch size by throughput: 4\n\nCounters: 0 packets, default (drop) 2\nRule allow-web (accept): 3\nRule allow-dns (accept): 2"
+    let doc: str = gpu_bench_result_to_json(result)
+    assert std.text.contains(doc, "\"gpu\": null")
+    assert std.text.contains(doc, "\"rules\": null")
+    assert std.text.contains(doc, "\"best_batch_size\": 4")
+    assert std.text.contains(doc, "\"packets_per_second\": 0.0")
+    assert doc.ends_with("}\n")
+}

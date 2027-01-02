@@ -1,0 +1,1013 @@
+namespace firebreak
+
+// `firebreak gpu-bench`: batch-size sweep benchmark report over the GPU
+// header-parser/classifier kernel model in gpu.blood.
+//
+// Mirrors `firebreak.gpubench` + `firebreak.cli.format_gpu_bench_text` /
+// `gpu_bench_result` JSON document. The kernels run as the deterministic Blood
+// host model, so timings are live host-model measurements (stage timings are
+// checked by invariants, deterministic fields match the Python reference).
+
+/// Engine label used in GPU benchmark reports (`firebreak.gpubench`).
+pub const GPU_BENCH_ENGINE: str = "gpu-classifier"
+/// Bytes downloaded per packet for the parsed header fields.
+pub const GPU_BENCH_HEADER_BYTES_PER_PACKET: u64 = 22u64
+/// Bytes downloaded per packet for the verdict fields.
+pub const GPU_BENCH_VERDICT_BYTES_PER_PACKET: u64 = 13u64
+/// Bytes of one int64 rule-meta row (12 columns).
+pub const GPU_BENCH_RULE_ROW_BYTES: u64 = 96u64
+
+/// Counter summary of one GPU pass (`Classifier.summary()` shape).
+pub struct GpuBenchSummary {
+    pub packets: u64
+    pub default_action: u8
+    pub default_hits: u64
+    pub rules: Vec<RuleHitSummary>
+}
+
+/// Timings and counters from one full pass over the pcap at a batch size.
+pub struct GpuPassResult {
+    pub pack_seconds: f64
+    pub h2d_seconds: f64
+    pub kernel_seconds: f64
+    pub d2h_seconds: f64
+    pub host_seconds: f64
+    pub total_seconds: f64
+    pub upload_bytes: u64
+    pub download_bytes: u64
+    pub summary: GpuBenchSummary
+}
+
+/// Warmup plus repeated GPU benchmark passes at one batch size.
+pub struct GpuSweepResult {
+    pub batch_size: u64
+    pub batches_per_run: u64
+    pub packets: u64
+    pub runs: Vec<GpuPassResult>
+}
+
+/// Batch-size sweep report for GPU classification of one pcap.
+pub struct GpuBenchmarkResult {
+    pub pcap_path: str
+    pub rules_path: Option<str>
+    pub rules_count: u64
+    pub default_action: u8
+    pub pcap_bytes: u64
+    pub packets: u64
+    pub threads_per_block: u64
+    pub repeats: u64
+    pub warmup: u64
+    pub sweeps: Vec<GpuSweepResult>
+    pub rule_table_upload_bytes: u64
+    pub rule_table_upload_seconds: f64
+    pub gpu_device: Option<str>
+    pub environment: Environment
+}
+
+/// Throughput derived from the mean total pass time.
+@derive(Copy)
+pub struct GpuBenchThroughput {
+    pub packets_per_second: f64
+    pub nanoseconds_per_packet: f64
+}
+
+/// Fails when no CUDA device / GPU identity is available.
+@derive(Copy)
+pub struct GpuBenchUnavailable {}
+
+/// Consecutive frame range of one batch (no frame bytes are copied).
+@derive(Copy)
+pub struct GpuBatchRange {
+    pub start: u64
+    pub count: u64
+}
+
+fn gpubench_ns_to_seconds(ns: u64) -> f64 {
+    std.u64.to_f64(ns) / 1000000000.0
+}
+
+/// Python `repr` of a plain string for the parse error messages.
+fn gpubench_repr(text: str) -> str {
+    let has_single: bool = false
+    let has_double: bool = false
+    for i in 0..text.len() {
+        let c: u8 = text.byte(i)
+        if c == 39u8 {
+            has_single = true
+        }
+        if c == 34u8 {
+            has_double = true
+        }
+    }
+    let quote: u8 = if has_single && !has_double { 34u8 } else { 39u8 }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(quote)
+    for i in 0..text.len() {
+        let c: u8 = text.byte(i)
+        if c == 92u8 || c == quote {
+            out.push_byte(92u8)
+            out.push_byte(c)
+        } else if c == 10u8 {
+            out.push_str("\\n")
+        } else if c == 13u8 {
+            out.push_str("\\r")
+        } else if c == 9u8 {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte(quote)
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}
+
+/// Parse a comma-separated list of positive batch sizes, matching
+/// `firebreak.gpubench.parse_batch_sizes` error messages.
+pub fn gpubench_parse_batch_sizes(text: str) -> Vec<u64> fails { BenchParamError } {
+    let parts: Vec<str> = std.text.split(text, ",")
+    let bad: bool = parts.len() == 0u64
+    for i in 0..parts.len() {
+        let part: str = std.text.trim(parts[i])
+        if part.len() == 0u64 {
+            bad = true
+        }
+    }
+    if bad {
+        let shown: str = gpubench_repr(text)
+        fail BenchParamError { msg: "expected comma-separated batch sizes, got ${shown}" }
+    }
+    let sizes: Vec<u64> = []
+    for i in 0..parts.len() {
+        let part: str = std.text.trim(parts[i])
+        let parsed: Option<u64> = parse_bench_uint(part, true)
+        if parsed is .Some(value) {
+            sizes.push(value)
+        } else {
+            let shown: str = gpubench_repr(part)
+            fail BenchParamError { msg: "batch size must be a positive integer, got ${shown}" }
+        }
+    }
+    sizes
+}
+
+/// Split `frame_count` frames into consecutive batches of at most `batch_size`.
+pub fn gpubench_split_batches(
+    frame_count: u64,
+    batch_size: u64,
+) -> Vec<GpuBatchRange> fails { BenchParamError } {
+    if batch_size < 1u64 {
+        fail BenchParamError { msg: "batch_size must be at least 1, got ${batch_size}" }
+    }
+    let chunks: Vec<GpuBatchRange> = []
+    let start: u64 = 0u64
+    while start < frame_count {
+        let remaining: u64 = frame_count - start
+        let count: u64 = if remaining < batch_size { remaining } else { batch_size }
+        chunks.push(GpuBatchRange { start: start, count: count })
+        start = start + batch_size
+    }
+    chunks
+}
+
+/// True when two pass summaries agree (`Classifier.summary()` parity guard).
+pub fn gpubench_summary_matches(a: GpuBenchSummary, b: GpuBenchSummary) -> bool {
+    if a.packets != b.packets {
+        return false
+    }
+    if a.default_action != b.default_action || a.default_hits != b.default_hits {
+        return false
+    }
+    let n: u64 = a.rules.len()
+    if n != b.rules.len() {
+        return false
+    }
+    for i in 0..n {
+        if a.rules[i].name != b.rules[i].name {
+            return false
+        }
+        if a.rules[i].action != b.rules[i].action {
+            return false
+        }
+        if a.rules[i].hits != b.rules[i].hits {
+            return false
+        }
+    }
+    true
+}
+
+fn gpubench_summary_from_run(run: ReplayRun) -> GpuBenchSummary {
+    let rules: Vec<RuleHitSummary> = []
+    for i in 0..run.rules.len() {
+        rules.push(RuleHitSummary {
+            name: run.rules[i].name.clone(),
+            action: run.rules[i].action,
+            hits: run.rules[i].hits,
+        })
+    }
+    GpuBenchSummary {
+        packets: run.packets,
+        default_action: run.default_action,
+        default_hits: run.default_hits,
+        rules: rules,
+    }
+}
+
+fn gpubench_empty_pass(table: GpuRuleTable, default_action: u8) -> GpuPassResult {
+    let rules: Vec<RuleHitSummary> = []
+    for i in 0..table.rows.len() {
+        rules.push(RuleHitSummary {
+            name: table.rule_names[i].clone(),
+            action: table.rows[i].action.to_u8(),
+            hits: 0u64,
+        })
+    }
+    GpuPassResult {
+        pack_seconds: 0.0,
+        h2d_seconds: 0.0,
+        kernel_seconds: 0.0,
+        d2h_seconds: 0.0,
+        host_seconds: 0.0,
+        total_seconds: 0.0,
+        upload_bytes: 0u64,
+        download_bytes: 0u64,
+        summary: GpuBenchSummary {
+            packets: 0u64,
+            default_action: default_action,
+            default_hits: 0u64,
+            rules: rules,
+        },
+    }
+}
+
+/// Run one timed pass over every batch, modelling pack / upload / kernel /
+/// download / residual host stages.
+fn gpubench_run_pass(
+    frames: Vec<RawFrame>,
+    chunks: Vec<GpuBatchRange>,
+    table: GpuRuleTable,
+    default_action: u8,
+) -> GpuPassResult needs { std.sys.Clock } {
+    if chunks.len() == 0u64 {
+        return gpubench_empty_pass(table, default_action)
+    }
+    let rule_count: u64 = table.rows.len()
+    let rule_hits: Vec<u64> = Vec.filled(rule_count, 0u64)
+    let default_hits: u64 = 0u64
+    let pack_ns: u64 = 0u64
+    let h2d_ns: u64 = 0u64
+    let kernel_ns: u64 = 0u64
+    let d2h_ns: u64 = 0u64
+    let upload_bytes: u64 = 0u64
+    let download_bytes: u64 = 0u64
+    let pass_timer = std.time.Timer.start()
+    for c in 0..chunks.len() {
+        let chunk: GpuBatchRange = chunks[c]
+        let count: u64 = chunk.count
+        let pack_timer = std.time.Timer.start()
+        let packed: GpuPackedFrames = gpu_pack_frame_range(
+            frames,
+            chunk.start,
+            chunk.start + count,
+        )
+        let width: u64 = packed.width
+        let pack_elapsed: u64 = pack_timer.elapsed_ns()
+        let h2d_timer = std.time.Timer.start()
+        let d_matrix: Vec<u8> = packed.matrix.clone()
+        let d_lengths: Vec<u64> = packed.lengths.clone()
+        let d_packed: GpuPackedFrames = GpuPackedFrames {
+            count: packed.count,
+            width: packed.width,
+            matrix: d_matrix,
+            lengths: d_lengths,
+        }
+        let h2d_elapsed: u64 = h2d_timer.elapsed_ns()
+        let kernel_timer = std.time.Timer.start()
+        let batch: GpuVerdictBatch = gpu_classify_packed(d_packed, table, default_action)
+        let kernel_elapsed: u64 = kernel_timer.elapsed_ns()
+        let d2h_timer = std.time.Timer.start()
+        let host_rule_index: Vec<i64> = batch.rule_index.clone()
+        let _host_action: Vec<u8> = batch.action.clone()
+        let _host_hash: Vec<u64> = batch.flow_hash.clone()
+        let d2h_elapsed: u64 = d2h_timer.elapsed_ns()
+        for row in 0..count {
+            let index: i64 = host_rule_index[row]
+            if index >= 0i64 {
+                let hit: u64 = index.to_u64()
+                rule_hits[hit] += 1u64
+            } else {
+                default_hits += 1u64
+            }
+        }
+        pack_ns += pack_elapsed
+        h2d_ns += h2d_elapsed
+        kernel_ns += kernel_elapsed
+        d2h_ns += d2h_elapsed
+        upload_bytes += count * width + count * 4u64
+        download_bytes += count
+            * (GPU_BENCH_HEADER_BYTES_PER_PACKET + GPU_BENCH_VERDICT_BYTES_PER_PACKET)
+    }
+    let total_ns: u64 = pass_timer.elapsed_ns()
+    let pack_seconds: f64 = gpubench_ns_to_seconds(pack_ns)
+    let h2d_seconds: f64 = gpubench_ns_to_seconds(h2d_ns)
+    let kernel_seconds: f64 = gpubench_ns_to_seconds(kernel_ns)
+    let d2h_seconds: f64 = gpubench_ns_to_seconds(d2h_ns)
+    let total_seconds: f64 = gpubench_ns_to_seconds(total_ns)
+    let residual: f64 = total_seconds - pack_seconds - h2d_seconds - kernel_seconds - d2h_seconds
+    let host_seconds: f64 = if residual < 0.0 { 0.0 } else { residual }
+    let rules: Vec<RuleHitSummary> = []
+    for i in 0..rule_count {
+        rules.push(RuleHitSummary {
+            name: table.rule_names[i].clone(),
+            action: table.rows[i].action.to_u8(),
+            hits: rule_hits[i],
+        })
+    }
+    GpuPassResult {
+        pack_seconds: pack_seconds,
+        h2d_seconds: h2d_seconds,
+        kernel_seconds: kernel_seconds,
+        d2h_seconds: d2h_seconds,
+        host_seconds: host_seconds,
+        total_seconds: total_seconds,
+        upload_bytes: upload_bytes,
+        download_bytes: download_bytes,
+        summary: GpuBenchSummary {
+            packets: frames.len(),
+            default_action: default_action,
+            default_hits: default_hits,
+            rules: rules,
+        },
+    }
+}
+
+/// Sweep batch sizes over a pcap, timing each GPU pipeline stage.
+pub fn benchmark_gpu_classify(
+    ruleset: RuleSet,
+    pcap_path: str,
+    batch_sizes: Vec<u64>,
+    repeats: u64,
+    warmup: u64,
+    threads_per_block: u64,
+    rules_path: Option<str>,
+    gpu_device: Option<str>,
+) -> GpuBenchmarkResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process }
+    fails { std.sys.IoError, PcapError, CounterMismatch, BenchParamError, GpuBenchUnavailable } {
+    if repeats < 1u64 {
+        fail BenchParamError { msg: "repeats must be at least 1, got ${repeats}" }
+    }
+    if threads_per_block < 1u64 {
+        fail BenchParamError {
+            msg: "threads_per_block must be at least 1, got ${threads_per_block}",
+        }
+    }
+    if batch_sizes.len() < 1u64 {
+        fail BenchParamError { msg: "batch_sizes must contain at least one batch size" }
+    }
+    for i in 0..batch_sizes.len() {
+        if batch_sizes[i] < 1u64 {
+            fail BenchParamError { msg: "batch size must be at least 1, got ${batch_sizes[i]}" }
+        }
+    }
+    if gpu_device is .None {
+        fail GpuBenchUnavailable {}
+    }
+    let data: Vec<u8> = std.sys.Fs.read(pcap_path)?
+    let pcap_bytes: u64 = data.len()
+    let frames: Vec<RawFrame> = parse_pcap_frames(data)?
+    let cpu_run: ReplayRun = run_cpu_replay(clone_ruleset(ruleset), pcap_path)?
+    let cpu_summary: GpuBenchSummary = gpubench_summary_from_run(cpu_run)
+    let table: GpuRuleTable = gpu_compile_rule_table(ruleset)
+    let default_action: u8 = ruleset.default_action
+    let rule_count: u64 = table.rows.len()
+    // Simulated device upload of the packed rule table (once per benchmark).
+    let upload_timer = std.time.Timer.start()
+    let d_rows: Vec<GpuRuleRow> = []
+    let d_names: Vec<str> = []
+    for i in 0..rule_count {
+        d_rows.push(table.rows[i])
+        d_names.push(table.rule_names[i].clone())
+    }
+    let upload_ns: u64 = upload_timer.elapsed_ns()
+    let d_table: GpuRuleTable = GpuRuleTable { rows: d_rows, rule_names: d_names }
+    let rule_table_upload_seconds: f64 = gpubench_ns_to_seconds(upload_ns)
+    let frame_count: u64 = frames.len()
+    let sweeps: Vec<GpuSweepResult> = []
+    for s in 0..batch_sizes.len() {
+        let size: u64 = batch_sizes[s]
+        let chunks: Vec<GpuBatchRange> = gpubench_split_batches(frame_count, size)?
+        for _w in 0..warmup {
+            let warm_pass: GpuPassResult = gpubench_run_pass(
+                frames,
+                chunks,
+                d_table,
+                default_action,
+            )
+            if !gpubench_summary_matches(warm_pass.summary, cpu_summary) {
+                fail CounterMismatch {}
+            }
+        }
+        let runs: Vec<GpuPassResult> = []
+        for _r in 0..repeats {
+            let run: GpuPassResult = gpubench_run_pass(
+                frames,
+                chunks,
+                d_table,
+                default_action,
+            )
+            if !gpubench_summary_matches(run.summary, cpu_summary) {
+                fail CounterMismatch {}
+            }
+            runs.push(run)
+        }
+        sweeps.push(GpuSweepResult {
+            batch_size: size,
+            batches_per_run: chunks.len(),
+            packets: frame_count,
+            runs: runs,
+        })
+    }
+    let environment: Environment = collect_environment()
+    GpuBenchmarkResult {
+        pcap_path: pcap_path.clone(),
+        rules_path: clone_opt_str(rules_path),
+        rules_count: ruleset.rules.len(),
+        default_action: default_action,
+        pcap_bytes: pcap_bytes,
+        packets: frame_count,
+        threads_per_block: threads_per_block,
+        repeats: repeats,
+        warmup: warmup,
+        sweeps: sweeps,
+        rule_table_upload_bytes: rule_count * GPU_BENCH_RULE_ROW_BYTES,
+        rule_table_upload_seconds: rule_table_upload_seconds,
+        gpu_device: clone_opt_str(gpu_device),
+        environment: environment,
+    }
+}
+
+fn gpubench_run_stage(run: GpuPassResult, stage: u8) -> f64 {
+    if stage == 0u8 {
+        run.pack_seconds
+    } else if stage == 1u8 {
+        run.h2d_seconds
+    } else if stage == 2u8 {
+        run.kernel_seconds
+    } else if stage == 3u8 {
+        run.d2h_seconds
+    } else if stage == 4u8 {
+        run.host_seconds
+    } else if stage == 5u8 {
+        run.h2d_seconds + run.d2h_seconds
+    } else {
+        run.total_seconds
+    }
+}
+
+/// Mean/min/max of one stage across runs: 0 pack, 1 h2d, 2 kernel, 3 d2h,
+/// 4 host, 5 transfer (h2d + d2h), 6 total.
+pub fn gpubench_timing_stats(runs: Vec<GpuPassResult>, stage: u8) -> TimingStats {
+    let n: u64 = runs.len()
+    if n == 0u64 {
+        return TimingStats { mean: 0.0, min: 0.0, max: 0.0 }
+    }
+    let first: f64 = gpubench_run_stage(runs[0u64], stage)
+    let sum: f64 = 0.0
+    let lo: f64 = first
+    let hi: f64 = first
+    for i in 0..n {
+        let value: f64 = gpubench_run_stage(runs[i], stage)
+        sum = sum + value
+        if value < lo {
+            lo = value
+        }
+        if value > hi {
+            hi = value
+        }
+    }
+    TimingStats {
+        mean: sum / std.u64.to_f64(n),
+        min: lo,
+        max: hi,
+    }
+}
+
+/// Throughput derived from the mean total pass time.
+pub fn gpubench_sweep_throughput(sweep: GpuSweepResult) -> GpuBenchThroughput {
+    let total: f64 = gpubench_timing_stats(sweep.runs, 6u8).mean
+    let packets: u64 = sweep.packets
+    if total <= 0.0 || packets == 0u64 {
+        return GpuBenchThroughput {
+            packets_per_second: 0.0,
+            nanoseconds_per_packet: 0.0,
+        }
+    }
+    GpuBenchThroughput {
+        packets_per_second: std.u64.to_f64(packets) / total,
+        nanoseconds_per_packet: (total / std.u64.to_f64(packets)) * 1000000000.0,
+    }
+}
+
+/// Mean transfer (h2d + d2h) share of the mean total pass time.
+pub fn gpubench_sweep_transfer_fraction(sweep: GpuSweepResult) -> f64 {
+    let total: f64 = gpubench_timing_stats(sweep.runs, 6u8).mean
+    if total <= 0.0 {
+        return 0.0
+    }
+    gpubench_timing_stats(sweep.runs, 5u8).mean / total
+}
+
+/// Mean kernel share of the mean total pass time.
+pub fn gpubench_sweep_kernel_fraction(sweep: GpuSweepResult) -> f64 {
+    let total: f64 = gpubench_timing_stats(sweep.runs, 6u8).mean
+    if total <= 0.0 {
+        return 0.0
+    }
+    gpubench_timing_stats(sweep.runs, 2u8).mean / total
+}
+
+/// Batch size with the highest mean throughput (first wins ties).
+pub fn gpubench_best_batch_size(result: GpuBenchmarkResult) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_pps: f64 = -1.0
+    for i in 0..result.sweeps.len() {
+        let sweep: GpuSweepResult = result.sweeps[i]
+        let pps: f64 = gpubench_sweep_throughput(sweep).packets_per_second
+        if pps > best_pps {
+            best_pps = pps
+            best = .Some(sweep.batch_size)
+        }
+    }
+    best
+}
+
+fn gpubench_push_ms(mut out: str, seconds: f64) {
+    std.text.push_f64_ties_even(mut out, seconds * 1000.0, 3u8)
+}
+
+/// Text report matching `firebreak.cli.format_gpu_bench_text` (without the
+/// trailing newline the CLI prints).
+pub fn format_gpu_bench_text(result: GpuBenchmarkResult) -> str {
+    let out: str = ""
+    out.push("Engine: ")
+    out.push(GPU_BENCH_ENGINE)
+    out.push("\nGPU: ")
+    if result.gpu_device is .Some(name) {
+        out.push(name)
+    } else {
+        out.push("unknown")
+    }
+    out.push("\nPcap: ")
+    out.push(result.pcap_path)
+    out.push(" (")
+    out.push_u64(result.packets)
+    out.push(" packets, ")
+    out.push_u64(result.pcap_bytes)
+    out.push(" bytes)\nRules: ")
+    if result.rules_path is .Some(path) {
+        out.push(path)
+    } else {
+        out.push("None")
+    }
+    out.push(" (")
+    out.push_u64(result.rules_count)
+    out.push(" rules, default ")
+    out.push(action_name(result.default_action))
+    out.push(")\nThreads per block: ")
+    out.push_u64(result.threads_per_block)
+    out.push("\nRepeats: ")
+    out.push_u64(result.repeats)
+    out.push(" (warmup ")
+    out.push_u64(result.warmup)
+    out.push(")\nRule table upload: ")
+    gpubench_push_ms(mut out, result.rule_table_upload_seconds)
+    out.push(" ms (")
+    out.push_u64(result.rule_table_upload_bytes)
+    out.push(" bytes)\n\n")
+    for i in 0..result.sweeps.len() {
+        let sweep: GpuSweepResult = result.sweeps[i]
+        let total_mean: f64 = gpubench_timing_stats(sweep.runs, 6u8).mean
+        let tp: GpuBenchThroughput = gpubench_sweep_throughput(sweep)
+        out.push("Batch size ")
+        out.push_u64(sweep.batch_size)
+        out.push(": ")
+        out.push_u64(sweep.batches_per_run)
+        out.push(" batches/run, mean ")
+        gpubench_push_ms(mut out, total_mean)
+        out.push(" ms, ")
+        std.text.push_f64_ties_even(mut out, tp.packets_per_second, 0u8)
+        out.push(" packets/s (")
+        std.text.push_f64_ties_even(mut out, tp.nanoseconds_per_packet, 0u8)
+        out.push(" ns/packet)\n  pack ")
+        gpubench_push_ms(mut out, gpubench_timing_stats(sweep.runs, 0u8).mean)
+        out.push(" ms, h2d ")
+        gpubench_push_ms(mut out, gpubench_timing_stats(sweep.runs, 1u8).mean)
+        out.push(" ms, kernel ")
+        gpubench_push_ms(mut out, gpubench_timing_stats(sweep.runs, 2u8).mean)
+        out.push(" ms, d2h ")
+        gpubench_push_ms(mut out, gpubench_timing_stats(sweep.runs, 3u8).mean)
+        out.push(" ms, host ")
+        gpubench_push_ms(mut out, gpubench_timing_stats(sweep.runs, 4u8).mean)
+        out.push(" ms, transfer ")
+        gpubench_push_ms(mut out, gpubench_timing_stats(sweep.runs, 5u8).mean)
+        out.push(" ms\n  transfer ")
+        std.text.push_f64_ties_even(
+            mut out,
+            gpubench_sweep_transfer_fraction(sweep) * 100.0,
+            1u8,
+        )
+        out.push("% of total, kernel ")
+        std.text.push_f64_ties_even(
+            mut out,
+            gpubench_sweep_kernel_fraction(sweep) * 100.0,
+            1u8,
+        )
+        out.push("% of total, bytes/run upload ")
+        out.push_u64(sweep.runs[0u64].upload_bytes)
+        out.push(", download ")
+        out.push_u64(sweep.runs[0u64].download_bytes)
+        out.push("\n\n")
+    }
+    let best: Option<u64> = gpubench_best_batch_size(result)
+    if best is .Some(size) {
+        out.push("Best batch size by throughput: ")
+        out.push_u64(size)
+        out.push("\n\n")
+    }
+    out.push("Counters: ")
+    out.push_u64(result.sweeps[0u64].runs[0u64].summary.packets)
+    out.push(" packets, default (")
+    out.push(action_name(result.sweeps[0u64].runs[0u64].summary.default_action))
+    out.push(") ")
+    out.push_u64(result.sweeps[0u64].runs[0u64].summary.default_hits)
+    let rule_count: u64 = result.sweeps[0u64].runs[0u64].summary.rules.len()
+    for i in 0..rule_count {
+        out.push("\nRule ")
+        out.push(result.sweeps[0u64].runs[0u64].summary.rules[i].name)
+        out.push(" (")
+        out.push(action_name(result.sweeps[0u64].runs[0u64].summary.rules[i].action))
+        out.push("): ")
+        out.push_u64(result.sweeps[0u64].runs[0u64].summary.rules[i].hits)
+    }
+    out
+}
+
+fn gpubench_push_env_json(mut out: std.bytes.Bytes, env: Environment) {
+    out.push_str("  \"environment\": {\n    \"firebreak_version\": ")
+    push_json_string(mut out, env.firebreak_version)
+    out.push_str(",\n    \"runtime\": ")
+    push_json_string(mut out, env.runtime)
+    out.push_str(",\n    \"os\": ")
+    push_json_string(mut out, env.os)
+    out.push_str(",\n    \"gpu\": ")
+    if env.gpu_name is .Some(name) {
+        out.push_str("{\n      \"name\": ")
+        push_json_string(mut out, name)
+        out.push_str(",\n      \"driver_version\": ")
+        if env.gpu_driver_version is .Some(driver) {
+            push_json_string(mut out, driver)
+        } else {
+            out.push_str("null")
+        }
+        out.push_str(",\n      \"compute_capability\": ")
+        if env.gpu_compute_capability is .Some(capability) {
+            push_json_string(mut out, capability)
+        } else {
+            out.push_str("null")
+        }
+        out.push_str("\n    }")
+    } else {
+        out.push_str("null")
+    }
+    out.push_str("\n  }")
+}
+
+fn gpubench_push_stats_json(mut out: std.bytes.Bytes, stats: TimingStats, indent: u64) {
+    push_json_spaces(mut out, indent)
+    out.push_str("\"mean\": ")
+    push_json_f64(mut out, stats.mean)
+    out.push_str(",\n")
+    push_json_spaces(mut out, indent)
+    out.push_str("\"min\": ")
+    push_json_f64(mut out, stats.min)
+    out.push_str(",\n")
+    push_json_spaces(mut out, indent)
+    out.push_str("\"max\": ")
+    push_json_f64(mut out, stats.max)
+    out.push_byte(10u8)
+}
+
+fn gpubench_push_counters_json(
+    mut out: std.bytes.Bytes,
+    summary: GpuBenchSummary,
+    key_indent: u64,
+) {
+    let inner: u64 = key_indent + 2u64
+    push_json_spaces(mut out, inner)
+    out.push_str("\"packets\": ")
+    out.push_u64(summary.packets)
+    out.push_str(",\n")
+    push_json_spaces(mut out, inner)
+    out.push_str("\"default_action\": ")
+    push_json_string(mut out, action_name(summary.default_action))
+    out.push_str(",\n")
+    push_json_spaces(mut out, inner)
+    out.push_str("\"default_hits\": ")
+    out.push_u64(summary.default_hits)
+    out.push_str(",\n")
+    push_json_spaces(mut out, inner)
+    out.push_str("\"rules\": ")
+    push_json_summary_rules(mut out, summary.rules, inner)
+}
+
+fn gpubench_push_sweep_json(mut out: std.bytes.Bytes, sweep: GpuSweepResult) {
+    out.push_str("    {\n      \"batch_size\": ")
+    out.push_u64(sweep.batch_size)
+    out.push_str(",\n      \"batches_per_run\": ")
+    out.push_u64(sweep.batches_per_run)
+    out.push_str(",\n      \"packets\": ")
+    out.push_u64(sweep.packets)
+    out.push_str(",\n      \"timings_seconds\": {\n        \"pack\": {\n")
+    gpubench_push_stats_json(mut out, gpubench_timing_stats(sweep.runs, 0u8), 10u64)
+    out.push_str("        },\n        \"h2d\": {\n")
+    gpubench_push_stats_json(mut out, gpubench_timing_stats(sweep.runs, 1u8), 10u64)
+    out.push_str("        },\n        \"kernel\": {\n")
+    gpubench_push_stats_json(mut out, gpubench_timing_stats(sweep.runs, 2u8), 10u64)
+    out.push_str("        },\n        \"d2h\": {\n")
+    gpubench_push_stats_json(mut out, gpubench_timing_stats(sweep.runs, 3u8), 10u64)
+    out.push_str("        },\n        \"host\": {\n")
+    gpubench_push_stats_json(mut out, gpubench_timing_stats(sweep.runs, 4u8), 10u64)
+    out.push_str("        },\n        \"transfer\": {\n")
+    gpubench_push_stats_json(mut out, gpubench_timing_stats(sweep.runs, 5u8), 10u64)
+    out.push_str("        },\n        \"total\": {\n")
+    gpubench_push_stats_json(mut out, gpubench_timing_stats(sweep.runs, 6u8), 10u64)
+    out.push_str("        }\n      },\n      \"throughput\": {\n        \"packets_per_second\": ")
+    let tp: GpuBenchThroughput = gpubench_sweep_throughput(sweep)
+    push_json_f64(mut out, tp.packets_per_second)
+    out.push_str(",\n        \"nanoseconds_per_packet\": ")
+    push_json_f64(mut out, tp.nanoseconds_per_packet)
+    out.push_str("\n      },\n      \"transfer_bytes\": {\n        \"upload\": ")
+    let upload: u64 = sweep.runs[0u64].upload_bytes
+    let download: u64 = sweep.runs[0u64].download_bytes
+    out.push_u64(upload)
+    out.push_str(",\n        \"download\": ")
+    out.push_u64(download)
+    out.push_str(",\n        \"total\": ")
+    out.push_u64(upload + download)
+    out.push_str("\n      },\n      \"transfer_overhead_fraction\": ")
+    push_json_f64(mut out, gpubench_sweep_transfer_fraction(sweep))
+    out.push_str(",\n      \"kernel_fraction\": ")
+    push_json_f64(mut out, gpubench_sweep_kernel_fraction(sweep))
+    out.push_str(",\n      \"counters\": {\n")
+    gpubench_push_counters_json(mut out, sweep.runs[0u64].summary, 6u64)
+    out.push_str("\n      }\n    }")
+}
+
+/// JSON report document matching `firebreak.gpubench.result_to_dict`,
+/// pretty-printed with two-space indents and a trailing newline.
+pub fn gpu_bench_result_to_json(result: GpuBenchmarkResult) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"engine\": ")
+    push_json_string(mut out, GPU_BENCH_ENGINE)
+    out.push_str(",\n  \"pcap\": ")
+    push_json_string(mut out, result.pcap_path)
+    out.push_str(",\n  \"rules\": ")
+    push_json_opt_string(mut out, result.rules_path)
+    out.push_str(",\n  \"packets\": ")
+    out.push_u64(result.packets)
+    out.push_str(",\n  \"pcap_bytes\": ")
+    out.push_u64(result.pcap_bytes)
+    out.push_str(",\n  \"rules_count\": ")
+    out.push_u64(result.rules_count)
+    out.push_str(",\n  \"default_action\": ")
+    push_json_string(mut out, action_name(result.default_action))
+    out.push_str(",\n  \"gpu\": ")
+    push_json_opt_string(mut out, result.gpu_device)
+    out.push_str(",\n  \"threads_per_block\": ")
+    out.push_u64(result.threads_per_block)
+    out.push_str(",\n  \"repeats\": ")
+    out.push_u64(result.repeats)
+    out.push_str(",\n  \"warmup\": ")
+    out.push_u64(result.warmup)
+    out.push_str(",\n  \"rule_table_upload_bytes\": ")
+    out.push_u64(result.rule_table_upload_bytes)
+    out.push_str(",\n  \"rule_table_upload_seconds\": ")
+    push_json_f64(mut out, result.rule_table_upload_seconds)
+    out.push_str(",\n  \"best_batch_size\": ")
+    let best: Option<u64> = gpubench_best_batch_size(result)
+    if best is .Some(size) {
+        out.push_u64(size)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\n")
+    gpubench_push_env_json(mut out, result.environment)
+    out.push_str(",\n  \"sweeps\": ")
+    let sweep_count: u64 = result.sweeps.len()
+    if sweep_count == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..sweep_count {
+            gpubench_push_sweep_json(mut out, result.sweeps[i])
+            if i + 1u64 < sweep_count {
+                out.push_byte(44u8)
+            }
+            out.push_byte(10u8)
+        }
+        out.push_str("  ]")
+    }
+    out.push_str(",\n  \"counters\": {\n")
+    gpubench_push_counters_json(mut out, result.sweeps[0u64].runs[0u64].summary, 2u64)
+    out.push_str("\n  }\n}\n")
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}
+
+/// CLI entry point for `firebreak gpu-bench`.
+pub fn run_gpu_bench(
+    args: Vec<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { CliError } {
+    let rules_path: Option<str> = .None
+    let pcap_path: Option<str> = .None
+    let batch_sizes: Vec<u64> = []
+    batch_sizes.push(256u64)
+    batch_sizes.push(1024u64)
+    batch_sizes.push(4096u64)
+    let threads_per_block: u64 = 256u64
+    let repeat_count: u64 = 3u64
+    let warmup_count: u64 = 1u64
+    let want_json: bool = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--rules" || arg == "-r" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            let rules_value: str = args[i + 1u64]
+            if rules_value.len() > 1u64 && rules_value.byte(0u64) == '-' {
+                usage()
+                return 2u8
+            }
+            rules_path = .Some(rules_value.clone())
+            i += 2u64
+        } else if arg == "--batch-sizes" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            let sizes_value: str = args[i + 1u64]
+            let parsed_sizes: Vec<u64> = gpubench_parse_batch_sizes(sizes_value) catch {
+                BenchParamError { msg } => fail CliError {
+                    msg: "argument --batch-sizes: ${msg}",
+                    code: 2u8,
+                },
+            }
+            batch_sizes = parsed_sizes
+            i += 2u64
+        } else if arg == "--threads" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            let threads_value: str = args[i + 1u64]
+            let parsed_threads: Option<u64> = parse_bench_uint(threads_value, true)
+            if parsed_threads is .Some(count) {
+                threads_per_block = count
+            } else {
+                fail CliError {
+                    msg: "argument --threads: expected a positive integer, got '${threads_value}'",
+                    code: 2u8,
+                }
+            }
+            i += 2u64
+        } else if arg == "--repeat" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            let repeat_value: str = args[i + 1u64]
+            let parsed_repeat: Option<u64> = parse_bench_uint(repeat_value, true)
+            if parsed_repeat is .Some(count) {
+                repeat_count = count
+            } else {
+                fail CliError {
+                    msg: "argument --repeat: expected a positive integer, got '${repeat_value}'",
+                    code: 2u8,
+                }
+            }
+            i += 2u64
+        } else if arg == "--warmup" {
+            if i + 1u64 >= args.len() {
+                usage()
+                return 2u8
+            }
+            let warmup_value: str = args[i + 1u64]
+            let parsed_warmup: Option<u64> = parse_bench_uint(warmup_value, false)
+            if parsed_warmup is .Some(count) {
+                warmup_count = count
+            } else {
+                fail CliError {
+                    msg: "argument --warmup: expected a non-negative integer, got '${warmup_value}'",
+                    code: 2u8,
+                }
+            }
+            i += 2u64
+        } else if arg == "--json" {
+            want_json = true
+            i += 1u64
+        } else if arg.len() > 1u64 && arg.byte(0u64) == '-' {
+            usage()
+            return 2u8
+        } else if pcap_path is .None {
+            pcap_path = .Some(arg.clone())
+            i += 1u64
+        } else {
+            usage()
+            return 2u8
+        }
+    }
+    let .Some(rules_file) = rules_path else {
+        usage()
+        return 2u8
+    }
+    let .Some(pcap_file) = pcap_path else {
+        usage()
+        return 2u8
+    }
+    let rules_text: str = std.sys.Fs.read_text(rules_file) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "cannot read rules file ${rules_file}",
+            code: 1u8,
+        },
+        std.Malformed { .. } => fail CliError {
+            msg: "rules file ${rules_file} is not valid UTF-8",
+            code: 1u8,
+        },
+    }
+    let ruleset: RuleSet = parse_rules_text(rules_text, rules_file) catch {
+        RuleError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    let data: Vec<u8> = std.sys.Fs.read(pcap_file) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "cannot read pcap file ${pcap_file}",
+            code: 1u8,
+        },
+    }
+    let _frames: Vec<RawFrame> = parse_pcap_frames(data) catch {
+        PcapError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    let gpu: Option<GpuInfo> = detect_gpu()
+    if gpu is .None {
+        fail CliError {
+            msg: GPU_UNAVAILABLE_MSG.clone(),
+            code: 2u8,
+        }
+    }
+    let device: Option<str> = if gpu is .Some(info) {
+        .Some(info.name.clone())
+    } else {
+        .None
+    }
+    let result: GpuBenchmarkResult = benchmark_gpu_classify(
+        ruleset,
+        pcap_file,
+        batch_sizes,
+        repeat_count,
+        warmup_count,
+        threads_per_block,
+        .Some(rules_file.clone()),
+        device,
+    ) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "cannot read pcap file ${pcap_file}",
+            code: 1u8,
+        },
+        PcapError { msg } => fail CliError {
+            msg: msg,
+            code: 2u8,
+        },
+        CounterMismatch { .. } => fail CliError {
+            msg: "GPU classification counters did not match the CPU reference; benchmark output would not be trustworthy",
+            code: 1u8,
+        },
+        BenchParamError { msg } => fail CliError {
+            msg: msg,
+            code: 2u8,
+        },
+        GpuBenchUnavailable { .. } => fail CliError {
+            msg: GPU_UNAVAILABLE_MSG.clone(),
+            code: 2u8,
+        },
+    }
+    if want_json {
+        let document: str = gpu_bench_result_to_json(result)
+        write_stdout(document)?
+    } else {
+        let body: str = format_gpu_bench_text(result)
+        body.push("\n")
+        write_stdout(body)?
+    }
+    0u8
+}
