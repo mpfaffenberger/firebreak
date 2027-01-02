@@ -1,0 +1,95 @@
+namespace firebreak
+
+priv fn xrt_loader(ifindex: u64, map_slots: u64) -> ProgramSessionLoader {
+    program_session_loader(
+        ifindex,
+        map_slots,
+        0u64,
+        "firebreak_vmap",
+        "GPL",
+        "firebreak_xdp",
+        0u64,
+        false,
+    )
+}
+
+priv fn xrt_decision(index: u64) -> LiveDecision {
+    LiveDecision {
+        index: index,
+        action: LIVE_PASS,
+        verdict_action: .None,
+        rule: .None,
+        generation: .None,
+        log: false,
+        mark: false,
+        reason: 0u8,
+    }
+}
+
+test "reloadable verdict path json document: first generation" {
+    let no_failures: Vec<SimBpfFailure> = []
+    let kernel: SimBpfKernel = new_sim_bpf_kernel(no_failures, false, 100u64)
+    let path: ReloadableProgramVerdictPath = new_reloadable_program_verdict_path(
+        mut kernel,
+        xrt_loader(1u64, 16u64),
+        1u64,
+    )?
+    let doc: str = render_rpvp_json(path)
+    assert doc.starts_with("{\n  \"ifindex\": 1,\n  \"generation\": 1,\n  \"map_fd\": 100,\n  \"prog_fd\": 101,\n  \"link_fd\": 102,\n  \"closed\": false,\n  \"program\": {\n    \"map_fd\": 100,\n    \"map_slots\": 16,\n    \"slot_mask\": 15,\n    \"generation\": 1,\n    \"value_size\": 16,\n    \"insn_count\": 23,\n    \"program_size\": 184,\n")
+    assert doc.contains("\"program_hex\": \"15011200000000006116080000000000b707000001000000bf62000000000000570200000f000000632afcff0000000018110000640000000000000000000000bfa200000000000007020000fcffffff85000000010000001500070000000000bf0900000000000061930400000000005d6304000000000061930800000000005d7302000000000061930000000000001503020002000000b7000000010000009500000000000000b7000000020000009500000000000000\",")
+    assert doc.contains("    \"disassembly\": [\n      \"0000: jeq r1, 0, 0019\",\n")
+    assert doc.contains("      \"0022: exit\"\n    ]\n  },\n  \"load\": {\n")
+    assert doc.contains("    \"map\": {\n      \"name\": \"firebreak_vmap\",\n      \"slots\": 16,\n      \"slot_mask\": 15,\n      \"key_size\": 4,\n      \"value_size\": 16\n    },\n")
+    assert doc.contains("    \"program\": {\n      \"name\": \"firebreak_xdp\",\n      \"insn_count\": 23,\n      \"program_size\": 184,\n      \"license\": \"GPL\"\n    },\n")
+    assert doc.contains("    \"calls\": [\n      {\n        \"command\": 0,\n        \"name\": \"BPF_MAP_CREATE\",\n        \"length\": 72,\n        \"payload_hex\": ")
+    assert doc.contains("        \"name\": \"BPF_PROG_LOAD\",\n        \"length\": 72,\n")
+    assert doc.contains("        \"name\": \"BPF_LINK_CREATE\",\n        \"length\": 16,\n")
+    assert doc.contains("  \"reloads\": 0,\n  \"load_failures\": 0,\n  \"closed_sessions\": 0,\n  \"last_load_error\": null,\n  \"generations\": [\n    {\n      \"generation\": 1,\n      \"map_fd\": 100,\n      \"prog_fd\": 101,\n      \"link_fd\": 102,\n      \"closed\": false,\n      \"active\": true\n    }\n  ]\n}\n")
+    assert doc.ends_with("}\n")
+}
+
+test "reloadable verdict path json document: reloads and close" {
+    let no_failures: Vec<SimBpfFailure> = []
+    let kernel: SimBpfKernel = new_sim_bpf_kernel(no_failures, false, 100u64)
+    let path: ReloadableProgramVerdictPath = new_reloadable_program_verdict_path(
+        mut kernel,
+        xrt_loader(1u64, 16u64),
+        1u64,
+    )?
+    let _ = rpvp_apply(
+        mut path,
+        mut kernel,
+        xrt_decision(0u64),
+        .Some(2u64),
+    )?
+    let _ = rpvp_apply(
+        mut path,
+        mut kernel,
+        xrt_decision(1u64),
+        .Some(3u64),
+    )?
+    let _ = rpvp_close(mut path, mut kernel)?
+    let doc: str = render_rpvp_json(path)
+    assert doc.contains("  \"generation\": 3,\n  \"map_fd\": 106,\n  \"prog_fd\": 107,\n  \"link_fd\": 108,\n  \"closed\": true,\n")
+    assert doc.contains("\"program_hex\": \"15011200000000006116080000000000b707000003000000bf62000000000000570200000f000000632afcff00000000181100006a0000000000000000000000bfa200000000000007020000fcffffff85000000010000001500070000000000bf0900000000000061930400000000005d6304000000000061930800000000005d7302000000000061930000000000001503020002000000b7000000010000009500000000000000b7000000020000009500000000000000\",")
+    assert doc.contains("  \"reloads\": 2,\n  \"load_failures\": 0,\n  \"closed_sessions\": 3,\n  \"last_load_error\": null,\n  \"generations\": [\n    {\n      \"generation\": 1,\n      \"map_fd\": 100,\n      \"prog_fd\": 101,\n      \"link_fd\": 102,\n      \"closed\": true,\n      \"active\": false\n    },\n    {\n      \"generation\": 2,\n      \"map_fd\": 103,\n      \"prog_fd\": 104,\n      \"link_fd\": 105,\n      \"closed\": true,\n      \"active\": false\n    },\n    {\n      \"generation\": 3,\n      \"map_fd\": 106,\n      \"prog_fd\": 107,\n      \"link_fd\": 108,\n      \"closed\": true,\n      \"active\": true\n    }\n  ]\n}\n")
+}
+
+test "reloadable verdict path json document: last load error" {
+    let no_failures: Vec<SimBpfFailure> = []
+    let kernel: SimBpfKernel = new_sim_bpf_kernel(no_failures, false, 100u64)
+    let path: ReloadableProgramVerdictPath = new_reloadable_program_verdict_path(
+        mut kernel,
+        xrt_loader(1u64, 16u64),
+        1u64,
+    )?
+    kernel.fail_on.push(SimBpfFailure { command: BPF_PROG_LOAD, errno: 5u64 })
+    let _ = rpvp_apply(
+        mut path,
+        mut kernel,
+        xrt_decision(0u64),
+        .Some(2u64),
+    )?
+    let doc: str = render_rpvp_json(path)
+    assert doc.contains("  \"reloads\": 0,\n  \"load_failures\": 1,\n  \"closed_sessions\": 0,\n  \"last_load_error\": \"BPF_PROG_LOAD failed: Input/output error (errno 5, EIO)\",\n")
+}
