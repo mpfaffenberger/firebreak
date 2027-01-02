@@ -1,0 +1,504 @@
+namespace firebreak
+
+// Python-oracle parity replay for the Blood AF_XDP simulated kernel
+// (`xdpsim.blood`) and pump adapter (`xdpadapter.blood`): kernel validation,
+// adapter option validation, source receive / sink emit accounting, verdict
+// shim apply, `run_xdp_adapter` with reloads/backpressure and the simulator
+// statistics JSON. Replays the scenario scripted in
+// `blood/parity/make_xdp_adapter_fixtures.py` over the modeled rings/UMEM and
+// compares the transcript with `blood/fixtures/xdp-adapter.expected.txt`.
+
+priv fn xda_t_rules() -> str {
+    return "\nversion: 1\ndefault_action: drop\nrules:\n  - name: allow-web\n    action: accept\n    protocol: tcp\n    dst_port: 80\n  - name: dns-mark\n    action: mark\n    protocol: udp\n    dst_port: 53\n  - name: log-icmp\n    action: log\n    protocol: icmp\n"
+}
+
+priv fn xda_t_reload_rules() -> str {
+    return "\nversion: 1\ndefault_action: accept\nrules:\n  - name: block-telnet\n    action: drop\n    protocol: tcp\n    dst_port: 23\n  - name: allow-icmp\n    action: accept\n    protocol: icmp\n"
+}
+
+priv fn xda_t_parse_rules(text: str, name: str) -> RuleSet fails { XdpAdapterError } {
+    let ruleset: RuleSet = try {
+        parse_rules_text(text, name)?
+    } catch {
+        RuleError { msg } => fail XdpAdapterError { msg: msg },
+    }
+    return ruleset
+}
+
+priv fn xda_t_plan(
+    chunk_count: u64,
+    rx_ring: u64,
+    tx_ring: u64,
+    bind_flags: u64,
+) -> XdpSocketPlan fails { XdpIoError } {
+    let plan: XdpSocketPlan = try {
+        xdp_socket_plan(
+            2u64,
+            0u64,
+            2048u64,
+            chunk_count,
+            rx_ring,
+            tx_ring,
+            0u64,
+            1048576u64,
+            bind_flags,
+            0u64,
+            0u64,
+            0u64,
+            4096u64,
+        )?
+    } catch {
+        XdpAbiError { msg } => fail XdpIoError { msg: msg },
+    }
+    return plan
+}
+
+priv fn xda_t_hex_value(c: u8) -> u64 {
+    if c >= 48u8 && c <= 57u8 {
+        return c.to_u64() - 48u64
+    }
+    if c >= 97u8 && c <= 102u8 {
+        return c.to_u64() - 87u64
+    }
+    return c.to_u64() - 55u64
+}
+
+priv fn xda_t_hex_bytes(hex: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let raw: Vec<u8> = std.bytes.of_str(hex)
+    let i: u64 = 0u64
+    while i + 1u64 < raw.len() {
+        let value: u64 = xda_t_hex_value(raw[i]) * 16u64 + xda_t_hex_value(raw[i + 1u64])
+        out.push(value.to_u8())
+        i += 2u64
+    }
+    return out
+}
+
+priv fn xda_t_payload_hex(index: u64) -> str {
+    if index == 0u64 {
+        return "02000000000202000000000108004500002800010000400600000a0000010a0000029c40005000000000000000005002000000000000"
+    }
+    if index == 1u64 {
+        return "02000000000202000000000108004500002800010000400600000a0000010a0000029c40001700000000000000005002000000000000"
+    }
+    if index == 2u64 {
+        return "02000000000202000000000108004500001c00010000401100000a0000010a00000214e9003500080000"
+    }
+    if index == 3u64 {
+        return "02000000000202000000000108004500001c00010000400100000a0000010a0000020800000000000000"
+    }
+    return "020000000002020000000001080600000000000000000000000000000000000000000000000000000000"
+}
+
+priv fn xda_t_frames(count: u64) -> Vec<Vec<u8>> {
+    let frames: Vec<Vec<u8>> = []
+    for i in 0..count {
+        frames.push(xda_t_hex_bytes(xda_t_payload_hex(i)))
+    }
+    return frames
+}
+
+priv fn xda_t_repeat_frames(size: u64, value: u8) -> Vec<Vec<u8>> {
+    let frame: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < size {
+        frame.push(value)
+        i += 1u64
+    }
+    let frames: Vec<Vec<u8>> = []
+    frames.push(frame)
+    return frames
+}
+
+priv fn xda_t_sim_pump(
+    count: u64,
+    chunk_count: u64,
+    rx_ring: u64,
+    tx_ring: u64,
+    bind_flags: u64,
+    segment: Option<u64>,
+) -> XdpRingPump fails { XdpIoError } {
+    let plan: XdpSocketPlan = xda_t_plan(chunk_count, rx_ring, tx_ring, bind_flags)?
+    let io: XdpSocketIo = sim_xdp_io_new(plan, xda_t_frames(count), segment)?
+    let pump: XdpRingPump = XdpRingPump.new(move io)?
+    return pump
+}
+
+priv fn xda_t_kernel_err(
+    plan: XdpSocketPlan,
+    move frames: Vec<Vec<u8>>,
+    segment: Option<u64>,
+) -> str {
+    let outcome: str = try {
+        let _kernel: SimXdpKernel = sim_xdp_kernel_new(plan, move frames, segment)?
+        "<ok>"
+    } catch {
+        XdpIoError { msg } => msg,
+    }
+    return outcome
+}
+
+priv fn xda_t_adapter_err(
+    poll_timeout_ms: i64,
+    poll_events: u64,
+    idle_polls: Option<u64>,
+    ts_resolution: u64,
+) -> str fails { XdpIoError } {
+    let pump: XdpRingPump = xda_t_sim_pump(1u64, 8u64, 4u64, 4u64, XDP_COPY, .None)?
+    let outcome: str = try {
+        let _adapter: XdpPumpAdapter = new_xdp_pump_adapter(
+            move pump,
+            poll_timeout_ms,
+            poll_events,
+            idle_polls,
+            0u64,
+            ts_resolution,
+            false,
+            0u64,
+        )?
+        "<ok>"
+    } catch {
+        XdpAdapterError { msg } => msg,
+        XdpActionError { msg } => msg,
+    }
+    return outcome
+}
+
+priv fn xda_t_frames_text(frames: Vec<RawFrame>) -> str {
+    let out: str = "${frames.len()}|"
+    for i in 0..frames.len() {
+        if i > 0u64 {
+            out.push("|")
+        }
+        out.push("${frames[i].index},${frames[i].ts_sec},${frames[i].ts_frac},${frames[i].ts_resolution},${frames[i].orig_len},")
+        for j in 0..frames[i].data.len() {
+            out.push(pcap_hex_u8(frames[i].data[j]))
+        }
+    }
+    return out
+}
+
+priv fn xda_t_decision(
+    index: u64,
+    action: u8,
+    verdict_action: Option<u8>,
+    generation: Option<u64>,
+    log: bool,
+    mark: bool,
+) -> LiveDecision {
+    return LiveDecision {
+        index: index,
+        action: action,
+        verdict_action: verdict_action,
+        rule: .None,
+        generation: generation,
+        log: log,
+        mark: mark,
+        reason: REASON_DEFAULT,
+    }
+}
+
+priv fn xda_t_decision_text(decision: LiveDecision) -> str {
+    let rule: str = "-"
+    if decision.rule is .Some(name) {
+        rule = name
+    }
+    let generation: str = "none"
+    if decision.generation is .Some(gen) {
+        generation = "${gen}"
+    }
+    return "${decision.index},${live_enforcement_name(decision.action)},${live_reason_name(decision.reason)},${sim_bool_text(decision.log)},${sim_bool_text(decision.mark)},${generation},${rule}"
+}
+
+priv fn xda_t_decisions_text(decisions: Vec<LiveDecision>) -> str {
+    let out: str = "${decisions.len()}|"
+    for i in 0..decisions.len() {
+        if i > 0u64 {
+            out.push("|")
+        }
+        out.push(xda_t_decision_text(decisions[i]))
+    }
+    return out
+}
+
+priv fn xda_t_kernel_errors(mut lines: Vec<str>) -> bool fails { XdpIoError } {
+    let plan: XdpSocketPlan = xda_t_plan(8u64, 4u64, 4u64, XDP_COPY)?
+    let sg_plan: XdpSocketPlan = xda_t_plan(8u64, 4u64, 4u64, XDP_COPY | XDP_USE_SG)?
+    let shell: str = "z"
+    let _unused: str = shell
+    lines.push("kernel-error-segment-zero ${xda_t_kernel_err(sg_plan, xda_t_repeat_frames(1u64, 97u8), .Some(0u64))}")
+    lines.push("kernel-error-segment-large ${xda_t_kernel_err(sg_plan, xda_t_repeat_frames(1u64, 97u8), .Some(2049u64))}")
+    lines.push("kernel-error-segment-no-sg ${xda_t_kernel_err(plan, xda_t_repeat_frames(1u64, 97u8), .Some(8u64))}")
+    lines.push("kernel-error-frame-large ${xda_t_kernel_err(plan, xda_t_repeat_frames(2049u64, 120u8), .None)}")
+    lines.push("kernel-error-frame-chunks ${xda_t_kernel_err(sg_plan, xda_t_repeat_frames(65u64, 120u8), .Some(8u64))}")
+    let rx_plan: XdpSocketPlan = xda_t_plan(8u64, 4u64, 4u64, XDP_COPY | XDP_USE_SG)?
+    lines.push("kernel-error-frame-rx-desc ${xda_t_kernel_err(rx_plan, xda_t_repeat_frames(33u64, 120u8), .Some(8u64))}")
+    let ok_frames: Vec<Vec<u8>> = []
+    let empty: Vec<u8> = []
+    ok_frames.push(empty)
+    ok_frames.push(xda_t_hex_bytes("616263646566"))
+    let ok: SimXdpKernel = sim_xdp_kernel_new(sg_plan, move ok_frames, .Some(2u64))?
+    let queued: u64 = ok.frames_queued
+    let pending: u64 = sim_xdp_kernel_frames_pending(ok)
+    lines.push("kernel-accept {\"frames_queued\":${queued},\"frames_pending\":${pending},\"segment_bytes\":2}")
+    return true
+}
+
+priv fn xda_t_adapter_errors(mut lines: Vec<str>) -> bool fails { XdpIoError, XdpAdapterError, XdpActionError } {
+    lines.push("adapter-error-timeout ${xda_t_adapter_err(-2i64, POLLIN, .None, 1000000u64)?}")
+    lines.push("adapter-error-events ${xda_t_adapter_err(0i64, 8u64, .None, 1000000u64)?}")
+    lines.push("adapter-error-idle ${xda_t_adapter_err(0i64, POLLIN, .Some(0u64), 1000000u64)?}")
+    lines.push("adapter-error-tsres ${xda_t_adapter_err(0i64, POLLIN, .None, 0u64)?}")
+    let pump: XdpRingPump = xda_t_sim_pump(1u64, 8u64, 4u64, 4u64, XDP_COPY, .None)?
+    let adapter: XdpPumpAdapter = new_xdp_pump_adapter(
+        move pump,
+        0i64,
+        POLLIN,
+        .None,
+        0u64,
+        1000000u64,
+        false,
+        0u64,
+    )?
+    let outcome: str = try {
+        let _frames: Vec<RawFrame> = adapter.receive(0u64)?
+        "<ok>"
+    } catch {
+        XdpAdapterError { msg } => msg,
+        XdpIoError { msg } => msg,
+    }
+    lines.push("adapter-error-max-frames ${outcome}")
+    return true
+}
+
+priv fn xda_t_basic(mut lines: Vec<str>) -> bool fails { XdpIoError, XdpAdapterError, XdpActionError } {
+    let pump: XdpRingPump = xda_t_sim_pump(4u64, 8u64, 4u64, 4u64, XDP_COPY, .None)?
+    let adapter: XdpPumpAdapter = new_xdp_pump_adapter(
+        move pump,
+        5i64,
+        POLLIN,
+        .Some(2u64),
+        1000u64,
+        1000000u64,
+        false,
+        0u64,
+    )?
+    lines.push("basic-kernel-setup ${sim_xdp_kernel_json(adapter.pump.io.sim)}")
+    lines.push("basic-pump-setup ${XdpRingPump.stats_json(mut adapter.pump)?}")
+    lines.push("basic-source-setup ${adapter.source_stats_json()}")
+    lines.push("basic-metrics-setup ${adapter.metrics_json()}")
+    let got: Vec<RawFrame> = adapter.receive(2u64)?
+    lines.push("basic-recv1-frames ${xda_t_frames_text(got)}")
+    lines.push("basic-recv1-source ${adapter.source_stats_json()}")
+    lines.push("basic-recv1-kernel ${sim_xdp_kernel_json(adapter.pump.io.sim)}")
+    lines.push("basic-recv1-pump ${XdpRingPump.stats_json(mut adapter.pump)?}")
+    let _: bool = adapter.emit(xda_t_decision(0u64, LIVE_PASS, .None, .None, false, false))?
+    lines.push("basic-pass0-metrics ${adapter.metrics_json()}")
+    lines.push("basic-pass0-kernel ${sim_xdp_kernel_json(adapter.pump.io.sim)}")
+    lines.push("basic-pass0-pump ${XdpRingPump.stats_json(mut adapter.pump)?}")
+    let _: bool = adapter.emit(xda_t_decision(1u64, LIVE_DROP, .None, .None, false, false))?
+    lines.push("basic-drop1-metrics ${adapter.metrics_json()}")
+    lines.push("basic-drop1-kernel ${sim_xdp_kernel_json(adapter.pump.io.sim)}")
+    lines.push("basic-drop1-pump ${XdpRingPump.stats_json(mut adapter.pump)?}")
+    let _: bool = adapter.emit(xda_t_decision(99u64, LIVE_PASS, .None, .None, false, false))?
+    lines.push("basic-unmatched-metrics ${adapter.metrics_json()}")
+    let got2: Vec<RawFrame> = adapter.receive(2u64)?
+    lines.push("basic-recv2-frames ${xda_t_frames_text(got2)}")
+    lines.push("basic-recv2-source ${adapter.source_stats_json()}")
+    let _: bool = adapter.emit(xda_t_decision(2u64, LIVE_PASS, .None, .None, true, true))?
+    let _: bool = adapter.emit(xda_t_decision(3u64, LIVE_PASS, .None, .None, false, false))?
+    lines.push("basic-pass23-metrics ${adapter.metrics_json()}")
+    lines.push("basic-pass23-kernel ${sim_xdp_kernel_json(adapter.pump.io.sim)}")
+    lines.push("basic-pass23-pump ${XdpRingPump.stats_json(mut adapter.pump)?}")
+    let got3: Vec<RawFrame> = adapter.receive(2u64)?
+    lines.push("basic-recv3-frames ${xda_t_frames_text(got3)}")
+    let got4: Vec<RawFrame> = adapter.receive(2u64)?
+    lines.push("basic-recv4-frames ${xda_t_frames_text(got4)}")
+    lines.push("basic-recv4-source ${adapter.source_stats_json()}")
+    let got5: Vec<RawFrame> = adapter.receive(2u64)?
+    lines.push("basic-recv5-frames ${xda_t_frames_text(got5)}")
+    lines.push("basic-recv5-source ${adapter.source_stats_json()}")
+    let _closed: bool = XdpSocketIo.close(mut adapter.pump.io)
+    lines.push("basic-closed-kernel ${sim_xdp_kernel_json(adapter.pump.io.sim)}")
+    lines.push("basic-closed-source ${adapter.source_stats_json()}")
+    let got6: Vec<RawFrame> = adapter.receive(4u64)?
+    lines.push("basic-closed-recv-frames ${xda_t_frames_text(got6)}")
+    lines.push("basic-closed-recv-source ${adapter.source_stats_json()}")
+    return true
+}
+
+priv fn xda_t_verdict(mut lines: Vec<str>) -> bool fails { XdpIoError, XdpAdapterError, XdpActionError } {
+    let pump: XdpRingPump = xda_t_sim_pump(3u64, 8u64, 4u64, 4u64, XDP_COPY, .None)?
+    let adapter: XdpPumpAdapter = new_xdp_pump_adapter(
+        move pump,
+        0i64,
+        POLLIN,
+        .Some(1u64),
+        9u64,
+        1000000u64,
+        true,
+        64u64,
+    )?
+    let got: Vec<RawFrame> = adapter.receive(4u64)?
+    lines.push("verdict-frames ${xda_t_frames_text(got)}")
+    let _: bool = adapter.emit(xda_t_decision(0u64, LIVE_PASS, .None, .None, false, false))?
+    let _: bool = adapter.emit(xda_t_decision(1u64, LIVE_DROP, .None, .Some(3u64), false, false))?
+    let _: bool = adapter.emit(xda_t_decision(2u64, LIVE_PASS, .Some(LIVE_DROP), .None, false, false))?
+    lines.push("verdict-metrics ${adapter.metrics_json()}")
+    lines.push("verdict-kernel ${sim_xdp_kernel_json(adapter.pump.io.sim)}")
+    lines.push("verdict-pump ${XdpRingPump.stats_json(mut adapter.pump)?}")
+    lines.push("verdict-source ${adapter.source_stats_json()}")
+    return true
+}
+
+priv fn xda_t_run(mut lines: Vec<str>) -> bool fails { XdpIoError, XdpAdapterError, XdpActionError } {
+    let pump: XdpRingPump = xda_t_sim_pump(5u64, 8u64, 4u64, 4u64, XDP_COPY, .None)?
+    let adapter: XdpPumpAdapter = new_xdp_pump_adapter(
+        move pump,
+        0i64,
+        POLLIN,
+        .Some(1u64),
+        7u64,
+        1000000u64,
+        false,
+        0u64,
+    )?
+    let ruleset: RuleSet = xda_t_parse_rules(xda_t_rules(), "rules.yaml")?
+    let path: LivePath = new_live_path(move ruleset, 2u64, .None)
+    let reload_ruleset: RuleSet = xda_t_parse_rules(xda_t_reload_rules(), "reload.yaml")?
+    let reloads: Vec<LiveReload> = []
+    reloads.push(LiveReload {
+        index: 2u64,
+        source: .Some("reload-1"),
+        ruleset: reload_ruleset,
+    })
+    let decisions: Vec<LiveDecision> = run_xdp_adapter(
+        mut adapter,
+        mut path,
+        2u64,
+        .Some(10u64),
+        move reloads,
+    )?
+    lines.push("run-decisions ${xda_t_decisions_text(decisions)}")
+    lines.push("run-source ${adapter.source_stats_json()}")
+    lines.push("run-metrics ${adapter.metrics_json()}")
+    lines.push("run-kernel ${sim_xdp_kernel_json(adapter.pump.io.sim)}")
+    lines.push("run-pump ${XdpRingPump.stats_json(mut adapter.pump)?}")
+
+    let pump2: XdpRingPump = xda_t_sim_pump(2u64, 8u64, 4u64, 4u64, XDP_COPY, .None)?
+    let adapter2: XdpPumpAdapter = new_xdp_pump_adapter(
+        move pump2,
+        0i64,
+        POLLIN,
+        .Some(1u64),
+        0u64,
+        1000000u64,
+        false,
+        0u64,
+    )?
+    let ruleset2: RuleSet = xda_t_parse_rules(xda_t_rules(), "rules.yaml")?
+    let path2: LivePath = new_live_path(move ruleset2, 2u64, .None)
+    let late: RuleSet = xda_t_parse_rules(xda_t_reload_rules(), "reload.yaml")?
+    let late_reloads: Vec<LiveReload> = []
+    late_reloads.push(LiveReload {
+        index: 9u64,
+        source: .Some("late"),
+        ruleset: late,
+    })
+    let reload_msg: str = try {
+        let _decisions: Vec<LiveDecision> = run_xdp_adapter(
+            mut adapter2,
+            mut path2,
+            2u64,
+            .Some(10u64),
+            move late_reloads,
+        )?
+        "<ok>"
+    } catch {
+        XdpAdapterError { msg } => msg,
+        XdpIoError { msg } => msg,
+        XdpActionError { msg } => msg,
+    }
+    lines.push("run-error-reload ${reload_msg}")
+
+    let pump3: XdpRingPump = xda_t_sim_pump(2u64, 8u64, 4u64, 4u64, XDP_COPY, .None)?
+    let adapter3: XdpPumpAdapter = new_xdp_pump_adapter(
+        move pump3,
+        0i64,
+        POLLIN,
+        .Some(1u64),
+        0u64,
+        1000000u64,
+        false,
+        0u64,
+    )?
+    let ruleset3: RuleSet = xda_t_parse_rules(xda_t_rules(), "rules.yaml")?
+    let path3: LivePath = new_live_path(move ruleset3, 2u64, .None)
+    let no_reloads: Vec<LiveReload> = []
+    let batch_msg: str = try {
+        let _decisions: Vec<LiveDecision> = run_xdp_adapter(
+            mut adapter3,
+            mut path3,
+            0u64,
+            .Some(10u64),
+            move no_reloads,
+        )?
+        "<ok>"
+    } catch {
+        XdpAdapterError { msg } => msg,
+        XdpIoError { msg } => msg,
+        XdpActionError { msg } => msg,
+    }
+    lines.push("run-error-batch ${batch_msg}")
+    return true
+}
+
+priv fn xda_t_shim_run(mut lines: Vec<str>) -> bool fails { XdpIoError, XdpAdapterError, XdpActionError } {
+    let pump: XdpRingPump = xda_t_sim_pump(5u64, 8u64, 4u64, 4u64, XDP_COPY, .None)?
+    let adapter: XdpPumpAdapter = new_xdp_pump_adapter(
+        move pump,
+        0i64,
+        POLLIN,
+        .Some(1u64),
+        11u64,
+        1000000u64,
+        true,
+        2u64,
+    )?
+    let ruleset: RuleSet = xda_t_parse_rules(xda_t_rules(), "rules.yaml")?
+    let path: LivePath = new_live_path(move ruleset, 2u64, .None)
+    let no_reloads: Vec<LiveReload> = []
+    let decisions: Vec<LiveDecision> = run_xdp_adapter(
+        mut adapter,
+        mut path,
+        4u64,
+        .Some(50u64),
+        move no_reloads,
+    )?
+    lines.push("shim-run-decisions ${xda_t_decisions_text(decisions)}")
+    lines.push("shim-run-source ${adapter.source_stats_json()}")
+    lines.push("shim-run-metrics ${adapter.metrics_json()}")
+    lines.push("shim-run-kernel ${sim_xdp_kernel_json(adapter.pump.io.sim)}")
+    lines.push("shim-run-pump ${XdpRingPump.stats_json(mut adapter.pump)?}")
+    return true
+}
+
+priv fn xda_t_transcript() -> str fails { XdpIoError, XdpAdapterError, XdpActionError } {
+    let lines: Vec<str> = []
+    let _a: bool = xda_t_kernel_errors(mut lines)?
+    let _b: bool = xda_t_adapter_errors(mut lines)?
+    let _c: bool = xda_t_basic(mut lines)?
+    let _d: bool = xda_t_verdict(mut lines)?
+    let _e: bool = xda_t_run(mut lines)?
+    let _f: bool = xda_t_shim_run(mut lines)?
+    let out: str = std.text.join(lines, "\n")
+    out.push("\n")
+    return out
+}
+
+test "xdp_adapter python parity transcript" {
+    let transcript: str = xda_t_transcript()?
+    let expected: str = "kernel-error-segment-zero segment_bytes must be an integer from 1 to 2048, got 0\nkernel-error-segment-large segment_bytes must be an integer from 1 to 2048, got 2049\nkernel-error-segment-no-sg segment_bytes requires XDP_USE_SG in bind_flags\nkernel-error-frame-large frame of 2049 bytes is larger than the 2048-byte UMEM chunk\nkernel-error-frame-chunks frame of 65 bytes needs 9 UMEM chunks at 8 bytes per chunk, but the plan has only 8\nkernel-error-frame-rx-desc frame of 33 bytes needs 5 RX descriptors, but rx_ring_size is 4\nkernel-accept {\"frames_queued\":2,\"frames_pending\":2,\"segment_bytes\":2}\nadapter-error-timeout poll_timeout_ms must be -1 (block) or 0..2147483647, got -2\nadapter-error-events poll_events may only request POLLIN and POLLOUT, got 8\nadapter-error-idle idle_polls must be at least 1, got 0\nadapter-error-tsres ts_resolution must be a positive integer, got 0\nadapter-error-max-frames max_frames must be at least 1, got 0\nbasic-kernel-setup {\"frames_queued\":4,\"frames_pending\":4,\"segment_bytes\":null,\"delivered\":0,\"rx_segments_delivered\":0,\"segmented_frames\":0,\"tx_consumed\":0,\"tx_segmented_frames\":0,\"completions_posted\":0,\"captured_tx_frames\":0,\"captured_tx_bytes\":0,\"kicks\":0,\"polls\":0,\"poll_timeouts\":0,\"fd\":31,\"closed\":false,\"umem_addr\":1048576,\"umem_length\":16384,\"calls\":11,\"call_names\":[\"socket\",\"setsockopt\",\"setsockopt\",\"setsockopt\",\"setsockopt\",\"setsockopt\",\"mmap\",\"mmap\",\"mmap\",\"mmap\",\"bind\"]}\nbasic-pump-setup {\"chunk_size\":2048,\"chunk_count\":8,\"umem_addr\":1048576,\"free_chunks\":8,\"owned_chunks\":0,\"use_sg\":false,\"fill_posted\":0,\"rx_consumed\":0,\"rx_frames\":0,\"rx_segmented_frames\":0,\"rx_bytes\":0,\"tx_submitted\":0,\"tx_descriptors\":0,\"tx_frames\":0,\"tx_segmented_frames\":0,\"tx_bytes\":0,\"completions_recycled\":0,\"chunks_freed\":0,\"alloc_failures\":0,\"kicks\":0,\"polls\":0,\"timed_out_polls\":0,\"poll_ready\":0,\"rings\":{\"fill\":{\"name\":\"fill\",\"kind\":\"addr\",\"entries\":4,\"producer\":0,\"consumer\":0,\"occupied\":0,\"free\":4,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":0,\"entries_consumed\":0},\"rx\":{\"name\":\"rx\",\"kind\":\"desc\",\"entries\":4,\"producer\":0,\"consumer\":0,\"occupied\":0,\"free\":4,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":0,\"entries_consumed\":0},\"tx\":{\"name\":\"tx\",\"kind\":\"desc\",\"entries\":4,\"producer\":0,\"consumer\":0,\"occupied\":0,\"free\":4,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":0,\"entries_consumed\":0},\"completion\":{\"name\":\"completion\",\"kind\":\"addr\",\"entries\":4,\"producer\":0,\"consumer\":0,\"occupied\":0,\"free\":4,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":0,\"entries_consumed\":0}}}\nbasic-source-setup {\"receives\":0,\"frames_received\":0,\"segments_received\":0,\"segmented_frames\":0,\"empty_receives\":0,\"idle_streak\":0,\"idle_polls\":2,\"poll_timeout_ms\":5,\"poll_events\":1,\"poll_ready\":0,\"fill_posted\":0,\"completions_recycled\":0,\"in_flight\":0,\"exhausted\":false,\"closed\":false}\nbasic-metrics-setup {\"adapter_transmitted\":0,\"adapter_dropped_freed\":0,\"adapter_tx_full_drops\":0,\"adapter_unmatched_decisions\":0,\"adapter_segmented_frames\":0,\"adapter_logged\":0,\"adapter_marked\":0,\"adapter_verdict_map_slots\":0,\"adapter_verdict_map_overwrites\":0,\"adapter_verdict_published\":0,\"adapter_verdict_invalid_decisions\":0,\"adapter_verdict_fail_closed_drops\":0,\"adapter_verdict_missing_verdicts\":0,\"adapter_verdict_stale_verdicts\":0,\"adapter_verdict_mismatched_verdicts\":0,\"adapter_verdict_invalid_actions\":0}\nbasic-recv1-frames 2|0,1000,0,1000000,54,02000000000202000000000108004500002800010000400600000a0000010a0000029c40005000000000000000005002000000000000|1,1000,0,1000000,54,02000000000202000000000108004500002800010000400600000a0000010a0000029c40001700000000000000005002000000000000\nbasic-recv1-source {\"receives\":1,\"frames_received\":2,\"segments_received\":2,\"segmented_frames\":0,\"empty_receives\":0,\"idle_streak\":0,\"idle_polls\":2,\"poll_timeout_ms\":5,\"poll_events\":1,\"poll_ready\":1,\"fill_posted\":4,\"completions_recycled\":0,\"in_flight\":2,\"exhausted\":false,\"closed\":false}\nbasic-recv1-kernel {\"frames_queued\":4,\"frames_pending\":0,\"segment_bytes\":null,\"delivered\":4,\"rx_segments_delivered\":4,\"segmented_frames\":0,\"tx_consumed\":0,\"tx_segmented_frames\":0,\"completions_posted\":0,\"captured_tx_frames\":0,\"captured_tx_bytes\":0,\"kicks\":1,\"polls\":1,\"poll_timeouts\":0,\"fd\":31,\"closed\":false,\"umem_addr\":1048576,\"umem_length\":16384,\"calls\":13,\"call_names\":[\"socket\",\"setsockopt\",\"setsockopt\",\"setsockopt\",\"setsockopt\",\"setsockopt\",\"mmap\",\"mmap\",\"mmap\",\"mmap\",\"bind\",\"sendto\",\"poll\"]}\nbasic-recv1-pump {\"chunk_size\":2048,\"chunk_count\":8,\"umem_addr\":1048576,\"free_chunks\":4,\"owned_chunks\":4,\"use_sg\":false,\"fill_posted\":4,\"rx_consumed\":2,\"rx_frames\":2,\"rx_segmented_frames\":0,\"rx_bytes\":108,\"tx_submitted\":0,\"tx_descriptors\":0,\"tx_frames\":0,\"tx_segmented_frames\":0,\"tx_bytes\":0,\"completions_recycled\":0,\"chunks_freed\":0,\"alloc_failures\":0,\"kicks\":1,\"polls\":1,\"timed_out_polls\":0,\"poll_ready\":1,\"rings\":{\"fill\":{\"name\":\"fill\",\"kind\":\"addr\",\"entries\":4,\"producer\":4,\"consumer\":4,\"occupied\":0,\"free\":4,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":4,\"entries_consumed\":4},\"rx\":{\"name\":\"rx\",\"kind\":\"desc\",\"entries\":4,\"producer\":4,\"consumer\":2,\"occupied\":2,\"free\":2,\"available\":2,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":4,\"entries_consumed\":2},\"tx\":{\"name\":\"tx\",\"kind\":\"desc\",\"entries\":4,\"producer\":0,\"consumer\":0,\"occupied\":0,\"free\":4,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":0,\"entries_consumed\":0},\"completion\":{\"name\":\"completion\",\"kind\":\"addr\",\"entries\":4,\"producer\":0,\"consumer\":0,\"occupied\":0,\"free\":4,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":0,\"entries_consumed\":0}}}\nbasic-pass0-metrics {\"adapter_transmitted\":1,\"adapter_dropped_freed\":0,\"adapter_tx_full_drops\":0,\"adapter_unmatched_decisions\":0,\"adapter_segmented_frames\":0,\"adapter_logged\":0,\"adapter_marked\":0,\"adapter_verdict_map_slots\":0,\"adapter_verdict_map_overwrites\":0,\"adapter_verdict_published\":0,\"adapter_verdict_invalid_decisions\":0,\"adapter_verdict_fail_closed_drops\":0,\"adapter_verdict_missing_verdicts\":0,\"adapter_verdict_stale_verdicts\":0,\"adapter_verdict_mismatched_verdicts\":0,\"adapter_verdict_invalid_actions\":0}\nbasic-pass0-kernel {\"frames_queued\":4,\"frames_pending\":0,\"segment_bytes\":null,\"delivered\":4,\"rx_segments_delivered\":4,\"segmented_frames\":0,\"tx_consumed\":1,\"tx_segmented_frames\":0,\"completions_posted\":1,\"captured_tx_frames\":1,\"captured_tx_bytes\":54,\"kicks\":2,\"polls\":1,\"poll_timeouts\":0,\"fd\":31,\"closed\":false,\"umem_addr\":1048576,\"umem_length\":16384,\"calls\":14,\"call_names\":[\"socket\",\"setsockopt\",\"setsockopt\",\"setsockopt\",\"setsockopt\",\"setsockopt\",\"mmap\",\"mmap\",\"mmap\",\"mmap\",\"bind\",\"sendto\",\"poll\",\"sendto\"]}\nbasic-pass0-pump {\"chunk_size\":2048,\"chunk_count\":8,\"umem_addr\":1048576,\"free_chunks\":4,\"owned_chunks\":4,\"use_sg\":false,\"fill_posted\":4,\"rx_consumed\":2,\"rx_frames\":2,\"rx_segmented_frames\":0,\"rx_bytes\":108,\"tx_submitted\":1,\"tx_descriptors\":1,\"tx_frames\":1,\"tx_segmented_frames\":0,\"tx_bytes\":54,\"completions_recycled\":0,\"chunks_freed\":0,\"alloc_failures\":0,\"kicks\":2,\"polls\":1,\"timed_out_polls\":0,\"poll_ready\":1,\"rings\":{\"fill\":{\"name\":\"fill\",\"kind\":\"addr\",\"entries\":4,\"producer\":4,\"consumer\":4,\"occupied\":0,\"free\":4,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":4,\"entries_consumed\":4},\"rx\":{\"name\":\"rx\",\"kind\":\"desc\",\"entries\":4,\"producer\":4,\"consumer\":2,\"occupied\":2,\"free\":2,\"available\":2,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":4,\"entries_consumed\":2},\"tx\":{\"name\":\"tx\",\"kind\":\"desc\",\"entries\":4,\"producer\":1,\"consumer\":1,\"occupied\":0,\"free\":4,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":1,\"entries_consumed\":1},\"completion\":{\"name\":\"completion\",\"kind\":\"addr\",\"entries\":4,\"producer\":1,\"consumer\":0,\"occupied\":1,\"free\":3,\"available\":1,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":1,\"entries_consumed\":0}}}\nbasic-drop1-metrics {\"adapter_transmitted\":1,\"adapter_dropped_freed\":1,\"adapter_tx_full_drops\":0,\"adapter_unmatched_decisions\":0,\"adapter_segmented_frames\":0,\"adapter_logged\":0,\"adapter_marked\":0,\"adapter_verdict_map_slots\":0,\"adapter_verdict_map_overwrites\":0,\"adapter_verdict_published\":0,\"adapter_verdict_invalid_decisions\":0,\"adapter_verdict_fail_closed_drops\":0,\"adapter_verdict_missing_verdicts\":0,\"adapter_verdict_stale_verdicts\":0,\"adapter_verdict_mismatched_verdicts\":0,\"adapter_verdict_invalid_actions\":0}\nbasic-drop1-kernel {\"frames_queued\":4,\"frames_pending\":0,\"segment_bytes\":null,\"delivered\":4,\"rx_segments_delivered\":4,\"segmented_frames\":0,\"tx_consumed\":1,\"tx_segmented_frames\":0,\"completions_posted\":1,\"captured_tx_frames\":1,\"captured_tx_bytes\":54,\"kicks\":2,\"polls\":1,\"poll_timeouts\":0,\"fd\":31,\"closed\":false,\"umem_addr\":1048576,\"umem_length\":16384,\"calls\":14,\"call_names\":[\"socket\",\"setsockopt\",\"setsockopt\",\"setsockopt\",\"setsockopt\",\"setsockopt\",\"mmap\",\"mmap\",\"mmap\",\"mmap\",\"bind\",\"sendto\",\"poll\",\"sendto\"]}\nbasic-drop1-pump {\"chunk_size\":2048,\"chunk_count\":8,\"umem_addr\":1048576,\"free_chunks\":5,\"owned_chunks\":3,\"use_sg\":false,\"fill_posted\":4,\"rx_consumed\":2,\"rx_frames\":2,\"rx_segmented_frames\":0,\"rx_bytes\":108,\"tx_submitted\":1,\"tx_descriptors\":1,\"tx_frames\":1,\"tx_segmented_frames\":0,\"tx_bytes\":54,\"completions_recycled\":0,\"chunks_freed\":1,\"alloc_failures\":0,\"kicks\":2,\"polls\":1,\"timed_out_polls\":0,\"poll_ready\":1,\"rings\":{\"fill\":{\"name\":\"fill\",\"kind\":\"addr\",\"entries\":4,\"producer\":4,\"consumer\":4,\"occupied\":0,\"free\":4,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":4,\"entries_consumed\":4},\"rx\":{\"name\":\"rx\",\"kind\":\"desc\",\"entries\":4,\"producer\":4,\"consumer\":2,\"occupied\":2,\"free\":2,\"available\":2,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":4,\"entries_consumed\":2},\"tx\":{\"name\":\"tx\",\"kind\":\"desc\",\"entries\":4,\"producer\":1,\"consumer\":1,\"occupied\":0,\"free\":4,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":1,\"entries_consumed\":1},\"completion\":{\"name\":\"completion\",\"kind\":\"addr\",\"entries\":4,\"producer\":1,\"consumer\":0,\"occupied\":1,\"free\":3,\"available\":1,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":1,\"entries_consumed\":0}}}\nbasic-unmatched-metrics {\"adapter_transmitted\":1,\"adapter_dropped_freed\":1,\"adapter_tx_full_drops\":0,\"adapter_unmatched_decisions\":1,\"adapter_segmented_frames\":0,\"adapter_logged\":0,\"adapter_marked\":0,\"adapter_verdict_map_slots\":0,\"adapter_verdict_map_overwrites\":0,\"adapter_verdict_published\":0,\"adapter_verdict_invalid_decisions\":0,\"adapter_verdict_fail_closed_drops\":0,\"adapter_verdict_missing_verdicts\":0,\"adapter_verdict_stale_verdicts\":0,\"adapter_verdict_mismatched_verdicts\":0,\"adapter_verdict_invalid_actions\":0}\nbasic-recv2-frames 2|2,1000,0,1000000,42,02000000000202000000000108004500001c00010000401100000a0000010a00000214e9003500080000|3,1000,0,1000000,42,02000000000202000000000108004500001c00010000400100000a0000010a0000020800000000000000\nbasic-recv2-source {\"receives\":2,\"frames_received\":4,\"segments_received\":4,\"segmented_frames\":0,\"empty_receives\":0,\"idle_streak\":0,\"idle_polls\":2,\"poll_timeout_ms\":5,\"poll_events\":1,\"poll_ready\":2,\"fill_posted\":8,\"completions_recycled\":1,\"in_flight\":2,\"exhausted\":false,\"closed\":false}\nbasic-pass23-metrics {\"adapter_transmitted\":3,\"adapter_dropped_freed\":1,\"adapter_tx_full_drops\":0,\"adapter_unmatched_decisions\":1,\"adapter_segmented_frames\":0,\"adapter_logged\":1,\"adapter_marked\":1,\"adapter_verdict_map_slots\":0,\"adapter_verdict_map_overwrites\":0,\"adapter_verdict_published\":0,\"adapter_verdict_invalid_decisions\":0,\"adapter_verdict_fail_closed_drops\":0,\"adapter_verdict_missing_verdicts\":0,\"adapter_verdict_stale_verdicts\":0,\"adapter_verdict_mismatched_verdicts\":0,\"adapter_verdict_invalid_actions\":0}\nbasic-pass23-kernel {\"frames_queued\":4,\"frames_pending\":0,\"segment_bytes\":null,\"delivered\":4,\"rx_segments_delivered\":4,\"segmented_frames\":0,\"tx_consumed\":3,\"tx_segmented_frames\":0,\"completions_posted\":3,\"captured_tx_frames\":3,\"captured_tx_bytes\":138,\"kicks\":5,\"polls\":2,\"poll_timeouts\":0,\"fd\":31,\"closed\":false,\"umem_addr\":1048576,\"umem_length\":16384,\"calls\":18,\"call_names\":[\"socket\",\"setsockopt\",\"setsockopt\",\"setsockopt\",\"setsockopt\",\"setsockopt\",\"mmap\",\"mmap\",\"mmap\",\"mmap\",\"bind\",\"sendto\",\"poll\",\"sendto\",\"sendto\",\"poll\",\"sendto\",\"sendto\"]}\nbasic-pass23-pump {\"chunk_size\":2048,\"chunk_count\":8,\"umem_addr\":1048576,\"free_chunks\":2,\"owned_chunks\":6,\"use_sg\":false,\"fill_posted\":8,\"rx_consumed\":4,\"rx_frames\":4,\"rx_segmented_frames\":0,\"rx_bytes\":192,\"tx_submitted\":3,\"tx_descriptors\":3,\"tx_frames\":3,\"tx_segmented_frames\":0,\"tx_bytes\":138,\"completions_recycled\":1,\"chunks_freed\":1,\"alloc_failures\":0,\"kicks\":5,\"polls\":2,\"timed_out_polls\":0,\"poll_ready\":2,\"rings\":{\"fill\":{\"name\":\"fill\",\"kind\":\"addr\",\"entries\":4,\"producer\":8,\"consumer\":4,\"occupied\":4,\"free\":0,\"available\":4,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":8,\"entries_consumed\":4},\"rx\":{\"name\":\"rx\",\"kind\":\"desc\",\"entries\":4,\"producer\":4,\"consumer\":4,\"occupied\":0,\"free\":4,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":4,\"entries_consumed\":4},\"tx\":{\"name\":\"tx\",\"kind\":\"desc\",\"entries\":4,\"producer\":3,\"consumer\":3,\"occupied\":0,\"free\":4,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":3,\"entries_consumed\":3},\"completion\":{\"name\":\"completion\",\"kind\":\"addr\",\"entries\":4,\"producer\":3,\"consumer\":1,\"occupied\":2,\"free\":2,\"available\":2,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":3,\"entries_consumed\":1}}}\nbasic-recv3-frames 0|\nbasic-recv4-frames 0|\nbasic-recv4-source {\"receives\":4,\"frames_received\":4,\"segments_received\":4,\"segmented_frames\":0,\"empty_receives\":2,\"idle_streak\":2,\"idle_polls\":2,\"poll_timeout_ms\":5,\"poll_events\":1,\"poll_ready\":2,\"fill_posted\":8,\"completions_recycled\":3,\"in_flight\":0,\"exhausted\":true,\"closed\":false}\nbasic-recv5-frames 0|\nbasic-recv5-source {\"receives\":4,\"frames_received\":4,\"segments_received\":4,\"segmented_frames\":0,\"empty_receives\":2,\"idle_streak\":2,\"idle_polls\":2,\"poll_timeout_ms\":5,\"poll_events\":1,\"poll_ready\":2,\"fill_posted\":8,\"completions_recycled\":3,\"in_flight\":0,\"exhausted\":true,\"closed\":false}\nbasic-closed-kernel {\"frames_queued\":4,\"frames_pending\":0,\"segment_bytes\":null,\"delivered\":4,\"rx_segments_delivered\":4,\"segmented_frames\":0,\"tx_consumed\":3,\"tx_segmented_frames\":0,\"completions_posted\":3,\"captured_tx_frames\":3,\"captured_tx_bytes\":138,\"kicks\":5,\"polls\":4,\"poll_timeouts\":2,\"fd\":31,\"closed\":true,\"umem_addr\":1048576,\"umem_length\":16384,\"calls\":25,\"call_names\":[\"socket\",\"setsockopt\",\"setsockopt\",\"setsockopt\",\"setsockopt\",\"setsockopt\",\"mmap\",\"mmap\",\"mmap\",\"mmap\",\"bind\",\"sendto\",\"poll\",\"sendto\",\"sendto\",\"poll\",\"sendto\",\"sendto\",\"poll\",\"poll\",\"munmap\",\"munmap\",\"munmap\",\"munmap\",\"close\"]}\nbasic-closed-source {\"receives\":4,\"frames_received\":4,\"segments_received\":4,\"segmented_frames\":0,\"empty_receives\":2,\"idle_streak\":2,\"idle_polls\":2,\"poll_timeout_ms\":5,\"poll_events\":1,\"poll_ready\":2,\"fill_posted\":8,\"completions_recycled\":3,\"in_flight\":0,\"exhausted\":true,\"closed\":true}\nbasic-closed-recv-frames 0|\nbasic-closed-recv-source {\"receives\":4,\"frames_received\":4,\"segments_received\":4,\"segmented_frames\":0,\"empty_receives\":2,\"idle_streak\":2,\"idle_polls\":2,\"poll_timeout_ms\":5,\"poll_events\":1,\"poll_ready\":2,\"fill_posted\":8,\"completions_recycled\":3,\"in_flight\":0,\"exhausted\":true,\"closed\":true}\nverdict-frames 3|0,9,0,1000000,54,02000000000202000000000108004500002800010000400600000a0000010a0000029c40005000000000000000005002000000000000|1,9,0,1000000,54,02000000000202000000000108004500002800010000400600000a0000010a0000029c40001700000000000000005002000000000000|2,9,0,1000000,42,02000000000202000000000108004500001c00010000401100000a0000010a00000214e9003500080000\nverdict-metrics {\"adapter_transmitted\":2,\"adapter_dropped_freed\":1,\"adapter_tx_full_drops\":0,\"adapter_unmatched_decisions\":0,\"adapter_segmented_frames\":0,\"adapter_logged\":0,\"adapter_marked\":0,\"adapter_verdict_map_slots\":64,\"adapter_verdict_map_overwrites\":0,\"adapter_verdict_published\":3,\"adapter_verdict_invalid_decisions\":0,\"adapter_verdict_fail_closed_drops\":0,\"adapter_verdict_missing_verdicts\":0,\"adapter_verdict_stale_verdicts\":0,\"adapter_verdict_mismatched_verdicts\":0,\"adapter_verdict_invalid_actions\":0}\nverdict-kernel {\"frames_queued\":3,\"frames_pending\":0,\"segment_bytes\":null,\"delivered\":3,\"rx_segments_delivered\":3,\"segmented_frames\":0,\"tx_consumed\":2,\"tx_segmented_frames\":0,\"completions_posted\":2,\"captured_tx_frames\":2,\"captured_tx_bytes\":96,\"kicks\":3,\"polls\":1,\"poll_timeouts\":0,\"fd\":31,\"closed\":false,\"umem_addr\":1048576,\"umem_length\":16384,\"calls\":15,\"call_names\":[\"socket\",\"setsockopt\",\"setsockopt\",\"setsockopt\",\"setsockopt\",\"setsockopt\",\"mmap\",\"mmap\",\"mmap\",\"mmap\",\"bind\",\"sendto\",\"poll\",\"sendto\",\"sendto\"]}\nverdict-pump {\"chunk_size\":2048,\"chunk_count\":8,\"umem_addr\":1048576,\"free_chunks\":5,\"owned_chunks\":3,\"use_sg\":false,\"fill_posted\":4,\"rx_consumed\":3,\"rx_frames\":3,\"rx_segmented_frames\":0,\"rx_bytes\":150,\"tx_submitted\":2,\"tx_descriptors\":2,\"tx_frames\":2,\"tx_segmented_frames\":0,\"tx_bytes\":96,\"completions_recycled\":0,\"chunks_freed\":1,\"alloc_failures\":0,\"kicks\":3,\"polls\":1,\"timed_out_polls\":0,\"poll_ready\":1,\"rings\":{\"fill\":{\"name\":\"fill\",\"kind\":\"addr\",\"entries\":4,\"producer\":4,\"consumer\":3,\"occupied\":1,\"free\":3,\"available\":1,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":4,\"entries_consumed\":3},\"rx\":{\"name\":\"rx\",\"kind\":\"desc\",\"entries\":4,\"producer\":3,\"consumer\":3,\"occupied\":0,\"free\":4,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":3,\"entries_consumed\":3},\"tx\":{\"name\":\"tx\",\"kind\":\"desc\",\"entries\":4,\"producer\":2,\"consumer\":2,\"occupied\":0,\"free\":4,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":2,\"entries_consumed\":2},\"completion\":{\"name\":\"completion\",\"kind\":\"addr\",\"entries\":4,\"producer\":2,\"consumer\":0,\"occupied\":2,\"free\":2,\"available\":2,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":2,\"entries_consumed\":0}}}\nverdict-source {\"receives\":1,\"frames_received\":3,\"segments_received\":3,\"segmented_frames\":0,\"empty_receives\":0,\"idle_streak\":0,\"idle_polls\":1,\"poll_timeout_ms\":0,\"poll_events\":1,\"poll_ready\":1,\"fill_posted\":4,\"completions_recycled\":0,\"in_flight\":0,\"exhausted\":false,\"closed\":false}\nrun-decisions 5|0,pass,rule,false,false,1,allow-web|1,drop,default,false,false,1,-|2,pass,default,false,false,2,-|3,pass,rule,false,false,2,allow-icmp|4,drop,unparsed-frame,true,false,2,-\nrun-source {\"receives\":4,\"frames_received\":5,\"segments_received\":5,\"segmented_frames\":0,\"empty_receives\":1,\"idle_streak\":1,\"idle_polls\":1,\"poll_timeout_ms\":0,\"poll_events\":1,\"poll_ready\":3,\"fill_posted\":9,\"completions_recycled\":3,\"in_flight\":0,\"exhausted\":true,\"closed\":false}\nrun-metrics {\"adapter_transmitted\":3,\"adapter_dropped_freed\":2,\"adapter_tx_full_drops\":0,\"adapter_unmatched_decisions\":0,\"adapter_segmented_frames\":0,\"adapter_logged\":1,\"adapter_marked\":0,\"adapter_verdict_map_slots\":0,\"adapter_verdict_map_overwrites\":0,\"adapter_verdict_published\":0,\"adapter_verdict_invalid_decisions\":0,\"adapter_verdict_fail_closed_drops\":0,\"adapter_verdict_missing_verdicts\":0,\"adapter_verdict_stale_verdicts\":0,\"adapter_verdict_mismatched_verdicts\":0,\"adapter_verdict_invalid_actions\":0}\nrun-kernel {\"frames_queued\":5,\"frames_pending\":0,\"segment_bytes\":null,\"delivered\":5,\"rx_segments_delivered\":5,\"segmented_frames\":0,\"tx_consumed\":3,\"tx_segmented_frames\":0,\"completions_posted\":3,\"captured_tx_frames\":3,\"captured_tx_bytes\":138,\"kicks\":6,\"polls\":4,\"poll_timeouts\":1,\"fd\":31,\"closed\":false,\"umem_addr\":1048576,\"umem_length\":16384,\"calls\":21,\"call_names\":[\"socket\",\"setsockopt\",\"setsockopt\",\"setsockopt\",\"setsockopt\",\"setsockopt\",\"mmap\",\"mmap\",\"mmap\",\"mmap\",\"bind\",\"sendto\",\"poll\",\"sendto\",\"sendto\",\"poll\",\"sendto\",\"sendto\",\"sendto\",\"poll\",\"poll\"]}\nrun-pump {\"chunk_size\":2048,\"chunk_count\":8,\"umem_addr\":1048576,\"free_chunks\":4,\"owned_chunks\":4,\"use_sg\":false,\"fill_posted\":9,\"rx_consumed\":5,\"rx_frames\":5,\"rx_segmented_frames\":0,\"rx_bytes\":234,\"tx_submitted\":3,\"tx_descriptors\":3,\"tx_frames\":3,\"tx_segmented_frames\":0,\"tx_bytes\":138,\"completions_recycled\":3,\"chunks_freed\":2,\"alloc_failures\":0,\"kicks\":6,\"polls\":4,\"timed_out_polls\":1,\"poll_ready\":3,\"rings\":{\"fill\":{\"name\":\"fill\",\"kind\":\"addr\",\"entries\":4,\"producer\":9,\"consumer\":5,\"occupied\":4,\"free\":0,\"available\":4,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":9,\"entries_consumed\":5},\"rx\":{\"name\":\"rx\",\"kind\":\"desc\",\"entries\":4,\"producer\":5,\"consumer\":5,\"occupied\":0,\"free\":4,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":5,\"entries_consumed\":5},\"tx\":{\"name\":\"tx\",\"kind\":\"desc\",\"entries\":4,\"producer\":3,\"consumer\":3,\"occupied\":0,\"free\":4,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":3,\"entries_consumed\":3},\"completion\":{\"name\":\"completion\",\"kind\":\"addr\",\"entries\":4,\"producer\":3,\"consumer\":3,\"occupied\":0,\"free\":4,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":3,\"entries_consumed\":3}}}\nrun-error-reload reload index 9 is out of range for 2 received frames\nrun-error-batch batch_size must be at least 1, got 0\nshim-run-decisions 5|0,pass,rule,false,false,1,allow-web|1,drop,default,false,false,1,-|2,pass,rule,false,true,1,dns-mark|3,pass,rule,true,false,1,log-icmp|4,drop,unparsed-frame,true,false,1,-\nshim-run-source {\"receives\":3,\"frames_received\":5,\"segments_received\":5,\"segmented_frames\":0,\"empty_receives\":1,\"idle_streak\":1,\"idle_polls\":1,\"poll_timeout_ms\":0,\"poll_events\":1,\"poll_ready\":2,\"fill_posted\":9,\"completions_recycled\":3,\"in_flight\":0,\"exhausted\":true,\"closed\":false}\nshim-run-metrics {\"adapter_transmitted\":3,\"adapter_dropped_freed\":2,\"adapter_tx_full_drops\":0,\"adapter_unmatched_decisions\":0,\"adapter_segmented_frames\":0,\"adapter_logged\":2,\"adapter_marked\":1,\"adapter_verdict_map_slots\":2,\"adapter_verdict_map_overwrites\":3,\"adapter_verdict_published\":5,\"adapter_verdict_invalid_decisions\":0,\"adapter_verdict_fail_closed_drops\":0,\"adapter_verdict_missing_verdicts\":0,\"adapter_verdict_stale_verdicts\":0,\"adapter_verdict_mismatched_verdicts\":0,\"adapter_verdict_invalid_actions\":0}\nshim-run-kernel {\"frames_queued\":5,\"frames_pending\":0,\"segment_bytes\":null,\"delivered\":5,\"rx_segments_delivered\":5,\"segmented_frames\":0,\"tx_consumed\":3,\"tx_segmented_frames\":0,\"completions_posted\":3,\"captured_tx_frames\":3,\"captured_tx_bytes\":138,\"kicks\":6,\"polls\":3,\"poll_timeouts\":1,\"fd\":31,\"closed\":false,\"umem_addr\":1048576,\"umem_length\":16384,\"calls\":20,\"call_names\":[\"socket\",\"setsockopt\",\"setsockopt\",\"setsockopt\",\"setsockopt\",\"setsockopt\",\"mmap\",\"mmap\",\"mmap\",\"mmap\",\"bind\",\"sendto\",\"poll\",\"sendto\",\"sendto\",\"sendto\",\"sendto\",\"poll\",\"sendto\",\"poll\"]}\nshim-run-pump {\"chunk_size\":2048,\"chunk_count\":8,\"umem_addr\":1048576,\"free_chunks\":4,\"owned_chunks\":4,\"use_sg\":false,\"fill_posted\":9,\"rx_consumed\":5,\"rx_frames\":5,\"rx_segmented_frames\":0,\"rx_bytes\":234,\"tx_submitted\":3,\"tx_descriptors\":3,\"tx_frames\":3,\"tx_segmented_frames\":0,\"tx_bytes\":138,\"completions_recycled\":3,\"chunks_freed\":2,\"alloc_failures\":0,\"kicks\":6,\"polls\":3,\"timed_out_polls\":1,\"poll_ready\":2,\"rings\":{\"fill\":{\"name\":\"fill\",\"kind\":\"addr\",\"entries\":4,\"producer\":9,\"consumer\":5,\"occupied\":4,\"free\":0,\"available\":4,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":9,\"entries_consumed\":5},\"rx\":{\"name\":\"rx\",\"kind\":\"desc\",\"entries\":4,\"producer\":5,\"consumer\":5,\"occupied\":0,\"free\":4,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":5,\"entries_consumed\":5},\"tx\":{\"name\":\"tx\",\"kind\":\"desc\",\"entries\":4,\"producer\":3,\"consumer\":3,\"occupied\":0,\"free\":4,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":3,\"entries_consumed\":3},\"completion\":{\"name\":\"completion\",\"kind\":\"addr\",\"entries\":4,\"producer\":3,\"consumer\":3,\"occupied\":0,\"free\":4,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":3,\"entries_consumed\":3}}}\n"
+    assert transcript == expected
+}

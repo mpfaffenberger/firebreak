@@ -186,6 +186,7 @@ pub struct XdpIoSession {
     pub plan: XdpSocketPlan
     pub offsets: XdpMmapOffsets
     pub regions: Vec<XdpMmapRegion>
+    pub umem: Vec<u8>
 }
 
 pub fn xdp_io_session(
@@ -198,12 +199,14 @@ pub fn xdp_io_session(
     } catch {
         XdpAbiError { msg } => fail XdpIoError { msg: msg },
     }
+    let umem: Vec<u8> = xdp_ring_buffer_zero(plan.chunk_size * plan.chunk_count)
     return XdpIoSession {
         fd: fd,
         closed: false,
         plan: plan,
         offsets: offsets,
         regions: regions,
+        umem: umem,
     }
 }
 
@@ -277,6 +280,7 @@ pub struct XdpSocketIo {
     pub wakeups: Vec<XdpWakeupRecord>
     pub poll_results: Vec<XdpPollResult>
     pub rings: Vec<XdpRingBuffer>
+    pub sim: SimXdpKernel
 }
 
 pub fn XdpSocketIo.new(
@@ -293,11 +297,24 @@ pub fn XdpSocketIo.new(
         wakeups: Vec.new(),
         poll_results: Vec.new(),
         rings: Vec.new(),
+        sim: sim_xdp_kernel_empty(),
     }
 }
 
 pub fn XdpSocketIo.close(mut io: XdpSocketIo) -> bool {
+    if io.session.closed {
+        return true
+    }
     io.session.closed = true
+    if io.sim.active {
+        let i: u64 = 0u64
+        while i < io.session.regions.len() {
+            io.sim.calls.push("munmap")
+            i += 1u64
+        }
+        io.sim.calls.push("close")
+        io.sim.closed = true
+    }
     return true
 }
 
@@ -602,6 +619,13 @@ pub fn XdpSocketIo.kick(
         bytes_sent: sent.to_u64(),
         reason: reason.clone(),
     }
+    if io.sim.active {
+        io.sim.calls.push("sendto")
+        io.sim.kicks += 1u64
+        if io.sim.auto_service {
+            let _ok: bool = sim_xdp_kernel_service(mut io)?
+        }
+    }
     io.kicks += 1u64
     io.wakeups.push(xio_clone_wakeup(record))
     return record
@@ -630,13 +654,24 @@ pub fn XdpSocketIo.poll(
         events: events,
         timeout_ms: timeout_ms,
     })
-    if io.boundary.poll_errno is .Some(code) {
-        fail XdpIoError { msg: xio_syscall_error("poll(AF_XDP)", code) }
-    }
-    let revents: u64 = xio_next_poll_revents(mut io.boundary)
-    if revents > 65535u64 {
-        fail XdpIoError {
-            msg: "poll(AF_XDP) returned out-of-range revents 0x${xdp_hex_u64(revents)}",
+    let revents: u64 = 0u64
+    if io.sim.active {
+        io.sim.polls += 1u64
+        io.sim.calls.push("poll")
+        if sim_xdp_kernel_ready(mut io)? {
+            revents = events & POLLIN
+        } else {
+            io.sim.poll_timeouts += 1u64
+        }
+    } else {
+        if io.boundary.poll_errno is .Some(code) {
+            fail XdpIoError { msg: xio_syscall_error("poll(AF_XDP)", code) }
+        }
+        revents = xio_next_poll_revents(mut io.boundary)
+        if revents > 65535u64 {
+            fail XdpIoError {
+                msg: "poll(AF_XDP) returned out-of-range revents 0x${xdp_hex_u64(revents)}",
+            }
         }
     }
     let result: XdpPollResult = xio_poll_result_new(fd, events, revents, timeout_ms)
