@@ -2229,10 +2229,44 @@ Known scope differences for the xdppump slice:
 - The `firebreak xdp-adapter` CLI (`firebreak.xdpadapter` / `firebreak.xdpsim`)
   stays Python-only and is the next follow-up.
 
+## Phase 4ae - `--serve` for `dpdk-mq-replay` and `dpdk-adapter` (done)
+
+Closed the `--serve` / `--serve-seconds` follow-up for the two remaining
+ported stage CLIs:
+
+- `blood/dpdkqueue_cli.blood` (`dpdk-mq-replay`) and
+  `blood/dpdkadapter_cli.blood` (`dpdk-adapter`) accept `--serve [HOST:]PORT`
+  and `--serve-seconds N` in both `--flag value` and `--flag=value` forms via
+  the shared `serve_flag_value` / `parse_serve_endpoint` / `serve_begin` /
+  `serve_loop` helpers in `blood/serve.blood`, with the same parse-time
+  `argument --serve: ...` and `argument --serve-seconds: expected a positive
+  integer, got ...` errors (exit 2) as Python
+- `--serve-seconds` without `--serve` prints `error: --serve-seconds requires
+  --serve` and exits 2 before the rules file is read, matching
+  `firebreak.cli._serve_seconds_requires_serve`
+- `--serve` counts as an export trigger, so the sample snapshot is the same
+  combined live-path + ingest/adapter + `dpdk_mq_*` metric set written to
+  `--prometheus` / `--dashboard` / `--otlp-file`; the listener is bound and
+  `metrics scrape endpoint: http://HOST:PORT/metrics` is printed to stderr
+  before stdout output (bind failure exits 1 with empty stdout), then the
+  output is written and the HTTP loop serves for `--serve-seconds` (or until
+  interrupted) with the ported `/healthz`, `/metrics`, `/`, `/dashboard`,
+  404/405/HEAD framing
+- `tests/test_blood_serve.py` adds `dpdk-mq-replay` and `dpdk-adapter` to
+  `SERVE_CASES`, so `test_serve_seconds_requires_serve` and
+  `test_serve_metrics_match_python` compare the Blood binary against
+  `python -m firebreak` for exit codes, stderr, stdout, `/metrics` bytes and
+  timestamp-normalized `/dashboard` HTML
+- `blood check`, `blood test` (520 tests), `blood lint` and
+  `blood build firebreak.main` pass
+
+Known scope differences for this slice: `--engine gpu` and the
+not-yet-ported CLIs (`dpdk-burst`, `xdp-adapter`) remain Python-only.
+
 ## Next Blood slices
 
 1. `scan --engine gpu` and the GPU stream path
 2. `ingest --engine gpu`
 3. Executor models and the GPU batch path (`live-apply --engine gpu`, `gpu-parse`, `gpu-classify`, `gpu-bench`, `bench`)
-4. Remaining pump/executor/replay CLIs (`dpdk-burst`, `xdp-adapter` - its ring packet pump model is now ported, simulated kernel and adapter CLI still to port) and `--serve` for `dpdk-mq-replay` / `dpdk-adapter`
+4. Remaining pump/executor/replay CLIs (`dpdk-burst`, `xdp-adapter` - its ring packet pump model is now ported, simulated kernel and adapter CLI still to port)
 Until parity is reached the Python tests and benchmarks remain the source of truth for the README.

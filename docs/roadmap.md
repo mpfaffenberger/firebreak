@@ -496,6 +496,12 @@ follow-ups.
       collector-stub tests and in-memory Blood tests; `https://` delivery,
       executor models and the GPU batch path stay Python-only.
 - [ ] Executor models and the GPU batch path.
+- [x] `--serve [HOST:]PORT` / `--serve-seconds N` for `dpdk-mq-replay` and
+      `dpdk-adapter` in `blood/dpdkqueue_cli.blood` and
+      `blood/dpdkadapter_cli.blood` (both flag forms, combined live-path +
+      ingest/adapter + mq metric snapshot scraped over HTTP, `--serve-seconds`
+      without `--serve` exit 2, bind error stderr, stdout kept clean) with
+      Python differential CLI/HTTP tests in `tests/test_blood_serve.py`.
 
 - [x] `firebreak doctor` environment self-check in `blood/doctor.blood` and
       `blood/main.blood` (`DoctorCheck`/`DoctorGpuProbe`/`DoctorReport`,
