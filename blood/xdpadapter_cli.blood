@@ -1,0 +1,841 @@
+namespace firebreak
+
+// `firebreak xdp-adapter`: replay a pcap through the AF_XDP pump adapter
+// over the simulated kernel, ported from `firebreak.cli._run_xdp_adapter`
+// (CPU engine; `--engine gpu` and `--verdict-program` are not ported yet).
+
+priv fn xda_push_spaces(mut out: std.bytes.Bytes, count: u64) {
+    for _i in 0..count {
+        out.push_byte(32u8)
+    }
+}
+
+// Pretty-print the compact JSON produced by the model JSON helpers using
+// Python `json.dump(indent=2)` spacing, starting at `base_indent`.
+priv fn xda_push_pretty_json(mut out: std.bytes.Bytes, compact: str, base_indent: u64) {
+    let indent: u64 = base_indent
+    let in_string: bool = false
+    let escape: bool = false
+    let i: u64 = 0u64
+    let n: u64 = compact.len()
+    while i < n {
+        let c: u8 = compact.byte(i)
+        if in_string {
+            out.push_byte(c)
+            if escape {
+                escape = false
+            } else if c == 92u8 {
+                escape = true
+            } else if c == 34u8 {
+                in_string = false
+            }
+            i += 1u64
+            continue
+        }
+        if c == 34u8 {
+            in_string = true
+            out.push_byte(c)
+            i += 1u64
+            continue
+        }
+        if c == 123u8 {
+            out.push_byte(c)
+            if i + 1u64 < n && compact.byte(i + 1u64) == 125u8 {
+                out.push_byte(125u8)
+                i += 2u64
+                continue
+            }
+            indent += 2u64
+            out.push_byte(10u8)
+            xda_push_spaces(mut out, indent)
+            i += 1u64
+            continue
+        }
+        if c == 91u8 {
+            out.push_byte(c)
+            if i + 1u64 < n && compact.byte(i + 1u64) == 93u8 {
+                out.push_byte(93u8)
+                i += 2u64
+                continue
+            }
+            indent += 2u64
+            out.push_byte(10u8)
+            xda_push_spaces(mut out, indent)
+            i += 1u64
+            continue
+        }
+        if c == 125u8 || c == 93u8 {
+            indent -= 2u64
+            out.push_byte(10u8)
+            xda_push_spaces(mut out, indent)
+            out.push_byte(c)
+            i += 1u64
+            continue
+        }
+        if c == 44u8 {
+            out.push_byte(c)
+            out.push_byte(10u8)
+            xda_push_spaces(mut out, indent)
+            i += 1u64
+            continue
+        }
+        if c == 58u8 {
+            out.push_byte(c)
+            out.push_byte(32u8)
+            i += 1u64
+            continue
+        }
+        out.push_byte(c)
+        i += 1u64
+    }
+}
+
+priv fn xda_format_verdict_shim_line(adapter: XdpPumpAdapter) -> str {
+    let stats: VerdictShimStats = VerdictShimPath.stats(adapter.verdict)
+    let line = ""
+    line.push("Verdict shim: ")
+    line.push_u64(stats.map_slots)
+    line.push(" slots, ")
+    line.push_u64(stats.published)
+    line.push(" published, ")
+    line.push_u64(stats.map_overwrites)
+    line.push(" overwrites, ")
+    line.push_u64(stats.invalid_decisions)
+    line.push(" invalid decisions, ")
+    line.push_u64(stats.fail_closed_drops)
+    line.push(" fail-closed drops (")
+    line.push_u64(stats.missing_verdicts)
+    line.push(" missing, ")
+    line.push_u64(stats.stale_verdicts)
+    line.push(" stale, ")
+    line.push_u64(stats.mismatched_verdicts)
+    line.push(" mismatched, ")
+    line.push_u64(stats.invalid_actions)
+    line.push(" invalid actions)")
+    return line
+}
+
+/// Text output of `firebreak xdp-adapter`, matching the Python reference.
+pub fn render_xdp_adapter_text(
+    adapter: XdpPumpAdapter,
+    path: LivePath,
+    decisions: Vec<LiveDecision>,
+    segment_bytes: Option<u64>,
+    show_generation: bool,
+) -> str {
+    let out: str = ""
+    let count: u64 = decisions.len()
+    for i in 0..count {
+        out.push(live_format_decision_text(decisions[i], show_generation))
+        out.push("\n")
+    }
+    if count > 0u64 {
+        out.push("\n")
+    }
+    out.push(live_format_metrics_text(path))
+    out.push("Adapter: ")
+    out.push_u64(adapter.frames_received)
+    out.push(" frames received, ")
+    out.push_u64(adapter.transmitted)
+    out.push(" transmitted, ")
+    out.push_u64(adapter.dropped_freed)
+    out.push(" dropped/freed, ")
+    out.push_u64(adapter.tx_full_drops)
+    out.push(" tx-full drops, ")
+    out.push_u64(adapter.receives)
+    out.push(" receives, ")
+    out.push_u64(adapter.in_flight())
+    out.push(" in flight\n")
+    out.push("Pump: ")
+    out.push_u64(adapter.pump.rx_consumed)
+    out.push(" RX consumed, ")
+    out.push_u64(adapter.pump.tx_submitted)
+    out.push(" TX submitted, ")
+    out.push_u64(adapter.pump.completions_recycled)
+    out.push(" completions recycled, ")
+    out.push_u64(adapter.pump.chunks_freed)
+    out.push(" chunks freed, ")
+    out.push_u64(XdpRingPump.free_chunks(adapter.pump))
+    out.push(" free / ")
+    out.push_u64(XdpRingPump.owned_chunks(adapter.pump))
+    out.push(" owned\n")
+    let segmented: bool = segment_bytes is .Some(_)
+        || adapter.pump.rx_segmented_frames > 0u64
+        || adapter.pump.tx_segmented_frames > 0u64
+    if segmented {
+        out.push("Segments: ")
+        if segment_bytes is .Some(seg) {
+            out.push_u64(seg)
+            out.push(" bytes/chunk")
+        } else {
+            out.push("multi-buffer")
+        }
+        out.push(", ")
+        out.push_u64(adapter.pump.rx_frames)
+        out.push(" RX frames (")
+        out.push_u64(adapter.pump.rx_segmented_frames)
+        out.push(" segmented), ")
+        out.push_u64(adapter.pump.tx_frames)
+        out.push(" TX frames (")
+        out.push_u64(adapter.pump.tx_segmented_frames)
+        out.push(" segmented)\n")
+    }
+    out.push("Simulated kernel: ")
+    out.push_u64(adapter.pump.io.sim.delivered)
+    out.push(" delivered, ")
+    out.push_u64(adapter.pump.io.sim.tx_consumed)
+    out.push(" TX consumed, ")
+    out.push_u64(adapter.pump.io.sim.completions_posted)
+    out.push(" completions posted, ")
+    out.push_u64(adapter.pump.io.sim.kicks)
+    out.push(" kicks, ")
+    out.push_u64(adapter.pump.io.sim.polls)
+    out.push(" polls, closed ")
+    if adapter.pump.io.sim.closed {
+        out.push("yes\n")
+    } else {
+        out.push("no\n")
+    }
+    if adapter.verdict_enabled {
+        let stats: VerdictShimStats = VerdictShimPath.stats(adapter.verdict)
+        if stats.map_slots > 0u64 {
+            out.push(xda_format_verdict_shim_line(adapter))
+            out.push("\n")
+        }
+    }
+    return out
+}
+
+/// Pretty `--json` output of `firebreak xdp-adapter`, matching the Python
+/// document key order and formatting.
+pub fn render_xdp_adapter_json(
+    mut adapter: XdpPumpAdapter,
+    path: LivePath,
+    decisions: Vec<LiveDecision>,
+    pcap_path: str,
+    rules_path: str,
+    batch_size: u64,
+    max_polls: u64,
+    idle_polls: u64,
+    segment_bytes: Option<u64>,
+) -> str fails { XdpIoError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"engine\": \"cpu-live\",\n  \"gpu\": null,\n  \"pcap\": ")
+    push_json_string(mut out, pcap_path)
+    out.push_str(",\n  \"rules\": ")
+    push_json_string(mut out, rules_path)
+    out.push_str(",\n  \"batch_size\": ")
+    out.push_u64(batch_size)
+    out.push_str(",\n  \"max_polls\": ")
+    out.push_u64(max_polls)
+    out.push_str(",\n  \"idle_polls\": ")
+    out.push_u64(idle_polls)
+    out.push_str(",\n  \"segment_bytes\": ")
+    if segment_bytes is .Some(seg) {
+        out.push_u64(seg)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\n  \"closed\": ")
+    if adapter.pump.io.session.closed {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+    out.push_str(",\n  \"source\": ")
+    xda_push_pretty_json(mut out, adapter.source_stats_json(), 2u64)
+    out.push_str(",\n  \"sink\": ")
+    xda_push_pretty_json(mut out, adapter.metrics_json(), 2u64)
+    let pump_json: str = xda_pump_stats_json(mut adapter)?
+    out.push_str(",\n  \"pump\": ")
+    xda_push_pretty_json(mut out, pump_json, 2u64)
+    out.push_str(",\n  \"kernel\": ")
+    xda_push_pretty_json(mut out, sim_xdp_kernel_json(adapter.pump.io.sim), 2u64)
+    out.push_str(",\n  \"batches\": ")
+    out.push_u64(path.batches)
+    out.push_str(",\n  \"packets\": ")
+    out.push_u64(path.packets)
+    out.push_str(",\n  \"passed\": ")
+    out.push_u64(path.passed)
+    out.push_str(",\n  \"dropped\": ")
+    out.push_u64(path.dropped)
+    out.push_str(",\n  \"logged\": ")
+    out.push_u64(path.logged)
+    out.push_str(",\n  \"marked\": ")
+    out.push_u64(path.marked)
+    out.push_str(",\n  \"fault_batches\": ")
+    out.push_u64(path.fault_batches)
+    out.push_str(",\n  \"fault_packets\": ")
+    out.push_u64(path.fault_packets)
+    out.push_str(",\n  \"recovered_batches\": ")
+    out.push_u64(path.recovered_batches)
+    out.push_str(",\n  \"consecutive_faults\": ")
+    out.push_u64(path.consecutive_faults)
+    out.push_str(",\n  \"max_consecutive_faults\": ")
+    if path.max_consecutive_faults is .Some(limit) {
+        out.push_u64(limit)
+    } else {
+        out.push_str("0")
+    }
+    out.push_str(",\n  \"quarantined\": ")
+    if path.quarantined {
+        out.push_str("1")
+    } else {
+        out.push_str("0")
+    }
+    out.push_str(",\n  \"quarantine_events\": ")
+    out.push_u64(path.quarantine_events)
+    out.push_str(",\n  \"quarantine_batches\": ")
+    out.push_u64(path.quarantine_batches)
+    out.push_str(",\n  \"quarantine_packets\": ")
+    out.push_u64(path.quarantine_packets)
+    out.push_str(",\n  \"quarantine_resets\": ")
+    out.push_u64(path.quarantine_resets)
+    out.push_str(",\n  \"invalid_action_packets\": ")
+    out.push_u64(path.invalid_action_packets)
+    out.push_str(",\n  \"unparsed_frames\": ")
+    out.push_u64(path.unparsed_frames)
+    out.push_str(",\n  \"missing_verdict_packets\": ")
+    out.push_u64(path.missing_verdict_packets)
+    out.push_str(",\n  \"mismatched_verdict_packets\": ")
+    out.push_u64(path.mismatched_verdict_packets)
+    out.push_str(",\n  \"extra_verdicts\": ")
+    out.push_u64(path.extra_verdicts)
+    out.push_str(",\n  \"backpressure_events\": ")
+    out.push_u64(path.backpressure_events)
+    out.push_str(",\n  \"pending_batches\": ")
+    out.push_u64(path.queue.len())
+    out.push_str(",\n  \"max_inflight_batches\": ")
+    out.push_u64(path.max_inflight_batches)
+    out.push_str(",\n  \"policy_generation\": ")
+    out.push_u64(policy_generation(path.engine.policy))
+    out.push_str(",\n  \"policy_reloads\": ")
+    out.push_u64(path.policy_reloads)
+    out.push_str(",\n  \"policy_rollbacks\": ")
+    out.push_u64(path.policy_rollbacks)
+    out.push_str(",\n  \"staged_policy\": ")
+    if path.engine.policy.staged is .Some(_) {
+        out.push_str("1")
+    } else {
+        out.push_str("0")
+    }
+    out.push_str(",\n  \"faults\": ")
+    let fault_count: u64 = path.faults.len()
+    if fault_count == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..fault_count {
+            push_json_live_fault(mut out, path.faults[i])
+            if i + 1u64 < fault_count {
+                out.push_str(",")
+            }
+            out.push_byte(10u8)
+        }
+        out.push_str("  ]")
+    }
+    out.push_str(",\n  \"reloads\": ")
+    push_json_reloads(mut out, path.engine.policy.reloads)
+    out.push_str(",\n  \"decisions\": ")
+    let count: u64 = decisions.len()
+    if count == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..count {
+            push_json_live_decision(mut out, decisions[i])
+            if i + 1u64 < count {
+                out.push_str(",")
+            }
+            out.push_byte(10u8)
+        }
+        out.push_str("  ]")
+    }
+    out.push_str("\n}\n")
+    return std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}
+
+priv struct XaLong {
+    pub value: str
+    pub next_i: u64
+}
+
+priv fn xa_long(args: Vec<str>, i: u64, arg: str, flag: str) -> XaLong fails { CliError } {
+    let f: XrFlagValue = xr_long_value(args, i, arg, flag)
+    let value: str = match f.value {
+        .Some(v) => v,
+        .None => fail CliError {
+            msg: "argument ${flag}: expected one argument",
+            code: 2u8,
+        },
+    }
+    return XaLong { value: value, next_i: f.next_i }
+}
+
+/// `firebreak xdp-adapter`: replay a pcap through the AF_XDP pump adapter
+/// over the simulated kernel.
+pub fn run_xdp_adapter_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net } fails { CliError } {
+    let rules_path: Option<str> = .None
+    let pcap_path: Option<str> = .None
+    let serve_set: bool = false
+    let serve_host: str = SERVE_DEFAULT_HOST.clone()
+    let serve_port: u16 = 0u16
+    let serve_seconds: Option<u64> = .None
+    let want_json: bool = false
+    let batch_size: u64 = 256u64
+    let max_polls: u64 = 1000u64
+    let idle_polls: u64 = 1u64
+    let max_inflight: u64 = 4u64
+    let quarantine_after: Option<u64> = .None
+    let verdict_map_slots: Option<u64> = .None
+    let chunk_size: u64 = XDP_DEFAULT_CHUNK_SIZE
+    let chunks: u64 = XDP_DEFAULT_CHUNK_COUNT
+    let rx_ring_size: u64 = XDP_DEFAULT_RX_RING_SIZE
+    let tx_ring_size: u64 = XDP_DEFAULT_TX_RING_SIZE
+    let segment_bytes: Option<u64> = .None
+    let prometheus_path: Option<str> = .None
+    let dashboard_path: Option<str> = .None
+    let otlp_path: Option<str> = .None
+    let reload_specs: Vec<ReloadSpec> = []
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--rules" || arg == "-r" || arg.starts_with("--rules=") || (arg.starts_with("-r") && arg.len() > 2u64) {
+            let value: str = ""
+            if arg.starts_with("--rules=") {
+                value = arg[8u64..arg.len()].clone()
+                i += 1u64
+            } else if arg == "--rules" || arg == "-r" {
+                if i + 1u64 >= args.len() {
+                    return 2u8
+                }
+                let next_value: str = args[i + 1u64]
+                if next_value.len() > 1u64 && next_value.byte(0) == '-' {
+                    return 2u8
+                }
+                value = args[i + 1u64].clone()
+                i += 2u64
+            } else {
+                value = arg[2u64..arg.len()].clone()
+                i += 1u64
+            }
+            rules_path = .Some(value)
+        } else if arg == "--json" {
+            want_json = true
+            i += 1u64
+        } else if arg == "--engine" || arg.starts_with("--engine=") {
+            let f: XaLong = xa_long(args, i, arg, "--engine")?
+            if f.value == "gpu" {
+                fail CliError {
+                    msg: "GPU engine is not available in the Blood port; use --engine cpu",
+                    code: 2u8,
+                }
+            }
+            if f.value != "cpu" {
+                fail CliError {
+                    msg: "argument --engine: invalid choice: '${f.value}' (choose from 'cpu', 'gpu')",
+                    code: 2u8,
+                }
+            }
+            i = f.next_i
+        } else if arg == "--batch-size" || arg.starts_with("--batch-size=") {
+            let f: XaLong = xa_long(args, i, arg, "--batch-size")?
+            batch_size = parse_live_positive(f.value, "--batch-size")?
+            i = f.next_i
+        } else if arg == "--max-polls" || arg.starts_with("--max-polls=") {
+            let f: XaLong = xa_long(args, i, arg, "--max-polls")?
+            max_polls = parse_live_positive(f.value, "--max-polls")?
+            i = f.next_i
+        } else if arg == "--idle-polls" || arg.starts_with("--idle-polls=") {
+            let f: XaLong = xa_long(args, i, arg, "--idle-polls")?
+            idle_polls = parse_live_positive(f.value, "--idle-polls")?
+            i = f.next_i
+        } else if arg == "--max-inflight" || arg.starts_with("--max-inflight=") {
+            let f: XaLong = xa_long(args, i, arg, "--max-inflight")?
+            max_inflight = parse_live_positive(f.value, "--max-inflight")?
+            i = f.next_i
+        } else if arg == "--quarantine-after" || arg.starts_with("--quarantine-after=") {
+            let f: XaLong = xa_long(args, i, arg, "--quarantine-after")?
+            quarantine_after = .Some(parse_live_positive(f.value, "--quarantine-after")?)
+            i = f.next_i
+        } else if arg == "--verdict-map-slots" || arg.starts_with("--verdict-map-slots=") {
+            let f: XaLong = xa_long(args, i, arg, "--verdict-map-slots")?
+            verdict_map_slots = .Some(parse_live_positive(f.value, "--verdict-map-slots")?)
+            i = f.next_i
+        } else if arg == "--verdict-program" {
+            fail CliError {
+                msg: "--verdict-program is not available in the Blood port yet",
+                code: 2u8,
+            }
+        } else if arg == "--chunk-size" || arg.starts_with("--chunk-size=") {
+            let f: XaLong = xa_long(args, i, arg, "--chunk-size")?
+            chunk_size = parse_live_positive(f.value, "--chunk-size")?
+            i = f.next_i
+        } else if arg == "--chunks" || arg.starts_with("--chunks=") {
+            let f: XaLong = xa_long(args, i, arg, "--chunks")?
+            chunks = parse_live_positive(f.value, "--chunks")?
+            i = f.next_i
+        } else if arg == "--rx-ring-size" || arg.starts_with("--rx-ring-size=") {
+            let f: XaLong = xa_long(args, i, arg, "--rx-ring-size")?
+            rx_ring_size = parse_live_positive(f.value, "--rx-ring-size")?
+            i = f.next_i
+        } else if arg == "--tx-ring-size" || arg.starts_with("--tx-ring-size=") {
+            let f: XaLong = xa_long(args, i, arg, "--tx-ring-size")?
+            tx_ring_size = parse_live_positive(f.value, "--tx-ring-size")?
+            i = f.next_i
+        } else if arg == "--segment-bytes" || arg.starts_with("--segment-bytes=") {
+            let f: XaLong = xa_long(args, i, arg, "--segment-bytes")?
+            segment_bytes = .Some(parse_live_positive(f.value, "--segment-bytes")?)
+            i = f.next_i
+        } else if arg == "--threads" || arg.starts_with("--threads=") {
+            let f: XaLong = xa_long(args, i, arg, "--threads")?
+            let _threads: u64 = parse_live_positive(f.value, "--threads")?
+            i = f.next_i
+        } else if arg == "--reload" || arg.starts_with("--reload=") {
+            let f: XaLong = xa_long(args, i, arg, "--reload")?
+            let spec: ReloadSpec = parse_reload_spec(f.value) catch {
+                CliError { msg, code } => fail CliError {
+                    msg: xa_reload_error(msg),
+                    code: code,
+                },
+            }
+            reload_specs.push(spec)
+            i = f.next_i
+        } else if arg == "--prometheus" || arg.starts_with("--prometheus=") {
+            let f: XaLong = xa_long(args, i, arg, "--prometheus")?
+            prometheus_path = .Some(f.value)
+            i = f.next_i
+        } else if arg == "--dashboard" || arg.starts_with("--dashboard=") {
+            let f: XaLong = xa_long(args, i, arg, "--dashboard")?
+            dashboard_path = .Some(f.value)
+            i = f.next_i
+        } else if arg == "--otlp-file" || arg.starts_with("--otlp-file=") {
+            let f: XaLong = xa_long(args, i, arg, "--otlp-file")?
+            otlp_path = .Some(f.value)
+            i = f.next_i
+        } else if arg == "--serve" || arg.starts_with("--serve=") {
+            let flag: ServeFlagValue = serve_flag_value(args, i, arg, "--serve")
+            let value: str = match flag.value {
+                .Some(v) => v,
+                .None => fail CliError {
+                    msg: "argument --serve: expected one argument",
+                    code: 2u8,
+                },
+            }
+            let endpoint: ServeEndpoint = parse_serve_endpoint(value)?
+            serve_host = endpoint.host
+            serve_port = endpoint.port
+            serve_set = true
+            i = flag.next_i
+        } else if arg == "--serve-seconds" || arg.starts_with("--serve-seconds=") {
+            let flag: ServeFlagValue = serve_flag_value(args, i, arg, "--serve-seconds")
+            let value: str = match flag.value {
+                .Some(v) => v,
+                .None => fail CliError {
+                    msg: "argument --serve-seconds: expected one argument",
+                    code: 2u8,
+                },
+            }
+            serve_seconds = .Some(parse_live_positive(value, "--serve-seconds")?)
+            i = flag.next_i
+        } else if arg.len() > 1u64 && arg.byte(0) == '-' {
+            return 2u8
+        } else if pcap_path is .None {
+            pcap_path = .Some(arg.clone())
+            i += 1u64
+        } else {
+            return 2u8
+        }
+    }
+    let .Some(rules_file) = rules_path else {
+        return 2u8
+    }
+    let .Some(pcap_file) = pcap_path else {
+        return 2u8
+    }
+    if serve_seconds is .Some(_) && !serve_set {
+        std.sys.Stdio.eprintln("error: --serve-seconds requires --serve")
+        return 2u8
+    }
+
+    let rules_text: str = std.sys.Fs.read_text(rules_file) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "cannot read rules file ${rules_file}",
+            code: 1u8,
+        },
+        std.Malformed { .. } => fail CliError {
+            msg: "rules file ${rules_file} is not valid UTF-8",
+            code: 1u8,
+        },
+    }
+    let ruleset: RuleSet = parse_rules_text(rules_text, rules_file) catch {
+        RuleError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    sort_reload_specs(mut reload_specs)
+    let reloads: Vec<LiveReload> = []
+    let spec_count: u64 = reload_specs.len()
+    for k in 0..spec_count {
+        let reload_text: str = std.sys.Fs.read_text(reload_specs[k].path) catch {
+            std.sys.IoError { .. } => fail CliError {
+                msg: "cannot read rules file ${reload_specs[k].path}",
+                code: 1u8,
+            },
+            std.Malformed { .. } => fail CliError {
+                msg: "rules file ${reload_specs[k].path} is not valid UTF-8",
+                code: 1u8,
+            },
+        }
+        let reload_ruleset: RuleSet = parse_rules_text(reload_text, reload_specs[k].path) catch {
+            RuleError { msg } => fail CliError { msg: msg, code: 2u8 },
+        }
+        reloads.push(LiveReload {
+            index: reload_specs[k].index,
+            source: .Some(reload_specs[k].path.clone()),
+            ruleset: reload_ruleset,
+        })
+    }
+    let data: Vec<u8> = std.sys.Fs.read(pcap_file) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "cannot read pcap file ${pcap_file}",
+            code: 1u8,
+        },
+    }
+    let raw_frames: Vec<RawFrame> = parse_pcap_frames(data) catch {
+        PcapError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    let frame_count: u64 = raw_frames.len()
+    for k in 0..spec_count {
+        if reload_specs[k].index >= frame_count {
+            fail CliError {
+                msg: "reload index ${reload_specs[k].index} is out of range for ${frame_count} packets",
+                code: 2u8,
+            }
+        }
+    }
+    let bind_flags: u64 = XDP_COPY
+    if segment_bytes is .Some(_) {
+        bind_flags = bind_flags | XDP_USE_SG
+    }
+    let plan: XdpSocketPlan = xdp_socket_plan(
+        1u64,
+        0u64,
+        chunk_size,
+        chunks,
+        rx_ring_size,
+        tx_ring_size,
+        0u64,
+        1048576u64,
+        bind_flags,
+        0u64,
+        0u64,
+        0u64,
+        DEFAULT_PAGE_SIZE,
+    ) catch {
+        XdpAbiError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    let frame_data: Vec<Vec<u8>> = []
+    for _k in 0..frame_count {
+        let next: Option<RawFrame> = std.Vec.try_remove(mut raw_frames, 0u64)
+        if next is .Some(frame) {
+            frame_data.push(move frame.data)
+        }
+    }
+    let io: XdpSocketIo = sim_xdp_io_new(plan, move frame_data, segment_bytes) catch {
+        XdpIoError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    let pump: XdpRingPump = XdpRingPump.new(move io) catch {
+        XdpIoError { msg } => fail CliError { msg: msg, code: 1u8 },
+    }
+    let verdict_enabled: bool = verdict_map_slots is .Some(_)
+    let verdict_slots: u64 = match verdict_map_slots {
+        .Some(s) => s,
+        .None => 0u64,
+    }
+    let adapter: XdpPumpAdapter = new_xdp_pump_adapter(
+        move pump,
+        0i64,
+        POLLIN,
+        .Some(idle_polls),
+        0u64,
+        1000000u64,
+        verdict_enabled,
+        verdict_slots,
+    ) catch {
+        XdpAdapterError { msg } => fail CliError { msg: msg, code: 1u8 },
+        XdpActionError { msg } => fail CliError { msg: msg, code: 1u8 },
+    }
+    let path: LivePath = new_live_path(move ruleset, max_inflight, quarantine_after)
+    let decisions: Vec<LiveDecision> = run_xdp_adapter(
+        mut adapter,
+        mut path,
+        batch_size,
+        .Some(max_polls),
+        move reloads,
+    ) catch {
+        XdpAdapterError { msg } => fail CliError { msg: msg, code: 1u8 },
+        XdpIoError { msg } => fail CliError { msg: msg, code: 1u8 },
+        XdpActionError { msg } => fail CliError { msg: msg, code: 1u8 },
+    }
+    let _closed: bool = XdpSocketIo.close(mut adapter.pump.io)
+    let need_export: bool = prometheus_path is .Some(_)
+        || dashboard_path is .Some(_)
+        || otlp_path is .Some(_)
+        || serve_set
+    let samples: Vec<Metric> = []
+    if need_export {
+        samples = live_path_metrics(path, LIVE_ENGINE, .None)
+        let adapter_samples: Vec<Metric> = xdp_adapter_metrics(adapter, LIVE_ENGINE)
+        std.Vec.append_move(mut samples, move adapter_samples)
+        if prometheus_path is .Some(prom_file) {
+            if prom_file.len() > 0u64 {
+                let body: str = render_prometheus(samples)
+                std.sys.write_text(prom_file, body) catch {
+                    std.sys.IoError { .. } => fail CliError {
+                        msg: "cannot write metrics file ${prom_file}",
+                        code: 1u8,
+                    },
+                }
+            }
+        }
+        if dashboard_path is .Some(dash_file) {
+            if dash_file.len() > 0u64 {
+                let now_ns: i64 = std.time.wall_ns()
+                let stamp: std.time.Timestamp = std.time.Timestamp { ns: now_ns }
+                let generated_at: str = std.time.format_civil(
+                    std.time.utc(stamp),
+                    "%Y-%m-%d %H:%M:%S UTC",
+                )
+                let html: str = render_dashboard(
+                    samples,
+                    "Firebreak live path",
+                    .Some(generated_at),
+                )
+                std.sys.write_text(dash_file, html) catch {
+                    std.sys.IoError { .. } => fail CliError {
+                        msg: "cannot write dashboard file ${dash_file}",
+                        code: 1u8,
+                    },
+                }
+            }
+        }
+        if otlp_path is .Some(otlp_out) {
+            if otlp_out.len() > 0u64 {
+                let now_ns: i64 = std.time.wall_ns()
+                let body: str = render_otlp_json(samples, now_ns.to_u64())
+                body.push("\n")
+                std.sys.write_text(otlp_out, body) catch {
+                    std.sys.IoError { .. } => fail CliError {
+                        msg: "cannot write OTLP file ${otlp_out}",
+                        code: 1u8,
+                    },
+                }
+            }
+        }
+    }
+    let text: str = if want_json {
+        render_xdp_adapter_json(
+            mut adapter,
+            path,
+            decisions,
+            pcap_file,
+            rules_file,
+            batch_size,
+            max_polls,
+            idle_polls,
+            segment_bytes,
+        ) catch {
+            XdpIoError { msg } => fail CliError { msg: msg, code: 1u8 },
+        }
+    } else {
+        render_xdp_adapter_text(
+            adapter,
+            path,
+            decisions,
+            segment_bytes,
+            spec_count > 0u64,
+        )
+    }
+    if serve_set {
+        let listener: std.os.Fd = serve_begin(serve_host, serve_port)?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Stdio.write_out(text) catch {
+            std.sys.IoError { .. } => fail CliError {
+                msg: "failed to write output",
+                code: 1u8,
+            },
+        }
+        serve_loop(listener, samples, serve_seconds)
+        return 0u8
+    }
+    std.sys.Stdio.write_out(text) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "failed to write output",
+            code: 1u8,
+        },
+    }
+    0u8
+}
+
+priv fn xda_ring_stats_json_python(
+    mut io: XdpSocketIo,
+    name: str,
+    produced: u64,
+    consumed: u64,
+) -> str fails { XdpIoError } {
+    let raw: str = XdpSocketIo.ring_stats(mut io, name)?
+    let marker: str = ",\"entries_produced\":"
+    let pos: u64 = std.text.find(raw, marker) ?? raw.len()
+    let prefix: str = raw[0u64..pos].clone()
+    return "${prefix},\"entries_produced\":${produced},\"entries_consumed\":${consumed}}"
+}
+
+/// Pump stats with the Python reference ring counters: `entries_produced`
+/// counts only userspace submits (fill/tx) and `entries_consumed` counts
+/// only userspace releases (rx/completion), not simulated-kernel traffic.
+priv fn xda_pump_stats_json(mut adapter: XdpPumpAdapter) -> str fails { XdpIoError } {
+    let fill_text: str = xda_ring_stats_json_python(
+        mut adapter.pump.io,
+        "fill",
+        adapter.pump.fill_posted,
+        0u64,
+    )?
+    let rx_text: str = xda_ring_stats_json_python(
+        mut adapter.pump.io,
+        "rx",
+        0u64,
+        adapter.pump.rx_consumed,
+    )?
+    let tx_text: str = xda_ring_stats_json_python(
+        mut adapter.pump.io,
+        "tx",
+        adapter.pump.tx_submitted,
+        0u64,
+    )?
+    let completion_text: str = xda_ring_stats_json_python(
+        mut adapter.pump.io,
+        "completion",
+        0u64,
+        adapter.pump.completions_recycled,
+    )?
+    let rings_text: str = "{\"fill\":${fill_text},\"rx\":${rx_text},\"tx\":${tx_text},\"completion\":${completion_text}}"
+    let use_sg_text: str = if adapter.pump.use_sg { "true" } else { "false" }
+    let owned: u64 = XdpRingPump.owned_chunks(adapter.pump)
+    let free: u64 = XdpRingPump.free_chunks(adapter.pump)
+    return "{\"chunk_size\":${adapter.pump.chunk_size},\"chunk_count\":${adapter.pump.chunk_count},\"umem_addr\":${adapter.pump.umem_addr},\"free_chunks\":${free},\"owned_chunks\":${owned},\"use_sg\":${use_sg_text},\"fill_posted\":${adapter.pump.fill_posted},\"rx_consumed\":${adapter.pump.rx_consumed},\"rx_frames\":${adapter.pump.rx_frames},\"rx_segmented_frames\":${adapter.pump.rx_segmented_frames},\"rx_bytes\":${adapter.pump.rx_bytes},\"tx_submitted\":${adapter.pump.tx_submitted},\"tx_descriptors\":${adapter.pump.tx_descriptors},\"tx_frames\":${adapter.pump.tx_frames},\"tx_segmented_frames\":${adapter.pump.tx_segmented_frames},\"tx_bytes\":${adapter.pump.tx_bytes},\"completions_recycled\":${adapter.pump.completions_recycled},\"chunks_freed\":${adapter.pump.chunks_freed},\"alloc_failures\":${adapter.pump.alloc_failures},\"kicks\":${adapter.pump.io.kicks},\"polls\":${adapter.pump.io.polls},\"timed_out_polls\":${adapter.pump.io.timed_out_polls},\"poll_ready\":${adapter.pump.poll_ready},\"rings\":${rings_text}}"
+}
+
+priv fn xa_strip_reload_prefix(msg: str) -> str {
+    let prefix: str = "argument --reload: "
+    if msg.starts_with(prefix) {
+        return msg[prefix.len()..msg.len()].clone()
+    }
+    return msg.clone()
+}
+
+priv fn xa_reload_error(msg: str) -> str {
+    let prefix: str = "argument --reload: "
+    if msg.starts_with(prefix) {
+        return msg.clone()
+    }
+    return "${prefix}${msg}"
+}

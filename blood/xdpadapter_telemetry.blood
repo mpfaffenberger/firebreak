@@ -1,0 +1,181 @@
+namespace firebreak
+
+/// Metric specs for the 61 `firebreak_xdp_adapter_*` series, in
+/// `firebreak.telemetry.XDP_ADAPTER_METRIC_SPECS` order.
+fn xdp_adapter_metric_specs() -> Vec<MetricSpec> {
+    let specs: Vec<MetricSpec> = []
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_chunk_size", kind: .Gauge, help_text: "UMEM chunk size in bytes." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_chunk_count", kind: .Gauge, help_text: "UMEM chunk count." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_umem_free_chunks", kind: .Gauge, help_text: "UMEM chunks currently free." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_umem_owned_chunks", kind: .Gauge, help_text: "UMEM chunks currently owned by the pump." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_source_receives_total", kind: .Counter, help_text: "Adapter receives." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_frames_received_total", kind: .Counter, help_text: "Frames received from the AF_XDP pump source." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_source_segments_received_total", kind: .Counter, help_text: "UMEM chunk segments received from the AF_XDP pump source." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_source_segmented_frames_total", kind: .Counter, help_text: "Frames received as multi-buffer UMEM chains." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_source_empty_receives_total", kind: .Counter, help_text: "Adapter receives that returned no frames." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_source_poll_ready_total", kind: .Counter, help_text: "Source polls that found the RX ring ready." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_source_fill_posted_total", kind: .Counter, help_text: "FILL ring entries posted by the source." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_source_completions_recycled_total", kind: .Counter, help_text: "Completion entries recycled by the source." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_frames_in_flight", kind: .Gauge, help_text: "Frames received by the source but not yet consumed." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_source_exhausted", kind: .Gauge, help_text: "Whether the source has exhausted its idle polls (0 or 1)." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_source_closed", kind: .Gauge, help_text: "Whether the source's socket session is closed (0 or 1)." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_transmitted_total", kind: .Counter, help_text: "Frames transmitted through the AF_XDP pump sink." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_dropped_freed_total", kind: .Counter, help_text: "Frames dropped and freed by the pump sink." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_tx_full_drops_total", kind: .Counter, help_text: "Frames dropped because the TX ring was full." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_unmatched_decisions_total", kind: .Counter, help_text: "Decisions that did not match a queued frame." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_segmented_frames_total", kind: .Counter, help_text: "Matched decisions whose frame spanned multiple UMEM chunks." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_logged_total", kind: .Counter, help_text: "Frames transmitted with the log flag set." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_marked_total", kind: .Counter, help_text: "Frames transmitted with the mark flag set." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_verdict_map_slots", kind: .Gauge, help_text: "Adapter verdict map slots (0 when disabled)." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_verdict_published_total", kind: .Counter, help_text: "Adapter decisions published into the verdict map." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_verdict_map_overwrites_total", kind: .Counter, help_text: "Adapter verdict map writes that replaced an occupied slot." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_verdict_invalid_decisions_total", kind: .Counter, help_text: "Adapter decisions mapped fail-closed because of an unknown action." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_verdict_fail_closed_drops_total", kind: .Counter, help_text: "Adapter fail-closed drops from verdict checks." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_verdict_missing_verdicts_total", kind: .Counter, help_text: "Adapter fail-closed drops for frames with no verdict map entry." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_verdict_stale_verdicts_total", kind: .Counter, help_text: "Adapter fail-closed drops for entries from another generation." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_verdict_mismatched_verdicts_total", kind: .Counter, help_text: "Adapter fail-closed drops for mismatched verdict map entries." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_verdict_invalid_actions_total", kind: .Counter, help_text: "Adapter fail-closed drops for invalid verdict map actions." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_pump_fill_posted_total", kind: .Counter, help_text: "FILL ring entries posted by the pump." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_pump_rx_consumed_total", kind: .Counter, help_text: "RX ring descriptors consumed by the pump." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_pump_rx_frames_total", kind: .Counter, help_text: "RX frames assembled by the pump." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_pump_rx_segmented_frames_total", kind: .Counter, help_text: "RX frames assembled from multiple UMEM chunks." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_pump_rx_bytes_total", kind: .Counter, help_text: "Frame bytes consumed from the RX ring." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_pump_tx_submitted_total", kind: .Counter, help_text: "TX descriptors submitted by the pump." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_pump_tx_frames_total", kind: .Counter, help_text: "TX frames submitted by the pump." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_pump_tx_segmented_frames_total", kind: .Counter, help_text: "TX frames submitted across multiple UMEM chunks." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_pump_tx_bytes_total", kind: .Counter, help_text: "Frame bytes submitted to the TX ring." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_pump_completions_recycled_total", kind: .Counter, help_text: "Completion descriptors recycled by the pump." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_pump_chunks_freed_total", kind: .Counter, help_text: "UMEM chunks freed by the pump." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_pump_alloc_failures_total", kind: .Counter, help_text: "Frames dropped by the pump because no UMEM chunk was free." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_pump_kicks_total", kind: .Counter, help_text: "Socket kicks issued by the pump." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_pump_polls_total", kind: .Counter, help_text: "Socket polls issued by the pump." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_pump_timed_out_polls_total", kind: .Counter, help_text: "Pump polls that timed out." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_pump_poll_ready_total", kind: .Counter, help_text: "Pump polls that found the RX ring ready." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_kernel_frames_queued_total", kind: .Counter, help_text: "Frames queued into the simulated kernel RX ring." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_kernel_frames_pending", kind: .Gauge, help_text: "Frames still pending in the simulated kernel." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_kernel_delivered_total", kind: .Counter, help_text: "Frames delivered by the simulated kernel." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_kernel_rx_segments_delivered_total", kind: .Counter, help_text: "RX descriptors delivered by the simulated kernel." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_kernel_segmented_frames_total", kind: .Counter, help_text: "Frames delivered by the simulated kernel as multi-buffer chains." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_kernel_tx_consumed_total", kind: .Counter, help_text: "TX descriptors consumed by the simulated kernel." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_kernel_tx_segmented_frames_total", kind: .Counter, help_text: "TX frames reassembled by the simulated kernel from multi-buffer chains." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_kernel_completions_posted_total", kind: .Counter, help_text: "Completion descriptors posted by the simulated kernel." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_kernel_captured_tx_frames", kind: .Gauge, help_text: "Frames captured from the TX ring by the simulated kernel." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_kernel_captured_tx_bytes", kind: .Gauge, help_text: "Bytes captured from the TX ring by the simulated kernel." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_kernel_kicks_total", kind: .Counter, help_text: "Socket kicks seen by the simulated kernel." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_kernel_polls_total", kind: .Counter, help_text: "Socket polls seen by the simulated kernel." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_kernel_poll_timeouts_total", kind: .Counter, help_text: "Poll timeouts recorded by the simulated kernel." })
+    specs.push(MetricSpec { name: "firebreak_xdp_adapter_kernel_closed", kind: .Gauge, help_text: "Whether the simulated kernel socket is closed (0 or 1)." })
+    specs
+}
+
+/// Exporter samples for the AF_XDP pump adapter counters
+/// (`firebreak_xdp_adapter_*` family, `engine` label), matching
+/// `firebreak.telemetry.xdp_adapter_metrics` with
+/// `include_build_info=False` (the caller adds build info once).
+/// Boolean exhausted/closed flags are exported as 0/1 gauges.
+pub fn xdp_adapter_metrics(adapter: XdpPumpAdapter, engine: str) -> Vec<Metric> {
+    let specs: Vec<MetricSpec> = xdp_adapter_metric_specs()
+    let exhausted_value: u64 = if adapter.source_exhausted() { 1u64 } else { 0u64 }
+    let closed_value: u64 = if adapter.pump.io.session.closed { 1u64 } else { 0u64 }
+    let kernel_closed_value: u64 = if adapter.pump.io.sim.closed { 1u64 } else { 0u64 }
+    let captured_tx_bytes: u64 = 0u64
+    for i in 0..adapter.pump.io.sim.captured_tx.len() {
+        captured_tx_bytes += adapter.pump.io.sim.captured_tx[i].len()
+    }
+    let map_slots: u64 = 0u64
+    let map_overwrites: u64 = 0u64
+    let published: u64 = 0u64
+    let invalid_decisions: u64 = 0u64
+    let fail_closed_drops: u64 = 0u64
+    let missing_verdicts: u64 = 0u64
+    let stale_verdicts: u64 = 0u64
+    let mismatched_verdicts: u64 = 0u64
+    let invalid_actions: u64 = 0u64
+    if adapter.verdict_enabled {
+        let stats: VerdictShimStats = VerdictShimPath.stats(adapter.verdict)
+        map_slots = stats.map_slots
+        map_overwrites = stats.map_overwrites
+        published = stats.published
+        invalid_decisions = stats.invalid_decisions
+        fail_closed_drops = stats.fail_closed_drops
+        missing_verdicts = stats.missing_verdicts
+        stale_verdicts = stats.stale_verdicts
+        mismatched_verdicts = stats.mismatched_verdicts
+        invalid_actions = stats.invalid_actions
+    }
+    let values: Vec<u64> = [
+        adapter.pump.chunk_size,
+        adapter.pump.chunk_count,
+        XdpRingPump.free_chunks(adapter.pump),
+        XdpRingPump.owned_chunks(adapter.pump),
+        adapter.receives,
+        adapter.frames_received,
+        adapter.segments_received,
+        adapter.segmented_frames,
+        adapter.empty_receives,
+        adapter.poll_ready,
+        adapter.fill_posted,
+        adapter.completions_recycled,
+        adapter.in_flight.len(),
+        exhausted_value,
+        closed_value,
+        adapter.transmitted,
+        adapter.dropped_freed,
+        adapter.tx_full_drops,
+        adapter.unmatched_decisions,
+        adapter.sink_segmented_frames,
+        adapter.logged,
+        adapter.marked,
+        map_slots,
+        published,
+        map_overwrites,
+        invalid_decisions,
+        fail_closed_drops,
+        missing_verdicts,
+        stale_verdicts,
+        mismatched_verdicts,
+        invalid_actions,
+        adapter.pump.fill_posted,
+        adapter.pump.rx_consumed,
+        adapter.pump.rx_frames,
+        adapter.pump.rx_segmented_frames,
+        adapter.pump.rx_bytes,
+        adapter.pump.tx_submitted,
+        adapter.pump.tx_frames,
+        adapter.pump.tx_segmented_frames,
+        adapter.pump.tx_bytes,
+        adapter.pump.completions_recycled,
+        adapter.pump.chunks_freed,
+        adapter.pump.alloc_failures,
+        adapter.pump.io.kicks,
+        adapter.pump.io.polls,
+        adapter.pump.io.timed_out_polls,
+        adapter.pump.poll_ready,
+        adapter.pump.io.sim.frames_queued,
+        sim_xdp_kernel_frames_pending(adapter.pump.io.sim),
+        adapter.pump.io.sim.delivered,
+        adapter.pump.io.sim.rx_segments_delivered,
+        adapter.pump.io.sim.segmented_frames,
+        adapter.pump.io.sim.tx_consumed,
+        adapter.pump.io.sim.tx_segmented_frames,
+        adapter.pump.io.sim.completions_posted,
+        adapter.pump.io.sim.captured_tx.len(),
+        captured_tx_bytes,
+        adapter.pump.io.sim.kicks,
+        adapter.pump.io.sim.polls,
+        adapter.pump.io.sim.poll_timeouts,
+        kernel_closed_value,
+    ]
+    let samples: Vec<Metric> = []
+    for i in 0..specs.len() {
+        samples.push(Metric {
+            name: specs[i].name.clone(),
+            kind: specs[i].kind,
+            help_text: specs[i].help_text.clone(),
+            labels: engine_label(engine),
+            value: values[i],
+            float_value: .None,
+        })
+    }
+    samples
+}
