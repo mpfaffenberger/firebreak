@@ -105,7 +105,12 @@ pub struct GpuVerdictBatch {
 
 /// Zero-pad each frame to the widest frame, mirroring `pack_frames`.
 pub fn gpu_pack_frames(frames: Vec<RawFrame>) -> GpuPackedFrames {
-    let count: u64 = frames.len()
+    gpu_pack_frame_range(frames, 0u64, frames.len())
+}
+
+/// Zero-pad frames `[start, end)` to the widest frame in the range.
+pub fn gpu_pack_frame_range(frames: Vec<RawFrame>, start: u64, end: u64) -> GpuPackedFrames {
+    let count: u64 = if end > start { end - start } else { 0u64 }
     if count == 0u64 {
         return GpuPackedFrames {
             count: 0u64,
@@ -116,7 +121,7 @@ pub fn gpu_pack_frames(frames: Vec<RawFrame>) -> GpuPackedFrames {
     }
     let max_len: u64 = 0u64
     for i in 0..count {
-        let n: u64 = frames[i].data.len()
+        let n: u64 = frames[start + i].data.len()
         if n > max_len {
             max_len = n
         }
@@ -125,10 +130,10 @@ pub fn gpu_pack_frames(frames: Vec<RawFrame>) -> GpuPackedFrames {
     let matrix: Vec<u8> = Vec.filled(count * width, 0u8)
     let lengths: Vec<u64> = []
     for i in 0..count {
-        let n: u64 = frames[i].data.len()
+        let n: u64 = frames[start + i].data.len()
         lengths.push(n)
         for j in 0..n {
-            matrix[i * width + j] = frames[i].data[j]
+            matrix[i * width + j] = frames[start + i].data[j]
         }
     }
     GpuPackedFrames {

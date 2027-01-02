@@ -1,0 +1,112 @@
+namespace firebreak
+
+// Generated from `blood/parity/make_gpu_bench_fixtures.py`; do not edit.
+// Synthetic fixed-timing `gpu-bench` result rendered by the Python oracle
+// (`firebreak.cli.format_gpu_bench_text` and `gpubench.result_to_dict`).
+
+fn gpubench_tf_summary(
+    packets: u64,
+    default_hits: u64,
+    web_hits: u64,
+    dns_hits: u64,
+) -> GpuBenchSummary {
+    let rules: Vec<RuleHitSummary> = []
+    rules.push(RuleHitSummary {
+        name: "allow-web",
+        action: ACTION_ACCEPT,
+        hits: web_hits,
+    })
+    rules.push(RuleHitSummary {
+        name: "allow-dns",
+        action: ACTION_ACCEPT,
+        hits: dns_hits,
+    })
+    GpuBenchSummary {
+        packets: packets,
+        default_action: ACTION_DROP,
+        default_hits: default_hits,
+        rules: rules,
+    }
+}
+
+fn gpubench_tf_pass(
+    pack: f64,
+    h2d: f64,
+    kernel: f64,
+    d2h: f64,
+    host: f64,
+    total: f64,
+    upload: u64,
+    download: u64,
+) -> GpuPassResult {
+    GpuPassResult {
+        pack_seconds: pack,
+        h2d_seconds: h2d,
+        kernel_seconds: kernel,
+        d2h_seconds: d2h,
+        host_seconds: host,
+        total_seconds: total,
+        upload_bytes: upload,
+        download_bytes: download,
+        summary: gpubench_tf_summary(7u64, 2u64, 3u64, 2u64),
+    }
+}
+
+fn gpubench_tf_result() -> GpuBenchmarkResult {
+    let sweep1_runs: Vec<GpuPassResult> = []
+    sweep1_runs.push(gpubench_tf_pass(0.001, 0.002, 0.004, 0.001, 0.0005, 0.0085, 300u64, 154u64))
+    sweep1_runs.push(
+        gpubench_tf_pass(0.0015, 0.0025, 0.0045, 0.0015, 0.0005, 0.0105, 300u64, 154u64)
+    )
+    let sweep2_runs: Vec<GpuPassResult> = []
+    sweep2_runs.push(gpubench_tf_pass(0.001, 0.003, 0.005, 0.001, 0.001, 0.011, 320u64, 154u64))
+    sweep2_runs.push(gpubench_tf_pass(0.001, 0.003, 0.005, 0.001, 0.001, 0.011, 320u64, 154u64))
+    let sweeps: Vec<GpuSweepResult> = []
+    sweeps.push(GpuSweepResult {
+        batch_size: 5u64,
+        batches_per_run: 2u64,
+        packets: 7u64,
+        runs: sweep1_runs,
+    })
+    sweeps.push(GpuSweepResult {
+        batch_size: 3u64,
+        batches_per_run: 3u64,
+        packets: 7u64,
+        runs: sweep2_runs,
+    })
+    GpuBenchmarkResult {
+        pcap_path: "blood/fixtures/gpu-flavors.pcap",
+        rules_path: .Some("blood/fixtures/gpu-rules.yaml"),
+        rules_count: 2u64,
+        default_action: ACTION_DROP,
+        pcap_bytes: 1451u64,
+        packets: 7u64,
+        threads_per_block: 128u64,
+        repeats: 2u64,
+        warmup: 1u64,
+        sweeps: sweeps,
+        rule_table_upload_bytes: 192u64,
+        rule_table_upload_seconds: 0.00025,
+        gpu_device: .Some("NVIDIA GeForce RTX 3090"),
+        environment: Environment {
+            firebreak_version: "0.1.0",
+            runtime: "blood",
+            os: "windows",
+            gpu_name: .Some("NVIDIA GeForce RTX 3090"),
+            gpu_driver_version: .Some("556.12"),
+            gpu_compute_capability: .Some("8.6"),
+        },
+    }
+}
+
+test "gpu bench text matches python oracle" {
+    let result: GpuBenchmarkResult = gpubench_tf_result()
+    let expected: str = "Engine: gpu-classifier\nGPU: NVIDIA GeForce RTX 3090\nPcap: blood/fixtures/gpu-flavors.pcap (7 packets, 1451 bytes)\nRules: blood/fixtures/gpu-rules.yaml (2 rules, default drop)\nThreads per block: 128\nRepeats: 2 (warmup 1)\nRule table upload: 0.250 ms (192 bytes)\n\nBatch size 5: 2 batches/run, mean 9.500 ms, 737 packets/s (1357143 ns/packet)\n  pack 1.250 ms, h2d 2.250 ms, kernel 4.250 ms, d2h 1.250 ms, host 0.500 ms, transfer 3.500 ms\n  transfer 36.8% of total, kernel 44.7% of total, bytes/run upload 300, download 154\n\nBatch size 3: 3 batches/run, mean 11.000 ms, 636 packets/s (1571429 ns/packet)\n  pack 1.000 ms, h2d 3.000 ms, kernel 5.000 ms, d2h 1.000 ms, host 1.000 ms, transfer 4.000 ms\n  transfer 36.4% of total, kernel 45.5% of total, bytes/run upload 320, download 154\n\nBest batch size by throughput: 5\n\nCounters: 7 packets, default (drop) 2\nRule allow-web (accept): 3\nRule allow-dns (accept): 2"
+    assert format_gpu_bench_text(result) == expected
+}
+
+test "gpu bench json matches python oracle" {
+    let result: GpuBenchmarkResult = gpubench_tf_result()
+    let expected: str = "{\n  \"engine\": \"gpu-classifier\",\n  \"pcap\": \"blood/fixtures/gpu-flavors.pcap\",\n  \"rules\": \"blood/fixtures/gpu-rules.yaml\",\n  \"packets\": 7,\n  \"pcap_bytes\": 1451,\n  \"rules_count\": 2,\n  \"default_action\": \"drop\",\n  \"gpu\": \"NVIDIA GeForce RTX 3090\",\n  \"threads_per_block\": 128,\n  \"repeats\": 2,\n  \"warmup\": 1,\n  \"rule_table_upload_bytes\": 192,\n  \"rule_table_upload_seconds\": 0.00025,\n  \"best_batch_size\": 5,\n  \"environment\": {\n    \"firebreak_version\": \"0.1.0\",\n    \"runtime\": \"blood\",\n    \"os\": \"windows\",\n    \"gpu\": {\n      \"name\": \"NVIDIA GeForce RTX 3090\",\n      \"driver_version\": \"556.12\",\n      \"compute_capability\": \"8.6\"\n    }\n  },\n  \"sweeps\": [\n    {\n      \"batch_size\": 5,\n      \"batches_per_run\": 2,\n      \"packets\": 7,\n      \"timings_seconds\": {\n        \"pack\": {\n          \"mean\": 0.00125,\n          \"min\": 0.001,\n          \"max\": 0.0015\n        },\n        \"h2d\": {\n          \"mean\": 0.0022500000000000003,\n          \"min\": 0.002,\n          \"max\": 0.0025\n        },\n        \"kernel\": {\n          \"mean\": 0.00425,\n          \"min\": 0.004,\n          \"max\": 0.0045\n        },\n        \"d2h\": {\n          \"mean\": 0.00125,\n          \"min\": 0.001,\n          \"max\": 0.0015\n        },\n        \"host\": {\n          \"mean\": 0.0005,\n          \"min\": 0.0005,\n          \"max\": 0.0005\n        },\n        \"transfer\": {\n          \"mean\": 0.0035,\n          \"min\": 0.003,\n          \"max\": 0.004\n        },\n        \"total\": {\n          \"mean\": 0.009500000000000001,\n          \"min\": 0.0085,\n          \"max\": 0.0105\n        }\n      },\n      \"throughput\": {\n        \"packets_per_second\": 736.8421052631578,\n        \"nanoseconds_per_packet\": 1357142.8571428573\n      },\n      \"transfer_bytes\": {\n        \"upload\": 300,\n        \"download\": 154,\n        \"total\": 454\n      },\n      \"transfer_overhead_fraction\": 0.36842105263157887,\n      \"kernel_fraction\": 0.4473684210526315,\n      \"counters\": {\n        \"packets\": 7,\n        \"default_action\": \"drop\",\n        \"default_hits\": 2,\n        \"rules\": [\n          {\n            \"name\": \"allow-web\",\n            \"action\": \"accept\",\n            \"hits\": 3\n          },\n          {\n            \"name\": \"allow-dns\",\n            \"action\": \"accept\",\n            \"hits\": 2\n          }\n        ]\n      }\n    },\n    {\n      \"batch_size\": 3,\n      \"batches_per_run\": 3,\n      \"packets\": 7,\n      \"timings_seconds\": {\n        \"pack\": {\n          \"mean\": 0.001,\n          \"min\": 0.001,\n          \"max\": 0.001\n        },\n        \"h2d\": {\n          \"mean\": 0.003,\n          \"min\": 0.003,\n          \"max\": 0.003\n        },\n        \"kernel\": {\n          \"mean\": 0.005,\n          \"min\": 0.005,\n          \"max\": 0.005\n        },\n        \"d2h\": {\n          \"mean\": 0.001,\n          \"min\": 0.001,\n          \"max\": 0.001\n        },\n        \"host\": {\n          \"mean\": 0.001,\n          \"min\": 0.001,\n          \"max\": 0.001\n        },\n        \"transfer\": {\n          \"mean\": 0.004,\n          \"min\": 0.004,\n          \"max\": 0.004\n        },\n        \"total\": {\n          \"mean\": 0.011,\n          \"min\": 0.011,\n          \"max\": 0.011\n        }\n      },\n      \"throughput\": {\n        \"packets_per_second\": 636.3636363636364,\n        \"nanoseconds_per_packet\": 1571428.5714285714\n      },\n      \"transfer_bytes\": {\n        \"upload\": 320,\n        \"download\": 154,\n        \"total\": 474\n      },\n      \"transfer_overhead_fraction\": 0.36363636363636365,\n      \"kernel_fraction\": 0.4545454545454546,\n      \"counters\": {\n        \"packets\": 7,\n        \"default_action\": \"drop\",\n        \"default_hits\": 2,\n        \"rules\": [\n          {\n            \"name\": \"allow-web\",\n            \"action\": \"accept\",\n            \"hits\": 3\n          },\n          {\n            \"name\": \"allow-dns\",\n            \"action\": \"accept\",\n            \"hits\": 2\n          }\n        ]\n      }\n    }\n  ],\n  \"counters\": {\n    \"packets\": 7,\n    \"default_action\": \"drop\",\n    \"default_hits\": 2,\n    \"rules\": [\n      {\n        \"name\": \"allow-web\",\n        \"action\": \"accept\",\n        \"hits\": 3\n      },\n      {\n        \"name\": \"allow-dns\",\n        \"action\": \"accept\",\n        \"hits\": 2\n      }\n    ]\n  }\n}\n"
+    assert gpu_bench_result_to_json(result) == expected
+}

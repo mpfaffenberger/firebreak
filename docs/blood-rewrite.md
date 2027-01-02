@@ -2375,7 +2375,8 @@ simulated kernel remain Python-only follow-ups.
   instead of launching Numba CUDA, so the CLI works without a CUDA toolchain
   once the GPU is detected; `--threads` is validated and accepted but does not
   change the model result (kernel results are thread-count independent);
-  `gpu-bench` and `--engine gpu` on other CLIs stay Python-only
+  `--engine gpu` on other CLIs stay Python-only (`gpu-bench` is
+  ported in Phase 4ak)
 - Parity verification:
   - `blood/parity/make_gpu_fixtures.py` runs the Python reference CUDA kernels
     on the RTX 3090 over `sample-us.pcap` and a 24-frame synthetic flavor pcap
@@ -2511,9 +2512,10 @@ Parity and fixtures:
 
 Known scope differences for this slice: the kernel runs as a host model (no
 CUDA execution or timing), and device availability is the `nvidia-smi` probe
-used by `detect_gpu()` rather than Numba's `cuda.is_available()`; `gpu-bench`,
-`stream-scan --engine gpu` and the remaining `--engine gpu` commands stay
-Python-only follow-ups (gpu-parse/gpu-classify are tracked by #260).
+used by `detect_gpu()` rather than Numba's `cuda.is_available()`; `stream-scan --engine gpu`
+and the remaining `--engine gpu` commands stay Python-only follow-ups
+(gpu-parse/gpu-classify are tracked by #260; `gpu-bench` is ported in
+Phase 4ak).
 ## Phase 4aj - `firebreak xdp-adapter` CLI and `xdp_adapter_*` telemetry (done)
 
 Ported the CPU `xdp-adapter` CLI over the already-ported simulated AF_XDP
@@ -2553,10 +2555,65 @@ Parity verification:
   `--serve-seconds` parity)
 - `blood check`, `blood test`, `blood lint` and `blood build firebreak.main`
   pass
+
+## Phase 4ak: `firebreak gpu-bench` batch-size sweep report (done)
+
+- `blood/gpubench.blood` ports `firebreak.gpubench` and the `firebreak gpu-bench`
+  CLI on top of the `gpu.blood` kernel model:
+  - `GpuBenchSummary` / `GpuPassResult` / `GpuSweepResult` /
+    `GpuBenchmarkResult` / `GpuBenchThroughput` / `GpuBenchUnavailable` models
+    and `gpubench_parse_batch_sizes` (comma list, `repr`-style error messages),
+    `gpubench_split_batches` (consecutive frame ranges, no frame byte copies)
+  - `benchmark_gpu_classify`: parameter validation in the Python order, GPU
+    identity requirement (`GpuBenchUnavailable` -> exit 2), pcap frame / CPU
+    replay summary load, one simulated rule-table upload (`rules * 96` bytes),
+    per-sweep warmup and timed passes; every pass is checked against
+    `run_cpu_replay`'s `Classifier.summary()` (`CounterMismatch` aborts)
+  - per pass: `pack` (padded frame matrix via new `gpu_pack_frame_range`),
+    `h2d` (packed matrix/length upload), `kernel` (`gpu_classify_packed`),
+    `d2h` (verdict arrays copied back), `host` residual clamped at 0 and
+    `total` wall time, with the Python transfer byte accounting
+    (`upload = count * width + count * 4`, `download = count * 35` per batch)
+  - `gpubench_timing_stats` (pack/h2d/kernel/d2h/host/transfer/total),
+    `gpubench_sweep_throughput`, `gpubench_sweep_transfer_fraction`,
+    `gpubench_sweep_kernel_fraction`, `gpubench_best_batch_size` (first wins
+    ties) and `gpubench_summary_matches`
+  - `format_gpu_bench_text` and `gpu_bench_result_to_json`: Python-identical
+    layout, `%.3f ms` / `%.0f packets/s` / `%.0f ns/packet` / `%.1f%%`
+    formatting, two-space `indent=2` JSON key order, trailing newline
+  - `firebreak gpu-bench --rules RULES.yaml [--batch-sizes N,N,...]
+    [--threads N] [--repeat N] [--warmup N] [--json] PCAPFILE` (defaults
+    256,1024,4096 / 256 / 3 / 1; `-r` alias; argparse-style errors exit 2;
+    unreadable rules/pcap exit 1; invalid rules/pcap exit 2; missing GPU exits 2)
+- Known scope differences: the kernels execute as the deterministic Blood host
+  model instead of launching Numba CUDA, so stage timings are live host-model
+  measurements (not GPU kernel timings) and `best_batch_size` / timing-derived
+  fields are validated by invariants, not byte-compared; deterministic fields
+  (packets, counters, batches per run, transfer bytes, rule upload bytes) match
+  the Python CUDA reference exactly. The `environment` block records the Blood
+  runtime (`firebreak_version`, `runtime`, `os`, `gpu`) like `firebreak bench`,
+  and Python's `int()` permissiveness for batch sizes (`1_0`, >u64) is rejected
+  like the other Blood integer flags.
+- Parity verification:
+  - `blood/parity/make_gpu_bench_fixtures.py` builds a fixed-timing synthetic
+    result and writes `blood/gpubench_fixture_tests.blood` asserting exact
+    `format_gpu_bench_text` and `gpu_bench_result_to_json` output from the
+    Python oracle (two sweeps, two runs each)
+  - `blood/gpubench_tests.blood` covers batch-size parsing errors, batch
+    splitting, timing stats, throughput/fractions, best batch size, summary
+    matching, zero-duration sweeps and `unknown`/`None` labels
+  - `tests/test_blood_gpu_bench.py` compares text and `--json` output against
+    `python -m firebreak gpu-bench` on the RTX 3090 (deterministic fields,
+    line/format layout, timing invariants, transfer byte accounting),
+    `firebreak.benchsuite` report loading, the empty-pcap case and all
+    argument/file error exit codes
+- `blood check`, `blood test` (569 tests), `blood lint` and
+  `blood build firebreak.main` pass
+
 ## Next Blood slices
 
 1. `stream-scan --engine gpu` and the GPU stream path (`scan --engine gpu` landed in Phase 4ai)
 2. `ingest --engine gpu`
-3. Executor models and the GPU batch path (`live-apply --engine gpu`, `gpu-bench`, `bench`)
+3. Executor models and the GPU batch path (`live-apply --engine gpu`, `bench`)
 4. Remaining pump/executor/replay CLIs and the `xdp-adapter --verdict-program` adapter wiring
 Until parity is reached the Python tests and benchmarks remain the source of truth for the README.
