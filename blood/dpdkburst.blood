@@ -1,0 +1,923 @@
+namespace firebreak
+
+// Port of `firebreak.dpdkburst`: the DPDK burst data-plane source/sink that
+// drives the simulated runtime's `eth_rx_burst` / `eth_tx_burst` path.
+
+@derive(Copy)
+pub struct BurstInFlight {
+    pub index: u64
+    pub rx_queue: u64
+    pub handle: u64
+    pub length: u64
+}
+
+pub struct DpdkBurstSource {
+    pub port_id: u64
+    pub rx_queues: u64
+    pub in_flight: Vec<BurstInFlight>
+    pub next_queue: u64
+    pub frames_received: u64
+    pub frames_by_queue: Vec<u64>
+}
+
+pub struct DpdkBurstVerdictSink {
+    pub port_id: u64
+    pub tx_queues: u64
+    pub transmitted: u64
+    pub transmitted_bytes: u64
+    pub dropped_freed: u64
+    pub tx_full_drops: u64
+    pub tx_error_drops: u64
+    pub unmatched_decisions: u64
+    pub runtime_errors: u64
+    pub free_errors: u64
+    pub logged: u64
+    pub marked: u64
+    pub transmitted_by_queue: Vec<u64>
+    pub dropped_by_rx_queue: Vec<u64>
+}
+
+priv fn burst_check_positive(name: str, value: u64) fails { DpdkError } {
+    if value < 1u64 {
+        fail DpdkError {
+            msg: "${name} must be a positive integer, got ${value}",
+        }
+    }
+}
+
+pub fn new_dpdk_burst_source(port_id: u64, rx_queues: u64) -> DpdkBurstSource fails { DpdkError } {
+    burst_check_positive("rx_queues", rx_queues)?
+    let by_queue: Vec<u64> = []
+    for _q in 0..rx_queues {
+        by_queue.push(0u64)
+    }
+    DpdkBurstSource {
+        port_id: port_id,
+        rx_queues: rx_queues,
+        in_flight: [],
+        next_queue: 0u64,
+        frames_received: 0u64,
+        frames_by_queue: by_queue,
+    }
+}
+
+pub fn new_dpdk_burst_verdict_sink(source: DpdkBurstSource, tx_queues: u64) -> DpdkBurstVerdictSink fails { DpdkError } {
+    burst_check_positive("tx_queues", tx_queues)?
+    let tx_by_queue: Vec<u64> = []
+    for _q in 0..tx_queues {
+        tx_by_queue.push(0u64)
+    }
+    let dropped_by_rx: Vec<u64> = []
+    for _q in 0..source.rx_queues {
+        dropped_by_rx.push(0u64)
+    }
+    DpdkBurstVerdictSink {
+        port_id: source.port_id,
+        tx_queues: tx_queues,
+        transmitted: 0u64,
+        transmitted_bytes: 0u64,
+        dropped_freed: 0u64,
+        tx_full_drops: 0u64,
+        tx_error_drops: 0u64,
+        unmatched_decisions: 0u64,
+        runtime_errors: 0u64,
+        free_errors: 0u64,
+        logged: 0u64,
+        marked: 0u64,
+        transmitted_by_queue: tx_by_queue,
+        dropped_by_rx_queue: dropped_by_rx,
+    }
+}
+
+pub fn dpdk_burst_source_in_flight(source: DpdkBurstSource) -> u64 {
+    source.in_flight.len()
+}
+
+pub fn dpdk_burst_source_exhausted(
+    source: DpdkBurstSource,
+    mut runtime: SimulatedDpdkRuntime,
+) -> bool fails { DpdkExecError } {
+    runtime.eth_rx_pending(source.port_id)? == 0u64
+}
+
+pub fn dpdk_burst_source_take_in_flight(mut source: DpdkBurstSource, index: u64) -> Option<BurstInFlight> {
+    for i in 0..source.in_flight.len() {
+        if source.in_flight[i].index == index {
+            return std.Vec.try_remove(mut source.in_flight, i)
+        }
+    }
+    .None
+}
+
+pub fn dpdk_burst_source_receive(
+    mut source: DpdkBurstSource,
+    mut runtime: SimulatedDpdkRuntime,
+    max_frames: u64,
+) -> Vec<RawFrame> fails { DpdkExecError } {
+    if max_frames < 1u64 {
+        fail dpx_exec_error("max_frames must be a positive integer, got ${max_frames}")
+    }
+    let frames: Vec<RawFrame> = []
+    let remaining: u64 = max_frames
+    let start: u64 = source.next_queue
+    let keep: bool = true
+    while keep && remaining > 0u64 {
+        let progressed: bool = false
+        let done: bool = false
+        for offset in 0..source.rx_queues {
+            if !done && remaining > 0u64 {
+                let queue: u64 = (start + offset) % source.rx_queues
+                let packets: Vec<SimBurstPacket> = runtime.eth_rx_burst(source.port_id, queue, remaining)?
+                let got: u64 = packets.len()
+                if got > 0u64 {
+                    progressed = true
+                    remaining -= got
+                    source.next_queue = (queue + 1u64) % source.rx_queues
+                    for _k in 0..got {
+                        let next: Option<SimBurstPacket> = std.Vec.try_remove(mut packets, 0u64)
+                        if next is .Some(packet) {
+                            let index: u64 = packet.index
+                            let duplicate: bool = false
+                            for j in 0..source.in_flight.len() {
+                                if source.in_flight[j].index == index {
+                                    duplicate = true
+                                }
+                            }
+                            if duplicate {
+                                fail dpx_exec_error(
+                                    "frame index ${index} is already in flight; frame indexes must be unique while queued"
+                                )
+                            }
+                            let length: u64 = packet.data.len()
+                            source.in_flight.push(BurstInFlight {
+                                index: index,
+                                rx_queue: queue,
+                                handle: packet.handle,
+                                length: length,
+                            })
+                            source.frames_by_queue[queue] += 1u64
+                            frames.push(RawFrame {
+                                index: index,
+                                ts_sec: packet.ts_sec,
+                                ts_frac: packet.ts_frac,
+                                ts_resolution: packet.ts_resolution,
+                                orig_len: packet.orig_len,
+                                data: packet.data,
+                            })
+                        }
+                    }
+                    if remaining == 0u64 {
+                        done = true
+                    }
+                }
+            }
+        }
+        if !progressed {
+            keep = false
+        } else {
+            start = source.next_queue
+        }
+    }
+    source.frames_received += frames.len()
+    frames
+}
+
+priv fn burst_sink_free(mut sink: DpdkBurstVerdictSink, mut runtime: SimulatedDpdkRuntime, handle: u64) {
+    let handles: Vec<u64> = []
+    handles.push(handle)
+    let freed_opt: Option<u64> = try {
+        .Some(runtime.pktmbuf_free(handles)?)
+    } catch {
+        DpdkExecError { .. } => .None,
+    }
+    if freed_opt is .None {
+        sink.free_errors += 1u64
+        return
+    }
+    let freed: u64 = freed_opt ?? 0u64
+    if freed != 1u64 {
+        sink.free_errors += 1u64
+    }
+}
+
+priv fn burst_sink_transmit(
+    mut sink: DpdkBurstVerdictSink,
+    mut runtime: SimulatedDpdkRuntime,
+    tx_queue: u64,
+    handle: u64,
+    length: u64,
+) {
+    let handles: Vec<u64> = []
+    handles.push(handle)
+    let accepted: u64 = 0u64
+    let failed: bool = false
+    let first: Option<u64> = try {
+        .Some(runtime.eth_tx_burst(sink.port_id, tx_queue, handles)?)
+    } catch {
+        DpdkExecError { .. } => .None,
+    }
+    if first is .Some(value) {
+        accepted = value
+    } else {
+        failed = true
+        sink.runtime_errors += 1u64
+    }
+    if accepted == 0u64 && !failed {
+        let drain_value: Option<u64> = try {
+            .Some(runtime.eth_tx_drain(sink.port_id)?)
+        } catch {
+            DpdkExecError { .. } => .None,
+        }
+        if drain_value is .None {
+            failed = true
+            sink.runtime_errors += 1u64
+        } else {
+            let retry: Option<u64> = try {
+                .Some(runtime.eth_tx_burst(sink.port_id, tx_queue, handles)?)
+            } catch {
+                DpdkExecError { .. } => .None,
+            }
+            if retry is .Some(value) {
+                accepted = value
+            } else {
+                failed = true
+                sink.runtime_errors += 1u64
+            }
+        }
+    }
+    if accepted == 1u64 {
+        sink.transmitted += 1u64
+        sink.transmitted_by_queue[tx_queue] += 1u64
+        sink.transmitted_bytes += length
+        return
+    }
+    if accepted != 0u64 {
+        sink.runtime_errors += 1u64
+        failed = true
+    }
+    if failed {
+        sink.tx_error_drops += 1u64
+    } else {
+        sink.tx_full_drops += 1u64
+    }
+    burst_sink_free(mut sink, mut runtime, handle)
+}
+
+pub fn dpdk_burst_sink_emit(
+    mut sink: DpdkBurstVerdictSink,
+    mut source: DpdkBurstSource,
+    mut runtime: SimulatedDpdkRuntime,
+    decision: LiveDecision,
+) {
+    let .Some(entry) = dpdk_burst_source_take_in_flight(mut source, decision.index) else {
+        sink.unmatched_decisions += 1u64
+        return
+    }
+    if decision.action == LIVE_PASS {
+        let tx_queue: u64 = entry.rx_queue % sink.tx_queues
+        burst_sink_transmit(mut sink, mut runtime, tx_queue, entry.handle, entry.length)
+    } else {
+        sink.dropped_freed += 1u64
+        sink.dropped_by_rx_queue[entry.rx_queue] += 1u64
+        burst_sink_free(mut sink, mut runtime, entry.handle)
+    }
+    if decision.log {
+        sink.logged += 1u64
+    }
+    if decision.mark {
+        sink.marked += 1u64
+    }
+}
+
+@derive(Copy)
+pub struct DpdkBurstMetrics {
+    pub dpdk_burst_port_id: u64
+    pub dpdk_burst_mbuf_size: u64
+    pub dpdk_burst_mbuf_segments: u64
+    pub dpdk_burst_pool_size: u64
+    pub dpdk_burst_rx_queues: u64
+    pub dpdk_burst_tx_queues: u64
+    pub dpdk_burst_rx_desc_size: u64
+    pub dpdk_burst_tx_desc_size: u64
+    pub dpdk_burst_reta_size: u64
+    pub dpdk_burst_rss_steered: u64
+    pub dpdk_burst_rss_fallbacks: u64
+    pub dpdk_burst_peer_offered: u64
+    pub dpdk_burst_peer_delivered: u64
+    pub dpdk_burst_peer_pending: u64
+    pub dpdk_burst_peer_tx_consumed: u64
+    pub dpdk_burst_peer_tx_bytes: u64
+    pub dpdk_burst_peer_rx_missed: u64
+    pub dpdk_burst_peer_rx_nombuf: u64
+    pub dpdk_burst_segmented_frames: u64
+    pub dpdk_burst_synthetic_metadata: u64
+    pub dpdk_burst_pool_in_use: u64
+    pub dpdk_burst_pool_free: u64
+    pub dpdk_burst_pool_allocated: u64
+    pub dpdk_burst_pool_freed: u64
+    pub dpdk_burst_pool_alloc_failures: u64
+    pub dpdk_burst_rx_bursts: u64
+    pub dpdk_burst_rx_burst_packets: u64
+    pub dpdk_burst_rx_pending: u64
+    pub dpdk_burst_tx_bursts: u64
+    pub dpdk_burst_tx_burst_requests: u64
+    pub dpdk_burst_tx_burst_accepted: u64
+    pub dpdk_burst_tx_short_bursts: u64
+    pub dpdk_burst_tx_full_events: u64
+    pub dpdk_burst_tx_drains: u64
+    pub dpdk_burst_tx_drained: u64
+    pub dpdk_burst_handles_in_flight: u64
+    pub dpdk_burst_freed_handles: u64
+    pub dpdk_burst_stale_handles: u64
+    pub dpdk_burst_frames_received: u64
+    pub dpdk_burst_frames_in_flight: u64
+    pub dpdk_burst_enforced_passed: u64
+    pub dpdk_burst_transmitted_bytes: u64
+    pub dpdk_burst_enforced_dropped: u64
+    pub dpdk_burst_tx_full_drops: u64
+    pub dpdk_burst_tx_error_drops: u64
+    pub dpdk_burst_unmatched_decisions: u64
+    pub dpdk_burst_runtime_errors: u64
+    pub dpdk_burst_free_errors: u64
+    pub dpdk_burst_logged: u64
+    pub dpdk_burst_marked: u64
+}
+
+pub fn dpdk_burst_metrics(
+    mut runtime: SimulatedDpdkRuntime,
+    source: DpdkBurstSource,
+    sink: DpdkBurstVerdictSink,
+) -> DpdkBurstMetrics fails { DpdkExecError } {
+    let m: SimBurstMetrics = runtime.eth_burst_metrics(source.port_id)?
+    DpdkBurstMetrics {
+        dpdk_burst_port_id: source.port_id,
+        dpdk_burst_mbuf_size: m.mbuf_size,
+        dpdk_burst_mbuf_segments: m.mbuf_segments,
+        dpdk_burst_pool_size: m.pool_size,
+        dpdk_burst_rx_queues: m.rx_queues,
+        dpdk_burst_tx_queues: m.tx_queues,
+        dpdk_burst_rx_desc_size: m.rx_desc_size,
+        dpdk_burst_tx_desc_size: m.tx_desc_size,
+        dpdk_burst_reta_size: m.reta_size,
+        dpdk_burst_rss_steered: m.rss_steered,
+        dpdk_burst_rss_fallbacks: m.rss_fallbacks,
+        dpdk_burst_peer_offered: m.peer_offered,
+        dpdk_burst_peer_delivered: m.peer_delivered,
+        dpdk_burst_peer_pending: m.peer_pending,
+        dpdk_burst_peer_tx_consumed: m.peer_tx_consumed,
+        dpdk_burst_peer_tx_bytes: m.peer_tx_bytes,
+        dpdk_burst_peer_rx_missed: m.peer_rx_missed,
+        dpdk_burst_peer_rx_nombuf: m.peer_rx_nombuf,
+        dpdk_burst_segmented_frames: m.segmented_frames,
+        dpdk_burst_synthetic_metadata: m.synthetic_metadata,
+        dpdk_burst_pool_in_use: m.pool_in_use,
+        dpdk_burst_pool_free: m.pool_free,
+        dpdk_burst_pool_allocated: m.pool_allocated,
+        dpdk_burst_pool_freed: m.pool_freed,
+        dpdk_burst_pool_alloc_failures: m.pool_alloc_failures,
+        dpdk_burst_rx_bursts: m.rx_bursts,
+        dpdk_burst_rx_burst_packets: m.rx_burst_packets,
+        dpdk_burst_rx_pending: m.rx_pending,
+        dpdk_burst_tx_bursts: m.tx_bursts,
+        dpdk_burst_tx_burst_requests: m.tx_burst_requests,
+        dpdk_burst_tx_burst_accepted: m.tx_burst_accepted,
+        dpdk_burst_tx_short_bursts: m.tx_short_bursts,
+        dpdk_burst_tx_full_events: m.tx_full_events,
+        dpdk_burst_tx_drains: m.tx_drains,
+        dpdk_burst_tx_drained: m.tx_drained,
+        dpdk_burst_handles_in_flight: m.handles_in_flight,
+        dpdk_burst_freed_handles: m.freed_handles,
+        dpdk_burst_stale_handles: m.stale_handles,
+        dpdk_burst_frames_received: source.frames_received,
+        dpdk_burst_frames_in_flight: source.in_flight.len(),
+        dpdk_burst_enforced_passed: sink.transmitted,
+        dpdk_burst_transmitted_bytes: sink.transmitted_bytes,
+        dpdk_burst_enforced_dropped: sink.dropped_freed,
+        dpdk_burst_tx_full_drops: sink.tx_full_drops,
+        dpdk_burst_tx_error_drops: sink.tx_error_drops,
+        dpdk_burst_unmatched_decisions: sink.unmatched_decisions,
+        dpdk_burst_runtime_errors: sink.runtime_errors,
+        dpdk_burst_free_errors: sink.free_errors,
+        dpdk_burst_logged: sink.logged,
+        dpdk_burst_marked: sink.marked,
+    }
+}
+
+/// Port of the Python `IngestLoop` pipeline specialized for the burst source
+/// and verdict sink (`pump_dpdk_burst`).
+pub struct DpdkBurstLoop {
+    pub source: DpdkBurstSource
+    pub sink: DpdkBurstVerdictSink
+    pub path: LivePath
+    pub batch_size: u64
+    pub ring_capacity: u64
+    ring_queue: Vec<RawFrame>
+    pub ring_enqueued: u64
+    pub ring_dequeued: u64
+    pub ring_full_events: u64
+    pub ring_peak_occupancy: u64
+    pub source_frames: u64
+    pub batches_submitted: u64
+    pub frames_submitted: u64
+    pub live_backpressure_retries: u64
+    pub decisions: Vec<LiveDecision>
+}
+
+pub fn new_dpdk_burst_loop(
+    port_id: u64,
+    rx_queues: u64,
+    tx_queues: u64,
+    move path: LivePath,
+    ring_capacity: u64,
+    batch_size: u64,
+) -> DpdkBurstLoop fails { DpdkError } {
+    burst_check_positive("batch_size", batch_size)?
+    burst_check_positive("ring_capacity", ring_capacity)?
+    let source: DpdkBurstSource = new_dpdk_burst_source(port_id, rx_queues)?
+    let sink: DpdkBurstVerdictSink = new_dpdk_burst_verdict_sink(source, tx_queues)?
+    DpdkBurstLoop {
+        source: source,
+        sink: sink,
+        path: path,
+        batch_size: batch_size,
+        ring_capacity: ring_capacity,
+        ring_queue: [],
+        ring_enqueued: 0u64,
+        ring_dequeued: 0u64,
+        ring_full_events: 0u64,
+        ring_peak_occupancy: 0u64,
+        source_frames: 0u64,
+        batches_submitted: 0u64,
+        frames_submitted: 0u64,
+        live_backpressure_retries: 0u64,
+        decisions: [],
+    }
+}
+
+priv fn burst_ring_push(mut pump: DpdkBurstLoop, move frame: RawFrame) -> bool {
+    let occupancy: u64 = pump.ring_queue.len()
+    if occupancy >= pump.ring_capacity {
+        pump.ring_full_events += 1u64
+        return false
+    }
+    pump.ring_queue.push(frame)
+    pump.ring_enqueued += 1u64
+    let used: u64 = occupancy + 1u64
+    if used > pump.ring_peak_occupancy {
+        pump.ring_peak_occupancy = used
+    }
+    true
+}
+
+priv fn burst_pop_batch(mut pump: DpdkBurstLoop, max_frames: u64) -> Vec<RawFrame> fails { DpdkError } {
+    dpdk_check_positive("max_frames", max_frames)?
+    let queued: u64 = pump.ring_queue.len()
+    let count: u64 = if max_frames < queued { max_frames } else { queued }
+    let batch: Vec<RawFrame> = []
+    for _k in 0..count {
+        let next: Option<RawFrame> = std.Vec.try_remove(mut pump.ring_queue, 0u64)
+        if next is .Some(frame) {
+            batch.push(frame)
+        }
+    }
+    pump.ring_dequeued += count
+    batch
+}
+
+priv fn burst_fill_ring(mut pump: DpdkBurstLoop, mut runtime: SimulatedDpdkRuntime) -> u64 fails { DpdkError, DpdkExecError } {
+    let added: u64 = 0u64
+    let more: bool = true
+    while more {
+        if pump.ring_queue.len() >= pump.ring_capacity || dpdk_burst_source_exhausted(pump.source, mut runtime)? {
+            more = false
+        } else {
+            let free: u64 = pump.ring_capacity - pump.ring_queue.len()
+            let frames: Vec<RawFrame> = dpdk_burst_source_receive(mut pump.source, mut runtime, free)?
+            let got: u64 = frames.len()
+            if got > free {
+                fail DpdkError {
+                    msg: "source returned ${got} frames for ${free} free ring slots",
+                }
+            }
+            if got == 0u64 {
+                more = false
+            } else {
+                for _k in 0..got {
+                    let next: Option<RawFrame> = std.Vec.try_remove(mut frames, 0u64)
+                    if next is .Some(frame) {
+                        let _pushed: bool = burst_ring_push(mut pump, move frame)
+                    }
+                }
+                pump.source_frames += got
+                added += got
+            }
+        }
+    }
+    added
+}
+
+priv fn burst_packets_from_frames(move batch: Vec<RawFrame>) -> Vec<Packet> {
+    let packets: Vec<Packet> = []
+    let count: u64 = batch.len()
+    for _k in 0..count {
+        let next: Option<RawFrame> = std.Vec.try_remove(mut batch, 0u64)
+        if next is .Some(frame) {
+            packets.push(packet_from_raw_frame(frame))
+        }
+    }
+    packets
+}
+
+priv fn burst_emit_decisions(
+    mut pump: DpdkBurstLoop,
+    mut runtime: SimulatedDpdkRuntime,
+    move batch: Vec<LiveDecision>,
+) {
+    let count: u64 = batch.len()
+    for _k in 0..count {
+        let next: Option<LiveDecision> = std.Vec.try_remove(mut batch, 0u64)
+        if next is .Some(decision) {
+            dpdk_burst_sink_emit(mut pump.sink, mut pump.source, mut runtime, decision)
+            pump.decisions.push(decision)
+        }
+    }
+}
+
+priv fn burst_submit_packets(
+    mut pump: DpdkBurstLoop,
+    mut runtime: SimulatedDpdkRuntime,
+    move packets: Vec<Packet>,
+) {
+    let rejected: Option<Vec<Packet>> = live_submit(mut pump.path, move packets)
+    if rejected is .Some(returned) {
+        pump.live_backpressure_retries += 1u64
+        let flushed: Vec<LiveDecision> = live_drain(mut pump.path)
+        burst_emit_decisions(mut pump, mut runtime, move flushed)
+        burst_submit_packets(mut pump, mut runtime, move returned)
+    }
+}
+
+priv fn burst_submit_batch(
+    mut pump: DpdkBurstLoop,
+    mut runtime: SimulatedDpdkRuntime,
+    move batch: Vec<RawFrame>,
+) {
+    let frame_count: u64 = batch.len()
+    let packets: Vec<Packet> = burst_packets_from_frames(move batch)
+    burst_submit_packets(mut pump, mut runtime, move packets)
+    pump.batches_submitted += 1u64
+    pump.frames_submitted += frame_count
+}
+
+pub fn dpdk_burst_loop_pass(
+    mut pump: DpdkBurstLoop,
+    mut runtime: SimulatedDpdkRuntime,
+) fails { DpdkError, DpdkExecError } {
+    let running: bool = true
+    while running {
+        let pulled: u64 = burst_fill_ring(mut pump, mut runtime)?
+        let draining: bool = pump.ring_queue.len() > 0u64
+        while draining {
+            let occupancy: u64 = pump.ring_queue.len()
+            let keep_filling: bool = pulled > 0u64
+                && !dpdk_burst_source_exhausted(pump.source, mut runtime)?
+                && occupancy < pump.ring_capacity
+                && occupancy < pump.batch_size
+            if keep_filling {
+                draining = false
+            } else {
+                let batch: Vec<RawFrame> = burst_pop_batch(mut pump, pump.batch_size)?
+                burst_submit_batch(mut pump, mut runtime, move batch)
+                if pump.ring_queue.len() == 0u64 {
+                    draining = false
+                }
+            }
+        }
+        if pump.ring_queue.len() == 0u64 && (dpdk_burst_source_exhausted(pump.source, mut runtime)? || pulled == 0u64) {
+            running = false
+        }
+    }
+    let final_flush: Vec<LiveDecision> = live_drain(mut pump.path)
+    burst_emit_decisions(mut pump, mut runtime, move final_flush)
+}
+
+/// Run until the burst source is exhausted (or a pass makes no progress),
+/// then drain every TX queue, matching `firebreak.dpdkburst.pump_dpdk_burst`.
+pub fn pump_dpdk_burst(
+    mut pump: DpdkBurstLoop,
+    mut runtime: SimulatedDpdkRuntime,
+) fails { DpdkError, DpdkExecError } {
+    let pumping: bool = true
+    while pumping {
+        let before: u64 = pump.source.frames_received
+        dpdk_burst_loop_pass(mut pump, mut runtime)?
+        if dpdk_burst_source_exhausted(pump.source, mut runtime)? {
+            pumping = false
+        } else if pump.source.frames_received == before && pump.source.in_flight.len() == 0u64 {
+            pumping = false
+        }
+    }
+    let draining: bool = true
+    while draining {
+        let consumed: u64 = runtime.eth_tx_drain(pump.sink.port_id)?
+        if consumed == 0u64 {
+            draining = false
+        }
+    }
+}
+
+pub fn dpdk_burst_counters(pump: DpdkBurstLoop) -> IngestCounters {
+    IngestCounters {
+        ring_capacity: pump.ring_capacity,
+        ring_enqueued: pump.ring_enqueued,
+        ring_dequeued: pump.ring_dequeued,
+        ring_occupancy: pump.ring_queue.len(),
+        ring_peak_occupancy: pump.ring_peak_occupancy,
+        ring_full_events: pump.ring_full_events,
+        source_frames: pump.source_frames,
+        batches_submitted: pump.batches_submitted,
+        frames_submitted: pump.frames_submitted,
+        live_backpressure_retries: pump.live_backpressure_retries,
+    }
+}
+
+pub fn format_dpdk_burst_line(m: DpdkBurstMetrics) -> str {
+    let line: str = "DPDK-BURST: port ${m.dpdk_burst_port_id}: ${m.dpdk_burst_frames_received} received, ${m.dpdk_burst_enforced_passed} transmitted, ${m.dpdk_burst_enforced_dropped} dropped, ${m.dpdk_burst_tx_full_drops} tx-full drops, ${m.dpdk_burst_frames_in_flight} in flight, ${m.dpdk_burst_handles_in_flight} handles in flight, ${m.dpdk_burst_rx_queues} RX / ${m.dpdk_burst_tx_queues} TX queues, ${m.dpdk_burst_rss_fallbacks} RSS fallbacks"
+    if m.dpdk_burst_tx_error_drops > 0u64 {
+        line.push(", ${m.dpdk_burst_tx_error_drops} tx-error drops")
+    }
+    if m.dpdk_burst_runtime_errors > 0u64 {
+        line.push(", ${m.dpdk_burst_runtime_errors} runtime errors")
+    }
+    if m.dpdk_burst_free_errors > 0u64 {
+        line.push(", ${m.dpdk_burst_free_errors} free errors")
+    }
+    if m.dpdk_burst_segmented_frames > 0u64 {
+        line.push(", ${m.dpdk_burst_segmented_frames} segmented")
+    }
+    line
+}
+
+pub fn render_dpdk_burst_text(
+    pump: DpdkBurstLoop,
+    counters: IngestCounters,
+    metrics: DpdkBurstMetrics,
+) -> str {
+    let out: str = ""
+    for i in 0..pump.decisions.len() {
+        out.push(live_format_decision_text(pump.decisions[i], false))
+        out.push("\n")
+    }
+    if pump.decisions.len() > 0u64 {
+        out.push("\n")
+    }
+    out.push(live_format_metrics_text(pump.path))
+    out.push(ingest_format_ring_line(counters))
+    out.push("\n")
+    out.push(format_dpdk_burst_line(metrics))
+    out.push("\n")
+    out
+}
+
+pub fn render_dpdk_burst_json(
+    pump: DpdkBurstLoop,
+    counters: IngestCounters,
+    metrics: DpdkBurstMetrics,
+    pcap_path: str,
+    rules_path: str,
+    batch_size: u64,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"engine\": \"cpu-live\",\n  \"gpu\": null,\n  \"pcap\": ")
+    push_json_string(mut out, pcap_path)
+    out.push_str(",\n  \"rules\": ")
+    push_json_string(mut out, rules_path)
+    out.push_str(",\n  \"batch_size\": ")
+    out.push_u64(batch_size)
+    push_dpdk_burst_json_fields(mut out, metrics)
+    out.push_str(",\n  \"ring_capacity\": ")
+    out.push_u64(counters.ring_capacity)
+    out.push_str(",\n  \"ring_enqueued\": ")
+    out.push_u64(counters.ring_enqueued)
+    out.push_str(",\n  \"ring_dequeued\": ")
+    out.push_u64(counters.ring_dequeued)
+    out.push_str(",\n  \"ring_occupancy\": ")
+    out.push_u64(counters.ring_occupancy)
+    out.push_str(",\n  \"ring_peak_occupancy\": ")
+    out.push_u64(counters.ring_peak_occupancy)
+    out.push_str(",\n  \"ring_full_events\": ")
+    out.push_u64(counters.ring_full_events)
+    out.push_str(",\n  \"source_frames\": ")
+    out.push_u64(counters.source_frames)
+    out.push_str(",\n  \"batches_submitted\": ")
+    out.push_u64(counters.batches_submitted)
+    out.push_str(",\n  \"frames_submitted\": ")
+    out.push_u64(counters.frames_submitted)
+    out.push_str(",\n  \"live_backpressure_retries\": ")
+    out.push_u64(counters.live_backpressure_retries)
+    out.push_str(",\n  \"batches\": ")
+    out.push_u64(pump.path.batches)
+    out.push_str(",\n  \"packets\": ")
+    out.push_u64(pump.path.packets)
+    out.push_str(",\n  \"passed\": ")
+    out.push_u64(pump.path.passed)
+    out.push_str(",\n  \"dropped\": ")
+    out.push_u64(pump.path.dropped)
+    out.push_str(",\n  \"logged\": ")
+    out.push_u64(pump.path.logged)
+    out.push_str(",\n  \"marked\": ")
+    out.push_u64(pump.path.marked)
+    out.push_str(",\n  \"fault_batches\": ")
+    out.push_u64(pump.path.fault_batches)
+    out.push_str(",\n  \"fault_packets\": ")
+    out.push_u64(pump.path.fault_packets)
+    out.push_str(",\n  \"recovered_batches\": ")
+    out.push_u64(pump.path.recovered_batches)
+    out.push_str(",\n  \"consecutive_faults\": ")
+    out.push_u64(pump.path.consecutive_faults)
+    out.push_str(",\n  \"max_consecutive_faults\": ")
+    if pump.path.max_consecutive_faults is .Some(limit) {
+        out.push_u64(limit)
+    } else {
+        out.push_str("0")
+    }
+    out.push_str(",\n  \"quarantined\": ")
+    if pump.path.quarantined {
+        out.push_str("1")
+    } else {
+        out.push_str("0")
+    }
+    out.push_str(",\n  \"quarantine_events\": ")
+    out.push_u64(pump.path.quarantine_events)
+    out.push_str(",\n  \"quarantine_batches\": ")
+    out.push_u64(pump.path.quarantine_batches)
+    out.push_str(",\n  \"quarantine_packets\": ")
+    out.push_u64(pump.path.quarantine_packets)
+    out.push_str(",\n  \"quarantine_resets\": ")
+    out.push_u64(pump.path.quarantine_resets)
+    out.push_str(",\n  \"invalid_action_packets\": ")
+    out.push_u64(pump.path.invalid_action_packets)
+    out.push_str(",\n  \"unparsed_frames\": ")
+    out.push_u64(pump.path.unparsed_frames)
+    out.push_str(",\n  \"missing_verdict_packets\": ")
+    out.push_u64(pump.path.missing_verdict_packets)
+    out.push_str(",\n  \"mismatched_verdict_packets\": ")
+    out.push_u64(pump.path.mismatched_verdict_packets)
+    out.push_str(",\n  \"extra_verdicts\": ")
+    out.push_u64(pump.path.extra_verdicts)
+    out.push_str(",\n  \"backpressure_events\": ")
+    out.push_u64(pump.path.backpressure_events)
+    out.push_str(",\n  \"pending_batches\": ")
+    out.push_u64(pump.path.queue.len())
+    out.push_str(",\n  \"max_inflight_batches\": ")
+    out.push_u64(pump.path.max_inflight_batches)
+    out.push_str(",\n  \"policy_generation\": ")
+    out.push_u64(policy_generation(pump.path.engine.policy))
+    out.push_str(",\n  \"policy_reloads\": ")
+    out.push_u64(pump.path.policy_reloads)
+    out.push_str(",\n  \"policy_rollbacks\": ")
+    out.push_u64(pump.path.policy_rollbacks)
+    out.push_str(",\n  \"staged_policy\": ")
+    if pump.path.engine.policy.staged is .Some(_) {
+        out.push_str("1")
+    } else {
+        out.push_str("0")
+    }
+    out.push_str(",\n  \"faults\": ")
+    let fault_count: u64 = pump.path.faults.len()
+    if fault_count == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..fault_count {
+            push_json_live_fault(mut out, pump.path.faults[i])
+            if i + 1u64 < fault_count {
+                out.push_str(",")
+            }
+            out.push_byte(10u8)
+        }
+        out.push_str("  ]")
+    }
+    out.push_str(",\n  \"reloads\": ")
+    push_json_reloads(mut out, pump.path.engine.policy.reloads)
+    out.push_str(",\n  \"decisions\": ")
+    let count: u64 = pump.decisions.len()
+    if count == 0u64 {
+        out.push_str("[]")
+    } else {
+        out.push_str("[\n")
+        for i in 0..count {
+            push_json_live_decision(mut out, pump.decisions[i])
+            if i + 1u64 < count {
+                out.push_str(",")
+            }
+            out.push_byte(10u8)
+        }
+        out.push_str("  ]")
+    }
+    out.push_str("\n}\n")
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}
+
+priv fn push_dpdk_burst_json_fields(mut out: std.bytes.Bytes, m: DpdkBurstMetrics) {
+    out.push_str(",\n  \"dpdk_burst_port_id\": ")
+    out.push_u64(m.dpdk_burst_port_id)
+    out.push_str(",\n  \"dpdk_burst_mbuf_size\": ")
+    out.push_u64(m.dpdk_burst_mbuf_size)
+    out.push_str(",\n  \"dpdk_burst_mbuf_segments\": ")
+    out.push_u64(m.dpdk_burst_mbuf_segments)
+    out.push_str(",\n  \"dpdk_burst_pool_size\": ")
+    out.push_u64(m.dpdk_burst_pool_size)
+    out.push_str(",\n  \"dpdk_burst_rx_queues\": ")
+    out.push_u64(m.dpdk_burst_rx_queues)
+    out.push_str(",\n  \"dpdk_burst_tx_queues\": ")
+    out.push_u64(m.dpdk_burst_tx_queues)
+    out.push_str(",\n  \"dpdk_burst_rx_desc_size\": ")
+    out.push_u64(m.dpdk_burst_rx_desc_size)
+    out.push_str(",\n  \"dpdk_burst_tx_desc_size\": ")
+    out.push_u64(m.dpdk_burst_tx_desc_size)
+    out.push_str(",\n  \"dpdk_burst_reta_size\": ")
+    out.push_u64(m.dpdk_burst_reta_size)
+    out.push_str(",\n  \"dpdk_burst_rss_steered\": ")
+    out.push_u64(m.dpdk_burst_rss_steered)
+    out.push_str(",\n  \"dpdk_burst_rss_fallbacks\": ")
+    out.push_u64(m.dpdk_burst_rss_fallbacks)
+    out.push_str(",\n  \"dpdk_burst_peer_offered\": ")
+    out.push_u64(m.dpdk_burst_peer_offered)
+    out.push_str(",\n  \"dpdk_burst_peer_delivered\": ")
+    out.push_u64(m.dpdk_burst_peer_delivered)
+    out.push_str(",\n  \"dpdk_burst_peer_pending\": ")
+    out.push_u64(m.dpdk_burst_peer_pending)
+    out.push_str(",\n  \"dpdk_burst_peer_tx_consumed\": ")
+    out.push_u64(m.dpdk_burst_peer_tx_consumed)
+    out.push_str(",\n  \"dpdk_burst_peer_tx_bytes\": ")
+    out.push_u64(m.dpdk_burst_peer_tx_bytes)
+    out.push_str(",\n  \"dpdk_burst_peer_rx_missed\": ")
+    out.push_u64(m.dpdk_burst_peer_rx_missed)
+    out.push_str(",\n  \"dpdk_burst_peer_rx_nombuf\": ")
+    out.push_u64(m.dpdk_burst_peer_rx_nombuf)
+    out.push_str(",\n  \"dpdk_burst_segmented_frames\": ")
+    out.push_u64(m.dpdk_burst_segmented_frames)
+    out.push_str(",\n  \"dpdk_burst_synthetic_metadata\": ")
+    out.push_u64(m.dpdk_burst_synthetic_metadata)
+    out.push_str(",\n  \"dpdk_burst_pool_in_use\": ")
+    out.push_u64(m.dpdk_burst_pool_in_use)
+    out.push_str(",\n  \"dpdk_burst_pool_free\": ")
+    out.push_u64(m.dpdk_burst_pool_free)
+    out.push_str(",\n  \"dpdk_burst_pool_allocated\": ")
+    out.push_u64(m.dpdk_burst_pool_allocated)
+    out.push_str(",\n  \"dpdk_burst_pool_freed\": ")
+    out.push_u64(m.dpdk_burst_pool_freed)
+    out.push_str(",\n  \"dpdk_burst_pool_alloc_failures\": ")
+    out.push_u64(m.dpdk_burst_pool_alloc_failures)
+    out.push_str(",\n  \"dpdk_burst_rx_bursts\": ")
+    out.push_u64(m.dpdk_burst_rx_bursts)
+    out.push_str(",\n  \"dpdk_burst_rx_burst_packets\": ")
+    out.push_u64(m.dpdk_burst_rx_burst_packets)
+    out.push_str(",\n  \"dpdk_burst_rx_pending\": ")
+    out.push_u64(m.dpdk_burst_rx_pending)
+    out.push_str(",\n  \"dpdk_burst_tx_bursts\": ")
+    out.push_u64(m.dpdk_burst_tx_bursts)
+    out.push_str(",\n  \"dpdk_burst_tx_burst_requests\": ")
+    out.push_u64(m.dpdk_burst_tx_burst_requests)
+    out.push_str(",\n  \"dpdk_burst_tx_burst_accepted\": ")
+    out.push_u64(m.dpdk_burst_tx_burst_accepted)
+    out.push_str(",\n  \"dpdk_burst_tx_short_bursts\": ")
+    out.push_u64(m.dpdk_burst_tx_short_bursts)
+    out.push_str(",\n  \"dpdk_burst_tx_full_events\": ")
+    out.push_u64(m.dpdk_burst_tx_full_events)
+    out.push_str(",\n  \"dpdk_burst_tx_drains\": ")
+    out.push_u64(m.dpdk_burst_tx_drains)
+    out.push_str(",\n  \"dpdk_burst_tx_drained\": ")
+    out.push_u64(m.dpdk_burst_tx_drained)
+    out.push_str(",\n  \"dpdk_burst_handles_in_flight\": ")
+    out.push_u64(m.dpdk_burst_handles_in_flight)
+    out.push_str(",\n  \"dpdk_burst_freed_handles\": ")
+    out.push_u64(m.dpdk_burst_freed_handles)
+    out.push_str(",\n  \"dpdk_burst_stale_handles\": ")
+    out.push_u64(m.dpdk_burst_stale_handles)
+    out.push_str(",\n  \"dpdk_burst_frames_received\": ")
+    out.push_u64(m.dpdk_burst_frames_received)
+    out.push_str(",\n  \"dpdk_burst_frames_in_flight\": ")
+    out.push_u64(m.dpdk_burst_frames_in_flight)
+    out.push_str(",\n  \"dpdk_burst_enforced_passed\": ")
+    out.push_u64(m.dpdk_burst_enforced_passed)
+    out.push_str(",\n  \"dpdk_burst_transmitted_bytes\": ")
+    out.push_u64(m.dpdk_burst_transmitted_bytes)
+    out.push_str(",\n  \"dpdk_burst_enforced_dropped\": ")
+    out.push_u64(m.dpdk_burst_enforced_dropped)
+    out.push_str(",\n  \"dpdk_burst_tx_full_drops\": ")
+    out.push_u64(m.dpdk_burst_tx_full_drops)
+    out.push_str(",\n  \"dpdk_burst_tx_error_drops\": ")
+    out.push_u64(m.dpdk_burst_tx_error_drops)
+    out.push_str(",\n  \"dpdk_burst_unmatched_decisions\": ")
+    out.push_u64(m.dpdk_burst_unmatched_decisions)
+    out.push_str(",\n  \"dpdk_burst_runtime_errors\": ")
+    out.push_u64(m.dpdk_burst_runtime_errors)
+    out.push_str(",\n  \"dpdk_burst_free_errors\": ")
+    out.push_u64(m.dpdk_burst_free_errors)
+    out.push_str(",\n  \"dpdk_burst_logged\": ")
+    out.push_u64(m.dpdk_burst_logged)
+    out.push_str(",\n  \"dpdk_burst_marked\": ")
+    out.push_u64(m.dpdk_burst_marked)
+}

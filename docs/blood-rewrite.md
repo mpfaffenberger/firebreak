@@ -2263,10 +2263,49 @@ ported stage CLIs:
 Known scope differences for this slice: `--engine gpu` and the
 not-yet-ported CLIs (`dpdk-burst`, `xdp-adapter`) remain Python-only.
 
+## Phase 4y - `firebreak dpdk-burst` runtime burst path, pump and CLI (done)
+
+Ported the DPDK burst data plane and its CLI:
+
+- `blood/dpdkexec.blood`: simulated runtime burst state attached on
+  `rte_eth_dev_start` and removed on stop, `offer_rx_frame`,
+  `eth_rx_burst`, `eth_tx_burst`, `eth_tx_drain`, `pktmbuf_free`,
+  `eth_rx_pending`, `eth_burst_metrics`, handle validation/stale-handle
+  invalidation, `rte_eth_rx_burst` / `rte_eth_tx_burst` /
+  `rte_pktmbuf_free` fault hooks and the `--mbuf-segments` constructor
+  option
+- `blood/dpdkburst.blood`: `DpdkBurstSource` (round-robin RX bursts,
+  in-flight tracking, synthetic metadata), `DpdkBurstVerdictSink` (queue-
+  affine TX burst, drain-and-retry, fail-closed frees, tx-full/tx-error
+  drops), `dpdk_burst_metrics`, the burst `IngestLoop` pipeline and
+  `pump_dpdk_burst` with the text/`--json` renderers
+- `blood/dpdkburst_cli.blood` + `blood/main.blood`: `firebreak dpdk-burst`
+  with the shared DPDK bring-up flags, `--rules`, `--engine`, burst
+  options, `--prometheus` / `--dashboard` / `--otlp-file` exports,
+  `--serve` / `--serve-seconds` and `--mbuf-segments`
+- `blood/telemetry.blood`: `dpdk_burst_metric_specs` (50
+  `firebreak_dpdk_burst_*` series) and `dpdk_burst_model_metrics`
+
+Parity verification:
+
+- `blood/parity/make_dpdk_burst_fixtures.py` writes 7 text/`--json`
+  golden cases (default, `--flag=value`, multi-queue RSS, jumbo,
+  small pool, TX/free faults, `--avail-ports`) plus Prometheus goldens
+- `tests/test_blood_dpdk_burst.py` checks byte-identical (LF-normalized)
+  stdout against the goldens and live Python oracle for variants,
+  Prometheus/dashboard/OTLP files, `--engine gpu`, error exit
+  codes/messages, and `tests/test_blood_serve.py` covers the served
+  metrics endpoint
+- `blood/dpdkburst_tests.blood` covers the runtime burst path, handle
+  validation, stale handles, multi-queue RSS, source/sink pump,
+  tx/free faults, jumbo segmentation and metrics
+- `blood check`, `blood test`, `blood lint` and `blood build firebreak.main`
+  pass
+
 ## Next Blood slices
 
 1. `scan --engine gpu` and the GPU stream path
 2. `ingest --engine gpu`
 3. Executor models and the GPU batch path (`live-apply --engine gpu`, `gpu-parse`, `gpu-classify`, `gpu-bench`, `bench`)
-4. Remaining pump/executor/replay CLIs (`dpdk-burst`, `xdp-adapter` - its ring packet pump model is now ported, simulated kernel and adapter CLI still to port)
+4. Remaining pump/executor/replay CLIs (`xdp-adapter` - its ring packet pump model is now ported, simulated kernel and adapter CLI still to port)
 Until parity is reached the Python tests and benchmarks remain the source of truth for the README.

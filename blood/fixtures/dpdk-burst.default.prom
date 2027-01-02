@@ -1,0 +1,267 @@
+# HELP firebreak_live_batches_total Batches processed by the live path.
+# TYPE firebreak_live_batches_total counter
+firebreak_live_batches_total{engine="cpu-live"} 1
+# HELP firebreak_live_packets_total Frames submitted to the live path.
+# TYPE firebreak_live_packets_total counter
+firebreak_live_packets_total{engine="cpu-live"} 5
+# HELP firebreak_live_passed_total Decisions that passed the frame.
+# TYPE firebreak_live_passed_total counter
+firebreak_live_passed_total{engine="cpu-live"} 3
+# HELP firebreak_live_dropped_total Decisions that dropped the frame, including fail-closed drops.
+# TYPE firebreak_live_dropped_total counter
+firebreak_live_dropped_total{engine="cpu-live"} 2
+# HELP firebreak_live_logged_total Decisions with the log flag set, including fail-closed drops.
+# TYPE firebreak_live_logged_total counter
+firebreak_live_logged_total{engine="cpu-live"} 2
+# HELP firebreak_live_marked_total Decisions with the mark flag set.
+# TYPE firebreak_live_marked_total counter
+firebreak_live_marked_total{engine="cpu-live"} 1
+# HELP firebreak_live_fault_batches_total Batches dropped because the classifier raised.
+# TYPE firebreak_live_fault_batches_total counter
+firebreak_live_fault_batches_total{engine="cpu-live"} 0
+# HELP firebreak_live_fault_packets_total Frames dropped because the classifier raised.
+# TYPE firebreak_live_fault_packets_total counter
+firebreak_live_fault_packets_total{engine="cpu-live"} 0
+# HELP firebreak_live_recovered_batches_total Successful batches processed after the first classifier fault.
+# TYPE firebreak_live_recovered_batches_total counter
+firebreak_live_recovered_batches_total{engine="cpu-live"} 0
+# HELP firebreak_live_consecutive_faults Consecutive classifier faults since the last successful batch.
+# TYPE firebreak_live_consecutive_faults gauge
+firebreak_live_consecutive_faults{engine="cpu-live"} 0
+# HELP firebreak_live_max_consecutive_faults Consecutive classifier faults that trigger quarantine (0 = disabled).
+# TYPE firebreak_live_max_consecutive_faults gauge
+firebreak_live_max_consecutive_faults{engine="cpu-live"} 0
+# HELP firebreak_live_quarantined Whether the live path is latched in fail-closed quarantine (1 = yes, 0 = no).
+# TYPE firebreak_live_quarantined gauge
+firebreak_live_quarantined{engine="cpu-live"} 0
+# HELP firebreak_live_quarantine_events_total Times the live path latched into classifier-fault quarantine.
+# TYPE firebreak_live_quarantine_events_total counter
+firebreak_live_quarantine_events_total{engine="cpu-live"} 0
+# HELP firebreak_live_quarantine_batches_total Batches dropped because the live path was quarantined.
+# TYPE firebreak_live_quarantine_batches_total counter
+firebreak_live_quarantine_batches_total{engine="cpu-live"} 0
+# HELP firebreak_live_quarantine_packets_total Frames dropped because the live path was quarantined.
+# TYPE firebreak_live_quarantine_packets_total counter
+firebreak_live_quarantine_packets_total{engine="cpu-live"} 0
+# HELP firebreak_live_quarantine_resets_total Times the live path quarantine latch was cleared.
+# TYPE firebreak_live_quarantine_resets_total counter
+firebreak_live_quarantine_resets_total{engine="cpu-live"} 0
+# HELP firebreak_live_invalid_action_packets_total Fail-closed drops from unknown or missing verdict actions.
+# TYPE firebreak_live_invalid_action_packets_total counter
+firebreak_live_invalid_action_packets_total{engine="cpu-live"} 0
+# HELP firebreak_live_unparsed_frames_total Fail-closed drops from frames that did not parse as IPv4.
+# TYPE firebreak_live_unparsed_frames_total counter
+firebreak_live_unparsed_frames_total{engine="cpu-live"} 1
+# HELP firebreak_live_missing_verdict_packets_total Fail-closed drops from frames with no verdict.
+# TYPE firebreak_live_missing_verdict_packets_total counter
+firebreak_live_missing_verdict_packets_total{engine="cpu-live"} 0
+# HELP firebreak_live_mismatched_verdict_packets_total Fail-closed drops from verdicts whose index did not match the frame.
+# TYPE firebreak_live_mismatched_verdict_packets_total counter
+firebreak_live_mismatched_verdict_packets_total{engine="cpu-live"} 0
+# HELP firebreak_live_extra_verdicts_total Verdicts beyond the frame count (counted and ignored).
+# TYPE firebreak_live_extra_verdicts_total counter
+firebreak_live_extra_verdicts_total{engine="cpu-live"} 0
+# HELP firebreak_live_backpressure_events_total Submit calls rejected because the queue was full.
+# TYPE firebreak_live_backpressure_events_total counter
+firebreak_live_backpressure_events_total{engine="cpu-live"} 0
+# HELP firebreak_live_pending_batches Batches currently queued in the live path.
+# TYPE firebreak_live_pending_batches gauge
+firebreak_live_pending_batches{engine="cpu-live"} 0
+# HELP firebreak_live_max_inflight_batches Maximum queued batches before backpressure.
+# TYPE firebreak_live_max_inflight_batches gauge
+firebreak_live_max_inflight_batches{engine="cpu-live"} 4
+# HELP firebreak_live_policy_generation Active rule policy generation (0 = not reported).
+# TYPE firebreak_live_policy_generation gauge
+firebreak_live_policy_generation{engine="cpu-live"} 1
+# HELP firebreak_live_policy_reloads_total Rule policy activations performed through the live path.
+# TYPE firebreak_live_policy_reloads_total counter
+firebreak_live_policy_reloads_total{engine="cpu-live"} 0
+# HELP firebreak_live_policy_rollbacks_total Rule policy rollbacks to the previous generation.
+# TYPE firebreak_live_policy_rollbacks_total counter
+firebreak_live_policy_rollbacks_total{engine="cpu-live"} 0
+# HELP firebreak_live_staged_policy Whether a staged rule policy is waiting for activation (1 = yes, 0 = no).
+# TYPE firebreak_live_staged_policy gauge
+firebreak_live_staged_policy{engine="cpu-live"} 0
+# HELP firebreak_build_info Firebreak build information.
+# TYPE firebreak_build_info gauge
+firebreak_build_info{version="0.1.0"} 1
+# HELP firebreak_ingest_ring_capacity Configured ingress ring capacity in frames.
+# TYPE firebreak_ingest_ring_capacity gauge
+firebreak_ingest_ring_capacity{engine="cpu-live"} 1024
+# HELP firebreak_ingest_ring_enqueued_total Frames enqueued into the ingress ring.
+# TYPE firebreak_ingest_ring_enqueued_total counter
+firebreak_ingest_ring_enqueued_total{engine="cpu-live"} 5
+# HELP firebreak_ingest_ring_dequeued_total Frames dequeued from the ingress ring.
+# TYPE firebreak_ingest_ring_dequeued_total counter
+firebreak_ingest_ring_dequeued_total{engine="cpu-live"} 5
+# HELP firebreak_ingest_ring_occupancy Frames currently queued in the ingress ring.
+# TYPE firebreak_ingest_ring_occupancy gauge
+firebreak_ingest_ring_occupancy{engine="cpu-live"} 0
+# HELP firebreak_ingest_ring_peak_occupancy Peak frames queued in the ingress ring.
+# TYPE firebreak_ingest_ring_peak_occupancy gauge
+firebreak_ingest_ring_peak_occupancy{engine="cpu-live"} 5
+# HELP firebreak_ingest_ring_full_events_total Times the ingress ring was full while frames were waiting.
+# TYPE firebreak_ingest_ring_full_events_total counter
+firebreak_ingest_ring_full_events_total{engine="cpu-live"} 0
+# HELP firebreak_ingest_source_frames_total Frames received from the ingest source.
+# TYPE firebreak_ingest_source_frames_total counter
+firebreak_ingest_source_frames_total{engine="cpu-live"} 5
+# HELP firebreak_ingest_batches_submitted_total Batches submitted to the live path.
+# TYPE firebreak_ingest_batches_submitted_total counter
+firebreak_ingest_batches_submitted_total{engine="cpu-live"} 1
+# HELP firebreak_ingest_frames_submitted_total Frames submitted to the live path.
+# TYPE firebreak_ingest_frames_submitted_total counter
+firebreak_ingest_frames_submitted_total{engine="cpu-live"} 5
+# HELP firebreak_ingest_live_backpressure_retries_total Batch submissions retried after live-path backpressure.
+# TYPE firebreak_ingest_live_backpressure_retries_total counter
+firebreak_ingest_live_backpressure_retries_total{engine="cpu-live"} 0
+# HELP firebreak_dpdk_burst_port_id Ethdev port id used by the runtime burst path.
+# TYPE firebreak_dpdk_burst_port_id gauge
+firebreak_dpdk_burst_port_id{engine="cpu-live"} 0
+# HELP firebreak_dpdk_burst_mbuf_size Mbuf payload size in bytes (data room minus headroom).
+# TYPE firebreak_dpdk_burst_mbuf_size gauge
+firebreak_dpdk_burst_mbuf_size{engine="cpu-live"} 2176
+# HELP firebreak_dpdk_burst_mbuf_segments Maximum mbuf segments chained per frame.
+# TYPE firebreak_dpdk_burst_mbuf_segments gauge
+firebreak_dpdk_burst_mbuf_segments{engine="cpu-live"} 1
+# HELP firebreak_dpdk_burst_pool_size Mbuf pool size created by the bring-up plan.
+# TYPE firebreak_dpdk_burst_pool_size gauge
+firebreak_dpdk_burst_pool_size{engine="cpu-live"} 4095
+# HELP firebreak_dpdk_burst_rx_queues RX queues on the burst port.
+# TYPE firebreak_dpdk_burst_rx_queues gauge
+firebreak_dpdk_burst_rx_queues{engine="cpu-live"} 1
+# HELP firebreak_dpdk_burst_tx_queues TX queues on the burst port.
+# TYPE firebreak_dpdk_burst_tx_queues gauge
+firebreak_dpdk_burst_tx_queues{engine="cpu-live"} 1
+# HELP firebreak_dpdk_burst_rx_desc_size RX descriptor ring size per queue.
+# TYPE firebreak_dpdk_burst_rx_desc_size gauge
+firebreak_dpdk_burst_rx_desc_size{engine="cpu-live"} 64
+# HELP firebreak_dpdk_burst_tx_desc_size TX descriptor ring size per queue.
+# TYPE firebreak_dpdk_burst_tx_desc_size gauge
+firebreak_dpdk_burst_tx_desc_size{engine="cpu-live"} 64
+# HELP firebreak_dpdk_burst_reta_size RSS redirection table (RETA) entries.
+# TYPE firebreak_dpdk_burst_reta_size gauge
+firebreak_dpdk_burst_reta_size{engine="cpu-live"} 128
+# HELP firebreak_dpdk_burst_rss_steered_total Frames steered to an RX queue by RSS.
+# TYPE firebreak_dpdk_burst_rss_steered_total counter
+firebreak_dpdk_burst_rss_steered_total{engine="cpu-live"} 4
+# HELP firebreak_dpdk_burst_rss_fallbacks_total Non-IPv4 or unparsed frames falling back to RX queue 0.
+# TYPE firebreak_dpdk_burst_rss_fallbacks_total counter
+firebreak_dpdk_burst_rss_fallbacks_total{engine="cpu-live"} 1
+# HELP firebreak_dpdk_burst_peer_offered_total Frames offered into the simulated runtime RX path.
+# TYPE firebreak_dpdk_burst_peer_offered_total counter
+firebreak_dpdk_burst_peer_offered_total{engine="cpu-live"} 5
+# HELP firebreak_dpdk_burst_peer_delivered_total Frames delivered into RX descriptors.
+# TYPE firebreak_dpdk_burst_peer_delivered_total counter
+firebreak_dpdk_burst_peer_delivered_total{engine="cpu-live"} 5
+# HELP firebreak_dpdk_burst_peer_pending Frames still waiting for delivery into RX descriptors.
+# TYPE firebreak_dpdk_burst_peer_pending gauge
+firebreak_dpdk_burst_peer_pending{engine="cpu-live"} 0
+# HELP firebreak_dpdk_burst_peer_tx_consumed_total TX frames completed and freed by the runtime.
+# TYPE firebreak_dpdk_burst_peer_tx_consumed_total counter
+firebreak_dpdk_burst_peer_tx_consumed_total{engine="cpu-live"} 3
+# HELP firebreak_dpdk_burst_peer_tx_bytes_total Bytes transmitted through the runtime TX path.
+# TYPE firebreak_dpdk_burst_peer_tx_bytes_total counter
+firebreak_dpdk_burst_peer_tx_bytes_total{engine="cpu-live"} 138
+# HELP firebreak_dpdk_burst_peer_rx_missed_total RX delivery stalls caused by full RX rings.
+# TYPE firebreak_dpdk_burst_peer_rx_missed_total counter
+firebreak_dpdk_burst_peer_rx_missed_total{engine="cpu-live"} 0
+# HELP firebreak_dpdk_burst_peer_rx_nombuf_total RX delivery stalls caused by an empty mbuf pool.
+# TYPE firebreak_dpdk_burst_peer_rx_nombuf_total counter
+firebreak_dpdk_burst_peer_rx_nombuf_total{engine="cpu-live"} 0
+# HELP firebreak_dpdk_burst_segmented_frames_total Frames delivered as multi-segment mbuf chains.
+# TYPE firebreak_dpdk_burst_segmented_frames_total counter
+firebreak_dpdk_burst_segmented_frames_total{engine="cpu-live"} 0
+# HELP firebreak_dpdk_burst_synthetic_metadata_total RX frames given synthetic metadata (no offered frame).
+# TYPE firebreak_dpdk_burst_synthetic_metadata_total counter
+firebreak_dpdk_burst_synthetic_metadata_total{engine="cpu-live"} 0
+# HELP firebreak_dpdk_burst_pool_in_use Mbufs currently in use.
+# TYPE firebreak_dpdk_burst_pool_in_use gauge
+firebreak_dpdk_burst_pool_in_use{engine="cpu-live"} 0
+# HELP firebreak_dpdk_burst_pool_free Mbufs currently free.
+# TYPE firebreak_dpdk_burst_pool_free gauge
+firebreak_dpdk_burst_pool_free{engine="cpu-live"} 4095
+# HELP firebreak_dpdk_burst_pool_allocated_total Mbufs allocated from the burst pool.
+# TYPE firebreak_dpdk_burst_pool_allocated_total counter
+firebreak_dpdk_burst_pool_allocated_total{engine="cpu-live"} 5
+# HELP firebreak_dpdk_burst_pool_freed_total Mbufs freed back to the burst pool.
+# TYPE firebreak_dpdk_burst_pool_freed_total counter
+firebreak_dpdk_burst_pool_freed_total{engine="cpu-live"} 5
+# HELP firebreak_dpdk_burst_pool_alloc_failures_total Mbuf allocation failures.
+# TYPE firebreak_dpdk_burst_pool_alloc_failures_total counter
+firebreak_dpdk_burst_pool_alloc_failures_total{engine="cpu-live"} 0
+# HELP firebreak_dpdk_burst_rx_bursts_total rte_eth_rx_burst calls issued by the source.
+# TYPE firebreak_dpdk_burst_rx_bursts_total counter
+firebreak_dpdk_burst_rx_bursts_total{engine="cpu-live"} 2
+# HELP firebreak_dpdk_burst_rx_burst_packets_total Packets returned by rte_eth_rx_burst calls.
+# TYPE firebreak_dpdk_burst_rx_burst_packets_total counter
+firebreak_dpdk_burst_rx_burst_packets_total{engine="cpu-live"} 5
+# HELP firebreak_dpdk_burst_rx_pending Frames pending or ready in the simulated RX path.
+# TYPE firebreak_dpdk_burst_rx_pending gauge
+firebreak_dpdk_burst_rx_pending{engine="cpu-live"} 0
+# HELP firebreak_dpdk_burst_tx_bursts_total rte_eth_tx_burst calls issued by the sink.
+# TYPE firebreak_dpdk_burst_tx_bursts_total counter
+firebreak_dpdk_burst_tx_bursts_total{engine="cpu-live"} 3
+# HELP firebreak_dpdk_burst_tx_burst_requests_total Mbuf handles submitted to rte_eth_tx_burst.
+# TYPE firebreak_dpdk_burst_tx_burst_requests_total counter
+firebreak_dpdk_burst_tx_burst_requests_total{engine="cpu-live"} 3
+# HELP firebreak_dpdk_burst_tx_burst_accepted_total Mbuf handles accepted by rte_eth_tx_burst.
+# TYPE firebreak_dpdk_burst_tx_burst_accepted_total counter
+firebreak_dpdk_burst_tx_burst_accepted_total{engine="cpu-live"} 3
+# HELP firebreak_dpdk_burst_tx_short_bursts_total TX bursts that accepted fewer handles than requested.
+# TYPE firebreak_dpdk_burst_tx_short_bursts_total counter
+firebreak_dpdk_burst_tx_short_bursts_total{engine="cpu-live"} 0
+# HELP firebreak_dpdk_burst_tx_full_events_total TX bursts that accepted no handles because the ring was full.
+# TYPE firebreak_dpdk_burst_tx_full_events_total counter
+firebreak_dpdk_burst_tx_full_events_total{engine="cpu-live"} 0
+# HELP firebreak_dpdk_burst_tx_drains_total TX completion drains requested through the runtime.
+# TYPE firebreak_dpdk_burst_tx_drains_total counter
+firebreak_dpdk_burst_tx_drains_total{engine="cpu-live"} 2
+# HELP firebreak_dpdk_burst_tx_drained_total Completed TX frames consumed by drains.
+# TYPE firebreak_dpdk_burst_tx_drained_total counter
+firebreak_dpdk_burst_tx_drained_total{engine="cpu-live"} 3
+# HELP firebreak_dpdk_burst_handles_in_flight Runtime mbuf handles not yet transmitted or freed.
+# TYPE firebreak_dpdk_burst_handles_in_flight gauge
+firebreak_dpdk_burst_handles_in_flight{engine="cpu-live"} 0
+# HELP firebreak_dpdk_burst_freed_handles_total Mbuf handles released with rte_pktmbuf_free.
+# TYPE firebreak_dpdk_burst_freed_handles_total counter
+firebreak_dpdk_burst_freed_handles_total{engine="cpu-live"} 2
+# HELP firebreak_dpdk_burst_stale_handles_total In-flight handles invalidated by stopping the port.
+# TYPE firebreak_dpdk_burst_stale_handles_total counter
+firebreak_dpdk_burst_stale_handles_total{engine="cpu-live"} 0
+# HELP firebreak_dpdk_burst_frames_received_total Frames received by the burst source.
+# TYPE firebreak_dpdk_burst_frames_received_total counter
+firebreak_dpdk_burst_frames_received_total{engine="cpu-live"} 5
+# HELP firebreak_dpdk_burst_frames_in_flight Frames classified but not yet enforced.
+# TYPE firebreak_dpdk_burst_frames_in_flight gauge
+firebreak_dpdk_burst_frames_in_flight{engine="cpu-live"} 0
+# HELP firebreak_dpdk_burst_enforced_passed_total Passed frames accepted by rte_eth_tx_burst.
+# TYPE firebreak_dpdk_burst_enforced_passed_total counter
+firebreak_dpdk_burst_enforced_passed_total{engine="cpu-live"} 3
+# HELP firebreak_dpdk_burst_transmitted_bytes_total Frame bytes accepted by rte_eth_tx_burst.
+# TYPE firebreak_dpdk_burst_transmitted_bytes_total counter
+firebreak_dpdk_burst_transmitted_bytes_total{engine="cpu-live"} 138
+# HELP firebreak_dpdk_burst_enforced_dropped_total Dropped frames whose handle was freed.
+# TYPE firebreak_dpdk_burst_enforced_dropped_total counter
+firebreak_dpdk_burst_enforced_dropped_total{engine="cpu-live"} 2
+# HELP firebreak_dpdk_burst_tx_full_drops_total Fail-closed drops after a TX ring stayed full after a drain.
+# TYPE firebreak_dpdk_burst_tx_full_drops_total counter
+firebreak_dpdk_burst_tx_full_drops_total{engine="cpu-live"} 0
+# HELP firebreak_dpdk_burst_tx_error_drops_total Fail-closed drops after a runtime TX error.
+# TYPE firebreak_dpdk_burst_tx_error_drops_total counter
+firebreak_dpdk_burst_tx_error_drops_total{engine="cpu-live"} 0
+# HELP firebreak_dpdk_burst_unmatched_decisions_total Decisions with no in-flight frame to enforce.
+# TYPE firebreak_dpdk_burst_unmatched_decisions_total counter
+firebreak_dpdk_burst_unmatched_decisions_total{engine="cpu-live"} 0
+# HELP firebreak_dpdk_burst_runtime_errors_total Runtime call failures handled fail-closed by the sink.
+# TYPE firebreak_dpdk_burst_runtime_errors_total counter
+firebreak_dpdk_burst_runtime_errors_total{engine="cpu-live"} 0
+# HELP firebreak_dpdk_burst_free_errors_total rte_pktmbuf_free failures or unexpected free counts.
+# TYPE firebreak_dpdk_burst_free_errors_total counter
+firebreak_dpdk_burst_free_errors_total{engine="cpu-live"} 0
+# HELP firebreak_dpdk_burst_logged_total Enforced decisions with the log flag set.
+# TYPE firebreak_dpdk_burst_logged_total counter
+firebreak_dpdk_burst_logged_total{engine="cpu-live"} 2
+# HELP firebreak_dpdk_burst_marked_total Enforced decisions with the mark flag set.
+# TYPE firebreak_dpdk_burst_marked_total counter
+firebreak_dpdk_burst_marked_total{engine="cpu-live"} 1
