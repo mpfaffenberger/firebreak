@@ -256,7 +256,7 @@ fn sort_reload_specs(mut specs: Vec<ReloadSpec>) {
 
 fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(
-        "usage: firebreak pcap --rules RULES.yaml [--json] [--reload INDEX=FILE]... PCAPFILE\n       firebreak flows [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT] [--serve-seconds N] PCAPFILE\n       firebreak nat --nat NAT.yaml [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT] [--serve-seconds N] PCAPFILE\n       firebreak scan --signatures SIG.yaml [--engine cpu] [--batch-size N] [--threads N] [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT] [--serve-seconds N] PCAPFILE\n       firebreak stream-scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT] [--serve-seconds N] PCAPFILE\n       firebreak rulepack list|show|validate [--packs DIR] [--json] [NAME]\n       firebreak bench-suite --suite SUITE.yaml [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE]\n       firebreak bench --rules RULES.yaml [--repeat N] [--warmup N] [--json] PCAPFILE\n       firebreak live-apply --rules RULES.yaml [--engine cpu] [--batch-size N] [--max-inflight N] [--quarantine-after N] [--reload INDEX=FILE]... [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT] [--serve-seconds N] PCAPFILE\n       firebreak ingest --rules RULES.yaml [--engine cpu] [--batch-size N] [--ring-capacity N] [--max-inflight N] [--quarantine-after N] [--pipeline serial|threaded] [--threads N] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT] [--serve-seconds N] PCAPFILE\n       firebreak dpdk-rss [--port N] [--rss-key HEX | --key-seed TEXT | --random-key] [--rss-hash FLAGS] [--rss-caps FLAGS] [--json]\n       firebreak dpdk-reta [--port N] [--rx-queues N] [--reta-size N] [--entries Q,Q,... | --weights W,W,...] [--json]
+        "usage: firebreak pcap --rules RULES.yaml [--json] [--reload INDEX=FILE]... PCAPFILE\n       firebreak flows [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT] [--serve-seconds N] PCAPFILE\n       firebreak nat --nat NAT.yaml [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT] [--serve-seconds N] PCAPFILE\n       firebreak scan --signatures SIG.yaml [--engine cpu] [--batch-size N] [--threads N] [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT] [--serve-seconds N] PCAPFILE\n       firebreak stream-scan --signatures SIG.yaml [--json] [--alerts FILE] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT] [--serve-seconds N] PCAPFILE\n       firebreak rulepack list|show|validate [--packs DIR] [--json] [NAME]\n       firebreak bench-suite --suite SUITE.yaml [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE]\n       firebreak bench --rules RULES.yaml [--repeat N] [--warmup N] [--json] PCAPFILE\n       firebreak live-apply --rules RULES.yaml [--engine cpu] [--batch-size N] [--max-inflight N] [--quarantine-after N] [--reload INDEX=FILE]... [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--otlp-endpoint URL] [--otlp-header NAME=VALUE]... [--serve [HOST:]PORT] [--serve-seconds N] PCAPFILE\n       firebreak ingest --rules RULES.yaml [--engine cpu] [--batch-size N] [--ring-capacity N] [--max-inflight N] [--quarantine-after N] [--pipeline serial|threaded] [--threads N] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT] [--serve-seconds N] PCAPFILE\n       firebreak dpdk-rss [--port N] [--rss-key HEX | --key-seed TEXT | --random-key] [--rss-hash FLAGS] [--rss-caps FLAGS] [--json]\n       firebreak dpdk-reta [--port N] [--rx-queues N] [--reta-size N] [--entries Q,Q,... | --weights W,W,...] [--json]
        firebreak dpdk-plan [--lcores L] [--channels N] [--socket-mem MB] [--prefix P] [--iova-mode pa|va] [--hugepage-dir DIR] [--allow-device BDF]... [--block-device BDF]... [--vdev DEV]... [--no-huge] [--log-level LVL]
                             [--mempool-name NAME] [--mbufs N] [--mbuf-cache N] [--data-room N] [--mbuf-priv N] [--mempool-socket ID] [--port N] [--mtu N] [--promiscuous]
                             [--rx-queues N] [--tx-queues N] [--rx-desc N] [--tx-desc N] [--rx-offloads FLAGS] [--tx-offloads FLAGS] [--rss] [--rss-hash FLAGS] [--rss-key HEX] [--port-socket ID] [--json]
@@ -4102,6 +4102,8 @@ fn run_live_apply(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
     let prometheus_path: Option<str> = .None
     let dashboard_path: Option<str> = .None
     let otlp_path: Option<str> = .None
+    let otlp_endpoint: Option<str> = .None
+    let otlp_headers: Vec<OtlpHeader> = []
     let i: u64 = 1u64
     while i < args.len() {
         let arg: str = args[i]
@@ -4237,6 +4239,40 @@ fn run_live_apply(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
             }
             otlp_path = .Some(otlp_value.clone())
             i += 2u64
+        } else if arg == "--otlp-endpoint" || arg.starts_with("--otlp-endpoint=") {
+            let flag: ServeFlagValue = serve_flag_value(args, i, arg, "--otlp-endpoint")
+            let value: str = match flag.value {
+                .Some(v) => v,
+                .None => fail CliError {
+                    msg: "argument --otlp-endpoint: expected one argument",
+                    code: 2u8,
+                },
+            }
+            let validated: str = validate_otlp_endpoint(value) catch {
+                OtlpError { msg } => fail CliError {
+                    msg: "argument --otlp-endpoint: ${msg}",
+                    code: 2u8,
+                },
+            }
+            otlp_endpoint = .Some(validated)
+            i = flag.next_i
+        } else if arg == "--otlp-header" || arg.starts_with("--otlp-header=") {
+            let flag: ServeFlagValue = serve_flag_value(args, i, arg, "--otlp-header")
+            let value: str = match flag.value {
+                .Some(v) => v,
+                .None => fail CliError {
+                    msg: "argument --otlp-header: expected one argument",
+                    code: 2u8,
+                },
+            }
+            let header: OtlpHeader = parse_otlp_header(value) catch {
+                OtlpError { msg } => fail CliError {
+                    msg: "argument --otlp-header: ${msg}",
+                    code: 2u8,
+                },
+            }
+            otlp_headers.push(header)
+            i = flag.next_i
         } else if arg == "--json" {
             want_json = true
             i += 1u64
@@ -4287,6 +4323,10 @@ fn run_live_apply(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
     }
     if serve_seconds is .Some(_) && !serve_set {
         std.sys.Stdio.eprintln("error: --serve-seconds requires --serve")
+        return 2u8
+    }
+    if otlp_headers.len() > 0u64 && otlp_endpoint is .None {
+        std.sys.Stdio.eprintln("error: --otlp-header requires --otlp-endpoint")
         return 2u8
     }
 
@@ -4355,7 +4395,7 @@ fn run_live_apply(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
         batch_size,
         move reloads,
     )
-    let need_metrics: bool = prometheus_path is .Some(_) || dashboard_path is .Some(_) || otlp_path is .Some(_) || serve_set
+    let need_metrics: bool = prometheus_path is .Some(_) || dashboard_path is .Some(_) || otlp_path is .Some(_) || otlp_endpoint is .Some(_) || serve_set
     let samples: Vec<Metric> = []
     if need_metrics {
         samples = live_path_metrics(path, LIVE_ENGINE, .None)
@@ -4404,6 +4444,25 @@ fn run_live_apply(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
                 },
             }
         }
+    }
+    if otlp_endpoint is .Some(endpoint_url) {
+        let now_ns: i64 = std.time.wall_ns()
+        let body: str = render_otlp_json(samples, now_ns.to_u64())
+        let exported: OtlpExportResult = otlp_export(
+            samples.len(),
+            endpoint_url,
+            body,
+            otlp_headers,
+            OTLP_DEFAULT_TIMEOUT_MS,
+        ) catch {
+            OtlpError { msg } => fail CliError {
+                msg: "cannot export OTLP metrics to ${endpoint_url}: ${msg}",
+                code: 1u8,
+            },
+        }
+        std.sys.Stdio.eprintln(
+            "otlp export: ${exported.samples} samples to ${endpoint_url} (HTTP ${exported.status})",
+        )
     }
     let text: str = if want_json {
         render_live_json(path, pcap_file, rules_file, batch_size, decisions)

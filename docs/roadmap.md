@@ -481,7 +481,14 @@ follow-ups.
       Python-only.
 - [ ] Live-path telemetry exports (`--prometheus`/`--dashboard`/`--otlp-file`),
       `ingest --engine gpu`, executor models and the GPU batch path.
-- [ ] `--otlp-endpoint` exporters, executor models and the GPU batch path.
+- [x] OTLP/HTTP `--otlp-endpoint` exporter and `live-apply --otlp-header`
+      in `blood/otlp.blood` and `blood/main.blood` (`validate_otlp_endpoint`
+      and `urlsplit`-style endpoint parts, `OtlpHttpExporter` POST over
+      `std.sys.Net`, `otlp export: N samples to URL (HTTP STATUS)` stderr
+      line and the Python `OtlpExportError` messages) with Python differential
+      collector-stub tests and in-memory Blood tests; `https://` delivery,
+      executor models and the GPU batch path stay Python-only.
+- [ ] Executor models and the GPU batch path.
 
 ## First three tasks
 

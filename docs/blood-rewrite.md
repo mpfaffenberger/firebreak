@@ -2074,10 +2074,58 @@ Known scope differences for the mq-replay export slice:
 - `--serve` / `--serve-seconds`, `--otlp-endpoint` / `--otlp-header` and
   `--engine gpu` stay follow-ups
 
+## Phase 4ac - OTLP/HTTP `--otlp-endpoint` exporter (done)
+
+Closed the `--otlp-endpoint` / `--otlp-header` exporter item:
+
+- `blood/otlp.blood` ports `firebreak.telemetry.validate_otlp_endpoint`,
+  `firebreak.cli._header_spec` and `firebreak.telemetry.OtlpHttpExporter`:
+  trimmed endpoint validation with the Python `ValueError` wording (`OTLP
+  endpoint must not be empty`, `OTLP endpoint must use http:// or https://,
+  got ...`, `OTLP endpoint must include a host, got ...`), `urlsplit`-style
+  scheme/host/port/target splitting (default ports, query-only targets,
+  fragments dropped, bracketed IPv6 hosts, `Invalid IPv6 URL`), ordered
+  request headers (`Content-Type: application/json` first, duplicate names
+  update in place, custom `Content-Type` dropped), the POST framing urllib
+  sends, and a non-blocking HTTP/1.1 response reader with a per-read
+  deadline, Content-Length, chunked (extensions and trailers) and
+  close-delimited bodies, 2xx success and `OTLP endpoint URL returned HTTP
+  STATUS: detail` / `OTLP export to URL failed: ...` error messages (body
+  detail decoded lossily, trimmed and clipped to 200 characters)
+- `blood/main.blood` adds `--otlp-endpoint URL` and repeatable
+  `--otlp-header NAME=VALUE` (both `--flag value` and `--flag=value` forms)
+  to `live-apply`: parse-time validation exits 2 with `argument
+  --otlp-endpoint: ...` / `argument --otlp-header: ...` (or `expected one
+  argument`), `--otlp-header` without `--otlp-endpoint` exits 2 before rules
+  load, the endpoint export runs after `--otlp-file` and before
+  `--serve`/stdout, logs `otlp export: N samples to URL (HTTP STATUS)` to
+  stderr and fails with `cannot export OTLP metrics to URL: ...` (exit 1,
+  empty stdout)
+- `blood/otlp_tests.blood` covers endpoint validation and part splitting,
+  header specs, request header ordering/dedupe, POST framing, response head
+  parsing, chunked decoding (partial, extensions, trailers, malformed),
+  Content-Length/chunked/close completion and 200-character error-detail
+  truncation
+- `tests/test_blood_otlp.py` runs `python -m firebreak live-apply` and the
+  Blood binary against a local OTLP/HTTP collector stub: 36 checks over the
+  posted path, headers, request line and normalized body, `--otlp-file`
+  body equality, `--json`/Prometheus/dashboard parity, chunked and
+  close-delimited responses, HTTP 4xx/5xx error text (empty, long and
+  non-ASCII bodies), connection refused, 11 invalid endpoints, 7 invalid
+  header specs, missing flag values, `--otlp-header` without
+  `--otlp-endpoint`, missing positional and export ordering before the
+  `--serve` line
+- https endpoints validate like Python, but the Blood exporter reports
+  `OTLP export to URL failed: https endpoints are not supported in the Blood
+  port` (no TLS client in std); invalid or out-of-range ports fail the same
+  way instead of raising an uncaught `ValueError`
+- `blood check`, `blood test` (485 tests), `blood lint` and
+  `blood build firebreak.main` pass
+
 ## Next Blood slices
 
-1. `scan --engine gpu`, `--otlp-endpoint` / `--otlp-header` exporter modes and the GPU stream path
-2. `--otlp-endpoint` exporters and `ingest --engine gpu`
+1. `scan --engine gpu` and the GPU stream path
+2. `ingest --engine gpu`
 3. Executor models and the GPU batch path (`live-apply --engine gpu`, `gpu-parse`, `gpu-classify`, `gpu-bench`, `bench`)
 4. Remaining pump/executor/replay CLIs (`dpdk-burst`, `xdp-adapter`) and `--serve` for `dpdk-mq-replay` / `dpdk-adapter`
 Until parity is reached the Python tests and benchmarks remain the source of truth for the README.

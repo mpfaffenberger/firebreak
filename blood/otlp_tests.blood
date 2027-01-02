@@ -1,0 +1,346 @@
+namespace firebreak
+
+fn otlp_validate_err(endpoint: str) -> str {
+    try {
+        let _r = validate_otlp_endpoint(endpoint)?
+        "<ok>"
+    } catch {
+        OtlpError { msg } => msg.clone(),
+    }
+}
+
+fn otlp_header_err(spec: str) -> str {
+    try {
+        let _h = parse_otlp_header(spec)?
+        "<ok>"
+    } catch {
+        OtlpError { msg } => msg.clone(),
+    }
+}
+
+fn otlp_head_err(head: str) -> str {
+    try {
+        let _h = otlp_parse_head(head)?
+        "<ok>"
+    } catch {
+        OtlpError { msg } => msg.clone(),
+    }
+}
+
+fn otlp_bytes_of(text: str) -> std.bytes.Bytes {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
+    buf.push_str(text)
+    buf
+}
+
+test "otlp endpoint validation matches firebreak.telemetry.validate_otlp_endpoint" {
+    assert validate_otlp_endpoint("http://127.0.0.1:4318/v1/metrics")? == "http://127.0.0.1:4318/v1/metrics"
+    assert validate_otlp_endpoint("  http://127.0.0.1:4318/v1/metrics  ")? == "http://127.0.0.1:4318/v1/metrics"
+    assert validate_otlp_endpoint("HTTP://Host:4318/v1/metrics")? == "HTTP://Host:4318/v1/metrics"
+    assert validate_otlp_endpoint("https://collector.example/v1/metrics")? == "https://collector.example/v1/metrics"
+    assert validate_otlp_endpoint("http://[::1]:4318/v1/metrics")? == "http://[::1]:4318/v1/metrics"
+    assert validate_otlp_endpoint("http://user:pw@Host/x?y=1#f")? == "http://user:pw@Host/x?y=1#f"
+    assert validate_otlp_endpoint("http://host:bad/x")? == "http://host:bad/x"
+
+    assert otlp_validate_err("") == "OTLP endpoint must not be empty"
+    assert otlp_validate_err("   ") == "OTLP endpoint must not be empty"
+    assert otlp_validate_err("collector:4318") == "OTLP endpoint must use http:// or https://, got 'collector:4318'"
+    assert otlp_validate_err("ftp://host/v1/metrics") == "OTLP endpoint must use http:// or https://, got 'ftp://host/v1/metrics'"
+    assert otlp_validate_err("1http://x") == "OTLP endpoint must use http:// or https://, got '1http://x'"
+    assert otlp_validate_err(" mailto:x") == "OTLP endpoint must use http:// or https://, got ' mailto:x'"
+    assert otlp_validate_err("http://") == "OTLP endpoint must include a host, got 'http://'"
+    assert otlp_validate_err("http:///x") == "OTLP endpoint must include a host, got 'http:///x'"
+    assert otlp_validate_err("http:host") == "OTLP endpoint must include a host, got 'http:host'"
+    assert otlp_validate_err("http://@/x") == "OTLP endpoint must include a host, got 'http://@/x'"
+    assert otlp_validate_err("http://:4318/v1/metrics") == "OTLP endpoint must include a host, got 'http://:4318/v1/metrics'"
+    assert otlp_validate_err("http://[::1/x") == "Invalid IPv6 URL"
+}
+
+test "otlp endpoint parts split scheme host port and target like urlopen" {
+    let a = otlp_endpoint_parts("http://127.0.0.1:4318/v1/metrics")?
+    assert a.scheme == "http"
+    assert a.host == "127.0.0.1"
+    assert a.port == .Some(4318u16)
+    assert a.target == "/v1/metrics"
+    assert a.host_header == "127.0.0.1:4318"
+    assert !a.https
+    assert !a.url.contains(" ")
+
+    let b = otlp_endpoint_parts("  HTTP://Host:4318/v1/metrics?x=1#f  ")?
+    assert b.scheme == "http"
+    assert b.host == "host"
+    assert b.port == .Some(4318u16)
+    assert b.target == "/v1/metrics?x=1"
+    assert b.host_header == "Host:4318"
+    assert b.url == "HTTP://Host:4318/v1/metrics?x=1#f"
+
+    let c = otlp_endpoint_parts("http://host")?
+    assert c.port == .Some(80u16)
+    assert c.target == "/"
+    assert c.host_header == "host"
+
+    let d = otlp_endpoint_parts("https://collector.example/v1/metrics")?
+    assert d.https
+    assert d.port == .Some(443u16)
+    assert d.target == "/v1/metrics"
+
+    let e = otlp_endpoint_parts("http://host?x=1")?
+    assert e.target == "/?x=1"
+
+    let f = otlp_endpoint_parts("http://host#f")?
+    assert f.target == "/"
+
+    let g = otlp_endpoint_parts("http://u:p@Host:99/x")?
+    assert g.host == "host"
+    assert g.port == .Some(99u16)
+    assert g.host_header == "Host:99"
+    assert g.target == "/x"
+
+    let h = otlp_endpoint_parts("http://[::1]:4318/x")?
+    assert h.host == "::1"
+    assert h.port == .Some(4318u16)
+    assert h.host_header == "[::1]:4318"
+
+    let i = otlp_endpoint_parts("http://host:/x")?
+    assert i.port == .Some(80u16)
+
+    let j = otlp_endpoint_parts("http://host:bad/x")?
+    assert j.port is .None
+
+    let k = otlp_endpoint_parts("http://host:99999/x")?
+    assert k.port is .None
+}
+
+test "otlp header specs parse like firebreak.cli._header_spec" {
+    let a = parse_otlp_header("Authorization=Bearer t")?
+    assert a.name == "Authorization"
+    assert a.value == "Bearer t"
+
+    let b = parse_otlp_header(" X = Y ")?
+    assert b.name == "X"
+    assert b.value == "Y"
+
+    let c = parse_otlp_header("A=B=C")?
+    assert c.name == "A"
+    assert c.value == "B=C"
+
+    let d = parse_otlp_header("Name=\nvalue")?
+    assert d.name == "Name"
+    assert d.value == "value"
+
+    assert otlp_header_err("nohdr") == "expected NAME=VALUE, got 'nohdr'"
+    assert otlp_header_err("=value") == "expected NAME=VALUE, got '=value'"
+    assert otlp_header_err("Name=") == "expected NAME=VALUE, got 'Name='"
+    assert otlp_header_err("Name=   ") == "expected NAME=VALUE, got 'Name=   '"
+    assert otlp_header_err(" = ") == "expected NAME=VALUE, got ' = '"
+    assert otlp_header_err("Name=va\nlue") == "header name and value must be single-line, got 'Name=va\\nlue'"
+    assert otlp_header_err("Na\nme=value") == "header name and value must be single-line, got 'Na\\nme=value'"
+}
+
+test "otlp request headers keep Content-Type first and dedupe by name" {
+    let extra: Vec<OtlpHeader> = []
+    extra.push(OtlpHeader { name: "Authorization", value: "Bearer t" })
+    extra.push(OtlpHeader { name: "X-A", value: "1" })
+    extra.push(OtlpHeader { name: "content-type", value: "text/plain" })
+    extra.push(OtlpHeader { name: "X-A", value: "2" })
+    let headers = otlp_request_headers(extra)?
+    assert headers.len() == 3u64
+    assert headers[0u64].name == "Content-Type"
+    assert headers[0u64].value == OTLP_CONTENT_TYPE
+    assert headers[1u64].name == "Authorization"
+    assert headers[1u64].value == "Bearer t"
+    assert headers[2u64].name == "X-A"
+    assert headers[2u64].value == "2"
+
+    let bad_name: Vec<OtlpHeader> = []
+    bad_name.push(OtlpHeader { name: "  ", value: "v" })
+    let bad_name_msg: str = try {
+        let _h = otlp_request_headers(bad_name)?
+        "<ok>"
+    } catch {
+        OtlpError { msg } => msg.clone(),
+    }
+    assert bad_name_msg == "header names must be non-empty strings"
+
+    let bad_value: Vec<OtlpHeader> = []
+    bad_value.push(OtlpHeader { name: "X", value: "a\nb" })
+    let bad_value_msg: str = try {
+        let _h = otlp_request_headers(bad_value)?
+        "<ok>"
+    } catch {
+        OtlpError { msg } => msg.clone(),
+    }
+    assert bad_value_msg == "header names and values must be single-line"
+}
+
+test "otlp request framing matches the Python POST" {
+    let parts = otlp_endpoint_parts("http://127.0.0.1:4318/v1/metrics?x=1")?
+    let headers: Vec<OtlpHeader> = []
+    headers.push(OtlpHeader { name: "X-A", value: "1" })
+    let request_headers = otlp_request_headers(headers)?
+    let head = otlp_build_request(parts, request_headers, "{}")
+    let expected = "POST /v1/metrics?x=1 HTTP/1.1\r\nAccept-Encoding: identity\r\nContent-Length: 2\r\nHost: 127.0.0.1:4318\r\nContent-Type: application/json\r\nX-A: 1\r\nConnection: close\r\n\r\n"
+    assert head == expected
+}
+
+test "otlp response head parsing reads status and framing" {
+    let a = otlp_parse_head("HTTP/1.1 200 OK\r\nContent-Length: 3")?
+    assert a.status == 200u16
+    assert !a.chunked
+    assert a.content_length == .Some(3u64)
+
+    let b = otlp_parse_head("HTTP/1.0 503 Service Unavailable")?
+    assert b.status == 503u16
+    assert !b.chunked
+    assert b.content_length is .None
+
+    let c = otlp_parse_head("HTTP/1.1 204 No Content\r\nContent-Length: 0")?
+    assert c.status == 204u16
+
+    let d = otlp_parse_head("HTTP/1.1 200 OK\nTransfer-Encoding: chunked")?
+    assert d.chunked
+    assert d.content_length is .None
+
+    let e = otlp_parse_head("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\nContent-Length: 9")?
+    assert e.chunked
+    assert e.content_length == .Some(9u64)
+
+    let f = otlp_parse_head("HTTP/1.1 200\r\ncontent-length:   12  ")?
+    assert f.content_length == .Some(12u64)
+
+    assert otlp_head_err("garbage") == "malformed HTTP status line"
+    assert otlp_head_err("HTTP/1.1 99 Low") == "malformed HTTP status line"
+    assert otlp_head_err("HTTP/1.1 abc Bad") == "malformed HTTP status line"
+    assert otlp_head_err("HTTP/1.1 200 OK\r\nContent-Length: x") == "malformed Content-Length header"
+}
+
+test "otlp chunked response decoding handles partial and trailer chunks" {
+    let full = otlp_bytes_of("2\r\nok\r\n0\r\n\r\n")
+    let a = otlp_decode_chunked(full, 0u64)
+    assert a.complete
+    assert !a.malformed
+    assert std.text.from_utf8_lossy(std.bytes.Bytes.view_of(a.body)) == "ok"
+
+    let partial = otlp_bytes_of("2\r\nok")
+    let b = otlp_decode_chunked(partial, 0u64)
+    assert !b.complete
+    assert !b.malformed
+
+    let ext = otlp_bytes_of("2;ext=1\r\nok\r\n0\r\n\r\n")
+    let c = otlp_decode_chunked(ext, 0u64)
+    assert c.complete
+    assert std.text.from_utf8_lossy(std.bytes.Bytes.view_of(c.body)) == "ok"
+
+    let trailer = otlp_bytes_of("2\r\nok\r\n0\r\nX-Trailer: y\r\n\r\n")
+    let d = otlp_decode_chunked(trailer, 0u64)
+    assert d.complete
+    assert std.text.from_utf8_lossy(std.bytes.Bytes.view_of(d.body)) == "ok"
+
+    let multi = otlp_bytes_of("1\r\na\r\n2\r\nbc\r\n0\r\n\r\n")
+    let e = otlp_decode_chunked(multi, 0u64)
+    assert e.complete
+    assert std.text.from_utf8_lossy(std.bytes.Bytes.view_of(e.body)) == "abc"
+
+    let bad_size = otlp_bytes_of("zz\r\nok\r\n0\r\n\r\n")
+    let f = otlp_decode_chunked(bad_size, 0u64)
+    assert f.malformed
+
+    let bad_crlf = otlp_bytes_of("2\r\nokX\r\n0\r\n\r\n")
+    let g = otlp_decode_chunked(bad_crlf, 0u64)
+    assert g.malformed
+}
+
+test "otlp response completion covers content-length chunked and close framing" {
+    let prefix = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n"
+    let rx = otlp_bytes_of("${prefix}o")
+    let head = otlp_parse_head("HTTP/1.1 200 OK\r\nContent-Length: 2")?
+    let body_start: u64 = prefix.len()
+    let a = otlp_complete(rx, body_start, head, false)
+    assert !a.done
+    assert !a.malformed
+
+    let rx2 = otlp_bytes_of("${prefix}okEXTRA")
+    let b = otlp_complete(rx2, body_start, head, false)
+    assert b.done
+    assert !b.malformed
+    assert std.text.from_utf8_lossy(std.bytes.Bytes.view_of(b.body)) == "ok"
+
+    let chunk_prefix = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+    let chead = otlp_parse_head("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked")?
+    let crx = otlp_bytes_of("${chunk_prefix}2\r\nok\r\n0\r\n\r\n")
+    let c = otlp_complete(crx, chunk_prefix.len(), chead, false)
+    assert c.done
+    assert !c.malformed
+    assert std.text.from_utf8_lossy(std.bytes.Bytes.view_of(c.body)) == "ok"
+
+    let close_head = otlp_parse_head("HTTP/1.1 200 OK")?
+    let close_prefix = "HTTP/1.1 200 OK\r\n\r\n"
+    let close_rx = otlp_bytes_of("${close_prefix}bye")
+    let d = otlp_complete(close_rx, close_prefix.len(), close_head, false)
+    assert !d.done
+    let e = otlp_complete(close_rx, close_prefix.len(), close_head, true)
+    assert e.done
+    assert std.text.from_utf8_lossy(std.bytes.Bytes.view_of(e.body)) == "bye"
+}
+
+test "otlp non-2xx detail trims the body to 200 characters" {
+    assert otlp_error_detail(otlp_bytes_of("")) == ""
+    assert otlp_error_detail(otlp_bytes_of("  \n\t ")) == ""
+    assert otlp_error_detail(otlp_bytes_of("  overloaded \n")) == ": overloaded"
+
+    let long_text: str = ""
+    for _i in 0..250u64 {
+        long_text.push_byte(97u8)
+    }
+    let clipped = otlp_error_detail(otlp_bytes_of(long_text))
+    assert clipped.len() == 202u64
+    assert clipped.starts_with(": aaa")
+
+    let wide_body = std.bytes.Bytes.with_capacity(600u64)
+    for _i in 0..250u64 {
+        wide_body.push_str("é")
+    }
+    let wide_detail = otlp_error_detail(wide_body)
+    assert wide_detail.len() == 402u64
+
+    let raw_bad = std.bytes.Bytes.with_capacity(8u64)
+    raw_bad.push_byte(255u8)
+    raw_bad.push_byte(254u8)
+    raw_bad.push_str(" bad")
+    let lossy = otlp_error_detail(raw_bad)
+    assert lossy.starts_with(": ")
+    assert lossy.len() > 2u64
+}
+
+test "otlp prepare rejects invalid endpoints ports and https before connecting" {
+    let headers: Vec<OtlpHeader> = []
+    let bad = try {
+        let _r = otlp_prepare("collector:4318", headers)?
+        "<ok>"
+    } catch {
+        OtlpError { msg } => msg.clone(),
+    }
+    assert bad == "OTLP endpoint must use http:// or https://, got 'collector:4318'"
+
+    let https_msg = try {
+        let _r = otlp_prepare("https://collector.example/v1/metrics", headers)?
+        "<ok>"
+    } catch {
+        OtlpError { msg } => msg.clone(),
+    }
+    assert https_msg == "OTLP export to https://collector.example/v1/metrics failed: https endpoints are not supported in the Blood port"
+
+    let port_msg = try {
+        let _r = otlp_prepare("http://host:bad/x", headers)?
+        "<ok>"
+    } catch {
+        OtlpError { msg } => msg.clone(),
+    }
+    assert port_msg == "OTLP export to http://host:bad/x failed: invalid port in endpoint"
+
+    let ok = otlp_prepare("  http://127.0.0.1:4318/v1/metrics  ", headers)?
+    assert ok.endpoint.url == "http://127.0.0.1:4318/v1/metrics"
+    assert ok.endpoint.port == .Some(4318u16)
+    assert ok.headers.len() == 1u64
+    assert ok.headers[0u64].name == "Content-Type"
+}
