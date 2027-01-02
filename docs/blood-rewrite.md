@@ -2450,9 +2450,74 @@ Blood shares the io rings, so the fixture folds the Python kernel ring
 shared producer/consumer/occupied fields already agree). `VerdictShimPath.new`
 slot validation wording stays the already-ported Blood message
 (`slots must be at least 1, got N`).
+## Phase 4ai: GPU literal signature scanner and `scan --engine gpu` (done)
+
+Ported Python's `firebreak.gpusignatures` and the `scan --engine gpu` engine
+choice to `blood/gpusignatures.blood` and `blood/main.blood`. Blood has no CUDA
+bindings yet, so the CUDA `_signature_kernel` is a deterministic host model
+gated by the existing `detect_gpu()` (`nvidia-smi`) probe:
+
+- `compile_literal_signatures` builds the padded `LiteralSignatureTable`
+  (`patterns` flat `count * width` matrix, `lengths`, `nocase` flags; content
+  signatures with `nocase: true` store an ASCII-lowercased pattern row, hex
+  rows are never folded) and rejects regex signatures with Python's exact
+  message (`GPU signature scanning supports only literal 'content'/'hex'
+  signatures; regex signatures are CPU-only: <names>`).
+- The model kernel (`gs_match_offset`) skips unparsed packets, evaluates the
+  same rule-format header predicates (src/dst CIDR, protocol, src/dst port
+  ranges, TCP flags requiring protocol 6, missing ports/flags rejecting) and
+  finds the earliest literal/hex offset (empty or longer-than-payload patterns
+  never match; `nocase` folds input bytes to ASCII lowercase before comparing
+  against the stored row).
+- `GpuSignatureScanner` (`new_gpu_signature_scanner`,
+  `gpu_scanner_scan_packets`, `gpu_scanner_summary`) mirrors Python's batch
+  loop, counters (`packets`, `unparsed`, `packets_with_matches`,
+  `total_matches`, `batches`), per-signature hits and summary rows. Empty
+  pcaps and empty signature sets succeed without a device; the first non-empty
+  batch needs the device probe and otherwise fails with Python's
+  `GpuUnavailableError` message (exit 2). Positive `threads_per_block` /
+  `batch_size` validation uses Python's `ValueError` messages.
+- `gpu_scan_run` in `blood/main.blood` builds the same `ScanRun` (alerts,
+  severity counts, JSON match rows) as `scan_run` with engine
+  `gpu-signatures`; `ScanRun.engine` drives the `--json` engine field and the
+  Prometheus/dashboard/OTLP metric label. `run_scan` accepts `--engine gpu`
+  (previously the "GPU engine is not available" error), forwards `--batch-size`
+  (default 256) and `--threads` (default 256), and probes `detect_gpu()` only
+  when the scan has packets and signatures.
+
+Parity and fixtures:
+
+- `blood/parity/make_gpu_scan_fixtures.py` runs the Python oracle on the RTX
+  3090 (`firebreak.gpusignatures.GpuSignatureScanner` cross-checked against the
+  CPU `SignatureScanner` on every case, plus `python -m firebreak scan
+  --engine gpu`) and writes `blood/fixtures/gpu-scan-signatures.yaml`,
+  `blood/fixtures/gpu-scan-sample.pcap` (16 frames), the exact CLI goldens
+  (`gpu-scan-sample.gpu-scan.expected.{txt,json,prom,html,otlp.json}`,
+  `gpu-scan-sample.gpu-scan.alerts.expected.jsonl`,
+  `fixtures/<pcap>.gpu-scan.expected.{txt,json}` for `scan-sample.pcap`,
+  `sample-us.pcap`, `sample-ns-be.pcap` and `scan-empty.pcap`,
+  `gpu-scan-regex.expected.err`) and the embedded oracle transcript
+  `blood/gpu_scan_parity_tests.blood` (table layout, matches, summary counters,
+  batch sweeps, regex rejection and unavailable messages).
+- `blood/gpusignatures_tests.blood` covers the table layout, validation
+  messages, device-gated batching, empty pcap/signature behavior and
+  `gpu_scan_run` equality with the CPU `scan_run` text rendering.
+- `tests/test_blood_gpu_scan.py` checks the recorded goldens against both the
+  live Python GPU reference and the Blood binary (positive paths skip without
+  a CUDA device), and compares the regex rejection error directly against
+  Python; `tests/test_blood_scan_gpu_options.py` now asserts `--engine gpu`
+  JSON parity instead of the out-of-scope error. `blood check`, `blood test`,
+  `blood lint` and `blood build` pass.
+
+Known scope differences for this slice: the kernel runs as a host model (no
+CUDA execution or timing), and device availability is the `nvidia-smi` probe
+used by `detect_gpu()` rather than Numba's `cuda.is_available()`; `gpu-bench`,
+`stream-scan --engine gpu` and the remaining `--engine gpu` commands stay
+Python-only follow-ups (gpu-parse/gpu-classify are tracked by #260).
+
 ## Next Blood slices
 
-1. `scan --engine gpu` and the GPU stream path
+1. `stream-scan --engine gpu` and the GPU stream path (`scan --engine gpu` landed in Phase 4ai)
 2. `ingest --engine gpu`
 3. Executor models and the GPU batch path (`live-apply --engine gpu`, `gpu-bench`, `bench`)
 4. Remaining pump/executor/replay CLIs (`xdp-adapter` CLI - its ring packet pump, simulated kernel, reloadable verdict program path and adapter source/sink/run loop are ported; the CLI flags, telemetry exports and adapter verdict-program wiring remain)

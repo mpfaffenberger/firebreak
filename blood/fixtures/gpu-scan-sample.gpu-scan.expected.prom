@@ -1,0 +1,32 @@
+# HELP firebreak_ids_packets_total Packets scanned for payload signatures.
+# TYPE firebreak_ids_packets_total counter
+firebreak_ids_packets_total{engine="gpu-signatures"} 17
+# HELP firebreak_ids_unparsed_total Packets the signature scanner could not parse.
+# TYPE firebreak_ids_unparsed_total counter
+firebreak_ids_unparsed_total{engine="gpu-signatures"} 2
+# HELP firebreak_ids_packets_with_matches_total Packets with at least one signature match.
+# TYPE firebreak_ids_packets_with_matches_total counter
+firebreak_ids_packets_with_matches_total{engine="gpu-signatures"} 10
+# HELP firebreak_ids_matches_total Signature matches across all packets.
+# TYPE firebreak_ids_matches_total counter
+firebreak_ids_matches_total{engine="gpu-signatures"} 13
+# HELP firebreak_ids_signature_matches_total Matches reported for each signature.
+# TYPE firebreak_ids_signature_matches_total counter
+firebreak_ids_signature_matches_total{engine="gpu-signatures",signature="http-get",kind="content",severity="high"} 1
+firebreak_ids_signature_matches_total{engine="gpu-signatures",signature="host-header",kind="content",severity="low"} 3
+firebreak_ids_signature_matches_total{engine="gpu-signatures",signature="magic-bytes",kind="hex",severity="high"} 2
+firebreak_ids_signature_matches_total{engine="gpu-signatures",signature="syn-payload",kind="content",severity="medium"} 1
+firebreak_ids_signature_matches_total{engine="gpu-signatures",signature="ab-pair",kind="content",severity="low"} 2
+firebreak_ids_signature_matches_total{engine="gpu-signatures",signature="internal-src",kind="content",severity="critical"} 2
+firebreak_ids_signature_matches_total{engine="gpu-signatures",signature="aba-run",kind="content",severity="info"} 2
+firebreak_ids_signature_matches_total{engine="gpu-signatures",signature="never-long",kind="content",severity="info"} 0
+# HELP firebreak_ids_alerts_total Alert records emitted per severity.
+# TYPE firebreak_ids_alerts_total counter
+firebreak_ids_alerts_total{engine="gpu-signatures",severity="info"} 2
+firebreak_ids_alerts_total{engine="gpu-signatures",severity="low"} 5
+firebreak_ids_alerts_total{engine="gpu-signatures",severity="medium"} 1
+firebreak_ids_alerts_total{engine="gpu-signatures",severity="high"} 3
+firebreak_ids_alerts_total{engine="gpu-signatures",severity="critical"} 2
+# HELP firebreak_build_info Firebreak build information.
+# TYPE firebreak_build_info gauge
+firebreak_build_info{version="0.1.0"} 1

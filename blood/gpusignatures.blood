@@ -1,0 +1,334 @@
+namespace firebreak
+
+/// Raised when a signature set cannot run on the GPU literal scanner or when
+/// no CUDA device is available (Python's `GpuSignatureError` and
+/// `GpuUnavailableError` share one message/exit-code channel in the CLI).
+pub struct GpuSignatureError {
+    pub msg: str,
+}
+
+pub const GS_ENGINE: str = "gpu-signatures"
+pub const GS_UNAVAILABLE_MSG: str = "no CUDA device or Numba CUDA toolchain available; see docs/gpu-environment.md"
+pub const GS_DEFAULT_THREADS: u64 = 256u64
+pub const GS_DEFAULT_BATCH_SIZE: u64 = 256u64
+
+/// Device-ready literal pattern table for the GPU signature scanner.
+///
+/// `patterns` is a zero-padded flat `signature_count * width` byte matrix and
+/// `lengths` holds each literal length. `nocase` marks content signatures with
+/// `nocase: true`: their pattern row is stored ASCII-lowercased, mirroring
+/// `firebreak.gpusignatures.compile_literal_signatures` (hex patterns are
+/// never folded). Header predicates stay on each `Signature` in rule-format
+/// semantics.
+pub struct LiteralSignatureTable {
+    pub signatures: Vec<Signature>,
+    pub patterns: Vec<u8>,
+    pub width: u64,
+    pub lengths: Vec<u64>,
+    pub nocase: Vec<bool>,
+}
+
+/// One batch-scanner match with its packet position and table signature index.
+@derive(Copy, Eq)
+pub struct GpuSignatureMatch {
+    pub packet_pos: u64,
+    pub signature_index: u64,
+    pub offset: u64,
+    pub length: u64,
+}
+
+/// Host model of Python's `GpuSignatureScanner`: same counters, batch loop and
+/// per-signature hit counts. The kernel itself is modelled on the host (Blood
+/// has no CUDA bindings yet); `gpu_available` carries the device probe.
+pub struct GpuSignatureScanner {
+    pub signatures: Vec<Signature>,
+    pub table: LiteralSignatureTable,
+    pub threads_per_block: u64,
+    pub batch_size: u64,
+    pub packets: u64,
+    pub unparsed: u64,
+    pub packets_with_matches: u64,
+    pub total_matches: u64,
+    pub batches: u64,
+    pub signature_hits: Vec<u64>,
+}
+
+priv fn gs_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        return b + 32u8
+    }
+    b
+}
+
+/// Compile literal signatures into the padded GPU pattern table, rejecting
+/// regex signatures the way `compile_literal_signatures` does.
+pub fn compile_literal_signatures(set: SignatureSet) -> LiteralSignatureTable fails { GpuSignatureError } {
+    let regex_names: Vec<str> = []
+    for i in 0..set.signatures.len() {
+        if set.signatures[i].kind == .Regex {
+            regex_names.push(set.signatures[i].name.clone())
+        }
+    }
+    if regex_names.len() > 0u64 {
+        let msg: str = "GPU signature scanning supports only literal 'content'/'hex' signatures; regex signatures are CPU-only: "
+        for i in 0..regex_names.len() {
+            if i > 0u64 {
+                msg.push(", ")
+            }
+            msg.push(regex_names[i])
+        }
+        fail GpuSignatureError { msg: msg }
+    }
+    let sigs: Vec<Signature> = set.signatures.clone()
+    let count: u64 = sigs.len()
+    let width: u64 = 1u64
+    for i in 0..count {
+        if sigs[i].literal.len() > width {
+            width = sigs[i].literal.len()
+        }
+    }
+    let patterns: Vec<u8> = []
+    for _ in 0..(count * width) {
+        patterns.push(0u8)
+    }
+    let lengths: Vec<u64> = []
+    let nocase: Vec<bool> = []
+    for i in 0..count {
+        let data: [u8] = sigs[i].literal.view_of()
+        let folded: bool = sigs[i].kind == .Content && sigs[i].nocase
+        lengths.push(data.len())
+        nocase.push(folded)
+        for j in 0..data.len() {
+            let b: u8 = if folded { gs_ascii_lower(data[j]) } else { data[j] }
+            patterns[i * width + j] = b
+        }
+    }
+    LiteralSignatureTable {
+        signatures: sigs,
+        patterns: patterns,
+        width: width,
+        lengths: lengths,
+        nocase: nocase,
+    }
+}
+
+/// Read one byte of the padded pattern matrix (zero outside the literal).
+pub fn gs_table_pattern(table: LiteralSignatureTable, index: u64, j: u64) -> u8 {
+    table.patterns[index * table.width + j]
+}
+
+/// Header predicate check with the CUDA kernel's compiled-table semantics:
+/// missing ports/flags fail any port/flag predicate and TCP flags require
+/// protocol 6. Matches `header_matches` on parsed packets.
+priv fn gs_predicate_matches(pred: HeaderPredicate, pkt: SignaturePacket) -> bool {
+    if !pkt.parsed {
+        return false
+    }
+    if pred.src is .Some(c) {
+        if !cidr_matches(c, pkt.src_ip) {
+            return false
+        }
+    }
+    if pred.dst is .Some(c) {
+        if !cidr_matches(c, pkt.dst_ip) {
+            return false
+        }
+    }
+    if pred.protocol is .Some(want) {
+        if pkt.protocol is .Some(actual) {
+            if actual != want {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    if pred.src_port is .Some(r) {
+        if !port_range_matches(r, pkt.src_port) {
+            return false
+        }
+    }
+    if pred.dst_port is .Some(r) {
+        if !port_range_matches(r, pkt.dst_port) {
+            return false
+        }
+    }
+    if pred.tcp_flags is .Some(mask) {
+        if pkt.protocol is .Some(proto) {
+            if proto != 6u8 {
+                return false
+            }
+        } else {
+            return false
+        }
+        if pkt.tcp_flags is .Some(flags) {
+            if (flags & mask) != mask {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// Earliest literal offset of one table signature in one packet payload, or
+/// `.None` for the CUDA kernel's -1 sentinel (unparsed packet, predicate
+/// mismatch, empty or longer-than-payload pattern, no occurrence).
+///
+/// Nocase rows compare ASCII-lowercased input bytes against the stored
+/// lowercased pattern row, exactly like `_signature_kernel`.
+priv fn gs_match_offset(table: LiteralSignatureTable, sig_index: u64, pkt: SignaturePacket) -> Option<u64> {
+    if !pkt.parsed {
+        return .None
+    }
+    if !gs_predicate_matches(table.signatures[sig_index].predicate, pkt) {
+        return .None
+    }
+    let pat_len: u64 = table.lengths[sig_index]
+    let payload: [u8] = pkt.payload.view_of()
+    let pay_len: u64 = payload.len()
+    if pat_len == 0u64 || pay_len < pat_len {
+        return .None
+    }
+    let use_nocase: bool = table.nocase[sig_index]
+    let row: u64 = sig_index * table.width
+    let limit: u64 = pay_len - pat_len
+    for off in 0..(limit + 1u64) {
+        let ok: bool = true
+        let j: u64 = 0u64
+        while j < pat_len && ok {
+            let raw: u8 = payload[off + j]
+            let folded: u8 = if use_nocase { gs_ascii_lower(raw) } else { raw }
+            if folded != table.patterns[row + j] {
+                ok = false
+            } else {
+                j = j + 1u64
+            }
+        }
+        if ok {
+            return .Some(off)
+        }
+    }
+    .None
+}
+
+/// Mirror `GpuSignatureScanner.__init__`: positive thread/batch validation and
+/// literal table compilation.
+pub fn new_gpu_signature_scanner(set: SignatureSet, threads_per_block: u64, batch_size: u64) -> GpuSignatureScanner fails { GpuSignatureError } {
+    if threads_per_block < 1u64 {
+        fail GpuSignatureError {
+            msg: "threads_per_block must be at least 1, got ${threads_per_block}",
+        }
+    }
+    if batch_size < 1u64 {
+        fail GpuSignatureError {
+            msg: "batch_size must be at least 1, got ${batch_size}",
+        }
+    }
+    let table: LiteralSignatureTable = compile_literal_signatures(set)?
+    let hits: Vec<u64> = []
+    for _ in 0..set.signatures.len() {
+        hits.push(0u64)
+    }
+    GpuSignatureScanner {
+        signatures: set.signatures.clone(),
+        table: table,
+        threads_per_block: threads_per_block,
+        batch_size: batch_size,
+        packets: 0u64,
+        unparsed: 0u64,
+        packets_with_matches: 0u64,
+        total_matches: 0u64,
+        batches: 0u64,
+        signature_hits: hits,
+    }
+}
+
+/// One GPU batch, mirroring `GpuSignatureScanner._scan_batch`: empty batches
+/// or empty signature sets are counted without touching the device; otherwise
+/// the device probe must succeed and matches are emitted in packet then
+/// signature table order.
+priv fn gs_scan_batch(mut s: GpuSignatureScanner, packets: Vec<Packet>, start: u64, end: u64, gpu_available: bool, mut all: Vec<GpuSignatureMatch>) -> () fails { GpuSignatureError } {
+    let count: u64 = end - start
+    let sig_count: u64 = s.table.signatures.len()
+    if count == 0u64 || sig_count == 0u64 {
+        s.packets += count
+        for p in start..end {
+            if !packets[p].parsed {
+                s.unparsed += 1u64
+            }
+        }
+        return ()
+    }
+    if !gpu_available {
+        fail GpuSignatureError { msg: GS_UNAVAILABLE_MSG.clone() }
+    }
+    s.batches += 1u64
+    s.packets += count
+    for p in start..end {
+        if !packets[p].parsed {
+            s.unparsed += 1u64
+        }
+    }
+    for p in start..end {
+        let probe: SignaturePacket = SignaturePacket.from_packet(packets[p])
+        let packet_matched: bool = false
+        for sig_index in 0..sig_count {
+            if gs_match_offset(s.table, sig_index, probe) is .Some(off) {
+                s.signature_hits[sig_index] += 1u64
+                s.total_matches += 1u64
+                packet_matched = true
+                all.push(GpuSignatureMatch {
+                    packet_pos: p,
+                    signature_index: sig_index,
+                    offset: off,
+                    length: s.table.lengths[sig_index],
+                })
+            }
+        }
+        if packet_matched {
+            s.packets_with_matches += 1u64
+        }
+    }
+}
+
+/// Mirror `GpuSignatureScanner.scan`: walk the packets in batches of
+/// `batch_size`, returning every match in packet then signature table order.
+pub fn gpu_scanner_scan_packets(mut s: GpuSignatureScanner, packets: Vec<Packet>, gpu_available: bool) -> Vec<GpuSignatureMatch> fails { GpuSignatureError } {
+    let all: Vec<GpuSignatureMatch> = []
+    let total: u64 = packets.len()
+    let start: u64 = 0u64
+    while start < total {
+        let end: u64 = if start + s.batch_size < total {
+            start + s.batch_size
+        } else {
+            total
+        }
+        gs_scan_batch(mut s, packets, start, end, gpu_available, mut all)?
+        start = end
+    }
+    all
+}
+
+/// Mirror `GpuSignatureScanner.summary`.
+pub fn gpu_scanner_summary(s: GpuSignatureScanner) -> ScannerSummary {
+    let stats: Vec<SignatureStat> = []
+    for i in 0..s.signatures.len() {
+        stats.push(SignatureStat {
+            name: s.signatures[i].name.clone(),
+            kind: kind_name(s.signatures[i].kind),
+            pattern: s.signatures[i].pattern_text.clone(),
+            severity: s.signatures[i].severity.clone(),
+            description: s.signatures[i].description.clone(),
+            matches: s.signature_hits[i],
+        })
+    }
+    ScannerSummary {
+        packets: s.packets,
+        unparsed: s.unparsed,
+        packets_with_matches: s.packets_with_matches,
+        total_matches: s.total_matches,
+        signatures: stats,
+    }
+}

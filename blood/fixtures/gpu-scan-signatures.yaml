@@ -1,0 +1,43 @@
+version: 1
+signatures:
+  - name: http-get
+    content: "GET /"
+    protocol: tcp
+    dst_port: 80
+    severity: high
+    description: "Cleartext HTTP request"
+  - name: host-header
+    content: "Host:"
+    nocase: true
+    protocol: tcp
+    dst_port: 8000-8080
+    severity: low
+    description: "HTTP Host header on an alternate port"
+  - name: magic-bytes
+    hex: "de ad be ef"
+    severity: high
+    description: "Raw magic marker"
+  - name: syn-payload
+    content: "SYN"
+    protocol: tcp
+    tcp_flags: syn
+    severity: medium
+    description: "SYN payload marker"
+  - name: ab-pair
+    content: "AB"
+    severity: low
+    description: "Two-byte canary"
+  - name: internal-src
+    content: "INTERNAL"
+    src: 10.0.0.0/8
+    dst: 10.1.0.0/16
+    severity: critical
+    description: "Internal-only marker"
+  - name: aba-run
+    content: "ABA"
+    severity: info
+    description: "Overlapping run marker"
+  - name: never-long
+    content: "never-appears-needle"
+    severity: info
+    description: "Unused long literal for table padding"
