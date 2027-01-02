@@ -1,0 +1,651 @@
+namespace firebreak
+
+/// Statuses reported by `firebreak doctor` (`firebreak.setupcheck`).
+pub const DOCTOR_OK: str = "ok"
+pub const DOCTOR_WARN: str = "warn"
+pub const DOCTOR_FAIL: str = "fail"
+
+/// Minimum Blood toolchain version the package targets (`package.lock`).
+pub const DOCTOR_MIN_BLOOD: str = "0.0.28"
+
+/// Setup hints attached to failing or warning checks.
+pub const DOCTOR_TOOLCHAIN_HINT: str = "install Blood 0.0.28 from https://github.com/anomalyco/blood (or set BLOOD_BIN); see docs/blood-rewrite.md"
+pub const DOCTOR_INSTALL_HINT: str = "optional: blood build firebreak.main -o firebreak.exe for a standalone binary"
+pub const DOCTOR_PACKAGE_HINT: str = "verify blood/package.lock and reinstall Blood 0.0.28"
+pub const DOCTOR_GPU_SETUP_HINT: str = "confirm nvidia-smi sees the GPU; see docs/setup.md and docs/blood-rewrite.md"
+
+/// Minimal documents used by the bundled package self-tests.
+pub const DOCTOR_YAML_SAMPLE: str = "version: 1\n"
+pub const DOCTOR_REGEX_SAMPLE: str = "^firebreak-[0-9]+$"
+pub const DOCTOR_REGEX_INPUT: str = "firebreak-42"
+pub const DOCTOR_REGEX_MISS: str = "firebreak-xy"
+
+/// Outcome of one environment check (`firebreak.setupcheck.CheckResult`).
+pub struct DoctorCheck {
+    pub name: str
+    pub status: str
+    pub detail: str
+    pub required: bool
+    pub hint: Option<str>
+}
+
+/// Result of probing for a CUDA device (`firebreak.setupcheck.GpuProbe`).
+/// The check function consumes this instead of calling nvidia-smi itself so
+/// the report model stays testable without a process capability.
+pub struct DoctorGpuProbe {
+    pub available: bool
+    pub device: Option<str>
+    pub compute_capability: Option<str>
+    pub error: Option<str>
+}
+
+/// Ordered check results plus the overall verdict (`DoctorReport`).
+pub struct DoctorReport {
+    pub checks: Vec<DoctorCheck>
+    pub gpu_required: bool
+}
+
+/// Failure of a bundled-package self-test.
+pub struct DoctorSelfTestError {
+    pub msg: str
+}
+
+/// True when no check failed (`DoctorReport.ok`).
+pub fn doctor_report_ok(report: DoctorReport) -> bool {
+    for i in 0..report.checks.len() {
+        if report.checks[i].status == DOCTOR_FAIL {
+            return false
+        }
+    }
+    true
+}
+
+/// Number of checks with the given status.
+pub fn doctor_count_status(report: DoctorReport, status: str) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..report.checks.len() {
+        if report.checks[i].status == status {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// CLI exit code for a report (0 pass, 1 failure).
+pub fn doctor_exit_code(report: DoctorReport) -> u8 {
+    if doctor_report_ok(report) {
+        0u8
+    } else {
+        1u8
+    }
+}
+
+/// Port of `setupcheck._module_check`: a present module reports its version
+/// (plus the `extra` label), a missing one fails when required and warns
+/// otherwise.
+pub fn module_check(
+    module_name: str,
+    dist_name: str,
+    version: Option<str>,
+    required: bool,
+    hint: Option<str>,
+    extra: Option<str>,
+) -> DoctorCheck {
+    if version is .Some(found) {
+        let detail: str = found.clone()
+        if extra is .Some(extra_name) {
+            let with_extra: str = ""
+            with_extra.push(found)
+            with_extra.push(" (")
+            with_extra.push(extra_name)
+            with_extra.push(" extra)")
+            detail = with_extra
+        }
+        return DoctorCheck {
+            name: module_name.clone(),
+            status: DOCTOR_OK,
+            detail: detail.clone(),
+            required: required,
+            hint: .None,
+        }
+    }
+    let label: str = ""
+    label.push(dist_name)
+    label.push(" not installed")
+    if extra is .Some(extra_name) {
+        label.push(" (")
+        label.push(extra_name)
+        label.push(" extra)")
+    }
+    if required {
+        return DoctorCheck {
+            name: module_name.clone(),
+            status: DOCTOR_FAIL,
+            detail: label.clone(),
+            required: true,
+            hint: clone_opt_str(hint),
+        }
+    }
+    DoctorCheck {
+        name: module_name.clone(),
+        status: DOCTOR_WARN,
+        detail: label.clone(),
+        required: false,
+        hint: clone_opt_str(hint),
+    }
+}
+
+/// Port of `setupcheck._gpu_check`. `hint` is attached to the warning and
+/// failure outcomes so the caller picks the host-appropriate setup hint.
+pub fn gpu_check(probe: DoctorGpuProbe, gpu_required: bool, hint: str) -> DoctorCheck {
+    if probe.available {
+        let detail: str = "CUDA device"
+        if probe.device is .Some(device) {
+            if device.len() > 0u64 {
+                detail = device.clone()
+            }
+        }
+        if probe.compute_capability is .Some(capability) {
+            if capability.len() > 0u64 {
+                detail.push(" (compute capability ")
+                detail.push(capability)
+                detail.push(")")
+            }
+        }
+        return DoctorCheck {
+            name: "gpu",
+            status: DOCTOR_OK,
+            detail: detail.clone(),
+            required: gpu_required,
+            hint: .None,
+        }
+    }
+    let detail: str = "CUDA GPU unavailable"
+    if probe.error is .Some(message) {
+        if message.len() > 0u64 {
+            detail = message.clone()
+        }
+    }
+    if gpu_required {
+        return DoctorCheck {
+            name: "gpu",
+            status: DOCTOR_FAIL,
+            detail: detail.clone(),
+            required: true,
+            hint: .Some(hint.clone()),
+        }
+    }
+    let warn_detail: str = detail.clone()
+    warn_detail.push("; CPU results only")
+    DoctorCheck {
+        name: "gpu",
+        status: DOCTOR_WARN,
+        detail: warn_detail,
+        required: false,
+        hint: .Some(hint.clone()),
+    }
+}
+
+fn doctor_status_tag(status: str) -> str {
+    if status == DOCTOR_OK {
+        "[ok]"
+    } else if status == DOCTOR_WARN {
+        "[warn]"
+    } else if status == DOCTOR_FAIL {
+        "[fail]"
+    } else {
+        "[?]"
+    }
+}
+
+fn doctor_pad_right(text: str, width: u64) -> str {
+    let out: str = text.clone()
+    while out.len() < width {
+        out.push(" ")
+    }
+    out
+}
+
+fn doctor_push_spaces(mut out: str, count: u64) {
+    let i: u64 = 0u64
+    while i < count {
+        out.push(" ")
+        i += 1u64
+    }
+}
+
+fn doctor_prefixed(prefix: str, body: str) -> str {
+    let out: str = prefix.clone()
+    out.push(body)
+    out
+}
+
+/// Port of `setupcheck.render_report`: one line per check (with an indented
+/// `hint:` line when set), followed by the `Environment ...` verdict line.
+pub fn render_doctor_report(report: DoctorReport) -> str {
+    let n: u64 = report.checks.len()
+    let width: u64 = 0u64
+    for i in 0..n {
+        let name_len: u64 = report.checks[i].name.len()
+        if name_len > width {
+            width = name_len
+        }
+    }
+    let out: str = ""
+    for i in 0..n {
+        if i > 0u64 {
+            out.push("\n")
+        }
+        out.push(doctor_pad_right(doctor_status_tag(report.checks[i].status), 6u64))
+        out.push(" ")
+        out.push(doctor_pad_right(report.checks[i].name, width))
+        out.push("  ")
+        out.push(report.checks[i].detail)
+        if report.checks[i].hint is .Some(hint_text) {
+            if hint_text.len() > 0u64 {
+                out.push("\n")
+                doctor_push_spaces(mut out, 6u64 + 1u64 + width + 2u64)
+                out.push("hint: ")
+                out.push(hint_text)
+            }
+        }
+    }
+    if n > 0u64 {
+        out.push("\n")
+    }
+    let verdict: str = if doctor_report_ok(report) {
+        "ok"
+    } else {
+        "failed"
+    }
+    out.push("Environment ")
+    out.push(verdict)
+    out.push(": ")
+    out.push_u64(doctor_count_status(report, DOCTOR_OK))
+    out.push(" ok, ")
+    out.push_u64(doctor_count_status(report, DOCTOR_WARN))
+    out.push(" warning(s), ")
+    out.push_u64(doctor_count_status(report, DOCTOR_FAIL))
+    out.push(" failure(s)")
+    out
+}
+
+/// Port of the `doctor --json` document (`json.dumps(report.to_dict(),
+/// indent=2)` plus the trailing newline) with the Python key order.
+pub fn doctor_report_json(report: DoctorReport) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"version\": ")
+    push_json_string(mut out, FIREBREAK_VERSION.clone())
+    out.push_str(",\n  \"ok\": ")
+    if doctor_report_ok(report) {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+    out.push_str(",\n  \"gpu_required\": ")
+    if report.gpu_required {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+    out.push_str(",\n  \"summary\": {\n    \"ok\": ")
+    out.push_u64(doctor_count_status(report, DOCTOR_OK))
+    out.push_str(",\n    \"warnings\": ")
+    out.push_u64(doctor_count_status(report, DOCTOR_WARN))
+    out.push_str(",\n    \"failures\": ")
+    out.push_u64(doctor_count_status(report, DOCTOR_FAIL))
+    out.push_str("\n  },\n  \"checks\": [")
+    let n: u64 = report.checks.len()
+    if n == 0u64 {
+        out.push_str("]")
+    } else {
+        out.push_str("\n")
+        for i in 0..n {
+            out.push_str("    {\n      \"name\": ")
+            push_json_string(mut out, report.checks[i].name)
+            out.push_str(",\n      \"status\": ")
+            push_json_string(mut out, report.checks[i].status)
+            out.push_str(",\n      \"detail\": ")
+            push_json_string(mut out, report.checks[i].detail)
+            out.push_str(",\n      \"required\": ")
+            if report.checks[i].required {
+                out.push_str("true")
+            } else {
+                out.push_str("false")
+            }
+            out.push_str(",\n      \"hint\": ")
+            if report.checks[i].hint is .Some(hint_text) {
+                push_json_string(mut out, hint_text)
+            } else {
+                out.push_str("null")
+            }
+            out.push_str("\n    }")
+            if i + 1u64 < n {
+                out.push_byte(44u8)
+            }
+            out.push_byte(10u8)
+        }
+        out.push_str("  ]")
+    }
+    out.push_str("\n}\n")
+    std.text.from_utf8_lossy(std.bytes.Bytes.view_of(out))
+}
+
+/// Split a version into numeric `major.minor.patch` parts; `.None` when any
+/// part up to `index` is missing or not all digits.
+fn doctor_version_part(text: str, index: u64) -> Option<u64> {
+    let parts: Vec<str> = std.text.split(text, ".")
+    if index >= parts.len() {
+        return .None
+    }
+    let part: str = parts[index].trim()
+    if part.len() == 0u64 {
+        return .None
+    }
+    for i in 0..part.len() {
+        if !std.text.is_ascii_digit(part.byte(i)) {
+            return .None
+        }
+    }
+    let value: u64 = std.text.parse_u64(part) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(value)
+}
+
+/// True when `version` is exactly three numeric components.
+pub fn doctor_is_semver(version: str) -> bool {
+    let parts: Vec<str> = std.text.split(version, ".")
+    if parts.len() != 3u64 {
+        return false
+    }
+    for idx in 0..3u64 {
+        if doctor_version_part(version, idx) is .None {
+            return false
+        }
+    }
+    true
+}
+
+/// Numeric `major.minor.patch` comparison; unparsable input is never at least.
+pub fn doctor_version_at_least(version: str, minimum: str) -> bool {
+    if !doctor_is_semver(version) || !doctor_is_semver(minimum) {
+        return false
+    }
+    for idx in 0..3u64 {
+        let version_part: Option<u64> = doctor_version_part(version, idx)
+        let minimum_part: Option<u64> = doctor_version_part(minimum, idx)
+        let .Some(a) = version_part else {
+            return false
+        }
+        let .Some(b) = minimum_part else {
+            return false
+        }
+        if a > b {
+            return true
+        }
+        if a < b {
+            return false
+        }
+    }
+    true
+}
+
+fn doctor_split_tokens(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n: u64 = line.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = line.byte(i)
+        if c == 32u8 || c == 9u8 {
+            if i > start {
+                out.push(line[start..i].clone())
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if n > start {
+        out.push(line[start..n].clone())
+    }
+    out
+}
+
+/// Parse the version out of `blood --version` (e.g. `blood 0.0.28 (#905363dd,
+/// store vintage #b6a0044a)`). `.None` for anything else.
+pub fn doctor_parse_toolchain_version(text: str) -> Option<str> {
+    let lines: Vec<str> = std.text.split(text, "\n")
+    for i in 0..lines.len() {
+        let line: str = lines[i].trim()
+        if line.len() > 0u64 {
+            let tokens: Vec<str> = doctor_split_tokens(line)
+            if tokens.len() < 2u64 {
+                return .None
+            }
+            if tokens[0u64] != "blood" || !doctor_is_semver(tokens[1u64]) {
+                return .None
+            }
+            return .Some(tokens[1u64].clone())
+        }
+    }
+    .None
+}
+
+/// OS label for the `host` check (`platform.system()` counterpart).
+pub fn doctor_os_label() -> str {
+    let os: u8 = std.os.target_os()
+    if os == 0u8 {
+        "Linux"
+    } else if os == 1u8 {
+        "macOS"
+    } else if os == 2u8 {
+        "Windows"
+    } else if os == 3u8 {
+        "wasm"
+    } else {
+        "unknown"
+    }
+}
+
+/// Host CPU arch label for the `host` check (`platform.machine()` counterpart).
+pub fn doctor_host_arch_label() -> str {
+    let label: str = "unknown"
+    if std.os.host_arch_raw() is .Some(arch) {
+        match arch {
+            .X86_64 => label = "x86_64",
+            .Aarch64 => label = "aarch64",
+        }
+    }
+    label
+}
+
+fn doctor_blood_check() -> DoctorCheck needs { std.sys.Process, std.sys.Env } {
+    let program: str = "blood"
+    if std.sys.Env.var_non_empty("BLOOD_BIN") is .Some(configured) {
+        program = configured.clone()
+    }
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, "--version")
+    let version_opt: Option<str> = try {
+        let out = std.sys.Process.run(cmd)?
+        doctor_parse_toolchain_version(out.stdout)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.sys.Nonzero { .. } => .None,
+    }
+    if version_opt is .Some(version) {
+        let detail: str = version.clone()
+        detail.push(" (requires >= ")
+        detail.push(DOCTOR_MIN_BLOOD)
+        detail.push(")")
+        if doctor_version_at_least(version, DOCTOR_MIN_BLOOD) {
+            return DoctorCheck {
+                name: "blood",
+                status: DOCTOR_OK,
+                detail: detail.clone(),
+                required: true,
+                hint: .None,
+            }
+        }
+        return DoctorCheck {
+            name: "blood",
+            status: DOCTOR_FAIL,
+            detail: detail.clone(),
+            required: true,
+            hint: .Some(DOCTOR_TOOLCHAIN_HINT.clone()),
+        }
+    }
+    let missing: str = "blood toolchain not found (requires >= "
+    missing.push(DOCTOR_MIN_BLOOD)
+    missing.push(")")
+    DoctorCheck {
+        name: "blood",
+        status: DOCTOR_FAIL,
+        detail: missing,
+        required: true,
+        hint: .Some(DOCTOR_TOOLCHAIN_HINT.clone()),
+    }
+}
+
+fn doctor_firebreak_check() -> DoctorCheck {
+    let detail: str = FIREBREAK_VERSION.clone()
+    detail.push(" from source tree (blood package)")
+    DoctorCheck {
+        name: "firebreak",
+        status: DOCTOR_OK,
+        detail: detail,
+        required: true,
+        hint: .Some(DOCTOR_INSTALL_HINT.clone()),
+    }
+}
+
+fn doctor_host_check() -> DoctorCheck {
+    let detail: str = doctor_os_label()
+    detail.push(" (")
+    detail.push(doctor_host_arch_label())
+    detail.push(")")
+    DoctorCheck {
+        name: "host",
+        status: DOCTOR_OK,
+        detail: detail,
+        required: false,
+        hint: .None,
+    }
+}
+
+/// Self-test of the bundled YAML package: parse a minimal manifest and read
+/// back its integer `version` field.
+fn doctor_yaml_self_test() fails { DoctorSelfTestError } {
+    let doc: yaml.Doc = yaml.parse(DOCTOR_YAML_SAMPLE.clone()) catch {
+        yaml.Error { msg, .. } => fail DoctorSelfTestError { msg: msg.clone() },
+    }
+    let root_opt: Option<yaml.NodeId> = doc.root_id()
+    let .Some(root) = root_opt else {
+        fail DoctorSelfTestError { msg: "document has no root node" }
+    }
+    let version_opt: Option<yaml.NodeId> = doc.get(root, "version")
+    let .Some(version_id) = version_opt else {
+        fail DoctorSelfTestError { msg: "missing 'version' key" }
+    }
+    let parsed_ok: bool = false
+    if doc.as_u64(version_id) is .Some(value) {
+        parsed_ok = value == 1u64
+    }
+    if !parsed_ok {
+        fail DoctorSelfTestError { msg: "'version' is not 1" }
+    }
+}
+
+/// Self-test of the bundled regex package: compile a byte-mode pattern and
+/// check one matching and one non-matching input.
+fn doctor_regex_self_test() fails { DoctorSelfTestError } {
+    let matcher: regex.Matcher = regex.Matcher.compile(
+        DOCTOR_REGEX_SAMPLE.clone(),
+        regex.CompileOptions { unicode: false },
+    ) catch {
+        regex.Refused { why, .. } => fail DoctorSelfTestError { msg: why.clone() },
+    }
+    if !matcher.matches(DOCTOR_REGEX_INPUT.clone()) {
+        fail DoctorSelfTestError { msg: "compiled regex did not match its sample input" }
+    }
+    if matcher.matches(DOCTOR_REGEX_MISS.clone()) {
+        fail DoctorSelfTestError { msg: "compiled regex matched a non-matching input" }
+    }
+}
+
+fn doctor_yaml_check() -> DoctorCheck {
+    try {
+        doctor_yaml_self_test()?
+    } catch {
+        DoctorSelfTestError { msg } => return DoctorCheck {
+            name: "yaml",
+            status: DOCTOR_FAIL,
+            detail: doctor_prefixed("bundled YAML package self-test failed: ", msg),
+            required: true,
+            hint: .Some(DOCTOR_PACKAGE_HINT.clone()),
+        },
+    }
+    DoctorCheck {
+        name: "yaml",
+        status: DOCTOR_OK,
+        detail: "bundled YAML package (parse ok)",
+        required: true,
+        hint: .None,
+    }
+}
+
+fn doctor_regex_check() -> DoctorCheck {
+    try {
+        doctor_regex_self_test()?
+    } catch {
+        DoctorSelfTestError { msg } => return DoctorCheck {
+            name: "regex",
+            status: DOCTOR_FAIL,
+            detail: doctor_prefixed("bundled regex package self-test failed: ", msg),
+            required: true,
+            hint: .Some(DOCTOR_PACKAGE_HINT.clone()),
+        },
+    }
+    DoctorCheck {
+        name: "regex",
+        status: DOCTOR_OK,
+        detail: "bundled regex package (compile+match ok)",
+        required: true,
+        hint: .None,
+    }
+}
+
+fn doctor_gpu_check(gpu_required: bool) -> DoctorCheck needs { std.sys.Process } {
+    let probe: DoctorGpuProbe = DoctorGpuProbe {
+        available: false,
+        device: .None,
+        compute_capability: .None,
+        error: .Some("nvidia-smi did not report a CUDA device"),
+    }
+    if detect_gpu() is .Some(info) {
+        probe = DoctorGpuProbe {
+            available: true,
+            device: .Some(info.name.clone()),
+            compute_capability: .Some(info.compute_capability.clone()),
+            error: .None,
+        }
+    }
+    gpu_check(probe, gpu_required, DOCTOR_GPU_SETUP_HINT.clone())
+}
+
+/// Run every Blood-host environment check and return the ordered report.
+pub fn run_doctor_checks(gpu_required: bool) -> DoctorReport needs { std.sys.Process, std.sys.Env } {
+    let checks: Vec<DoctorCheck> = []
+    checks.push(doctor_blood_check())
+    checks.push(doctor_firebreak_check())
+    checks.push(doctor_host_check())
+    checks.push(doctor_yaml_check())
+    checks.push(doctor_regex_check())
+    checks.push(doctor_gpu_check(gpu_required))
+    DoctorReport {
+        checks: checks,
+        gpu_required: gpu_required,
+    }
+}
