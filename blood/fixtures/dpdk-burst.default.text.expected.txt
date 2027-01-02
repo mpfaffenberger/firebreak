@@ -1,0 +1,14 @@
+0 pass accept allow-web
+1 drop drop -
+2 pass mark dns-mark mark
+3 pass log log-icmp log
+4 drop drop - log reason=unparsed-frame
+
+Packets: 5 (3 passed, 2 dropped; 2 logged, 1 marked)
+Batches: 1 (queue limit 4, backpressure events 0)
+Faults: 0 batches, 0 packets dropped (0 batches processed after faults)
+Quarantine: clear (threshold 0, consecutive faults 0, events 0, 0 batches / 0 packets dropped, 0 resets)
+Fail-closed: 0 invalid actions, 1 unparsed frames, 0 missing verdicts, 0 mismatched verdicts
+Policy: generation 1 (reloads 0, rollbacks 0, staged no)
+Ring: capacity 1024, 5 enqueued, 5 dequeued, peak occupancy 5, full events 0, live backpressure retries 0
+DPDK-BURST: port 0: 5 received, 3 transmitted, 2 dropped, 0 tx-full drops, 0 in flight, 0 handles in flight, 1 RX / 1 TX queues, 1 RSS fallbacks

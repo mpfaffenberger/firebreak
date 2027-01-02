@@ -1,0 +1,12 @@
+0 pass accept allow-web
+1 pass accept allow-web
+2 pass mark dns-mark mark
+
+Packets: 3 (3 passed, 0 dropped; 0 logged, 1 marked)
+Batches: 1 (queue limit 4, backpressure events 0)
+Faults: 0 batches, 0 packets dropped (0 batches processed after faults)
+Quarantine: clear (threshold 0, consecutive faults 0, events 0, 0 batches / 0 packets dropped, 0 resets)
+Fail-closed: 0 invalid actions, 0 unparsed frames, 0 missing verdicts, 0 mismatched verdicts
+Policy: generation 1 (reloads 0, rollbacks 0, staged no)
+Ring: capacity 1024, 3 enqueued, 3 dequeued, peak occupancy 3, full events 0, live backpressure retries 0
+DPDK-BURST: port 0: 3 received, 3 transmitted, 0 dropped, 0 tx-full drops, 0 in flight, 0 handles in flight, 1 RX / 1 TX queues, 0 RSS fallbacks

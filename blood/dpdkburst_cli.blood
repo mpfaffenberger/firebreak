@@ -1,0 +1,814 @@
+namespace firebreak
+
+// Port of `firebreak dpdk-burst`: runtime burst data plane, burst source/sink
+// pump and the CLI surface.
+
+pub struct BurstRunFailure {
+    pub msg: str
+    pub status: u8
+}
+
+priv fn burst_error_status(is_runtime: bool) -> u8 {
+    if is_runtime {
+        2u8
+    } else {
+        1u8
+    }
+}
+
+priv fn append_metrics(mut target: Vec<Metric>, move extra: Vec<Metric>) {
+    let count: u64 = extra.len()
+    for _k in 0..count {
+        let next: Option<Metric> = std.Vec.try_remove(mut extra, 0u64)
+        if next is .Some(sample) {
+            target.push(sample)
+        }
+    }
+}
+
+pub fn zero_dpdk_burst_metrics() -> DpdkBurstMetrics {
+    DpdkBurstMetrics {
+        dpdk_burst_port_id: 0u64,
+        dpdk_burst_mbuf_size: 0u64,
+        dpdk_burst_mbuf_segments: 0u64,
+        dpdk_burst_pool_size: 0u64,
+        dpdk_burst_rx_queues: 0u64,
+        dpdk_burst_tx_queues: 0u64,
+        dpdk_burst_rx_desc_size: 0u64,
+        dpdk_burst_tx_desc_size: 0u64,
+        dpdk_burst_reta_size: 0u64,
+        dpdk_burst_rss_steered: 0u64,
+        dpdk_burst_rss_fallbacks: 0u64,
+        dpdk_burst_peer_offered: 0u64,
+        dpdk_burst_peer_delivered: 0u64,
+        dpdk_burst_peer_pending: 0u64,
+        dpdk_burst_peer_tx_consumed: 0u64,
+        dpdk_burst_peer_tx_bytes: 0u64,
+        dpdk_burst_peer_rx_missed: 0u64,
+        dpdk_burst_peer_rx_nombuf: 0u64,
+        dpdk_burst_segmented_frames: 0u64,
+        dpdk_burst_synthetic_metadata: 0u64,
+        dpdk_burst_pool_in_use: 0u64,
+        dpdk_burst_pool_free: 0u64,
+        dpdk_burst_pool_allocated: 0u64,
+        dpdk_burst_pool_freed: 0u64,
+        dpdk_burst_pool_alloc_failures: 0u64,
+        dpdk_burst_rx_bursts: 0u64,
+        dpdk_burst_rx_burst_packets: 0u64,
+        dpdk_burst_rx_pending: 0u64,
+        dpdk_burst_tx_bursts: 0u64,
+        dpdk_burst_tx_burst_requests: 0u64,
+        dpdk_burst_tx_burst_accepted: 0u64,
+        dpdk_burst_tx_short_bursts: 0u64,
+        dpdk_burst_tx_full_events: 0u64,
+        dpdk_burst_tx_drains: 0u64,
+        dpdk_burst_tx_drained: 0u64,
+        dpdk_burst_handles_in_flight: 0u64,
+        dpdk_burst_freed_handles: 0u64,
+        dpdk_burst_stale_handles: 0u64,
+        dpdk_burst_frames_received: 0u64,
+        dpdk_burst_frames_in_flight: 0u64,
+        dpdk_burst_enforced_passed: 0u64,
+        dpdk_burst_transmitted_bytes: 0u64,
+        dpdk_burst_enforced_dropped: 0u64,
+        dpdk_burst_tx_full_drops: 0u64,
+        dpdk_burst_tx_error_drops: 0u64,
+        dpdk_burst_unmatched_decisions: 0u64,
+        dpdk_burst_runtime_errors: 0u64,
+        dpdk_burst_free_errors: 0u64,
+        dpdk_burst_logged: 0u64,
+        dpdk_burst_marked: 0u64,
+    }
+}
+
+pub fn run_dpdk_burst(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net } fails { CliError } {
+    let lcores: str = "0"
+    let channels: u64 = 4u64
+    let memory_mb: u64 = 512u64
+    let prefix: str = "firebreak"
+    let iova_mode: str = "va"
+    let hugepage_dir: Option<str> = .None
+    let allow_devices: Vec<str> = []
+    let block_devices: Vec<str> = []
+    let vdevs: Vec<str> = []
+    let no_huge: bool = false
+    let log_level: Option<str> = .None
+    let mempool_name: str = "firebreak_mbufs"
+    let mbufs: u64 = 4095u64
+    let mbuf_cache: u64 = 256u64
+    let data_room: u64 = 2304u64
+    let mbuf_priv: u64 = 0u64
+    let mempool_socket: i64 = 0i64
+    let port: u64 = 0u64
+    let mtu: u64 = 1500u64
+    let promiscuous: bool = false
+    let rx_queues: u64 = 1u64
+    let tx_queues: u64 = 1u64
+    let rx_desc: u64 = 64u64
+    let tx_desc: u64 = 64u64
+    let rx_offloads: u64 = 0u64
+    let tx_offloads: u64 = 0u64
+    let rss: bool = false
+    let rss_hash: u64 = 0u64
+    let rss_key: [u8; 40] = default_rss_key_bytes()
+    let port_socket: i64 = 0i64
+    let want_json: bool = false
+    let avail_ports: Option<u64> = .None
+    let faults: Vec<DpxFault> = []
+    let _threads: u64 = 256u64
+    let engine: str = "cpu"
+    let rules_path: Option<str> = .None
+    let batch_size: u64 = 256u64
+    let ring_capacity: u64 = 1024u64
+    let max_inflight: u64 = 4u64
+    let quarantine_after: Option<u64> = .None
+    let mbuf_segments: u64 = 1u64
+    let prometheus_path: Option<str> = .None
+    let dashboard_path: Option<str> = .None
+    let otlp_path: Option<str> = .None
+    let serve_set: bool = false
+    let serve_host: str = SERVE_DEFAULT_HOST
+    let serve_port: u16 = 0u16
+    let serve_seconds: Option<u64> = .None
+    let pcap_path: Option<str> = .None
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--no-huge" {
+            no_huge = true
+            i += 1u64
+        } else if arg == "--promiscuous" {
+            promiscuous = true
+            i += 1u64
+        } else if arg == "--rss" {
+            rss = true
+            i += 1u64
+        } else if arg == "--json" {
+            want_json = true
+            i += 1u64
+        } else if arg == "--avail-ports" || arg.starts_with("--avail-ports=") {
+            let vopt: Option<str> = dpinit_cli_value(
+                args, i, arg, "--avail-ports"
+            )
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            avail_ports = .Some(
+                reta_parse_flag_int(value, "--avail-ports", false)?
+            )
+            i = dpinit_cli_next(i, arg, "--avail-ports")
+        } else if arg == "--fault" || arg.starts_with("--fault=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--fault")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            faults.push(parse_dpdk_fault(value)?)
+            i = dpinit_cli_next(i, arg, "--fault")
+        } else if arg == "--lcores" || arg.starts_with("--lcores=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--lcores")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            lcores = vopt ?? ""
+            i = dpinit_cli_next(i, arg, "--lcores")
+        } else if arg == "--channels" || arg.starts_with("--channels=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--channels")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            channels = reta_parse_flag_int(value, "--channels", true)?
+            i = dpinit_cli_next(i, arg, "--channels")
+        } else if arg == "--socket-mem" || arg.starts_with("--socket-mem=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--socket-mem")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            memory_mb = reta_parse_flag_int(value, "--socket-mem", true)?
+            i = dpinit_cli_next(i, arg, "--socket-mem")
+        } else if arg == "--prefix" || arg.starts_with("--prefix=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--prefix")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            prefix = vopt ?? ""
+            i = dpinit_cli_next(i, arg, "--prefix")
+        } else if arg == "--iova-mode" || arg.starts_with("--iova-mode=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--iova-mode")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            if value != "pa" && value != "va" {
+                fail CliError {
+                    msg: "argument --iova-mode: invalid choice: ${py_repr(value)} (choose from 'pa', 'va')",
+                    code: 2u8,
+                }
+            }
+            iova_mode = value
+            i = dpinit_cli_next(i, arg, "--iova-mode")
+        } else if arg == "--hugepage-dir" || arg.starts_with("--hugepage-dir=") {
+            let vopt: Option<str> = dpinit_cli_value(
+                args, i, arg, "--hugepage-dir"
+            )
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            hugepage_dir = .Some(vopt ?? "")
+            i = dpinit_cli_next(i, arg, "--hugepage-dir")
+        } else if arg == "--allow-device" || arg.starts_with("--allow-device=") {
+            let vopt: Option<str> = dpinit_cli_value(
+                args, i, arg, "--allow-device"
+            )
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            allow_devices.push(vopt ?? "")
+            i = dpinit_cli_next(i, arg, "--allow-device")
+        } else if arg == "--block-device" || arg.starts_with("--block-device=") {
+            let vopt: Option<str> = dpinit_cli_value(
+                args, i, arg, "--block-device"
+            )
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            block_devices.push(vopt ?? "")
+            i = dpinit_cli_next(i, arg, "--block-device")
+        } else if arg == "--vdev" || arg.starts_with("--vdev=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--vdev")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            vdevs.push(vopt ?? "")
+            i = dpinit_cli_next(i, arg, "--vdev")
+        } else if arg == "--log-level" || arg.starts_with("--log-level=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--log-level")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            log_level = .Some(vopt ?? "")
+            i = dpinit_cli_next(i, arg, "--log-level")
+        } else if arg == "--mempool-name" || arg.starts_with("--mempool-name=") {
+            let vopt: Option<str> = dpinit_cli_value(
+                args, i, arg, "--mempool-name"
+            )
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            mempool_name = vopt ?? ""
+            i = dpinit_cli_next(i, arg, "--mempool-name")
+        } else if arg == "--mbufs" || arg.starts_with("--mbufs=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--mbufs")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            mbufs = reta_parse_flag_int(value, "--mbufs", true)?
+            i = dpinit_cli_next(i, arg, "--mbufs")
+        } else if arg == "--mbuf-cache" || arg.starts_with("--mbuf-cache=") {
+            let vopt: Option<str> = dpinit_cli_value(
+                args, i, arg, "--mbuf-cache"
+            )
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            mbuf_cache = reta_parse_flag_int(value, "--mbuf-cache", false)?
+            i = dpinit_cli_next(i, arg, "--mbuf-cache")
+        } else if arg == "--data-room" || arg.starts_with("--data-room=") {
+            let vopt: Option<str> = dpinit_cli_value(
+                args, i, arg, "--data-room"
+            )
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            data_room = reta_parse_flag_int(value, "--data-room", true)?
+            i = dpinit_cli_next(i, arg, "--data-room")
+        } else if arg == "--mbuf-priv" || arg.starts_with("--mbuf-priv=") {
+            let vopt: Option<str> = dpinit_cli_value(
+                args, i, arg, "--mbuf-priv"
+            )
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            mbuf_priv = reta_parse_flag_int(value, "--mbuf-priv", false)?
+            i = dpinit_cli_next(i, arg, "--mbuf-priv")
+        } else if arg == "--mempool-socket" || arg.starts_with("--mempool-socket=") {
+            let vopt: Option<str> = dpinit_cli_value(
+                args, i, arg, "--mempool-socket"
+            )
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            mempool_socket = dpinit_parse_signed_flag(
+                value, "--mempool-socket"
+            )?
+            i = dpinit_cli_next(i, arg, "--mempool-socket")
+        } else if arg == "--port" || arg.starts_with("--port=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--port")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            port = reta_parse_flag_int(value, "--port", false)?
+            i = dpinit_cli_next(i, arg, "--port")
+        } else if arg == "--mtu" || arg.starts_with("--mtu=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--mtu")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            mtu = reta_parse_flag_int(value, "--mtu", true)?
+            i = dpinit_cli_next(i, arg, "--mtu")
+        } else if arg == "--rx-queues" || arg.starts_with("--rx-queues=") {
+            let vopt: Option<str> = dpinit_cli_value(
+                args, i, arg, "--rx-queues"
+            )
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            rx_queues = reta_parse_flag_int(value, "--rx-queues", true)?
+            i = dpinit_cli_next(i, arg, "--rx-queues")
+        } else if arg == "--tx-queues" || arg.starts_with("--tx-queues=") {
+            let vopt: Option<str> = dpinit_cli_value(
+                args, i, arg, "--tx-queues"
+            )
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            tx_queues = reta_parse_flag_int(value, "--tx-queues", true)?
+            i = dpinit_cli_next(i, arg, "--tx-queues")
+        } else if arg == "--rx-desc" || arg.starts_with("--rx-desc=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--rx-desc")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            rx_desc = reta_parse_flag_int(value, "--rx-desc", true)?
+            i = dpinit_cli_next(i, arg, "--rx-desc")
+        } else if arg == "--tx-desc" || arg.starts_with("--tx-desc=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--tx-desc")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            tx_desc = reta_parse_flag_int(value, "--tx-desc", true)?
+            i = dpinit_cli_next(i, arg, "--tx-desc")
+        } else if arg == "--rx-offloads" || arg.starts_with("--rx-offloads=") {
+            let vopt: Option<str> = dpinit_cli_value(
+                args, i, arg, "--rx-offloads"
+            )
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            rx_offloads = parse_dpdk_offload_flags(
+                value, DPINIT_FLAG_SET_RX
+            ) catch {
+                DpdkInitError { msg } => fail CliError {
+                    msg: "argument --rx-offloads: ${msg}",
+                    code: 2u8,
+                },
+            }
+            i = dpinit_cli_next(i, arg, "--rx-offloads")
+        } else if arg == "--tx-offloads" || arg.starts_with("--tx-offloads=") {
+            let vopt: Option<str> = dpinit_cli_value(
+                args, i, arg, "--tx-offloads"
+            )
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            tx_offloads = parse_dpdk_offload_flags(
+                value, DPINIT_FLAG_SET_TX
+            ) catch {
+                DpdkInitError { msg } => fail CliError {
+                    msg: "argument --tx-offloads: ${msg}",
+                    code: 2u8,
+                },
+            }
+            i = dpinit_cli_next(i, arg, "--tx-offloads")
+        } else if arg == "--rss-hash" || arg.starts_with("--rss-hash=") {
+            let vopt: Option<str> = dpinit_cli_value(
+                args, i, arg, "--rss-hash"
+            )
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            rss_hash = parse_dpdk_offload_flags(
+                value, DPINIT_FLAG_SET_RSS
+            ) catch {
+                DpdkInitError { msg } => fail CliError {
+                    msg: "argument --rss-hash: ${msg}",
+                    code: 2u8,
+                },
+            }
+            i = dpinit_cli_next(i, arg, "--rss-hash")
+        } else if arg == "--rss-key" || arg.starts_with("--rss-key=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--rss-key")
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            rss_key = parse_rss_key_hex(value)?
+            i = dpinit_cli_next(i, arg, "--rss-key")
+        } else if arg == "--port-socket" || arg.starts_with("--port-socket=") {
+            let vopt: Option<str> = dpinit_cli_value(
+                args, i, arg, "--port-socket"
+            )
+            if vopt is .None {
+                usage()
+                return 2u8
+            }
+            let value: str = vopt ?? ""
+            port_socket = dpinit_parse_signed_flag(value, "--port-socket")?
+            i = dpinit_cli_next(i, arg, "--port-socket")
+        } else if arg == "--threads" || arg.starts_with("--threads=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--threads")
+            if vopt is .None { usage(); return 2u8 }
+            _threads = parse_live_positive(vopt ?? "", "--threads")?
+            i = dpinit_cli_next(i, arg, "--threads")
+        } else if arg == "--engine" || arg.starts_with("--engine=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--engine")
+            if vopt is .None { usage(); return 2u8 }
+            engine = vopt ?? ""
+            if engine != "cpu" && engine != "gpu" {
+                fail CliError {
+                    msg: "argument --engine: invalid choice: '${engine}' (choose from 'cpu', 'gpu')",
+                    code: 2u8,
+                }
+            }
+            i = dpinit_cli_next(i, arg, "--engine")
+        } else if arg == "--rules" || arg.starts_with("--rules=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--rules")
+            if vopt is .None { usage(); return 2u8 }
+            rules_path = .Some(vopt ?? "")
+            i = dpinit_cli_next(i, arg, "--rules")
+        } else if arg == "--batch-size" || arg.starts_with("--batch-size=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--batch-size")
+            if vopt is .None { usage(); return 2u8 }
+            batch_size = parse_live_positive(vopt ?? "", "--batch-size")?
+            i = dpinit_cli_next(i, arg, "--batch-size")
+        } else if arg == "--ring-capacity" || arg.starts_with("--ring-capacity=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--ring-capacity")
+            if vopt is .None { usage(); return 2u8 }
+            ring_capacity = parse_live_positive(vopt ?? "", "--ring-capacity")?
+            i = dpinit_cli_next(i, arg, "--ring-capacity")
+        } else if arg == "--max-inflight" || arg.starts_with("--max-inflight=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--max-inflight")
+            if vopt is .None { usage(); return 2u8 }
+            max_inflight = parse_live_positive(vopt ?? "", "--max-inflight")?
+            i = dpinit_cli_next(i, arg, "--max-inflight")
+        } else if arg == "--quarantine-after" || arg.starts_with("--quarantine-after=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--quarantine-after")
+            if vopt is .None { usage(); return 2u8 }
+            quarantine_after = .Some(parse_live_positive(vopt ?? "", "--quarantine-after")?)
+            i = dpinit_cli_next(i, arg, "--quarantine-after")
+        } else if arg == "--mbuf-segments" || arg.starts_with("--mbuf-segments=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--mbuf-segments")
+            if vopt is .None { usage(); return 2u8 }
+            mbuf_segments = parse_live_positive(vopt ?? "", "--mbuf-segments")?
+            i = dpinit_cli_next(i, arg, "--mbuf-segments")
+        } else if arg == "--prometheus" || arg.starts_with("--prometheus=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--prometheus")
+            if vopt is .None { usage(); return 2u8 }
+            prometheus_path = .Some(vopt ?? "")
+            i = dpinit_cli_next(i, arg, "--prometheus")
+        } else if arg == "--dashboard" || arg.starts_with("--dashboard=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--dashboard")
+            if vopt is .None { usage(); return 2u8 }
+            dashboard_path = .Some(vopt ?? "")
+            i = dpinit_cli_next(i, arg, "--dashboard")
+        } else if arg == "--otlp-file" || arg.starts_with("--otlp-file=") {
+            let vopt: Option<str> = dpinit_cli_value(args, i, arg, "--otlp-file")
+            if vopt is .None { usage(); return 2u8 }
+            otlp_path = .Some(vopt ?? "")
+            i = dpinit_cli_next(i, arg, "--otlp-file")
+        } else if arg == "--serve-seconds" || arg.starts_with("--serve-seconds=") {
+            let flag: ServeFlagValue = serve_flag_value(args, i, arg, "--serve-seconds")
+            let value: str = match flag.value {
+                .Some(v) => v,
+                .None => fail CliError {
+                    msg: "argument --serve-seconds: expected one argument",
+                    code: 2u8,
+                },
+            }
+            serve_seconds = .Some(parse_live_positive(value, "--serve-seconds")?)
+            i = flag.next_i
+        } else if arg == "--serve" || arg.starts_with("--serve=") {
+            let flag: ServeFlagValue = serve_flag_value(args, i, arg, "--serve")
+            let value: str = match flag.value {
+                .Some(v) => v,
+                .None => fail CliError {
+                    msg: "argument --serve: expected one argument",
+                    code: 2u8,
+                },
+            }
+            let endpoint: ServeEndpoint = parse_serve_endpoint(value)?
+            serve_host = endpoint.host
+            serve_port = endpoint.port
+            serve_set = true
+            i = flag.next_i
+        } else if arg.len() > 1u64 && arg.byte(0) == '-' && arg.byte(1) == '-' {
+            usage()
+            return 2u8
+        } else if pcap_path is .None {
+            pcap_path = .Some(arg.clone())
+            i += 1u64
+        } else {
+            usage()
+            return 2u8
+        }
+    }
+    let .Some(rules_file) = rules_path else {
+        usage()
+        return 2u8
+    }
+    let .Some(pcap_file) = pcap_path else {
+        usage()
+        return 2u8
+    }
+    if serve_seconds is .Some(_) && !serve_set {
+        std.sys.Stdio.eprintln("error: --serve-seconds requires --serve")
+        return 2u8
+    }
+    let rules_text: str = std.sys.Fs.read_text(rules_file) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "cannot read rules file ${rules_file}",
+            code: 1u8,
+        },
+        std.Malformed { .. } => fail CliError {
+            msg: "rules file ${rules_file} is not valid UTF-8",
+            code: 1u8,
+        },
+    }
+    let ruleset: RuleSet = parse_rules_text(rules_text, rules_file) catch {
+        RuleError { msg } => fail CliError {
+            msg: msg,
+            code: 2u8,
+        },
+    }
+    if engine == "gpu" {
+        std.sys.Stdio.eprintln("error: GPU engine is not available in the Blood port; use --engine cpu")
+        return 2u8
+    }
+    let eal: DpdkEalConfig = new_dpdk_eal_config(
+        lcores, channels, memory_mb, prefix, iova_mode, hugepage_dir,
+        allow_devices, block_devices, vdevs, no_huge, log_level,
+    ) catch {
+        DpdkInitError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    let pools: Vec<DpdkMempoolConfig> = []
+    let pool: DpdkMempoolConfig = new_dpdk_mempool_config(
+        mempool_name, mbufs, mbuf_cache, data_room, mbuf_priv, mempool_socket
+    ) catch {
+        DpdkInitError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    pools.push(pool)
+    let key_vec: Vec<u8> = Vec.with_capacity<u8>(RSS_KEY_LENGTH)
+    for k in 0..RSS_KEY_LENGTH {
+        key_vec.push(rss_key[k])
+    }
+    let ports: Vec<DpdkPortConfig> = []
+    let toggles: DpdkPortToggles = DpdkPortToggles { promiscuous: promiscuous, rss: rss }
+    let port_cfg: DpdkPortConfig = new_dpdk_port_config(
+        port, mtu, toggles, rx_offloads, tx_offloads, rss_hash,
+        key_vec, rx_queues, tx_queues, rx_desc, tx_desc, mempool_name,
+        port_socket,
+    ) catch {
+        DpdkInitError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    ports.push(port_cfg)
+    let plan: DpdkInitPlan = new_dpdk_init_plan(.Some(eal), .Some(pools), .Some(ports)) catch {
+        DpdkInitError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    let fault_map: Map<str, i64> = Map.new()
+    for f in 0..faults.len() {
+        if fault_map.lookup(faults[f].operation) is .Some(_) {
+            let dup: str = "duplicate fault for ${faults[f].operation}"
+            fail CliError { msg: dup, code: 2u8 }
+        }
+        fault_map.insert(faults[f].operation.clone(), faults[f].code)
+    }
+    let nb_ports: u64 = 0u64
+    if avail_ports is .Some(n) {
+        nb_ports = n
+    } else {
+        let required: u64 = 0u64
+        for p in 0..plan.ports.len() {
+            if plan.ports[p].port_id + 1u64 > required {
+                required = plan.ports[p].port_id + 1u64
+            }
+        }
+        nb_ports = if required < 2u64 { 2u64 } else { required }
+    }
+    let runtime: SimulatedDpdkRuntime = simulated_dpdk_runtime_segments(
+        nb_ports, .None, .None, .None, move fault_map, mbuf_segments
+    )
+    let pcap_data: Vec<u8> = std.sys.Fs.read(pcap_file) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "cannot read pcap file ${pcap_file}",
+            code: 1u8,
+        },
+    }
+    let frames: Vec<RawFrame> = parse_pcap_frames(pcap_data) catch {
+        PcapError { msg } => fail CliError { msg: msg, code: 2u8 },
+    }
+    let session: DpdkInitSession = new_dpdk_init_session()
+    let failure: Option<BurstRunFailure> = .None
+    let pump_value: Option<DpdkBurstLoop> = .None
+    let burst_metrics: DpdkBurstMetrics = zero_dpdk_burst_metrics()
+    let frames_queue: Vec<RawFrame> = frames
+    let exec_msg: Option<str> = try {
+        execute_dpdk_plan(plan, mut runtime, mut session)?
+        .None
+    } catch {
+        DpdkExecError { msg, .. } => .Some(msg.clone()),
+    }
+    if exec_msg is .Some(message) {
+        failure = .Some(BurstRunFailure { msg: message, status: 1u8 })
+    } else {
+        let offering: bool = true
+        while offering && frames_queue.len() > 0u64 {
+            let next_opt: Option<RawFrame> = std.Vec.try_remove(mut frames_queue, 0u64)
+            if next_opt is .Some(frame) {
+                let offer_failure: Option<BurstRunFailure> = try {
+                    runtime.offer_rx_frame(port, move frame)?
+                    .None
+                } catch {
+                    DpdkExecError { msg, is_runtime, .. } => .Some(BurstRunFailure {
+                        msg: msg.clone(),
+                        status: burst_error_status(is_runtime),
+                    }),
+                }
+                if offer_failure is .Some(fail_obj) {
+                    failure = .Some(fail_obj)
+                    offering = false
+                }
+            }
+        }
+        if failure is .None {
+            let setup_failure: Option<BurstRunFailure> = try {
+                let path: LivePath = new_live_path(ruleset, max_inflight, quarantine_after)
+                let pump: DpdkBurstLoop = new_dpdk_burst_loop(
+                    port, rx_queues, tx_queues, move path, ring_capacity, batch_size
+                )?
+                let pump_failure: Option<BurstRunFailure> = try {
+                    pump_dpdk_burst(mut pump, mut runtime)?
+                    .None
+                } catch {
+                    DpdkExecError { msg, .. } => .Some(BurstRunFailure { msg: msg.clone(), status: 1u8 }),
+                    DpdkError { msg } => .Some(BurstRunFailure { msg: msg.clone(), status: 2u8 }),
+                }
+                if pump_failure is .Some(fail_obj) {
+                    .Some(fail_obj)
+                } else {
+                    let metrics_failure: Option<BurstRunFailure> = try {
+                        burst_metrics = dpdk_burst_metrics(mut runtime, pump.source, pump.sink)?
+                        .None
+                    } catch {
+                        DpdkExecError { msg, .. } => .Some(BurstRunFailure { msg: msg.clone(), status: 1u8 }),
+                    }
+                    if metrics_failure is .Some(fail_obj) {
+                        .Some(fail_obj)
+                    } else {
+                        pump_value = .Some(pump)
+                        .None
+                    }
+                }
+            } catch {
+                DpdkError { msg } => .Some(BurstRunFailure { msg: msg.clone(), status: 2u8 }),
+            }
+            if setup_failure is .Some(fail_obj) {
+                failure = .Some(fail_obj)
+            }
+        }
+    }
+    let close_msg: Option<str> = try {
+        let _closed: Vec<str> = dpx_session_close(mut session, mut runtime)?
+        .None
+    } catch {
+        DpdkExecError { msg, .. } => .Some(msg.clone()),
+    }
+    if failure is .None && close_msg is .Some(message) {
+        failure = .Some(BurstRunFailure { msg: message, status: 1u8 })
+    }
+    if failure is .Some(fail_obj) {
+        std.sys.Stdio.eprintln("error: ${fail_obj.msg}")
+        return fail_obj.status
+    }
+    let .Some(pump) = pump_value else {
+        return 1u8
+    }
+    let counters: IngestCounters = dpdk_burst_counters(pump)
+    let engine_name: str = "cpu-live"
+    let need_metrics: bool = prometheus_path is .Some(_) || dashboard_path is .Some(_) || otlp_path is .Some(_) || serve_set
+    let samples: Vec<Metric> = []
+    if need_metrics {
+        append_metrics(mut samples, live_path_metrics(pump.path, engine_name, .None))
+        append_metrics(mut samples, ingest_metrics(counters, engine_name, false))
+        append_metrics(mut samples, dpdk_burst_model_metrics(burst_metrics, engine_name))
+    }
+    if prometheus_path is .Some(path) {
+        if path.len() > 0u64 {
+            let metrics_text: str = render_prometheus(samples)
+            std.sys.write_text(path, metrics_text) catch {
+                std.sys.IoError { .. } => fail CliError {
+                    msg: "cannot write metrics file ${path}",
+                    code: 1u8,
+                },
+            }
+        }
+    }
+    if dashboard_path is .Some(path) {
+        if path.len() > 0u64 {
+            let now_ns: i64 = std.time.wall_ns()
+            let stamp: std.time.Timestamp = std.time.Timestamp { ns: now_ns }
+            let generated_at: str = std.time.format_civil(
+                std.time.utc(stamp),
+                "%Y-%m-%d %H:%M:%S UTC",
+            )
+            let html: str = render_dashboard(samples, "Firebreak live path", .Some(generated_at))
+            std.sys.write_text(path, html) catch {
+                std.sys.IoError { .. } => fail CliError {
+                    msg: "cannot write dashboard file ${path}",
+                    code: 1u8,
+                },
+            }
+        }
+    }
+    if otlp_path is .Some(path) {
+        if path.len() > 0u64 {
+            let now_ns: i64 = std.time.wall_ns()
+            let body: str = render_otlp_json(samples, now_ns.to_u64())
+            body.push("\n")
+            std.sys.write_text(path, body) catch {
+                std.sys.IoError { .. } => fail CliError {
+                    msg: "cannot write OTLP file ${path}",
+                    code: 1u8,
+                },
+            }
+        }
+    }
+    let text: str = if want_json {
+        render_dpdk_burst_json(pump, counters, burst_metrics, pcap_file, rules_file, batch_size)
+    } else {
+        render_dpdk_burst_text(pump, counters, burst_metrics)
+    }
+    if serve_set {
+        let listener: std.os.Fd = serve_begin(serve_host, serve_port)?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Stdio.write_out(text) catch {
+            std.sys.IoError { .. } => fail CliError {
+                msg: "cannot write output",
+                code: 1u8,
+            },
+        }
+        serve_loop(listener, samples, serve_seconds)
+        return 0u8
+    }
+    std.sys.Stdio.write_out(text) catch {
+        std.sys.IoError { .. } => fail CliError {
+            msg: "cannot write output",
+            code: 1u8,
+        },
+    }
+    0u8
+}

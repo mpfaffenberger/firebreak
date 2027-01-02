@@ -299,6 +299,11 @@ pub struct SimulatedDpdkRuntime {
     pub freed_pools: Vec<str>,
     pub ports: Vec<SimulatedPortState>,
     pub events: Vec<str>,
+    pub max_segments: u64,
+    pub burst_ports: Vec<Option<SimBurstState>>,
+    pub burst_handles: Vec<SimBurstHandle>,
+    pub next_burst_handle: u64,
+    pub stale_burst_handles: u64,
 }
 
 priv fn dpx_known_mask(set_id: u64) -> u64 {
@@ -316,6 +321,7 @@ priv fn dpx_new_runtime(
     tx_offload_caps: u64,
     rss_hash_caps: u64,
     move fail_on: Map<str, i64>,
+    max_segments: u64,
 ) -> SimulatedDpdkRuntime {
     let ports: Vec<SimulatedPortState> = Vec.with_capacity<SimulatedPortState>(nb_ports)
     for pid in 0..nb_ports {
@@ -325,6 +331,11 @@ priv fn dpx_new_runtime(
     let pools: Vec<SimMempool> = []
     let freed_pools: Vec<str> = []
     let events: Vec<str> = []
+    let burst_ports: Vec<Option<SimBurstState>> = Vec.with_capacity<Option<SimBurstState>>(nb_ports)
+    for _pid in 0..nb_ports {
+        let empty: Option<SimBurstState> = .None
+        burst_ports.push(empty)
+    }
     SimulatedDpdkRuntime {
         nb_ports: nb_ports,
         rx_offload_caps: rx_offload_caps,
@@ -337,6 +348,11 @@ priv fn dpx_new_runtime(
         freed_pools: freed_pools,
         ports: ports,
         events: events,
+        max_segments: max_segments,
+        burst_ports: burst_ports,
+        burst_handles: [],
+        next_burst_handle: 1u64,
+        stale_burst_handles: 0u64,
     }
 }
 
@@ -348,6 +364,7 @@ pub fn new_simulated_dpdk_runtime(nb_ports: u64) -> SimulatedDpdkRuntime {
         dpx_known_mask(DPINIT_FLAG_SET_TX),
         dpx_known_mask(DPINIT_FLAG_SET_RSS),
         move fail_on,
+        1u64,
     )
 }
 
@@ -370,7 +387,30 @@ pub fn simulated_dpdk_runtime_caps(
     if rss_hash_caps is .Some(caps) {
         rss_caps = caps
     }
-    dpx_new_runtime(nb_ports, rx_caps, tx_caps, rss_caps, move fail_on)
+    dpx_new_runtime(nb_ports, rx_caps, tx_caps, rss_caps, move fail_on, 1u64)
+}
+
+pub fn simulated_dpdk_runtime_segments(
+    nb_ports: u64,
+    rx_offload_caps: Option<u64>,
+    tx_offload_caps: Option<u64>,
+    rss_hash_caps: Option<u64>,
+    move fail_on: Map<str, i64>,
+    max_segments: u64,
+) -> SimulatedDpdkRuntime {
+    let rx_caps: u64 = dpx_known_mask(DPINIT_FLAG_SET_RX)
+    if rx_offload_caps is .Some(caps) {
+        rx_caps = caps
+    }
+    let tx_caps: u64 = dpx_known_mask(DPINIT_FLAG_SET_TX)
+    if tx_offload_caps is .Some(caps) {
+        tx_caps = caps
+    }
+    let rss_caps: u64 = dpx_known_mask(DPINIT_FLAG_SET_RSS)
+    if rss_hash_caps is .Some(caps) {
+        rss_caps = caps
+    }
+    dpx_new_runtime(nb_ports, rx_caps, tx_caps, rss_caps, move fail_on, max_segments)
 }
 
 pub fn simulated_dpdk_runtime_for_plan(plan: DpdkInitPlan) -> SimulatedDpdkRuntime {
@@ -802,6 +842,10 @@ pub fn SimulatedDpdkRuntime.eth_dev_start(
         let detail: str = "all RX/TX queues must be set up before start (got ${rx_n} rx, ${tx_n} tx)"
         fail new_dpdk_runtime_error(operation, -22i64, .Some(detail))
     }
+    let built: Option<SimBurstState> = dpx_build_burst_state(runtime, idx)
+    if move built is .Some(state) {
+        let _old: Option<SimBurstState> = std.Vec.replace(mut runtime.burst_ports, port_id, .Some(state)) ?? .None
+    }
     runtime.ports[idx].started = true
 }
 
@@ -834,6 +878,11 @@ pub fn SimulatedDpdkRuntime.eth_dev_stop(
     }
     runtime.ports[idx].started = false
     runtime.ports[idx].promiscuous = false
+    let popped: Option<SimBurstState> = std.Vec.replace(mut runtime.burst_ports, port_id, .None) ?? .None
+    if popped is .Some(_) {
+        let stale: u64 = dpx_remove_port_burst_handles(mut runtime, port_id)
+        runtime.stale_burst_handles += stale
+    }
 }
 
 pub fn SimulatedDpdkRuntime.eth_dev_close(
@@ -2178,4 +2227,636 @@ pub fn run_dpdk_exec(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { CliEr
         write_stdout("${format_dpdk_exec_lines(plan, session)}\n")?
     }
     0u8
+}
+
+// -- runtime burst path (port of firebreak.dpdkexec SimulatedDpdkRuntime) --
+
+@derive(Copy)
+pub struct SimBurstHandleEntry {
+    pub port_id: u64
+    pub rx_queue: u64
+    pub mbuf: u64
+    pub length: u64
+}
+
+@derive(Copy)
+pub struct SimBurstHandle {
+    pub handle: u64
+    pub entry: SimBurstHandleEntry
+}
+
+pub struct SimBurstPacket {
+    pub handle: u64
+    pub index: u64
+    pub data: Vec<u8>
+    pub ts_sec: u64
+    pub ts_frac: u64
+    pub ts_resolution: u64
+    pub orig_len: u64
+}
+
+pub struct SimBurstState {
+    pub port: DpdkQueuePort
+    pub peer: DpdkQueuePeer
+    pub rx_bursts: u64
+    pub rx_packets: u64
+    pub tx_bursts: u64
+    pub tx_burst_requests: u64
+    pub tx_burst_accepted: u64
+    pub tx_short_bursts: u64
+    pub tx_full_events: u64
+    pub tx_drains: u64
+    pub tx_drained: u64
+    pub freed_handles: u64
+    pub stale_handles: u64
+    pub synthetic_metadata: u64
+    pub next_synthetic_index: u64
+}
+
+@derive(Copy)
+pub struct SimBurstMetrics {
+    pub mbuf_size: u64
+    pub mbuf_segments: u64
+    pub pool_size: u64
+    pub rx_queues: u64
+    pub tx_queues: u64
+    pub rx_desc_size: u64
+    pub tx_desc_size: u64
+    pub reta_size: u64
+    pub rss_steered: u64
+    pub rss_fallbacks: u64
+    pub peer_offered: u64
+    pub peer_delivered: u64
+    pub peer_pending: u64
+    pub peer_tx_consumed: u64
+    pub peer_tx_bytes: u64
+    pub peer_rx_missed: u64
+    pub peer_rx_nombuf: u64
+    pub segmented_frames: u64
+    pub synthetic_metadata: u64
+    pub pool_in_use: u64
+    pub pool_free: u64
+    pub pool_allocated: u64
+    pub pool_freed: u64
+    pub pool_alloc_failures: u64
+    pub rx_bursts: u64
+    pub rx_burst_packets: u64
+    pub rx_pending: u64
+    pub tx_bursts: u64
+    pub tx_burst_requests: u64
+    pub tx_burst_accepted: u64
+    pub tx_short_bursts: u64
+    pub tx_full_events: u64
+    pub tx_drains: u64
+    pub tx_drained: u64
+    pub handles_in_flight: u64
+    pub freed_handles: u64
+    pub stale_handles: u64
+}
+
+priv fn dpx_burst_rx_desc(runtime: SimulatedDpdkRuntime, idx: u64, queue_id: u64) -> Option<u64> {
+    for i in 0..runtime.ports[idx].rx_queues.len() {
+        let queue: SimRxQueue = runtime.ports[idx].rx_queues[i]
+        if queue.queue_id == queue_id {
+            return .Some(queue.nb_desc)
+        }
+    }
+    .None
+}
+
+priv fn dpx_burst_tx_desc(runtime: SimulatedDpdkRuntime, idx: u64, queue_id: u64) -> Option<u64> {
+    for i in 0..runtime.ports[idx].tx_queues.len() {
+        let queue: SimTxQueue = runtime.ports[idx].tx_queues[i]
+        if queue.queue_id == queue_id {
+            return .Some(queue.nb_desc)
+        }
+    }
+    .None
+}
+
+priv fn dpx_build_burst_state(runtime: SimulatedDpdkRuntime, idx: u64) -> Option<SimBurstState> {
+    let rx_n: u64 = runtime.ports[idx].nb_rx_queues
+    let tx_n: u64 = runtime.ports[idx].nb_tx_queues
+    let rx_sizes: Vec<u64> = Vec.with_capacity<u64>(rx_n)
+    for q in 0..rx_n {
+        let size: u64 = dpx_burst_rx_desc(runtime, idx, q)?
+        rx_sizes.push(size)
+    }
+    let tx_sizes: Vec<u64> = Vec.with_capacity<u64>(tx_n)
+    for q in 0..tx_n {
+        let size: u64 = dpx_burst_tx_desc(runtime, idx, q)?
+        tx_sizes.push(size)
+    }
+    let pool_name: str = ""
+    let have_pool: bool = false
+    for q in 0..runtime.ports[idx].rx_queues.len() {
+        let name: str = runtime.ports[idx].rx_queues[q].mempool.clone()
+        if !have_pool {
+            pool_name = name
+            have_pool = true
+        } else if pool_name != name {
+            return .None
+        }
+    }
+    if !have_pool {
+        return .None
+    }
+    let pool_idx: u64 = dpx_pool_index(runtime, pool_name)?
+    let data_room: u64 = runtime.pools[pool_idx].data_room_size
+    if data_room <= 128u64 {
+        return .None
+    }
+    let mbuf_size: u64 = data_room - 128u64
+    let pool_size: u64 = runtime.pools[pool_idx].num_mbufs
+    let port_opt: Option<DpdkQueuePort> = try {
+        .Some(new_dpdk_queue_port_sized(
+            mbuf_size,
+            pool_size,
+            rx_n,
+            move rx_sizes,
+            tx_n,
+            move tx_sizes,
+            runtime.max_segments,
+        )?)
+    } catch {
+        DpdkError { .. } => .None,
+    }
+    let queue_port: DpdkQueuePort = port_opt?
+    let key: Vec<u8> = []
+    if runtime.ports[idx].rss_key is .Some(stored) {
+        for i in 0..stored.len() {
+            key.push(stored[i])
+        }
+    } else {
+        let def: Vec<u8> = dpdk_mq_default_rss_key()
+        for i in 0..def.len() {
+            key.push(def[i])
+        }
+    }
+    let rss_opt: Option<DpdkRss> = try {
+        .Some(dpdk_mq_new_rss_custom(rx_n, move key, .None)?)
+    } catch {
+        DpdkError { .. } => .None,
+    }
+    let rss: DpdkRss = rss_opt?
+    let frames: Vec<RawFrame> = []
+    let peer_opt: Option<DpdkQueuePeer> = try {
+        .Some(new_dpdk_queue_peer(queue_port, move frames, move rss, true)?)
+    } catch {
+        DpdkError { .. } => .None,
+    }
+    let peer: DpdkQueuePeer = peer_opt?
+    .Some(SimBurstState {
+        port: queue_port,
+        peer: peer,
+        rx_bursts: 0u64,
+        rx_packets: 0u64,
+        tx_bursts: 0u64,
+        tx_burst_requests: 0u64,
+        tx_burst_accepted: 0u64,
+        tx_short_bursts: 0u64,
+        tx_full_events: 0u64,
+        tx_drains: 0u64,
+        tx_drained: 0u64,
+        freed_handles: 0u64,
+        stale_handles: 0u64,
+        synthetic_metadata: 0u64,
+        next_synthetic_index: 0u64,
+    })
+}
+
+priv fn dpx_burst_state_present(runtime: SimulatedDpdkRuntime, port_id: u64) -> bool {
+    if port_id >= runtime.burst_ports.len() {
+        return false
+    }
+    runtime.burst_ports[port_id] is .Some(_)
+}
+
+priv fn dpx_take_burst_state(mut runtime: SimulatedDpdkRuntime, port_id: u64) -> Option<SimBurstState> {
+    std.Vec.replace(mut runtime.burst_ports, port_id, .None) ?? .None
+}
+
+priv fn dpx_put_burst_state(mut runtime: SimulatedDpdkRuntime, port_id: u64, move state: SimBurstState) {
+    let _old: Option<SimBurstState> = std.Vec.replace(mut runtime.burst_ports, port_id, .Some(state)) ?? .None
+}
+
+priv fn dpx_require_burst_state(
+    runtime: SimulatedDpdkRuntime,
+    operation: str,
+    port_id: u64,
+) -> u64 fails { DpdkExecError } {
+    let idx: u64 = dpx_require_configured(runtime, operation, port_id)?
+    if !runtime.ports[idx].started {
+        let detail: str = "port ${port_id} is not started"
+        fail new_dpdk_runtime_error(operation, -22i64, .Some(detail))
+    }
+    if !dpx_burst_state_present(runtime, port_id) {
+        let detail: str = "port ${port_id} has no burst state; restart the port"
+        fail new_dpdk_runtime_error(operation, -22i64, .Some(detail))
+    }
+    idx
+}
+
+priv fn dpx_find_burst_handle(runtime: SimulatedDpdkRuntime, handle: u64) -> Option<u64> {
+    for i in 0..runtime.burst_handles.len() {
+        if runtime.burst_handles[i].handle == handle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn dpx_remove_burst_handle_at(mut runtime: SimulatedDpdkRuntime, index: u64) {
+    let _removed: Option<SimBurstHandle> = std.Vec.try_remove(mut runtime.burst_handles, index)
+}
+
+priv fn dpx_remove_port_burst_handles(mut runtime: SimulatedDpdkRuntime, port_id: u64) -> u64 {
+    let kept: Vec<SimBurstHandle> = []
+    let removed: u64 = 0u64
+    for i in 0..runtime.burst_handles.len() {
+        let handle: SimBurstHandle = runtime.burst_handles[i]
+        if handle.entry.port_id == port_id {
+            removed += 1u64
+        } else {
+            kept.push(handle)
+        }
+    }
+    let _old: Vec<SimBurstHandle> = std.mem.replace(mut runtime.burst_handles, move kept)
+    removed
+}
+
+priv fn dpx_count_port_burst_handles(runtime: SimulatedDpdkRuntime, port_id: u64) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..runtime.burst_handles.len() {
+        if runtime.burst_handles[i].entry.port_id == port_id {
+            count += 1u64
+        }
+    }
+    count
+}
+
+pub fn SimulatedDpdkRuntime.offer_rx_frame(
+    mut runtime: SimulatedDpdkRuntime,
+    port_id: u64,
+    move frame: RawFrame,
+) fails { DpdkExecError } {
+    let operation: str = "rte_eth_offer_rx"
+    dpx_require_eal(runtime, operation)?
+    dpx_require_burst_state(runtime, operation, port_id)?
+    let state_opt: Option<SimBurstState> = dpx_take_burst_state(mut runtime, port_id)
+    let .Some(state) = state_opt else {
+        fail new_dpdk_runtime_error(operation, -22i64, .Some("port has no burst state; restart the port"))
+    }
+    let offer_err: Option<str> = try {
+        let _accepted: bool = dpdk_queue_peer_offer(mut state.peer, state.port, move frame)?
+        .None
+    } catch {
+        DpdkError { msg } => .Some(msg.clone()),
+    }
+    dpx_put_burst_state(mut runtime, port_id, move state)
+    if offer_err is .Some(msg) {
+        fail new_dpdk_runtime_error(operation, -22i64, .Some(msg))
+    }
+}
+
+pub fn SimulatedDpdkRuntime.eth_rx_burst(
+    mut runtime: SimulatedDpdkRuntime,
+    port_id: u64,
+    queue_id: u64,
+    nb_pkts: u64,
+) -> Vec<SimBurstPacket> fails { DpdkExecError } {
+    let operation: str = "rte_eth_rx_burst"
+    let label: str = "rte_eth_rx_burst(${port_id}, ${queue_id}, ${nb_pkts})"
+    dpx_enter(mut runtime, operation, label)?
+    let idx: u64 = dpx_require_burst_state(runtime, operation, port_id)?
+    let nb_rx: u64 = runtime.ports[idx].nb_rx_queues
+    if queue_id >= nb_rx {
+        let detail: str = "rx queue ${queue_id} is outside 0-${nb_rx - 1u64}"
+        fail new_dpdk_runtime_error(operation, -22i64, .Some(detail))
+    }
+    if nb_pkts < 1u64 {
+        fail new_dpdk_runtime_error(operation, -22i64, .Some("nb_pkts must be a positive integer, got 0"))
+    }
+    let state_opt: Option<SimBurstState> = dpx_take_burst_state(mut runtime, port_id)
+    let .Some(state) = state_opt else {
+        fail new_dpdk_runtime_error(operation, -22i64, .Some("port has no burst state; restart the port"))
+    }
+    let packets: Vec<SimBurstPacket> = []
+    let rx_err: Option<str> = try {
+        let _tx_consumed: u64 = dpdk_queue_peer_poll_tx(mut state.peer, mut state.port, .None)?
+        let _delivered: u64 = dpdk_queue_peer_deliver(mut state.peer, mut state.port, .None)?
+        let descriptors: Vec<DpdkDescriptor> = state.port.rx_burst(queue_id, nb_pkts)?
+        for i in 0..descriptors.len() {
+            let descriptor: DpdkDescriptor = descriptors[i]
+            let meta_opt: Option<RawFrameMeta> = state.peer.take_rx_metadata(descriptor.mbuf)
+            let payload: Vec<u8> = state.port.pool.read_chain(descriptor.mbuf, descriptor.length)?
+            let handle: u64 = runtime.next_burst_handle
+            runtime.next_burst_handle += 1u64
+            runtime.burst_handles.push(SimBurstHandle {
+                handle: handle,
+                entry: SimBurstHandleEntry {
+                    port_id: port_id,
+                    rx_queue: queue_id,
+                    mbuf: descriptor.mbuf,
+                    length: descriptor.length,
+                },
+            })
+            if meta_opt is .Some(meta) {
+                packets.push(SimBurstPacket {
+                    handle: handle,
+                    index: meta.index,
+                    data: payload,
+                    ts_sec: meta.ts_sec,
+                    ts_frac: meta.ts_frac,
+                    ts_resolution: meta.ts_resolution,
+                    orig_len: meta.orig_len,
+                })
+            } else {
+                let index: u64 = state.next_synthetic_index
+                state.next_synthetic_index += 1u64
+                state.synthetic_metadata += 1u64
+                packets.push(SimBurstPacket {
+                    handle: handle,
+                    index: index,
+                    data: payload,
+                    ts_sec: 0u64,
+                    ts_frac: 0u64,
+                    ts_resolution: 0u64,
+                    orig_len: descriptor.length,
+                })
+            }
+        }
+        state.rx_bursts += 1u64
+        state.rx_packets += descriptors.len()
+        .None
+    } catch {
+        DpdkError { msg } => .Some(msg.clone()),
+    }
+    dpx_put_burst_state(mut runtime, port_id, move state)
+    if rx_err is .Some(msg) {
+        fail new_dpdk_runtime_error(operation, -22i64, .Some(msg))
+    }
+    packets
+}
+
+pub fn SimulatedDpdkRuntime.eth_tx_burst(
+    mut runtime: SimulatedDpdkRuntime,
+    port_id: u64,
+    queue_id: u64,
+    handles: Vec<u64>,
+) -> u64 fails { DpdkExecError } {
+    let operation: str = "rte_eth_tx_burst"
+    let label: str = "rte_eth_tx_burst(${port_id}, ${queue_id}, ${handles.len()})"
+    dpx_enter(mut runtime, operation, label)?
+    let idx: u64 = dpx_require_burst_state(runtime, operation, port_id)?
+    let nb_tx: u64 = runtime.ports[idx].nb_tx_queues
+    if queue_id >= nb_tx {
+        let detail: str = "tx queue ${queue_id} is outside 0-${nb_tx - 1u64}"
+        fail new_dpdk_runtime_error(operation, -22i64, .Some(detail))
+    }
+    if handles.len() == 0u64 {
+        return 0u64
+    }
+    let descriptors: Vec<DpdkDescriptor> = Vec.with_capacity<DpdkDescriptor>(handles.len())
+    let seen: Vec<u64> = Vec.with_capacity<u64>(handles.len())
+    for i in 0..handles.len() {
+        let handle: u64 = handles[i]
+        let duplicate: bool = false
+        for j in 0..seen.len() {
+            if seen[j] == handle {
+                duplicate = true
+            }
+        }
+        if duplicate {
+            let detail: str = "duplicate mbuf handle ${handle} in TX burst"
+            fail new_dpdk_runtime_error(operation, -22i64, .Some(detail))
+        }
+        seen.push(handle)
+        let entry_opt: Option<u64> = dpx_find_burst_handle(runtime, handle)
+        if entry_opt is .None {
+            let detail: str = "mbuf handle ${handle} is not in flight on port ${port_id}"
+            fail new_dpdk_runtime_error(operation, -22i64, .Some(detail))
+        }
+        let entry_idx: u64 = entry_opt ?? 0u64
+        let entry: SimBurstHandle = runtime.burst_handles[entry_idx]
+        if entry.entry.port_id != port_id {
+            let detail: str = "mbuf handle ${handle} is not in flight on port ${port_id}"
+            fail new_dpdk_runtime_error(operation, -22i64, .Some(detail))
+        }
+        descriptors.push(DpdkDescriptor {
+            mbuf: entry.entry.mbuf,
+            length: entry.entry.length,
+        })
+    }
+    let state_opt: Option<SimBurstState> = dpx_take_burst_state(mut runtime, port_id)
+    let .Some(state) = state_opt else {
+        fail new_dpdk_runtime_error(operation, -22i64, .Some("port has no burst state; restart the port"))
+    }
+    let accepted: u64 = 0u64
+    let tx_err: Option<str> = try {
+        accepted = state.port.tx_burst(queue_id, descriptors)?
+        .None
+    } catch {
+        DpdkError { msg } => .Some(msg.clone()),
+    }
+    if tx_err is .Some(msg) {
+        dpx_put_burst_state(mut runtime, port_id, move state)
+        fail new_dpdk_runtime_error(operation, -22i64, .Some(msg))
+    }
+    if accepted > 0u64 && accepted <= handles.len() {
+        for i in 0..accepted {
+            let handle_idx_opt: Option<u64> = dpx_find_burst_handle(runtime, handles[i])
+            if handle_idx_opt is .Some(handle_idx) {
+                dpx_remove_burst_handle_at(mut runtime, handle_idx)
+            }
+        }
+    }
+    state.tx_bursts += 1u64
+    state.tx_burst_requests += handles.len()
+    state.tx_burst_accepted += accepted
+    if accepted < handles.len() {
+        state.tx_short_bursts += 1u64
+    }
+    if accepted == 0u64 {
+        state.tx_full_events += 1u64
+    }
+    dpx_put_burst_state(mut runtime, port_id, move state)
+    accepted
+}
+
+pub fn SimulatedDpdkRuntime.eth_tx_drain(mut runtime: SimulatedDpdkRuntime, port_id: u64) -> u64 fails { DpdkExecError } {
+    let operation: str = "rte_eth_tx_drain"
+    dpx_require_burst_state(runtime, operation, port_id)?
+    let state_opt: Option<SimBurstState> = dpx_take_burst_state(mut runtime, port_id)
+    let .Some(state) = state_opt else {
+        fail new_dpdk_runtime_error(operation, -22i64, .Some("port has no burst state; restart the port"))
+    }
+    let consumed: u64 = 0u64
+    let drain_err: Option<str> = try {
+        consumed = dpdk_queue_peer_poll_tx(mut state.peer, mut state.port, .None)?
+        .None
+    } catch {
+        DpdkError { msg } => .Some(msg.clone()),
+    }
+    if drain_err is .Some(msg) {
+        dpx_put_burst_state(mut runtime, port_id, move state)
+        fail new_dpdk_runtime_error(operation, -22i64, .Some(msg))
+    }
+    state.tx_drains += 1u64
+    state.tx_drained += consumed
+    dpx_put_burst_state(mut runtime, port_id, move state)
+    consumed
+}
+
+pub fn SimulatedDpdkRuntime.pktmbuf_free(mut runtime: SimulatedDpdkRuntime, handles: Vec<u64>) -> u64 fails { DpdkExecError } {
+    let operation: str = "rte_pktmbuf_free"
+    let label: str = "rte_pktmbuf_free(${handles.len()})"
+    dpx_enter(mut runtime, operation, label)?
+    dpx_require_eal(runtime, operation)?
+    if handles.len() == 0u64 {
+        return 0u64
+    }
+    let seen: Vec<u64> = Vec.with_capacity<u64>(handles.len())
+    let entries: Vec<SimBurstHandle> = Vec.with_capacity<SimBurstHandle>(handles.len())
+    for i in 0..handles.len() {
+        let handle: u64 = handles[i]
+        let duplicate: bool = false
+        for j in 0..seen.len() {
+            if seen[j] == handle {
+                duplicate = true
+            }
+        }
+        if duplicate {
+            let detail: str = "duplicate mbuf handle ${handle} in free"
+            fail new_dpdk_runtime_error(operation, -22i64, .Some(detail))
+        }
+        seen.push(handle)
+        let entry_opt: Option<u64> = dpx_find_burst_handle(runtime, handle)
+        if entry_opt is .None {
+            let detail: str = "mbuf handle ${handle} is not in flight"
+            fail new_dpdk_runtime_error(operation, -22i64, .Some(detail))
+        }
+        let entry_idx: u64 = entry_opt ?? 0u64
+        let entry: SimBurstHandle = runtime.burst_handles[entry_idx]
+        if !dpx_burst_state_present(runtime, entry.entry.port_id) {
+            let detail: str = "port ${entry.entry.port_id} for mbuf handle ${handle} is not started"
+            fail new_dpdk_runtime_error(operation, -22i64, .Some(detail))
+        }
+        entries.push(entry)
+    }
+    let freed: u64 = 0u64
+    for i in 0..entries.len() {
+        let entry: SimBurstHandle = entries[i]
+        let port_id: u64 = entry.entry.port_id
+        let state_opt: Option<SimBurstState> = dpx_take_burst_state(mut runtime, port_id)
+        let .Some(state) = state_opt else {
+            fail new_dpdk_runtime_error(operation, -22i64, .Some("port has no burst state; restart the port"))
+        }
+        let free_err: Option<str> = try {
+            state.port.pool.free_chain(entry.entry.mbuf)?
+            .None
+        } catch {
+            DpdkError { msg } => .Some(msg.clone()),
+        }
+        if free_err is .Some(msg) {
+            dpx_put_burst_state(mut runtime, port_id, move state)
+            fail new_dpdk_runtime_error(operation, -22i64, .Some(msg))
+        }
+        let handle_idx_opt: Option<u64> = dpx_find_burst_handle(runtime, entry.handle)
+        if handle_idx_opt is .Some(handle_idx) {
+            dpx_remove_burst_handle_at(mut runtime, handle_idx)
+        }
+        state.freed_handles += 1u64
+        dpx_put_burst_state(mut runtime, port_id, move state)
+        freed += 1u64
+    }
+    freed
+}
+
+pub fn SimulatedDpdkRuntime.eth_rx_pending(mut runtime: SimulatedDpdkRuntime, port_id: u64) -> u64 fails { DpdkExecError } {
+    let operation: str = "rte_eth_rx_pending"
+    dpx_require_eal(runtime, operation)?
+    dpx_require_configured(runtime, operation, port_id)?
+    if !dpx_burst_state_present(runtime, port_id) {
+        return 0u64
+    }
+    let state_opt: Option<SimBurstState> = dpx_take_burst_state(mut runtime, port_id)
+    let .Some(state) = state_opt else {
+        return 0u64
+    }
+    let ready: u64 = 0u64
+    for i in 0..state.port.rx_ready_counts.len() {
+        ready += state.port.rx_ready_counts[i]
+    }
+    let pending: u64 = state.peer.frames_pending() + ready
+    dpx_put_burst_state(mut runtime, port_id, move state)
+    pending
+}
+
+pub fn SimulatedDpdkRuntime.eth_burst_metrics(mut runtime: SimulatedDpdkRuntime, port_id: u64) -> SimBurstMetrics fails { DpdkExecError } {
+    let operation: str = "rte_eth_stats_get"
+    dpx_require_eal(runtime, operation)?
+    let idx: u64 = dpx_require_configured(runtime, operation, port_id)?
+    if !runtime.ports[idx].started || !dpx_burst_state_present(runtime, port_id) {
+        let detail: str = "port ${port_id} is not started"
+        fail new_dpdk_runtime_error(operation, -22i64, .Some(detail))
+    }
+    let state_opt: Option<SimBurstState> = dpx_take_burst_state(mut runtime, port_id)
+    let .Some(state) = state_opt else {
+        let detail: str = "port ${port_id} is not started"
+        fail new_dpdk_runtime_error(operation, -22i64, .Some(detail))
+    }
+    let rx_missed: u64 = 0u64
+    for i in 0..state.peer.rx_missed.len() {
+        rx_missed += state.peer.rx_missed[i]
+    }
+    let rx_nombuf: u64 = 0u64
+    for i in 0..state.peer.rx_nombuf.len() {
+        rx_nombuf += state.peer.rx_nombuf[i]
+    }
+    let ready: u64 = 0u64
+    for i in 0..state.port.rx_ready_counts.len() {
+        ready += state.port.rx_ready_counts[i]
+    }
+    let metrics: SimBurstMetrics = SimBurstMetrics {
+        mbuf_size: state.port.pool.mbuf_size,
+        mbuf_segments: state.port.max_segments,
+        pool_size: state.port.pool.pool_size,
+        rx_queues: state.port.rx_queues,
+        tx_queues: state.port.tx_queues,
+        rx_desc_size: state.port.rx_sizes[0],
+        tx_desc_size: state.port.tx_sizes[0],
+        reta_size: state.peer.rss.reta.len(),
+        rss_steered: state.peer.rss.steered,
+        rss_fallbacks: state.peer.rss.fallbacks,
+        peer_offered: state.peer.offered,
+        peer_delivered: state.peer.delivered,
+        peer_pending: state.peer.frames_pending(),
+        peer_tx_consumed: state.peer.tx_consumed,
+        peer_tx_bytes: state.peer.transmitted_bytes,
+        peer_rx_missed: rx_missed,
+        peer_rx_nombuf: rx_nombuf,
+        segmented_frames: state.peer.segmented_frames,
+        synthetic_metadata: state.synthetic_metadata,
+        pool_in_use: state.port.pool.in_use,
+        pool_free: state.port.pool.free_mbufs(),
+        pool_allocated: state.port.pool.allocated,
+        pool_freed: state.port.pool.freed,
+        pool_alloc_failures: state.port.pool.alloc_failures,
+        rx_bursts: state.rx_bursts,
+        rx_burst_packets: state.rx_packets,
+        rx_pending: state.peer.frames_pending() + ready,
+        tx_bursts: state.tx_bursts,
+        tx_burst_requests: state.tx_burst_requests,
+        tx_burst_accepted: state.tx_burst_accepted,
+        tx_short_bursts: state.tx_short_bursts,
+        tx_full_events: state.tx_full_events,
+        tx_drains: state.tx_drains,
+        tx_drained: state.tx_drained,
+        handles_in_flight: dpx_count_port_burst_handles(runtime, port_id),
+        freed_handles: state.freed_handles,
+        stale_handles: state.stale_handles,
+    }
+    dpx_put_burst_state(mut runtime, port_id, move state)
+    metrics
 }

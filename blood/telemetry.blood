@@ -2464,3 +2464,326 @@ pub fn dpdk_adapter_metrics(counters: DpdkAdapterCounters, engine: str) -> Vec<M
     }
     samples
 }
+
+pub fn dpdk_burst_metric_specs() -> Vec<MetricSpec> {
+    let specs: Vec<MetricSpec> = []
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_port_id",
+        kind: .Gauge,
+        help_text: "Ethdev port id used by the runtime burst path.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_mbuf_size",
+        kind: .Gauge,
+        help_text: "Mbuf payload size in bytes (data room minus headroom).",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_mbuf_segments",
+        kind: .Gauge,
+        help_text: "Maximum mbuf segments chained per frame.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_pool_size",
+        kind: .Gauge,
+        help_text: "Mbuf pool size created by the bring-up plan.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_rx_queues",
+        kind: .Gauge,
+        help_text: "RX queues on the burst port.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_tx_queues",
+        kind: .Gauge,
+        help_text: "TX queues on the burst port.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_rx_desc_size",
+        kind: .Gauge,
+        help_text: "RX descriptor ring size per queue.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_tx_desc_size",
+        kind: .Gauge,
+        help_text: "TX descriptor ring size per queue.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_reta_size",
+        kind: .Gauge,
+        help_text: "RSS redirection table (RETA) entries.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_rss_steered_total",
+        kind: .Counter,
+        help_text: "Frames steered to an RX queue by RSS.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_rss_fallbacks_total",
+        kind: .Counter,
+        help_text: "Non-IPv4 or unparsed frames falling back to RX queue 0.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_peer_offered_total",
+        kind: .Counter,
+        help_text: "Frames offered into the simulated runtime RX path.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_peer_delivered_total",
+        kind: .Counter,
+        help_text: "Frames delivered into RX descriptors.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_peer_pending",
+        kind: .Gauge,
+        help_text: "Frames still waiting for delivery into RX descriptors.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_peer_tx_consumed_total",
+        kind: .Counter,
+        help_text: "TX frames completed and freed by the runtime.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_peer_tx_bytes_total",
+        kind: .Counter,
+        help_text: "Bytes transmitted through the runtime TX path.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_peer_rx_missed_total",
+        kind: .Counter,
+        help_text: "RX delivery stalls caused by full RX rings.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_peer_rx_nombuf_total",
+        kind: .Counter,
+        help_text: "RX delivery stalls caused by an empty mbuf pool.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_segmented_frames_total",
+        kind: .Counter,
+        help_text: "Frames delivered as multi-segment mbuf chains.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_synthetic_metadata_total",
+        kind: .Counter,
+        help_text: "RX frames given synthetic metadata (no offered frame).",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_pool_in_use",
+        kind: .Gauge,
+        help_text: "Mbufs currently in use.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_pool_free",
+        kind: .Gauge,
+        help_text: "Mbufs currently free.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_pool_allocated_total",
+        kind: .Counter,
+        help_text: "Mbufs allocated from the burst pool.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_pool_freed_total",
+        kind: .Counter,
+        help_text: "Mbufs freed back to the burst pool.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_pool_alloc_failures_total",
+        kind: .Counter,
+        help_text: "Mbuf allocation failures.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_rx_bursts_total",
+        kind: .Counter,
+        help_text: "rte_eth_rx_burst calls issued by the source.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_rx_burst_packets_total",
+        kind: .Counter,
+        help_text: "Packets returned by rte_eth_rx_burst calls.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_rx_pending",
+        kind: .Gauge,
+        help_text: "Frames pending or ready in the simulated RX path.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_tx_bursts_total",
+        kind: .Counter,
+        help_text: "rte_eth_tx_burst calls issued by the sink.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_tx_burst_requests_total",
+        kind: .Counter,
+        help_text: "Mbuf handles submitted to rte_eth_tx_burst.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_tx_burst_accepted_total",
+        kind: .Counter,
+        help_text: "Mbuf handles accepted by rte_eth_tx_burst.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_tx_short_bursts_total",
+        kind: .Counter,
+        help_text: "TX bursts that accepted fewer handles than requested.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_tx_full_events_total",
+        kind: .Counter,
+        help_text: "TX bursts that accepted no handles because the ring was full.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_tx_drains_total",
+        kind: .Counter,
+        help_text: "TX completion drains requested through the runtime.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_tx_drained_total",
+        kind: .Counter,
+        help_text: "Completed TX frames consumed by drains.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_handles_in_flight",
+        kind: .Gauge,
+        help_text: "Runtime mbuf handles not yet transmitted or freed.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_freed_handles_total",
+        kind: .Counter,
+        help_text: "Mbuf handles released with rte_pktmbuf_free.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_stale_handles_total",
+        kind: .Counter,
+        help_text: "In-flight handles invalidated by stopping the port.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_frames_received_total",
+        kind: .Counter,
+        help_text: "Frames received by the burst source.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_frames_in_flight",
+        kind: .Gauge,
+        help_text: "Frames classified but not yet enforced.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_enforced_passed_total",
+        kind: .Counter,
+        help_text: "Passed frames accepted by rte_eth_tx_burst.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_transmitted_bytes_total",
+        kind: .Counter,
+        help_text: "Frame bytes accepted by rte_eth_tx_burst.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_enforced_dropped_total",
+        kind: .Counter,
+        help_text: "Dropped frames whose handle was freed.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_tx_full_drops_total",
+        kind: .Counter,
+        help_text: "Fail-closed drops after a TX ring stayed full after a drain.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_tx_error_drops_total",
+        kind: .Counter,
+        help_text: "Fail-closed drops after a runtime TX error.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_unmatched_decisions_total",
+        kind: .Counter,
+        help_text: "Decisions with no in-flight frame to enforce.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_runtime_errors_total",
+        kind: .Counter,
+        help_text: "Runtime call failures handled fail-closed by the sink.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_free_errors_total",
+        kind: .Counter,
+        help_text: "rte_pktmbuf_free failures or unexpected free counts.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_logged_total",
+        kind: .Counter,
+        help_text: "Enforced decisions with the log flag set.",
+    })
+    specs.push(MetricSpec {
+        name: "firebreak_dpdk_burst_marked_total",
+        kind: .Counter,
+        help_text: "Enforced decisions with the mark flag set.",
+    })
+    specs
+}
+
+pub fn dpdk_burst_model_metrics(metrics: DpdkBurstMetrics, engine: str) -> Vec<Metric> {
+    let specs: Vec<MetricSpec> = dpdk_burst_metric_specs()
+    let values: Vec<u64> = [
+        metrics.dpdk_burst_port_id,
+        metrics.dpdk_burst_mbuf_size,
+        metrics.dpdk_burst_mbuf_segments,
+        metrics.dpdk_burst_pool_size,
+        metrics.dpdk_burst_rx_queues,
+        metrics.dpdk_burst_tx_queues,
+        metrics.dpdk_burst_rx_desc_size,
+        metrics.dpdk_burst_tx_desc_size,
+        metrics.dpdk_burst_reta_size,
+        metrics.dpdk_burst_rss_steered,
+        metrics.dpdk_burst_rss_fallbacks,
+        metrics.dpdk_burst_peer_offered,
+        metrics.dpdk_burst_peer_delivered,
+        metrics.dpdk_burst_peer_pending,
+        metrics.dpdk_burst_peer_tx_consumed,
+        metrics.dpdk_burst_peer_tx_bytes,
+        metrics.dpdk_burst_peer_rx_missed,
+        metrics.dpdk_burst_peer_rx_nombuf,
+        metrics.dpdk_burst_segmented_frames,
+        metrics.dpdk_burst_synthetic_metadata,
+        metrics.dpdk_burst_pool_in_use,
+        metrics.dpdk_burst_pool_free,
+        metrics.dpdk_burst_pool_allocated,
+        metrics.dpdk_burst_pool_freed,
+        metrics.dpdk_burst_pool_alloc_failures,
+        metrics.dpdk_burst_rx_bursts,
+        metrics.dpdk_burst_rx_burst_packets,
+        metrics.dpdk_burst_rx_pending,
+        metrics.dpdk_burst_tx_bursts,
+        metrics.dpdk_burst_tx_burst_requests,
+        metrics.dpdk_burst_tx_burst_accepted,
+        metrics.dpdk_burst_tx_short_bursts,
+        metrics.dpdk_burst_tx_full_events,
+        metrics.dpdk_burst_tx_drains,
+        metrics.dpdk_burst_tx_drained,
+        metrics.dpdk_burst_handles_in_flight,
+        metrics.dpdk_burst_freed_handles,
+        metrics.dpdk_burst_stale_handles,
+        metrics.dpdk_burst_frames_received,
+        metrics.dpdk_burst_frames_in_flight,
+        metrics.dpdk_burst_enforced_passed,
+        metrics.dpdk_burst_transmitted_bytes,
+        metrics.dpdk_burst_enforced_dropped,
+        metrics.dpdk_burst_tx_full_drops,
+        metrics.dpdk_burst_tx_error_drops,
+        metrics.dpdk_burst_unmatched_decisions,
+        metrics.dpdk_burst_runtime_errors,
+        metrics.dpdk_burst_free_errors,
+        metrics.dpdk_burst_logged,
+        metrics.dpdk_burst_marked,
+    ]
+    let samples: Vec<Metric> = []
+    for i in 0..specs.len() {
+        samples.push(Metric {
+            name: specs[i].name.clone(),
+            kind: specs[i].kind,
+            help_text: specs[i].help_text.clone(),
+            labels: engine_label(engine),
+            value: values[i],
+            float_value: .None,
+        })
+    }
+    samples
+}

@@ -32,6 +32,7 @@ SERVE_CASES = {
     "dpdk-replay": ["--rules", XDP_APPLY_RULES, XDP_APPLY_SAMPLE],
     "dpdk-mq-replay": ["--rules", RULES, SAMPLE],
     "dpdk-adapter": ["--rules", RULES, SAMPLE],
+    "dpdk-burst": ["--rules", XDP_APPLY_RULES, XDP_APPLY_SAMPLE],
     "xdp-replay": ["--rules", RULES, SAMPLE],
 }
 

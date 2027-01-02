@@ -1,0 +1,330 @@
+namespace firebreak
+
+priv fn dbt_key() -> Vec<u8> {
+    let raw: [u8; 40] = default_rss_key_bytes()
+    let key: Vec<u8> = Vec.with_capacity<u8>(40u64)
+    for i in 0..40u64 {
+        key.push(raw[i])
+    }
+    key
+}
+
+priv fn dbt_plan(rxq: u64, txq: u64, rss: bool, rss_hash: u64) -> DpdkInitPlan fails { DpdkInitError } {
+    let allow: Vec<str> = []
+    let block: Vec<str> = []
+    let vdevs: Vec<str> = []
+    let eal: DpdkEalConfig = new_dpdk_eal_config(
+        "0", 4u64, 512u64, "firebreak", "va", .None,
+        allow, block, vdevs, false, .None,
+    )?
+    let pool: DpdkMempoolConfig = new_dpdk_mempool_config(
+        "firebreak_mbufs", 4095u64, 256u64, 2304u64, 0u64, 0i64
+    )?
+    let pools: Vec<DpdkMempoolConfig> = [pool]
+    let ports: Vec<DpdkPortConfig> = []
+    let toggles = DpdkPortToggles { promiscuous: false, rss: rss }
+    let cfg: DpdkPortConfig = new_dpdk_port_config(
+        0u64, 1500u64, toggles, 0u64, 0u64,
+        rss_hash, dbt_key(), rxq, txq, 64u64, 64u64,
+        "firebreak_mbufs", 0i64,
+    )?
+    ports.push(cfg)
+    new_dpdk_init_plan(.Some(eal), .Some(pools), .Some(ports))?
+}
+
+priv fn dbt_runtime(max_segments: u64) -> SimulatedDpdkRuntime {
+    let faults: Map<str, i64> = Map.new()
+    simulated_dpdk_runtime_segments(
+        1u64, .None, .None, .None, move faults, max_segments
+    )
+}
+
+priv fn dbt_runtime_fault(operation: str, code: i64) -> SimulatedDpdkRuntime {
+    let faults: Map<str, i64> = Map.new()
+    faults.insert(operation.clone(), code)
+    simulated_dpdk_runtime_segments(
+        1u64, .None, .None, .None, move faults, 1u64
+    )
+}
+
+priv fn dbt_frame_bytes(dport: u16, total_len: u64) -> Vec<u8> {
+    let base: [u8; 54] = [
+        2u8, 0u8, 0u8, 0u8, 0u8, 2u8, 2u8, 0u8, 0u8, 0u8, 0u8, 1u8, 8u8, 0u8,
+        69u8, 0u8, 0u8, 40u8, 0u8, 1u8, 0u8, 0u8, 64u8, 6u8, 0u8, 0u8,
+        10u8, 0u8, 0u8, 1u8, 10u8, 0u8, 0u8, 2u8,
+        156u8, 64u8, 0u8, 80u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        80u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let data: Vec<u8> = Vec.with_capacity<u8>(total_len)
+    for i in 0..54u64 {
+        data.push(base[i])
+    }
+    let port_bytes: u16 = dport
+    data[36u64] = (port_bytes >> 8u8).to_u8()
+    data[37u64] = (port_bytes & 0xFFu16).to_u8()
+    while data.len() < total_len {
+        data.push(0u8)
+    }
+    data
+}
+
+priv fn dbt_frame(index: u64, dport: u16) -> RawFrame {
+    RawFrame {
+        index: index,
+        ts_sec: index,
+        ts_frac: 0u64,
+        ts_resolution: 6u64,
+        orig_len: 54u64,
+        data: dbt_frame_bytes(dport, 54u64),
+    }
+}
+
+priv fn dbt_rules() -> RuleSet fails { RuleError } {
+    parse_rules_text(std.text.join([
+        "default_action: drop",
+        "rules:",
+        "  - name: allow-web",
+        "    action: accept",
+        "    protocol: tcp",
+        "    dst_port: 80",
+    ], "\n"), "rules.yaml")?
+}
+
+priv fn dbt_failed(result: Option<str>) -> bool {
+    if result is .Some(msg) { msg.len() > 0u64 } else { false }
+}
+
+test "dpdk-burst: runtime burst path offers receives and transmits" {
+    let plan: DpdkInitPlan = dbt_plan(1u64, 1u64, false, 0u64)?
+    let runtime: SimulatedDpdkRuntime = dbt_runtime(1u64)
+    let session: DpdkInitSession = new_dpdk_init_session()
+    execute_dpdk_plan(plan, mut runtime, mut session)?
+    runtime.offer_rx_frame(0u64, move dbt_frame(7u64, 80u16))?
+    let packets: Vec<SimBurstPacket> = runtime.eth_rx_burst(0u64, 0u64, 8u64)?
+    assert packets.len() == 1u64
+    assert packets[0u64].handle == 1u64
+    assert packets[0u64].index == 7u64
+    assert packets[0u64].data.len() == 54u64
+    assert packets[0u64].orig_len == 54u64
+    assert packets[0u64].ts_sec == 7u64
+    let accepted: u64 = runtime.eth_tx_burst(0u64, 0u64, [1u64])?
+    assert accepted == 1u64
+    let metrics: SimBurstMetrics = runtime.eth_burst_metrics(0u64)?
+    assert metrics.rx_bursts == 1u64
+    assert metrics.rx_burst_packets == 1u64
+    assert metrics.tx_bursts == 1u64
+    assert metrics.tx_burst_accepted == 1u64
+    assert metrics.tx_burst_requests == 1u64
+    assert metrics.handles_in_flight == 0u64
+    assert metrics.pool_in_use == 1u64
+    let drained: u64 = runtime.eth_tx_drain(0u64)?
+    assert drained == 1u64
+    let metrics2: SimBurstMetrics = runtime.eth_burst_metrics(0u64)?
+    assert metrics2.pool_in_use == 0u64
+    assert metrics2.tx_drains == 1u64
+    assert metrics2.tx_drained == 1u64
+    assert metrics2.rx_pending == 0u64
+    assert metrics.reta_size == 128u64
+    let cleaned: Vec<str> = dpx_session_close(mut session, mut runtime)?
+    assert cleaned.len() == 3u64
+}
+
+test "dpdk-burst: offer errors before start and invalid handles after stop" {
+    let plan: DpdkInitPlan = dbt_plan(1u64, 1u64, false, 0u64)?
+    let runtime: SimulatedDpdkRuntime = dbt_runtime(1u64)
+    let session: DpdkInitSession = new_dpdk_init_session()
+    let pre_msg: Option<str> = try {
+        runtime.offer_rx_frame(0u64, move dbt_frame(1u64, 80u16))?
+        .None
+    } catch {
+        DpdkExecError { msg, .. } => .Some(msg.clone()),
+    }
+    assert dbt_failed(pre_msg)
+    execute_dpdk_plan(plan, mut runtime, mut session)?
+    runtime.offer_rx_frame(0u64, move dbt_frame(2u64, 80u16))?
+    let packets: Vec<SimBurstPacket> = runtime.eth_rx_burst(0u64, 0u64, 4u64)?
+    assert packets.len() == 1u64
+    let handle: u64 = packets[0u64].handle
+    runtime.eth_dev_stop(0u64)?
+    let stale_msg: Option<str> = try {
+        let _freed: u64 = runtime.pktmbuf_free([handle])?
+        .None
+    } catch {
+        DpdkExecError { msg, .. } => .Some(msg.clone()),
+    }
+    assert dbt_failed(stale_msg)
+    let metrics_msg: Option<str> = try {
+        let _m: SimBurstMetrics = runtime.eth_burst_metrics(0u64)?
+        .None
+    } catch {
+        DpdkExecError { msg, .. } => .Some(msg.clone()),
+    }
+    assert dbt_failed(metrics_msg)
+}
+
+test "dpdk-burst: tx burst handle validation and pktmbuf free validation" {
+    let plan: DpdkInitPlan = dbt_plan(1u64, 1u64, false, 0u64)?
+    let runtime: SimulatedDpdkRuntime = dbt_runtime(1u64)
+    let session: DpdkInitSession = new_dpdk_init_session()
+    execute_dpdk_plan(plan, mut runtime, mut session)?
+    runtime.offer_rx_frame(0u64, move dbt_frame(1u64, 80u16))?
+    runtime.offer_rx_frame(0u64, move dbt_frame(2u64, 80u16))?
+    let packets: Vec<SimBurstPacket> = runtime.eth_rx_burst(0u64, 0u64, 4u64)?
+    assert packets.len() == 2u64
+    let h1: u64 = packets[0u64].handle
+    let h2: u64 = packets[1u64].handle
+    let dup: Option<str> = try {
+        let _n: u64 = runtime.eth_tx_burst(0u64, 0u64, [h1, h1])?
+        .None
+    } catch {
+        DpdkExecError { msg, .. } => .Some(msg.clone()),
+    }
+    assert dbt_failed(dup)
+    let unknown: Option<str> = try {
+        let _n: u64 = runtime.eth_tx_burst(0u64, 0u64, [999u64])?
+        .None
+    } catch {
+        DpdkExecError { msg, .. } => .Some(msg.clone()),
+    }
+    assert dbt_failed(unknown)
+    let freed: u64 = runtime.pktmbuf_free([h2])?
+    assert freed == 1u64
+    let free_dup: Option<str> = try {
+        let _n: u64 = runtime.pktmbuf_free([h2, h2])?
+        .None
+    } catch {
+        DpdkExecError { msg, .. } => .Some(msg.clone()),
+    }
+    assert dbt_failed(free_dup)
+    let metrics: SimBurstMetrics = runtime.eth_burst_metrics(0u64)?
+    assert metrics.handles_in_flight == 1u64
+    assert metrics.freed_handles == 1u64
+    let _closed: Vec<str> = dpx_session_close(mut session, mut runtime)?
+}
+
+test "dpdk-burst: rx burst honours multi-queue RSS and max packets" {
+    let plan: DpdkInitPlan = dbt_plan(2u64, 2u64, true, 16u64)?
+    let runtime: SimulatedDpdkRuntime = dbt_runtime(1u64)
+    let session: DpdkInitSession = new_dpdk_init_session()
+    execute_dpdk_plan(plan, mut runtime, mut session)?
+    for i in 0..6u64 {
+        let frame: RawFrame = dbt_frame(i + 1u64, 80u16)
+        runtime.offer_rx_frame(0u64, move frame)?
+    }
+    let source: DpdkBurstSource = new_dpdk_burst_source(0u64, 2u64)?
+    let frames: Vec<RawFrame> = dpdk_burst_source_receive(mut source, mut runtime, 4u64)?
+    assert frames.len() == 4u64
+    assert source.frames_received == 4u64
+    assert source.in_flight.len() == 4u64
+    assert source.frames_by_queue.len() == 2u64
+    assert source.frames_by_queue[0u64] + source.frames_by_queue[1u64] == 4u64
+    assert !dpdk_burst_source_exhausted(source, mut runtime)?
+    let rest: Vec<RawFrame> = dpdk_burst_source_receive(mut source, mut runtime, 4u64)?
+    assert rest.len() == 2u64
+    assert dpdk_burst_source_exhausted(source, mut runtime)?
+    let metrics: SimBurstMetrics = runtime.eth_burst_metrics(0u64)?
+    assert metrics.rss_steered > 0u64
+    assert metrics.rx_queues == 2u64
+    assert metrics.peer_delivered == 6u64
+    let _closed: Vec<str> = dpx_session_close(mut session, mut runtime)?
+}
+
+test "dpdk-burst: pump runs accepts drops and reports counters" {
+    let plan: DpdkInitPlan = dbt_plan(1u64, 1u64, false, 0u64)?
+    let runtime: SimulatedDpdkRuntime = dbt_runtime(1u64)
+    let session: DpdkInitSession = new_dpdk_init_session()
+    execute_dpdk_plan(plan, mut runtime, mut session)?
+    runtime.offer_rx_frame(0u64, move dbt_frame(1u64, 80u16))?
+    runtime.offer_rx_frame(0u64, move dbt_frame(2u64, 81u16))?
+    runtime.offer_rx_frame(0u64, move dbt_frame(3u64, 80u16))?
+    let path: LivePath = new_live_path(dbt_rules()?, 2u64, .None)
+    let pump: DpdkBurstLoop = new_dpdk_burst_loop(
+        0u64, 1u64, 1u64, move path, 8u64, 2u64
+    )?
+    pump_dpdk_burst(mut pump, mut runtime)?
+    let metrics: DpdkBurstMetrics = dpdk_burst_metrics(mut runtime, pump.source, pump.sink)?
+    assert metrics.dpdk_burst_frames_received == 3u64
+    assert metrics.dpdk_burst_enforced_passed == 2u64
+    assert metrics.dpdk_burst_enforced_dropped == 1u64
+    assert metrics.dpdk_burst_transmitted_bytes == 108u64
+    assert metrics.dpdk_burst_handles_in_flight == 0u64
+    assert metrics.dpdk_burst_freed_handles == 1u64
+    assert metrics.dpdk_burst_tx_bursts == 2u64
+    assert metrics.dpdk_burst_tx_full_events == 0u64
+    assert metrics.dpdk_burst_runtime_errors == 0u64
+    assert metrics.dpdk_burst_free_errors == 0u64
+    assert metrics.dpdk_burst_logged == 0u64
+    assert metrics.dpdk_burst_marked == 0u64
+    assert pump.decisions.len() == 3u64
+    let counters: IngestCounters = dpdk_burst_counters(pump)
+    assert counters.source_frames == 3u64
+    assert counters.frames_submitted == 3u64
+    assert counters.batches_submitted == 2u64
+    assert counters.ring_enqueued == 3u64
+    assert counters.ring_dequeued == 3u64
+    assert counters.ring_occupancy == 0u64
+    let _closed: Vec<str> = dpx_session_close(mut session, mut runtime)?
+}
+
+test "dpdk-burst: pump reports tx errors and free errors from faults" {
+    let plan: DpdkInitPlan = dbt_plan(1u64, 1u64, false, 0u64)?
+    let runtime: SimulatedDpdkRuntime = dbt_runtime_fault("rte_eth_tx_burst", 5i64)
+    let session: DpdkInitSession = new_dpdk_init_session()
+    execute_dpdk_plan(plan, mut runtime, mut session)?
+    runtime.offer_rx_frame(0u64, move dbt_frame(1u64, 80u16))?
+    let path: LivePath = new_live_path(dbt_rules()?, 2u64, .None)
+    let pump: DpdkBurstLoop = new_dpdk_burst_loop(
+        0u64, 1u64, 1u64, move path, 8u64, 2u64
+    )?
+    pump_dpdk_burst(mut pump, mut runtime)?
+    let metrics: DpdkBurstMetrics = dpdk_burst_metrics(mut runtime, pump.source, pump.sink)?
+    assert metrics.dpdk_burst_enforced_passed == 0u64
+    assert metrics.dpdk_burst_runtime_errors == 1u64
+    assert metrics.dpdk_burst_tx_error_drops == 1u64
+    assert metrics.dpdk_burst_tx_full_drops == 0u64
+    assert metrics.dpdk_burst_handles_in_flight == 0u64
+    assert metrics.dpdk_burst_freed_handles == 1u64
+    let _closed: Vec<str> = dpx_session_close(mut session, mut runtime)?
+}
+
+test "dpdk-burst: free faults are tracked without dropping handles" {
+    let plan: DpdkInitPlan = dbt_plan(1u64, 1u64, false, 0u64)?
+    let runtime: SimulatedDpdkRuntime = dbt_runtime_fault("rte_pktmbuf_free", 5i64)
+    let session: DpdkInitSession = new_dpdk_init_session()
+    execute_dpdk_plan(plan, mut runtime, mut session)?
+    runtime.offer_rx_frame(0u64, move dbt_frame(1u64, 81u16))?
+    let path: LivePath = new_live_path(dbt_rules()?, 2u64, .None)
+    let pump: DpdkBurstLoop = new_dpdk_burst_loop(
+        0u64, 1u64, 1u64, move path, 8u64, 2u64
+    )?
+    pump_dpdk_burst(mut pump, mut runtime)?
+    let metrics: DpdkBurstMetrics = dpdk_burst_metrics(mut runtime, pump.source, pump.sink)?
+    assert metrics.dpdk_burst_enforced_dropped == 1u64
+    assert metrics.dpdk_burst_free_errors == 1u64
+    assert metrics.dpdk_burst_handles_in_flight == 1u64
+    assert metrics.dpdk_burst_freed_handles == 0u64
+    let _closed: Vec<str> = dpx_session_close(mut session, mut runtime)?
+}
+
+test "dpdk-burst: jumbo frames segment across mbufs" {
+    let plan: DpdkInitPlan = dbt_plan(1u64, 1u64, false, 0u64)?
+    let runtime: SimulatedDpdkRuntime = dbt_runtime(4u64)
+    let session: DpdkInitSession = new_dpdk_init_session()
+    execute_dpdk_plan(plan, mut runtime, mut session)?
+    let frame: RawFrame = RawFrame {
+        index: 1u64,
+        ts_sec: 1u64,
+        ts_frac: 0u64,
+        ts_resolution: 6u64,
+        orig_len: 3000u64,
+        data: dbt_frame_bytes(80u16, 3000u64),
+    }
+    runtime.offer_rx_frame(0u64, move frame)?
+    let packets: Vec<SimBurstPacket> = runtime.eth_rx_burst(0u64, 0u64, 4u64)?
+    assert packets.len() == 1u64
+    assert packets[0u64].data.len() == 3000u64
+    let metrics: SimBurstMetrics = runtime.eth_burst_metrics(0u64)?
+    assert metrics.segmented_frames == 1u64
+    assert metrics.mbuf_segments == 4u64
+    let _closed: Vec<str> = dpx_session_close(mut session, mut runtime)?
+}
