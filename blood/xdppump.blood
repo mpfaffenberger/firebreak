@@ -1,0 +1,850 @@
+namespace firebreak
+
+// AF_XDP ring packet pump over the ported ring view (`xdpring.blood`) and
+// wakeup/readiness I/O layer (`xdpio.blood`): ports the modeled
+// `firebreak.xdppump.XdpRingPump` packet path (FILL posting, RX frame
+// consumption including multi-buffer chains, app TX chunk allocation and
+// transmit, chunk release, completion recycling, poll/kick and stats JSON).
+//
+// Blood has no libc memory view of the kernel-mapped UMEM, so the UMEM is
+// modeled as an owned byte buffer sized `chunk_size * chunk_count`: the pump
+// copies payload bytes in and out of it, and tests or a simulated kernel use
+// `XdpRingPump.kernel_write_umem` / `XdpRingPump.kernel_read_umem` where the
+// Python `SimulatedXdpKernel` reads and writes the ctypes allocation at
+// `session.umem_addr + addr`. The pump owns its `XdpSocketIo` (Python takes
+// a session plus an optional io that must wrap that same session); the UMEM
+// base comes from `plan.umem_addr` instead of the allocated
+// `session.umem_addr`. Failures share the `XdpIoError` type of
+// `xdpio.blood` with the Python `ValueError` / `XdpExecError` text.
+
+fn xrp_owner_text(code: u8) -> str {
+    if code == 1u8 {
+        return "fill"
+    }
+    if code == 2u8 {
+        return "rx"
+    }
+    if code == 3u8 {
+        return "app"
+    }
+    if code == 4u8 {
+        return "tx"
+    }
+    return "free"
+}
+
+fn xrp_owner_code(pump: XdpRingPump, addr: u64) -> u8 {
+    let index: u64 = addr / pump.chunk_size
+    return pump.owners[index]
+}
+
+fn xrp_set_owner(mut pump: XdpRingPump, addr: u64, code: u8) {
+    let index: u64 = addr / pump.chunk_size
+    pump.owners[index] = code
+}
+
+fn xrp_pop_free(mut pump: XdpRingPump) -> u64 fails { XdpIoError } {
+    let addr: u64 = try {
+        std.Vec.remove(mut pump.free, 0u64)?
+    } catch {
+        std.NotFound { .. } => fail XdpIoError {
+            msg: "free UMEM chunk pool is empty",
+        },
+    }
+    return addr
+}
+
+fn xrp_require_open(pump: XdpRingPump, operation: str) -> bool fails { XdpIoError } {
+    if pump.io.session.closed {
+        fail XdpIoError {
+            msg: "${operation} on a closed AF_XDP socket session",
+        }
+    }
+    return true
+}
+
+fn xrp_positive(name: str, value: u64) -> u64 fails { XdpIoError } {
+    if value < 1u64 {
+        fail XdpIoError { msg: "${name} must be at least 1, got ${value}" }
+    }
+    return value
+}
+
+fn xrp_check_length(
+    pump: XdpRingPump,
+    length: u64,
+    label: str,
+) -> u64 fails { XdpIoError } {
+    if length > pump.chunk_size {
+        fail XdpIoError {
+            msg: "${label} ${length} outside the ${pump.chunk_size}-byte UMEM chunk",
+        }
+    }
+    return length
+}
+
+fn xrp_chunk_offset(pump: XdpRingPump, addr: u64) -> u64 fails { XdpIoError } {
+    let umem_length: u64 = pump.chunk_size * pump.chunk_count
+    if addr >= umem_length || (addr % pump.chunk_size) != 0u64 {
+        fail XdpIoError {
+            msg: "address ${addr} is not a UMEM chunk boundary",
+        }
+    }
+    return addr
+}
+
+fn xrp_ring_index(io: XdpSocketIo, name: str) -> u64 fails { XdpIoError } {
+    let idx: u64 = xio_ring_index_or_fail(io, name)?
+    return idx
+}
+
+fn xrp_ring_free(mut io: XdpSocketIo, name: str) -> u64 fails { XdpIoError } {
+    let idx: u64 = xrp_ring_index(io, name)?
+    let free: u64 = try {
+        xdp_ring_buffer_free(mut io.rings[idx])?
+    } catch {
+        XdpRingError { msg } => fail XdpIoError { msg: msg },
+    }
+    return free
+}
+
+fn xrp_ring_entries(io: XdpSocketIo, name: str) -> u64 fails { XdpIoError } {
+    let idx: u64 = xrp_ring_index(io, name)?
+    let entries: u64 = io.rings[idx].entries
+    return entries
+}
+
+fn xrp_umem_read(pump: XdpRingPump, addr: u64, length: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < length {
+        out.push(pump.umem[addr + i])
+        i += 1u64
+    }
+    return out
+}
+
+fn xrp_umem_write(mut pump: XdpRingPump, addr: u64, payload: [u8]) -> u64 {
+    let length: u64 = payload.len()
+    let i: u64 = 0u64
+    while i < length {
+        pump.umem[addr + i] = payload[i]
+        i += 1u64
+    }
+    return length
+}
+
+/// One RX descriptor's UMEM chunk within a frame
+/// (`firebreak.xdppump.XdpRxSegment`).
+@derive(Copy, Eq)
+pub struct XdpRxSegment {
+    pub addr: u64
+    pub length: u64
+    pub options: u64
+}
+
+/// One chunk + length pair passed to `transmit_chunks` where the Python API
+/// takes an `(addr, length)` tuple.
+@derive(Copy, Eq)
+pub struct XdpTxChunk {
+    pub addr: u64
+    pub length: u64
+}
+
+/// One frame read from the RX ring together with its UMEM chunk(s)
+/// (`firebreak.xdppump.XdpRxFrame`).
+pub struct XdpRxFrame {
+    pub addr: u64
+    pub length: u64
+    pub options: u64
+    pub data: Vec<u8>
+    pub segments: Vec<XdpRxSegment>
+}
+
+fn xrp_segment_copies(segments: Vec<XdpRxSegment>) -> Vec<XdpRxSegment> {
+    let out: Vec<XdpRxSegment> = []
+    for i in 0..segments.len() {
+        out.push(segments[i])
+    }
+    return out
+}
+
+/// `XdpRxFrame.all_segments`: the recorded segments, or a single segment
+/// built from the frame's first chunk when none were recorded.
+pub fn xdp_rx_frame_all_segments(frame: XdpRxFrame) -> Vec<XdpRxSegment> {
+    if frame.segments.len() > 0u64 {
+        return xrp_segment_copies(frame.segments)
+    }
+    let single: Vec<XdpRxSegment> = []
+    single.push(XdpRxSegment {
+        addr: frame.addr,
+        length: frame.length,
+        options: frame.options,
+    })
+    return single
+}
+
+pub fn xdp_rx_frame_segment_count(frame: XdpRxFrame) -> u64 {
+    let segments: Vec<XdpRxSegment> = xdp_rx_frame_all_segments(frame)
+    return segments.len()
+}
+
+pub fn xdp_rx_frame_chunk_addrs(frame: XdpRxFrame) -> Vec<u64> {
+    let segments: Vec<XdpRxSegment> = xdp_rx_frame_all_segments(frame)
+    let out: Vec<u64> = []
+    for i in 0..segments.len() {
+        out.push(segments[i].addr)
+    }
+    return out
+}
+
+/// Compact JSON for `XdpRxSegment.to_dict()` (key order preserved).
+pub fn xdp_rx_segment_to_json(segment: XdpRxSegment) -> str {
+    return "{\"addr\":${segment.addr},\"length\":${segment.length},\"options\":${segment.options}}"
+}
+
+/// Compact JSON for `XdpRxFrame.to_dict()` (key order preserved).
+pub fn xdp_rx_frame_to_json(frame: XdpRxFrame) -> str {
+    let segments: Vec<XdpRxSegment> = xdp_rx_frame_all_segments(frame)
+    let out: str = "{\"addr\":${frame.addr},\"length\":${frame.length},\"options\":${frame.options},\"data_length\":${frame.data.len()},\"segment_count\":${segments.len()},\"segments\":["
+    for i in 0..segments.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push(xdp_rx_segment_to_json(segments[i]))
+    }
+    out.push("]}")
+    return out
+}
+
+/// Compact JSON array of `XdpRxFrame.to_dict()` documents.
+pub fn xdp_rx_frames_to_json(frames: Vec<XdpRxFrame>) -> str {
+    let out: str = "["
+    for i in 0..frames.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push(xdp_rx_frame_to_json(frames[i]))
+    }
+    out.push("]")
+    return out
+}
+
+/// ASCII text of a frame's payload bytes (the modeled UMEM bytes).
+pub fn xdp_rx_frame_data_text(frame: XdpRxFrame) -> str {
+    return std.text.from_utf8_lossy(std.Vec.view_of(frame.data))
+}
+
+/// AF_XDP ring packet pump over the four attached rings of an open session's
+/// `XdpSocketIo` (`firebreak.xdppump.XdpRingPump`). UMEM chunk ownership is
+/// tracked per chunk index (0 free, 1 fill, 2 rx, 3 app, 4 tx), the free
+/// pool is a FIFO queue of chunk offsets, and payload bytes live in the
+/// modeled `umem` buffer at `addr` (Python: `umem_addr + addr`).
+pub struct XdpRingPump {
+    pub io: XdpSocketIo
+    pub chunk_size: u64
+    pub chunk_count: u64
+    pub use_sg: bool
+    pub umem_addr: u64
+    pub free: Vec<u64>
+    owners: Vec<u8>
+    pub umem: Vec<u8>
+    pub fill_posted: u64
+    pub rx_consumed: u64
+    pub rx_frames: u64
+    pub rx_segmented_frames: u64
+    pub rx_bytes: u64
+    pub tx_submitted: u64
+    pub tx_descriptors: u64
+    pub tx_frames: u64
+    pub tx_segmented_frames: u64
+    pub tx_bytes: u64
+    pub completions_recycled: u64
+    pub chunks_freed: u64
+    pub alloc_failures: u64
+    pub poll_ready: u64
+}
+
+/// Wrap an `XdpSocketIo` in an `XdpRingPump`, attaching the fill/rx/tx/
+/// completion rings (Python `XdpRingPump(session, io=...)`; the Blood port
+/// owns the io directly and uses `plan.umem_addr` as the UMEM base).
+pub fn XdpRingPump.new(move io: XdpSocketIo) -> XdpRingPump fails { XdpIoError } {
+    if io.session.closed {
+        fail XdpIoError {
+            msg: "cannot pump a closed AF_XDP socket session",
+        }
+    }
+    let umem_addr: u64 = io.session.plan.umem_addr
+    let chunk_size: u64 = io.session.plan.chunk_size
+    let chunk_count: u64 = io.session.plan.chunk_count
+    let bind_flags: u64 = io.session.plan.bind_flags
+    if umem_addr == 0u64 {
+        fail XdpIoError { msg: "session has no UMEM address (${umem_addr})" }
+    }
+    let owned_io: XdpSocketIo = io
+    let _: bool = XdpSocketIo.ring(mut owned_io, "fill")?
+    let _: bool = XdpSocketIo.ring(mut owned_io, "rx")?
+    let _: bool = XdpSocketIo.ring(mut owned_io, "tx")?
+    let _: bool = XdpSocketIo.ring(mut owned_io, "completion")?
+    let free: Vec<u64> = []
+    let index: u64 = 0u64
+    while index < chunk_count {
+        free.push(index * chunk_size)
+        index += 1u64
+    }
+    let umem_length: u64 = chunk_size * chunk_count
+    let pump: XdpRingPump = XdpRingPump {
+        io: owned_io,
+        chunk_size: chunk_size,
+        chunk_count: chunk_count,
+        use_sg: (bind_flags & XDP_USE_SG) != 0u64,
+        umem_addr: umem_addr,
+        free: free,
+        owners: Vec.filled(chunk_count, 0u8),
+        umem: xdp_ring_buffer_zero(umem_length),
+        fill_posted: 0u64,
+        rx_consumed: 0u64,
+        rx_frames: 0u64,
+        rx_segmented_frames: 0u64,
+        rx_bytes: 0u64,
+        tx_submitted: 0u64,
+        tx_descriptors: 0u64,
+        tx_frames: 0u64,
+        tx_segmented_frames: 0u64,
+        tx_bytes: 0u64,
+        completions_recycled: 0u64,
+        chunks_freed: 0u64,
+        alloc_failures: 0u64,
+        poll_ready: 0u64,
+    }
+    return pump
+}
+
+pub fn XdpRingPump.free_chunks(pump: XdpRingPump) -> u64 {
+    return pump.free.len()
+}
+
+pub fn XdpRingPump.owned_chunks(pump: XdpRingPump) -> u64 {
+    let owned: u64 = 0u64
+    for i in 0..pump.owners.len() {
+        if pump.owners[i] != 0u8 {
+            owned += 1u64
+        }
+    }
+    return owned
+}
+
+pub fn XdpRingPump.umem_length(pump: XdpRingPump) -> u64 {
+    return pump.chunk_size * pump.chunk_count
+}
+
+/// Ownership name of a UMEM chunk (`free`, `fill`, `rx`, `app`, `tx`).
+pub fn XdpRingPump.owner(pump: XdpRingPump, addr: u64) -> str {
+    return xrp_owner_text(xrp_owner_code(pump, addr))
+}
+
+pub fn XdpRingPump.kicks(pump: XdpRingPump) -> u64 {
+    return pump.io.kicks
+}
+
+pub fn XdpRingPump.polls(pump: XdpRingPump) -> u64 {
+    return pump.io.polls
+}
+
+/// Validate that `addr` is a UMEM chunk boundary; return it.
+pub fn XdpRingPump.chunk_offset(pump: XdpRingPump, addr: u64) -> u64 fails { XdpIoError } {
+    let offset: u64 = xrp_chunk_offset(pump, addr)?
+    return offset
+}
+
+/// Wake the kernel after ring updates via the I/O layer.
+pub fn XdpRingPump.kick(
+    mut pump: XdpRingPump,
+    reason: str,
+) -> XdpWakeupRecord fails { XdpIoError } {
+    let _: bool = xrp_require_open(pump, "kick")?
+    let record: XdpWakeupRecord = XdpSocketIo.kick(mut pump.io, reason)?
+    return record
+}
+
+/// Wait up to `timeout_ms` for socket readiness.
+pub fn XdpRingPump.poll(
+    mut pump: XdpRingPump,
+    timeout_ms: i64,
+    events: u64,
+) -> XdpPollResult fails { XdpIoError } {
+    let _: bool = xrp_require_open(pump, "poll")?
+    let result: XdpPollResult = XdpSocketIo.poll(mut pump.io, events, timeout_ms)?
+    if xdp_poll_result_ready(result) {
+        pump.poll_ready = pump.poll_ready + 1u64
+    }
+    return result
+}
+
+fn xrp_rx_desc_error(pump: XdpRingPump, desc: XdpDesc, seen: Vec<u64>) -> str {
+    let umem_length: u64 = pump.chunk_size * pump.chunk_count
+    let addr: u64 = desc.addr
+    if addr >= umem_length || (addr % pump.chunk_size) != 0u64 {
+        return "address ${addr} is not a UMEM chunk boundary"
+    }
+    let options: u64 = desc.options
+    if options > 4294967295u64 {
+        return "RX descriptor for UMEM chunk ${addr} has invalid options ${options}"
+    }
+    if options != (options & XDP_PKT_CONTD) {
+        return "RX descriptor for UMEM chunk ${addr} has unsupported options 0x${xdp_hex_u64(options)}"
+    }
+    if options != 0u64 && !pump.use_sg {
+        return "RX descriptor sets XDP_PKT_CONTD but bind_flags does not include XDP_USE_SG"
+    }
+    if desc.length > pump.chunk_size {
+        return "RX descriptor length ${desc.length} outside the ${pump.chunk_size}-byte UMEM chunk"
+    }
+    let owner: u8 = xrp_owner_code(pump, addr)
+    if owner != 1u8 {
+        return "RX descriptor for UMEM chunk ${addr} is not owned by the kernel (owner: ${xrp_owner_text(owner)})"
+    }
+    if std.Vec.contains(seen, addr) {
+        return "duplicate RX descriptor for UMEM chunk ${addr}"
+    }
+    return ""
+}
+
+/// Post up to `count` free UMEM chunks on the FILL ring; returns how many
+/// chunk addresses were posted. Any submission kicks the kernel.
+pub fn XdpRingPump.provide_fill(
+    mut pump: XdpRingPump,
+    count: u64,
+) -> u64 fails { XdpIoError } {
+    let _: bool = xrp_require_open(pump, "provide_fill")?
+    let _: u64 = xrp_positive("count", count)?
+    let available: u64 = count
+    let fill_free: u64 = xrp_ring_free(mut pump.io, "fill")?
+    if fill_free < available {
+        available = fill_free
+    }
+    if pump.free.len() < available {
+        available = pump.free.len()
+    }
+    if available == 0u64 {
+        return 0u64
+    }
+    let start_opt: Option<u64> = XdpSocketIo.ring_reserve(mut pump.io, "fill", available)?
+    if start_opt is .None {
+        return 0u64
+    }
+    let start: u64 = if start_opt is .Some(value) { value } else { 0u64 }
+    let addresses: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < available {
+        let addr: u64 = xrp_pop_free(mut pump)?
+        xrp_set_owner(mut pump, addr, 1u8)
+        addresses.push(addr)
+        i += 1u64
+    }
+    let _: bool = XdpSocketIo.ring_write_addrs(mut pump.io, "fill", start, addresses)?
+    let _: bool = XdpSocketIo.ring_submit(mut pump.io, "fill", available)?
+    pump.fill_posted = pump.fill_posted + available
+    let _record: XdpWakeupRecord = XdpSocketIo.kick(mut pump.io, "fill")?
+    return available
+}
+
+/// Peek, read, and release up to `max_frames` RX frames. A malformed or
+/// incomplete batch discards the peeked descriptors and leaves the chunks
+/// out of the free pool.
+pub fn XdpRingPump.consume_rx(
+    mut pump: XdpRingPump,
+    max_frames: u64,
+) -> Vec<XdpRxFrame> fails { XdpIoError } {
+    let _: bool = xrp_require_open(pump, "consume_rx")?
+    let _: u64 = xrp_positive("max_frames", max_frames)?
+    let batch: Vec<XdpDesc> = []
+    let chain_lens: Vec<u64> = []
+    let seen: Vec<u64> = []
+    let current: u64 = 0u64
+    let count: u64 = 0u64
+    while chain_lens.len() < max_frames {
+        let peek: XdpRingPeek = XdpSocketIo.ring_peek(mut pump.io, "rx", 1u64)?
+        if peek.count == 0u64 {
+            break
+        }
+        let descs: Vec<XdpDesc> = XdpSocketIo.ring_read_descs(mut pump.io, "rx", peek.start, 1u64)?
+        let desc: XdpDesc = descs[0]
+        count += 1u64
+        let error: str = xrp_rx_desc_error(pump, desc, seen)
+        if error.len() > 0u64 {
+            let _: bool = XdpSocketIo.ring_release(mut pump.io, "rx", count)?
+            fail XdpIoError { msg: error }
+        }
+        seen.push(desc.addr)
+        batch.push(desc)
+        current += 1u64
+        if (desc.options & XDP_PKT_CONTD) == 0u64 {
+            chain_lens.push(current)
+            current = 0u64
+        }
+    }
+    if current > 0u64 {
+        let last: XdpDesc = batch[batch.len() - 1u64]
+        let _: bool = XdpSocketIo.ring_release(mut pump.io, "rx", count)?
+        fail XdpIoError {
+            msg: "incomplete multi-buffer RX chain: descriptor for UMEM chunk ${last.addr} sets XDP_PKT_CONTD with no continuation",
+        }
+    }
+    let empty: Vec<XdpRxFrame> = []
+    if count == 0u64 {
+        return empty
+    }
+    let frames: Vec<XdpRxFrame> = []
+    let batch_pos: u64 = 0u64
+    let segmented: u64 = 0u64
+    let rx_bytes: u64 = 0u64
+    for c in 0..chain_lens.len() {
+        let chain_len: u64 = chain_lens[c]
+        let first: XdpDesc = batch[batch_pos]
+        let segments: Vec<XdpRxSegment> = []
+        let data: Vec<u8> = []
+        let total: u64 = 0u64
+        for k in 0..chain_len {
+            let desc: XdpDesc = batch[batch_pos + k]
+            xrp_set_owner(mut pump, desc.addr, 2u8)
+            let part: Vec<u8> = xrp_umem_read(pump, desc.addr, desc.length)
+            let j: u64 = 0u64
+            while j < part.len() {
+                data.push(part[j])
+                j += 1u64
+            }
+            segments.push(XdpRxSegment {
+                addr: desc.addr,
+                length: desc.length,
+                options: desc.options,
+            })
+            total += desc.length
+        }
+        batch_pos += chain_len
+        if segments.len() > 1u64 {
+            segmented += 1u64
+        }
+        rx_bytes += total
+        frames.push(XdpRxFrame {
+            addr: first.addr,
+            length: total,
+            options: first.options,
+            data: data,
+            segments: segments,
+        })
+    }
+    let _: bool = XdpSocketIo.ring_release(mut pump.io, "rx", count)?
+    pump.rx_consumed = pump.rx_consumed + count
+    pump.rx_frames = pump.rx_frames + frames.len()
+    pump.rx_segmented_frames = pump.rx_segmented_frames + segmented
+    pump.rx_bytes = pump.rx_bytes + rx_bytes
+    return frames
+}
+
+/// Allocate one free UMEM chunk for a TX frame; `.None` when the free pool
+/// is empty (counted as `alloc_failures`).
+pub fn XdpRingPump.alloc_chunk(mut pump: XdpRingPump) -> Option<u64> fails { XdpIoError } {
+    let _: bool = xrp_require_open(pump, "alloc_chunk")?
+    if pump.free.len() == 0u64 {
+        pump.alloc_failures = pump.alloc_failures + 1u64
+        return .None
+    }
+    let addr: u64 = xrp_pop_free(mut pump)?
+    xrp_set_owner(mut pump, addr, 3u8)
+    return .Some(addr)
+}
+
+/// Copy `payload` into an app- or RX-owned UMEM chunk; returns its length.
+pub fn XdpRingPump.write_chunk(
+    mut pump: XdpRingPump,
+    addr: u64,
+    payload: [u8],
+) -> u64 fails { XdpIoError } {
+    let _: bool = xrp_require_open(pump, "write_chunk")?
+    let offset: u64 = xrp_chunk_offset(pump, addr)?
+    let owner: u8 = xrp_owner_code(pump, offset)
+    if owner != 3u8 && owner != 2u8 {
+        fail XdpIoError {
+            msg: "UMEM chunk at ${offset} is not owned by userspace (owner: ${xrp_owner_text(owner)})",
+        }
+    }
+    let length: u64 = payload.len()
+    let _: u64 = xrp_check_length(pump, length, "payload length")?
+    let written: u64 = xrp_umem_write(mut pump, offset, payload)
+    return written
+}
+
+/// Queue one TX descriptor for a received or app-owned chunk; returns
+/// `false` when the TX ring is full (ownership unchanged).
+pub fn XdpRingPump.transmit(
+    mut pump: XdpRingPump,
+    addr: u64,
+    length: u64,
+    options: u64,
+) -> bool fails { XdpIoError } {
+    let _: bool = xrp_require_open(pump, "transmit")?
+    let offset: u64 = xrp_chunk_offset(pump, addr)?
+    let owner: u8 = xrp_owner_code(pump, offset)
+    if owner != 3u8 && owner != 2u8 {
+        fail XdpIoError {
+            msg: "UMEM chunk at ${offset} is not owned by userspace (owner: ${xrp_owner_text(owner)})",
+        }
+    }
+    let _: u64 = xrp_positive("TX length", length)?
+    let _: u64 = xrp_check_length(pump, length, "TX length")?
+    if options > 4294967295u64 {
+        fail XdpIoError {
+            msg: "TX options must be a 32-bit unsigned integer, got ${options}",
+        }
+    }
+    let start_opt: Option<u64> = XdpSocketIo.ring_reserve(mut pump.io, "tx", 1u64)?
+    if start_opt is .None {
+        return false
+    }
+    let start: u64 = if start_opt is .Some(value) { value } else { 0u64 }
+    let descs: Vec<XdpDesc> = []
+    descs.push(XdpDesc { addr: offset, length: length, options: options })
+    let _: bool = XdpSocketIo.ring_write_descs(mut pump.io, "tx", start, descs)?
+    let _: bool = XdpSocketIo.ring_submit(mut pump.io, "tx", 1u64)?
+    xrp_set_owner(mut pump, offset, 4u8)
+    pump.tx_submitted = pump.tx_submitted + 1u64
+    pump.tx_descriptors = pump.tx_descriptors + 1u64
+    pump.tx_frames = pump.tx_frames + 1u64
+    pump.tx_bytes = pump.tx_bytes + length
+    let _record: XdpWakeupRecord = XdpSocketIo.kick(mut pump.io, "tx")?
+    return true
+}
+
+/// Queue one TX frame made of one or more UMEM chunks. A multi-chunk frame
+/// requires `XDP_USE_SG` and marks every descriptor but the last with
+/// `XDP_PKT_CONTD`. Descriptors are reserved atomically.
+pub fn XdpRingPump.transmit_chunks(
+    mut pump: XdpRingPump,
+    chunks: Vec<XdpTxChunk>,
+) -> bool fails { XdpIoError } {
+    let _: bool = xrp_require_open(pump, "transmit_chunks")?
+    if chunks.len() == 0u64 {
+        fail XdpIoError {
+            msg: "transmit_chunks requires at least one UMEM chunk",
+        }
+    }
+    let validated: Vec<XdpTxChunk> = []
+    let seen: Vec<u64> = []
+    for i in 0..chunks.len() {
+        let raw_addr: u64 = chunks[i].addr
+        let length: u64 = chunks[i].length
+        let offset: u64 = xrp_chunk_offset(pump, raw_addr)?
+        if std.Vec.contains(seen, offset) {
+            fail XdpIoError {
+                msg: "duplicate UMEM chunk ${offset} in TX frame",
+            }
+        }
+        let owner: u8 = xrp_owner_code(pump, offset)
+        if owner != 3u8 && owner != 2u8 {
+            fail XdpIoError {
+                msg: "UMEM chunk at ${offset} is not owned by userspace (owner: ${xrp_owner_text(owner)})",
+            }
+        }
+        let _: u64 = xrp_positive("TX length", length)?
+        let _: u64 = xrp_check_length(pump, length, "TX length")?
+        seen.push(offset)
+        validated.push(XdpTxChunk { addr: offset, length: length })
+    }
+    if validated.len() > 1u64 && !pump.use_sg {
+        fail XdpIoError {
+            msg: "multi-buffer TX requires XDP_USE_SG in bind_flags",
+        }
+    }
+    let start_opt: Option<u64> = XdpSocketIo.ring_reserve(mut pump.io, "tx", validated.len())?
+    if start_opt is .None {
+        return false
+    }
+    let start: u64 = if start_opt is .Some(value) { value } else { 0u64 }
+    let descs: Vec<XdpDesc> = []
+    let total: u64 = 0u64
+    for i in 0..validated.len() {
+        let options: u64 = 0u64
+        if i + 1u64 < validated.len() {
+            options = XDP_PKT_CONTD
+        }
+        descs.push(XdpDesc {
+            addr: validated[i].addr,
+            length: validated[i].length,
+            options: options,
+        })
+        total += validated[i].length
+    }
+    let _: bool = XdpSocketIo.ring_write_descs(mut pump.io, "tx", start, descs)?
+    let _: bool = XdpSocketIo.ring_submit(mut pump.io, "tx", validated.len())?
+    for i in 0..validated.len() {
+        xrp_set_owner(mut pump, validated[i].addr, 4u8)
+    }
+    pump.tx_submitted = pump.tx_submitted + validated.len()
+    pump.tx_descriptors = pump.tx_descriptors + validated.len()
+    pump.tx_frames = pump.tx_frames + 1u64
+    if validated.len() > 1u64 {
+        pump.tx_segmented_frames = pump.tx_segmented_frames + 1u64
+    }
+    pump.tx_bytes = pump.tx_bytes + total
+    let _record: XdpWakeupRecord = XdpSocketIo.kick(mut pump.io, "tx")?
+    return true
+}
+
+/// Queue a received frame (including multi-buffer chains) on TX.
+pub fn XdpRingPump.transmit_frame(
+    mut pump: XdpRingPump,
+    frame: XdpRxFrame,
+) -> bool fails { XdpIoError } {
+    let segments: Vec<XdpRxSegment> = xdp_rx_frame_all_segments(frame)
+    let chunks: Vec<XdpTxChunk> = []
+    for i in 0..segments.len() {
+        chunks.push(XdpTxChunk {
+            addr: segments[i].addr,
+            length: segments[i].length,
+        })
+    }
+    let ok: bool = XdpRingPump.transmit_chunks(mut pump, chunks)?
+    return ok
+}
+
+/// Return a dropped RX- or app-owned chunk to the free pool.
+pub fn XdpRingPump.release_chunk(
+    mut pump: XdpRingPump,
+    addr: u64,
+) -> bool fails { XdpIoError } {
+    let _: bool = xrp_require_open(pump, "release_chunk")?
+    let offset: u64 = xrp_chunk_offset(pump, addr)?
+    let owner: u8 = xrp_owner_code(pump, offset)
+    if owner != 3u8 && owner != 2u8 {
+        fail XdpIoError {
+            msg: "UMEM chunk at ${offset} is not owned by userspace (owner: ${xrp_owner_text(owner)})",
+        }
+    }
+    xrp_set_owner(mut pump, offset, 0u8)
+    pump.free.push(offset)
+    pump.chunks_freed = pump.chunks_freed + 1u64
+    return true
+}
+
+/// Return a multi-buffer frame's chunks to the free pool. Every address is
+/// validated before any chunk is freed.
+pub fn XdpRingPump.release_chunks(
+    mut pump: XdpRingPump,
+    addrs: Vec<u64>,
+) -> bool fails { XdpIoError } {
+    let _: bool = xrp_require_open(pump, "release_chunks")?
+    if addrs.len() == 0u64 {
+        fail XdpIoError {
+            msg: "release_chunks requires at least one UMEM chunk",
+        }
+    }
+    let validated: Vec<u64> = []
+    let seen: Vec<u64> = []
+    for i in 0..addrs.len() {
+        let offset: u64 = xrp_chunk_offset(pump, addrs[i])?
+        if std.Vec.contains(seen, offset) {
+            fail XdpIoError {
+                msg: "duplicate UMEM chunk ${offset} in release_chunks",
+            }
+        }
+        let owner: u8 = xrp_owner_code(pump, offset)
+        if owner != 3u8 && owner != 2u8 {
+            fail XdpIoError {
+                msg: "UMEM chunk at ${offset} is not owned by userspace (owner: ${xrp_owner_text(owner)})",
+            }
+        }
+        seen.push(offset)
+        validated.push(offset)
+    }
+    for i in 0..validated.len() {
+        xrp_set_owner(mut pump, validated[i], 0u8)
+        pump.free.push(validated[i])
+    }
+    pump.chunks_freed = pump.chunks_freed + validated.len()
+    return true
+}
+
+fn xrp_completion_error(pump: XdpRingPump, addr: u64, seen: Vec<u64>) -> str {
+    let umem_length: u64 = pump.chunk_size * pump.chunk_count
+    if addr >= umem_length || (addr % pump.chunk_size) != 0u64 {
+        return "address ${addr} is not a UMEM chunk boundary"
+    }
+    let owner: u8 = xrp_owner_code(pump, addr)
+    if owner != 4u8 {
+        return "completion for UMEM chunk ${addr} does not match a queued TX chunk (owner: ${xrp_owner_text(owner)})"
+    }
+    if std.Vec.contains(seen, addr) {
+        return "duplicate completion for UMEM chunk ${addr}"
+    }
+    return ""
+}
+
+/// Free completed TX chunks listed on the COMPLETION ring. A malformed
+/// batch discards the peeked completions and fails before any chunk returns
+/// to the free pool.
+pub fn XdpRingPump.recycle_completions(
+    mut pump: XdpRingPump,
+) -> u64 fails { XdpIoError } {
+    let _: bool = xrp_require_open(pump, "recycle_completions")?
+    let entries: u64 = xrp_ring_entries(pump.io, "completion")?
+    let peek: XdpRingPeek = XdpSocketIo.ring_peek(mut pump.io, "completion", entries)?
+    if peek.count == 0u64 {
+        return 0u64
+    }
+    let count: u64 = peek.count
+    let addresses: Vec<u64> = XdpSocketIo.ring_read_addrs(mut pump.io, "completion", peek.start, count)?
+    let seen: Vec<u64> = []
+    for i in 0..count {
+        let addr: u64 = addresses[i]
+        let error: str = xrp_completion_error(pump, addr, seen)
+        if error.len() > 0u64 {
+            let _: bool = XdpSocketIo.ring_release(mut pump.io, "completion", count)?
+            fail XdpIoError { msg: error }
+        }
+        seen.push(addr)
+    }
+    let _: bool = XdpSocketIo.ring_release(mut pump.io, "completion", count)?
+    for i in 0..count {
+        let addr: u64 = addresses[i]
+        xrp_set_owner(mut pump, addr, 0u8)
+        pump.free.push(addr)
+    }
+    pump.completions_recycled = pump.completions_recycled + count
+    return count
+}
+
+/// Modeled kernel-side UMEM write (Python simulated kernel writes into
+/// `umem_addr + addr`); payload bytes are stored at `addr` in `umem`.
+pub fn XdpRingPump.kernel_write_umem(
+    mut pump: XdpRingPump,
+    addr: u64,
+    payload: [u8],
+) -> u64 {
+    let written: u64 = xrp_umem_write(mut pump, addr, payload)
+    return written
+}
+
+/// Modeled kernel-side UMEM read of `length` bytes at `addr`.
+pub fn XdpRingPump.kernel_read_umem(
+    pump: XdpRingPump,
+    addr: u64,
+    length: u64,
+) -> Vec<u8> {
+    return xrp_umem_read(pump, addr, length)
+}
+
+/// Compact JSON for `XdpRingPump.stats()` (key order preserved): pump
+/// configuration, chunk ownership counts, counters, io kick/poll counters
+/// and the four ring stats objects.
+pub fn XdpRingPump.stats_json(mut pump: XdpRingPump) -> str fails { XdpIoError } {
+    let fill_text: str = XdpSocketIo.ring_stats(mut pump.io, "fill")?
+    let rx_text: str = XdpSocketIo.ring_stats(mut pump.io, "rx")?
+    let tx_text: str = XdpSocketIo.ring_stats(mut pump.io, "tx")?
+    let completion_text: str = XdpSocketIo.ring_stats(mut pump.io, "completion")?
+    let rings_text: str = "{\"fill\":${fill_text},\"rx\":${rx_text},\"tx\":${tx_text},\"completion\":${completion_text}}"
+    let use_sg_text: str = xio_bool_text(pump.use_sg)
+    let owned: u64 = XdpRingPump.owned_chunks(pump)
+    let free: u64 = XdpRingPump.free_chunks(pump)
+    return "{\"chunk_size\":${pump.chunk_size},\"chunk_count\":${pump.chunk_count},\"umem_addr\":${pump.umem_addr},\"free_chunks\":${free},\"owned_chunks\":${owned},\"use_sg\":${use_sg_text},\"fill_posted\":${pump.fill_posted},\"rx_consumed\":${pump.rx_consumed},\"rx_frames\":${pump.rx_frames},\"rx_segmented_frames\":${pump.rx_segmented_frames},\"rx_bytes\":${pump.rx_bytes},\"tx_submitted\":${pump.tx_submitted},\"tx_descriptors\":${pump.tx_descriptors},\"tx_frames\":${pump.tx_frames},\"tx_segmented_frames\":${pump.tx_segmented_frames},\"tx_bytes\":${pump.tx_bytes},\"completions_recycled\":${pump.completions_recycled},\"chunks_freed\":${pump.chunks_freed},\"alloc_failures\":${pump.alloc_failures},\"kicks\":${pump.io.kicks},\"polls\":${pump.io.polls},\"timed_out_polls\":${pump.io.timed_out_polls},\"poll_ready\":${pump.poll_ready},\"rings\":${rings_text}}"
+}

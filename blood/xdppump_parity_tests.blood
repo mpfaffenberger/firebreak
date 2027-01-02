@@ -1,0 +1,718 @@
+namespace firebreak
+
+// Python-oracle parity replay for the Blood AF_XDP ring packet pump
+// (`xdppump.blood`): FILL posting, RX frame consumption including
+// multi-buffer chains, app TX allocation/transmit, chunk release, completion
+// recycling, poll/kick and stats JSON. Replays the scenario scripted in
+// `blood/parity/make_xdp_pump_fixtures.py` over the modeled rings and
+// compares the transcript line for line with
+// `blood/fixtures/xdp-pump.expected.txt`.
+
+fn xdpp_t_plan(tx_ring_size: u64, bind_flags: u64) -> XdpSocketPlan fails { XdpIoError } {
+    let plan: XdpSocketPlan = try {
+        xdp_socket_plan(2u64, 1u64, 2048u64, 8u64, 8u64, tx_ring_size, 0u64, 1048576u64, bind_flags, 0u64, 0u64, 0u64, 4096u64)?
+    } catch {
+        XdpAbiError { msg } => fail XdpIoError { msg: msg },
+    }
+    return plan
+}
+
+fn xdpp_t_plan_no_umem() -> XdpSocketPlan fails { XdpIoError } {
+    let plan: XdpSocketPlan = try {
+        xdp_socket_plan(2u64, 1u64, 2048u64, 8u64, 8u64, 4u64, 0u64, 0u64, XDP_COPY, 0u64, 0u64, 0u64, 4096u64)?
+    } catch {
+        XdpAbiError { msg } => fail XdpIoError { msg: msg },
+    }
+    return plan
+}
+
+fn xdpp_t_io(tx_ring_size: u64, bind_flags: u64) -> XdpSocketIo fails { XdpIoError } {
+    let plan: XdpSocketPlan = xdpp_t_plan(tx_ring_size, bind_flags)?
+    let offsets: XdpMmapOffsets = try {
+        xdp_reference_mmap_offsets(2u64)?
+    } catch {
+        XdpAbiError { msg } => fail XdpIoError { msg: msg },
+    }
+    let session: XdpIoSession = xdp_io_session(plan, offsets, 11u64)?
+    let boundary: XdpIoBoundary = XdpIoBoundary.new()
+    let io: XdpSocketIo = XdpSocketIo.new(move session, move boundary)
+    return io
+}
+
+fn xdpp_t_pump(tx_ring_size: u64, bind_flags: u64) -> XdpRingPump fails { XdpIoError } {
+    let io: XdpSocketIo = xdpp_t_io(tx_ring_size, bind_flags)?
+    let pump: XdpRingPump = XdpRingPump.new(move io)?
+    return pump
+}
+
+fn xdpp_t_fill_take(mut pump: XdpRingPump, max_count: u64) -> Vec<u64> fails { XdpIoError } {
+    let peek: XdpRingPeek = XdpSocketIo.ring_peek(mut pump.io, "fill", max_count)?
+    let empty: Vec<u64> = []
+    if peek.count == 0u64 {
+        return empty
+    }
+    let addrs: Vec<u64> = XdpSocketIo.ring_read_addrs(mut pump.io, "fill", peek.start, peek.count)?
+    let _: bool = XdpSocketIo.ring_release(mut pump.io, "fill", peek.count)?
+    return addrs
+}
+
+fn xdpp_t_post_rx(
+    mut pump: XdpRingPump,
+    addr: u64,
+    length: u64,
+    options: u64,
+) -> bool fails { XdpIoError } {
+    let start_opt: Option<u64> = XdpSocketIo.ring_reserve(mut pump.io, "rx", 1u64)?
+    let start: u64 = if start_opt is .Some(value) { value } else { 0u64 }
+    let descs: Vec<XdpDesc> = []
+    descs.push(XdpDesc { addr: addr, length: length, options: options })
+    let _: bool = XdpSocketIo.ring_write_descs(mut pump.io, "rx", start, descs)?
+    let _: bool = XdpSocketIo.ring_submit(mut pump.io, "rx", 1u64)?
+    return true
+}
+
+fn xdpp_t_write_umem_text(mut pump: XdpRingPump, addr: u64, text: str) -> bool {
+    let payload: Vec<u8> = std.bytes.of_str(text)
+    let _written: u64 = XdpRingPump.kernel_write_umem(mut pump, addr, std.Vec.view_of(payload))
+    return true
+}
+
+fn xdpp_t_deliver_fill(mut pump: XdpRingPump, text: str) -> u64 fails { XdpIoError } {
+    let addrs: Vec<u64> = xdpp_t_fill_take(mut pump, 1u64)?
+    let addr: u64 = addrs[0]
+    let _: bool = xdpp_t_write_umem_text(mut pump, addr, text)
+    let payload: Vec<u8> = std.bytes.of_str(text)
+    let _: bool = xdpp_t_post_rx(mut pump, addr, payload.len(), 0u64)?
+    return addr
+}
+
+fn xdpp_t_post_completions(mut pump: XdpRingPump, addrs: Vec<u64>) -> bool fails { XdpIoError } {
+    let start_opt: Option<u64> = XdpSocketIo.ring_reserve(mut pump.io, "completion", addrs.len())?
+    let start: u64 = if start_opt is .Some(value) { value } else { 0u64 }
+    let _: bool = XdpSocketIo.ring_write_addrs(mut pump.io, "completion", start, addrs)?
+    let _: bool = XdpSocketIo.ring_submit(mut pump.io, "completion", addrs.len())?
+    return true
+}
+
+fn xdpp_t_post_completion(mut pump: XdpRingPump, addr: u64) -> bool fails { XdpIoError } {
+    let addrs: Vec<u64> = []
+    addrs.push(addr)
+    let ok: bool = xdpp_t_post_completions(mut pump, addrs)?
+    return ok
+}
+
+fn xdpp_t_drain_tx(mut pump: XdpRingPump) -> str fails { XdpIoError } {
+    let entries: u64 = xrp_ring_entries(pump.io, "tx")?
+    let peek: XdpRingPeek = XdpSocketIo.ring_peek(mut pump.io, "tx", entries)?
+    if peek.count == 0u64 {
+        return "[]"
+    }
+    let count: u64 = peek.count
+    let descs: Vec<XdpDesc> = XdpSocketIo.ring_read_descs(mut pump.io, "tx", peek.start, count)?
+    let _: bool = XdpSocketIo.ring_release(mut pump.io, "tx", count)?
+    let out: str = "["
+    let frame_open: bool = false
+    let current: str = ""
+    let completion_addrs: Vec<u64> = []
+    for i in 0..count {
+        let desc: XdpDesc = descs[i]
+        let payload: Vec<u8> = XdpRingPump.kernel_read_umem(pump, desc.addr, desc.length)
+        let text: str = std.text.from_utf8_lossy(std.Vec.view_of(payload))
+        if frame_open {
+            current.push(",")
+        }
+        current.push("\"")
+        current.push(text)
+        current.push("\"")
+        frame_open = true
+        completion_addrs.push(desc.addr)
+        if (desc.options & XDP_PKT_CONTD) == 0u64 {
+            if out.len() > 1u64 {
+                out.push(",")
+            }
+            out.push("[")
+            out.push(current)
+            out.push("]")
+            current = ""
+            frame_open = false
+        }
+    }
+    out.push("]")
+    let _: bool = xdpp_t_post_completions(mut pump, completion_addrs)?
+    return out
+}
+
+fn xdpp_t_big_payload(count: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..count {
+        out.push(120u8)
+    }
+    return out
+}
+
+fn xdpp_t_fill_err(mut pump: XdpRingPump, count: u64) -> str {
+    try {
+        let _posted: u64 = XdpRingPump.provide_fill(mut pump, count)?
+        return "ok"
+    } catch {
+        XdpIoError { msg } => return msg,
+    }
+}
+
+fn xdpp_t_rx_err(mut pump: XdpRingPump, max_frames: u64) -> str {
+    try {
+        let _frames: Vec<XdpRxFrame> = XdpRingPump.consume_rx(mut pump, max_frames)?
+        return "ok"
+    } catch {
+        XdpIoError { msg } => return msg,
+    }
+}
+
+fn xdpp_t_alloc_err(mut pump: XdpRingPump) -> str {
+    try {
+        let _slot: Option<u64> = XdpRingPump.alloc_chunk(mut pump)?
+        return "ok"
+    } catch {
+        XdpIoError { msg } => return msg,
+    }
+}
+
+fn xdpp_t_write_err(mut pump: XdpRingPump, addr: u64, payload: Vec<u8>) -> str {
+    try {
+        let _n: u64 = XdpRingPump.write_chunk(mut pump, addr, std.Vec.view_of(payload))?
+        return "ok"
+    } catch {
+        XdpIoError { msg } => return msg,
+    }
+}
+
+fn xdpp_t_tx_err(mut pump: XdpRingPump, addr: u64, length: u64, options: u64) -> str {
+    try {
+        let _ok: bool = XdpRingPump.transmit(mut pump, addr, length, options)?
+        return "ok"
+    } catch {
+        XdpIoError { msg } => return msg,
+    }
+}
+
+fn xdpp_t_txchunks_err(mut pump: XdpRingPump, chunks: Vec<XdpTxChunk>) -> str {
+    try {
+        let _ok: bool = XdpRingPump.transmit_chunks(mut pump, chunks)?
+        return "ok"
+    } catch {
+        XdpIoError { msg } => return msg,
+    }
+}
+
+fn xdpp_t_txframe_err(mut pump: XdpRingPump, frame: XdpRxFrame) -> str {
+    try {
+        let _ok: bool = XdpRingPump.transmit_frame(mut pump, frame)?
+        return "ok"
+    } catch {
+        XdpIoError { msg } => return msg,
+    }
+}
+
+fn xdpp_t_release_err(mut pump: XdpRingPump, addr: u64) -> str {
+    try {
+        let _ok: bool = XdpRingPump.release_chunk(mut pump, addr)?
+        return "ok"
+    } catch {
+        XdpIoError { msg } => return msg,
+    }
+}
+
+fn xdpp_t_releasechunks_err(mut pump: XdpRingPump, addrs: Vec<u64>) -> str {
+    try {
+        let _ok: bool = XdpRingPump.release_chunks(mut pump, addrs)?
+        return "ok"
+    } catch {
+        XdpIoError { msg } => return msg,
+    }
+}
+
+fn xdpp_t_recycle_err(mut pump: XdpRingPump) -> str {
+    try {
+        let _n: u64 = XdpRingPump.recycle_completions(mut pump)?
+        return "ok"
+    } catch {
+        XdpIoError { msg } => return msg,
+    }
+}
+
+fn xdpp_t_poll_err(mut pump: XdpRingPump, timeout_ms: i64, events: u64) -> str {
+    try {
+        let _r: XdpPollResult = XdpRingPump.poll(mut pump, timeout_ms, events)?
+        return "ok"
+    } catch {
+        XdpIoError { msg } => return msg,
+    }
+}
+
+fn xdpp_t_kick_err(mut pump: XdpRingPump) -> str {
+    try {
+        let _r: XdpWakeupRecord = XdpRingPump.kick(mut pump, "manual")?
+        return "ok"
+    } catch {
+        XdpIoError { msg } => return msg,
+    }
+}
+
+fn xdpp_t_chunk(addr: u64, length: u64) -> XdpTxChunk {
+    return XdpTxChunk { addr: addr, length: length }
+}
+
+fn xdpp_t_ctor(mut lines: Vec<str>) -> bool fails { XdpIoError } {
+    lines.push("== ctor ==")
+    let io_closed: XdpSocketIo = xdpp_t_io(4u64, XDP_COPY)?
+    let _: bool = XdpSocketIo.close(mut io_closed)
+    let closed_text: str = try {
+        let _p: XdpRingPump = XdpRingPump.new(move io_closed)?
+        "ok"
+    } catch {
+        XdpIoError { msg } => msg,
+    }
+    lines.push("closed-ctor error ${closed_text}")
+    let plan: XdpSocketPlan = xdpp_t_plan_no_umem()?
+    let offsets: XdpMmapOffsets = try {
+        xdp_reference_mmap_offsets(2u64)?
+    } catch {
+        XdpAbiError { msg } => fail XdpIoError { msg: msg },
+    }
+    let session: XdpIoSession = xdp_io_session(plan, offsets, 11u64)?
+    let boundary: XdpIoBoundary = XdpIoBoundary.new()
+    let io_noumem: XdpSocketIo = XdpSocketIo.new(move session, move boundary)
+    let noumem_text: str = try {
+        let _p: XdpRingPump = XdpRingPump.new(move io_noumem)?
+        "ok"
+    } catch {
+        XdpIoError { msg } => msg,
+    }
+    lines.push("no-umem-ctor error ${noumem_text}")
+    return true
+}
+
+fn xdpp_t_opt_text(value: Option<u64>) -> str {
+    if value is .Some(addr) {
+        return "${addr}"
+    }
+    return "none"
+}
+
+fn xdpp_t_single(mut lines: Vec<str>) -> bool fails { XdpIoError } {
+    let pump: XdpRingPump = xdpp_t_pump(2u64, XDP_COPY)?
+    lines.push("== single ==")
+    let stats: str = XdpRingPump.stats_json(mut pump)?
+    lines.push("stats-fresh ${stats}")
+    let timeout_poll: XdpPollResult = XdpRingPump.poll(mut pump, 0i64, POLLIN)?
+    let timeout_json: str = xio_poll_result_json(timeout_poll)?
+    lines.push("poll-timeout ${timeout_json}")
+    pump.io.boundary.poll_revents.push(POLLIN)
+    let ready_poll: XdpPollResult = XdpRingPump.poll(mut pump, 10i64, POLLIN)?
+    let ready_json: str = xio_poll_result_json(ready_poll)?
+    lines.push("poll-ready ${ready_json}")
+    let posted: u64 = XdpRingPump.provide_fill(mut pump, 5u64)?
+    lines.push("fill-first ${posted}")
+    let stats: str = XdpRingPump.stats_json(mut pump)?
+    lines.push("stats-after-fill ${stats}")
+    let alpha_addr: u64 = xdpp_t_deliver_fill(mut pump, "alpha")?
+    let bravo_addr: u64 = xdpp_t_deliver_fill(mut pump, "bravo")?
+    lines.push("deliver ${alpha_addr} ${bravo_addr}")
+    let stats: str = XdpRingPump.stats_json(mut pump)?
+    lines.push("stats-after-deliver ${stats}")
+    let first: Vec<XdpRxFrame> = XdpRingPump.consume_rx(mut pump, 1u64)?
+    let first_json: str = xdp_rx_frames_to_json(first)
+    lines.push("consume-1 ${first_json}")
+    let first_text: str = xdp_rx_frame_data_text(first[0])
+    lines.push("consume-1-data ${first_text}")
+    let alpha_frame: XdpRxFrame = xdpp_t_take(mut first, 0u64)?
+    let stats: str = XdpRingPump.stats_json(mut pump)?
+    lines.push("stats-after-rx-1 ${stats}")
+    let rest: Vec<XdpRxFrame> = XdpRingPump.consume_rx(mut pump, 4u64)?
+    let rest_json: str = xdp_rx_frames_to_json(rest)
+    lines.push("consume-rest ${rest_json}")
+    let rest_text: str = ""
+    for i in 0..rest.len() {
+        rest_text.push(xdp_rx_frame_data_text(rest[i]))
+    }
+    lines.push("consume-rest-data ${rest_text}")
+    let bravo_frame: XdpRxFrame = xdpp_t_take(mut rest, 0u64)?
+    let stats: str = XdpRingPump.stats_json(mut pump)?
+    lines.push("stats-after-rx ${stats}")
+    let empty: Vec<XdpRxFrame> = XdpRingPump.consume_rx(mut pump, 1u64)?
+    let empty_json: str = xdp_rx_frames_to_json(empty)
+    lines.push("consume-empty ${empty_json}")
+    let c1_opt: Option<u64> = XdpRingPump.alloc_chunk(mut pump)?
+    let c2_opt: Option<u64> = XdpRingPump.alloc_chunk(mut pump)?
+    let c3_opt: Option<u64> = XdpRingPump.alloc_chunk(mut pump)?
+    lines.push("alloc ${xdpp_t_opt_text(c1_opt)} ${xdpp_t_opt_text(c2_opt)} ${xdpp_t_opt_text(c3_opt)}")
+    let c1: u64 = if c1_opt is .Some(v) { v } else { 0u64 }
+    let c2: u64 = if c2_opt is .Some(v) { v } else { 0u64 }
+    let c3: u64 = if c3_opt is .Some(v) { v } else { 0u64 }
+    let ping: Vec<u8> = std.bytes.of_str("ping")
+    let n1: u64 = XdpRingPump.write_chunk(mut pump, c1, std.Vec.view_of(ping))?
+    lines.push("write-1 ${n1}")
+    let t1: bool = XdpRingPump.transmit(mut pump, c1, 4u64, 0u64)?
+    lines.push("transmit-1 ${xio_bool_text(t1)}")
+    let pong: Vec<u8> = std.bytes.of_str("pong")
+    let n2: u64 = XdpRingPump.write_chunk(mut pump, c2, std.Vec.view_of(pong))?
+    lines.push("write-2 ${n2}")
+    let t2: bool = XdpRingPump.transmit(mut pump, c2, 4u64, 0u64)?
+    lines.push("transmit-2 ${xio_bool_text(t2)}")
+    let snap: Vec<u8> = std.bytes.of_str("snap")
+    let n3: u64 = XdpRingPump.write_chunk(mut pump, c3, std.Vec.view_of(snap))?
+    lines.push("write-3 ${n3}")
+    let t3: bool = XdpRingPump.transmit(mut pump, c3, 4u64, 0u64)?
+    lines.push("transmit-full ${xio_bool_text(t3)}")
+    let stats: str = XdpRingPump.stats_json(mut pump)?
+    lines.push("stats-after-tx-full ${stats}")
+    let drained: str = xdpp_t_drain_tx(mut pump)?
+    lines.push("drain-tx-1 ${drained}")
+    let recycled: u64 = XdpRingPump.recycle_completions(mut pump)?
+    lines.push("recycle-1 ${recycled}")
+    let stats: str = XdpRingPump.stats_json(mut pump)?
+    lines.push("stats-after-recycle ${stats}")
+    let t4: bool = XdpRingPump.transmit(mut pump, c3, 4u64, 0u64)?
+    lines.push("transmit-retry ${xio_bool_text(t4)}")
+    let record: XdpWakeupRecord = XdpRingPump.kick(mut pump, "manual")?
+    lines.push("kick ${XdpWakeupRecord.to_json(record)}")
+    let drained: str = xdpp_t_drain_tx(mut pump)?
+    lines.push("drain-tx-2 ${drained}")
+    let recycled: u64 = XdpRingPump.recycle_completions(mut pump)?
+    lines.push("recycle-2 ${recycled}")
+    let tf: bool = XdpRingPump.transmit_frame(mut pump, alpha_frame)?
+    lines.push("transmit-frame ${xio_bool_text(tf)}")
+    let drained: str = xdpp_t_drain_tx(mut pump)?
+    lines.push("drain-tx-3 ${drained}")
+    let recycled: u64 = XdpRingPump.recycle_completions(mut pump)?
+    lines.push("recycle-3 ${recycled}")
+    let _rel: bool = XdpRingPump.release_chunk(mut pump, bravo_frame.addr)?
+    lines.push("release-chunk ok")
+    let stats: str = XdpRingPump.stats_json(mut pump)?
+    lines.push("stats-final ${stats}")
+    return true
+}
+
+fn xdpp_t_errors(mut lines: Vec<str>) -> bool fails { XdpIoError } {
+    let pump: XdpRingPump = xdpp_t_pump(4u64, XDP_COPY)?
+    lines.push("== errors ==")
+    let msg: str = xdpp_t_fill_err(mut pump, 0u64)
+    lines.push("fill-zero error ${msg}")
+    let msg: str = xdpp_t_rx_err(mut pump, 0u64)
+    lines.push("rx-zero error ${msg}")
+    let posted: u64 = XdpRingPump.provide_fill(mut pump, 4u64)?
+    lines.push("fill ${posted}")
+    let one_addr: u64 = xdpp_t_deliver_fill(mut pump, "one")?
+    lines.push("deliver-one ${one_addr}")
+    let consumed_one: Vec<XdpRxFrame> = XdpRingPump.consume_rx(mut pump, 1u64)?
+    let one_json: str = xdp_rx_frames_to_json(consumed_one)
+    lines.push("consume-one ${one_json}")
+    let one_text: str = xdp_rx_frame_data_text(consumed_one[0])
+    lines.push("consume-one-data ${one_text}")
+    let frame_one: XdpRxFrame = xdpp_t_take(mut consumed_one, 0u64)?
+    let _: bool = xdpp_t_post_rx(mut pump, 100u64, 4u64, 0u64)?
+    let msg: str = xdpp_t_rx_err(mut pump, 1u64)
+    lines.push("rx-bad-addr error ${msg}")
+    let _: bool = xdpp_t_post_rx(mut pump, 2048u64, 4u64, 2u64)?
+    let msg: str = xdpp_t_rx_err(mut pump, 1u64)
+    lines.push("rx-bad-options error ${msg}")
+    let _: bool = xdpp_t_post_rx(mut pump, 2048u64, 4u64, 1u64)?
+    let msg: str = xdpp_t_rx_err(mut pump, 1u64)
+    lines.push("rx-contd-without-sg error ${msg}")
+    let _: bool = xdpp_t_post_rx(mut pump, 2048u64, 2049u64, 0u64)?
+    let msg: str = xdpp_t_rx_err(mut pump, 1u64)
+    lines.push("rx-too-long error ${msg}")
+    let _: bool = xdpp_t_post_rx(mut pump, 12288u64, 4u64, 0u64)?
+    let msg: str = xdpp_t_rx_err(mut pump, 1u64)
+    lines.push("rx-free-owner error ${msg}")
+    let _: bool = xdpp_t_post_rx(mut pump, one_addr, 4u64, 0u64)?
+    let msg: str = xdpp_t_rx_err(mut pump, 1u64)
+    lines.push("rx-rx-owner error ${msg}")
+    let _: bool = xdpp_t_post_rx(mut pump, 2048u64, 4u64, 0u64)?
+    let _: bool = xdpp_t_post_rx(mut pump, 2048u64, 4u64, 0u64)?
+    let msg: str = xdpp_t_rx_err(mut pump, 2u64)
+    lines.push("rx-duplicate error ${msg}")
+    let stats: str = XdpRingPump.stats_json(mut pump)?
+    lines.push("stats-after-errors ${stats}")
+    let c1_opt: Option<u64> = XdpRingPump.alloc_chunk(mut pump)?
+    let c2_opt: Option<u64> = XdpRingPump.alloc_chunk(mut pump)?
+    lines.push("alloc-ab ${xdpp_t_opt_text(c1_opt)} ${xdpp_t_opt_text(c2_opt)}")
+    let c1: u64 = if c1_opt is .Some(v) { v } else { 0u64 }
+    let c2: u64 = if c2_opt is .Some(v) { v } else { 0u64 }
+    let big: Vec<u8> = xdpp_t_big_payload(2049u64)
+    let msg: str = xdpp_t_write_err(mut pump, c1, big)
+    lines.push("write-too-long error ${msg}")
+    let x_payload: Vec<u8> = std.bytes.of_str("x")
+    let msg: str = xdpp_t_write_err(mut pump, 12288u64, x_payload)
+    lines.push("write-free error ${msg}")
+    let x_payload_fill: Vec<u8> = std.bytes.of_str("x")
+    let msg: str = xdpp_t_write_err(mut pump, 4096u64, x_payload_fill)
+    lines.push("write-fill error ${msg}")
+    let msg: str = xdpp_t_tx_err(mut pump, c1, 0u64, 0u64)
+    lines.push("tx-zero-len error ${msg}")
+    let msg: str = xdpp_t_tx_err(mut pump, c1, 2049u64, 0u64)
+    lines.push("tx-too-long error ${msg}")
+    let msg: str = xdpp_t_tx_err(mut pump, c1, 1u64, 4294967296u64)
+    lines.push("tx-options error ${msg}")
+    let msg: str = xdpp_t_tx_err(mut pump, 12288u64, 1u64, 0u64)
+    lines.push("tx-not-owned error ${msg}")
+    let ok_payload: Vec<u8> = std.bytes.of_str("ok")
+    let written: u64 = XdpRingPump.write_chunk(mut pump, c1, std.Vec.view_of(ok_payload))?
+    lines.push("write-a ${written}")
+    let sent: bool = XdpRingPump.transmit(mut pump, c1, 2u64, 0u64)?
+    lines.push("tx-a ${xio_bool_text(sent)}")
+    let drained: str = xdpp_t_drain_tx(mut pump)?
+    lines.push("dump-tx ${drained}")
+    let _: bool = xdpp_t_post_completion(mut pump, 4096u64)?
+    let msg: str = xdpp_t_recycle_err(mut pump)
+    lines.push("recycle-owner error ${msg}")
+    let _: bool = xdpp_t_post_completion(mut pump, c1)?
+    let _: bool = xdpp_t_post_completion(mut pump, c1)?
+    let msg: str = xdpp_t_recycle_err(mut pump)
+    lines.push("recycle-duplicate error ${msg}")
+    let _: bool = xdpp_t_post_completion(mut pump, 100u64)?
+    let msg: str = xdpp_t_recycle_err(mut pump)
+    lines.push("recycle-bad-addr error ${msg}")
+    let _: bool = xdpp_t_post_completion(mut pump, c1)?
+    let recycled: u64 = XdpRingPump.recycle_completions(mut pump)?
+    lines.push("recycle-ok ${recycled}")
+    let msg: str = xdpp_t_release_err(mut pump, 12288u64)
+    lines.push("release-free error ${msg}")
+    let msg: str = xdpp_t_release_err(mut pump, 4096u64)
+    lines.push("release-fill error ${msg}")
+    let _: bool = XdpRingPump.release_chunk(mut pump, c2)?
+    lines.push("release-app ok")
+    let empty_addrs: Vec<u64> = []
+    let msg: str = xdpp_t_releasechunks_err(mut pump, empty_addrs)
+    lines.push("release-chunks-empty error ${msg}")
+    let _ok: bool = xdpp_t_errors_b(mut pump, frame_one, mut lines)?
+    return true
+}
+
+fn xdpp_t_errors_b(
+    mut pump: XdpRingPump,
+    frame_one: XdpRxFrame,
+    mut lines: Vec<str>,
+) -> bool fails { XdpIoError } {
+    let a_opt: Option<u64> = XdpRingPump.alloc_chunk(mut pump)?
+    let b_opt: Option<u64> = XdpRingPump.alloc_chunk(mut pump)?
+    lines.push("alloc-cd ${xdpp_t_opt_text(a_opt)} ${xdpp_t_opt_text(b_opt)}")
+    let a: u64 = if a_opt is .Some(v) { v } else { 0u64 }
+    let b: u64 = if b_opt is .Some(v) { v } else { 0u64 }
+    let dup_addrs: Vec<u64> = []
+    dup_addrs.push(a)
+    dup_addrs.push(a)
+    let msg: str = xdpp_t_releasechunks_err(mut pump, dup_addrs)
+    lines.push("release-chunks-dup error ${msg}")
+    let bad_addrs: Vec<u64> = []
+    bad_addrs.push(a)
+    bad_addrs.push(4096u64)
+    let msg: str = xdpp_t_releasechunks_err(mut pump, bad_addrs)
+    lines.push("release-chunks-bad error ${msg}")
+    lines.push("owner-a-after-bad ${XdpRingPump.owner(pump, a)}")
+    let two_addrs: Vec<u64> = []
+    two_addrs.push(a)
+    two_addrs.push(b)
+    let _: bool = XdpRingPump.release_chunks(mut pump, two_addrs)?
+    lines.push("release-chunks-ok ok")
+    lines.push("owner-a-after ${XdpRingPump.owner(pump, a)}")
+    let no_chunks: Vec<XdpTxChunk> = []
+    let msg: str = xdpp_t_txchunks_err(mut pump, no_chunks)
+    lines.push("txchunks-empty error ${msg}")
+    let d_opt: Option<u64> = XdpRingPump.alloc_chunk(mut pump)?
+    let e_opt: Option<u64> = XdpRingPump.alloc_chunk(mut pump)?
+    lines.push("alloc-de ${xdpp_t_opt_text(d_opt)} ${xdpp_t_opt_text(e_opt)}")
+    let d: u64 = if d_opt is .Some(v) { v } else { 0u64 }
+    let e: u64 = if e_opt is .Some(v) { v } else { 0u64 }
+    let dup_chunks: Vec<XdpTxChunk> = []
+    dup_chunks.push(xdpp_t_chunk(d, 1u64))
+    dup_chunks.push(xdpp_t_chunk(d, 1u64))
+    let msg: str = xdpp_t_txchunks_err(mut pump, dup_chunks)
+    lines.push("txchunks-dup error ${msg}")
+    let sg_chunks: Vec<XdpTxChunk> = []
+    sg_chunks.push(xdpp_t_chunk(d, 1u64))
+    sg_chunks.push(xdpp_t_chunk(e, 1u64))
+    let msg: str = xdpp_t_txchunks_err(mut pump, sg_chunks)
+    lines.push("txchunks-nosg error ${msg}")
+    let free_chunk: Vec<XdpTxChunk> = []
+    free_chunk.push(xdpp_t_chunk(4096u64, 1u64))
+    let msg: str = xdpp_t_txchunks_err(mut pump, free_chunk)
+    lines.push("txchunks-notowned error ${msg}")
+    let zero_chunk: Vec<XdpTxChunk> = []
+    zero_chunk.push(xdpp_t_chunk(d, 0u64))
+    let msg: str = xdpp_t_txchunks_err(mut pump, zero_chunk)
+    lines.push("txchunks-zero-len error ${msg}")
+    let long_chunk: Vec<XdpTxChunk> = []
+    long_chunk.push(xdpp_t_chunk(d, 2049u64))
+    let msg: str = xdpp_t_txchunks_err(mut pump, long_chunk)
+    lines.push("txchunks-too-long error ${msg}")
+    let exhausted: u64 = 0u64
+    while pump.free.len() > 0u64 {
+        let got: Option<u64> = XdpRingPump.alloc_chunk(mut pump)?
+        if got is .Some(_slot) {
+            exhausted += 1u64
+        }
+    }
+    let _none_during: Option<u64> = XdpRingPump.alloc_chunk(mut pump)?
+    lines.push("alloc-exhausted ${exhausted}")
+    let none_alloc: Option<u64> = XdpRingPump.alloc_chunk(mut pump)?
+    lines.push("alloc-none ${xdpp_t_opt_text(none_alloc)}")
+    let stats: str = XdpRingPump.stats_json(mut pump)?
+    lines.push("stats-before-close ${stats}")
+    let _: bool = XdpSocketIo.close(mut pump.io)
+    let msg: str = xdpp_t_fill_err(mut pump, 1u64)
+    lines.push("closed-fill error ${msg}")
+    let msg: str = xdpp_t_rx_err(mut pump, 1u64)
+    lines.push("closed-rx error ${msg}")
+    let msg: str = xdpp_t_alloc_err(mut pump)
+    lines.push("closed-alloc error ${msg}")
+    let one_byte: Vec<u8> = std.bytes.of_str("x")
+    let msg: str = xdpp_t_write_err(mut pump, d, one_byte)
+    lines.push("closed-write error ${msg}")
+    let msg: str = xdpp_t_tx_err(mut pump, d, 1u64, 0u64)
+    lines.push("closed-tx error ${msg}")
+    let closed_chunks: Vec<XdpTxChunk> = []
+    closed_chunks.push(xdpp_t_chunk(d, 1u64))
+    let msg: str = xdpp_t_txchunks_err(mut pump, closed_chunks)
+    lines.push("closed-txchunks error ${msg}")
+    let msg: str = xdpp_t_txframe_err(mut pump, frame_one)
+    lines.push("closed-txframe error ${msg}")
+    let msg: str = xdpp_t_release_err(mut pump, d)
+    lines.push("closed-release error ${msg}")
+    let closed_addrs: Vec<u64> = []
+    closed_addrs.push(d)
+    let msg: str = xdpp_t_releasechunks_err(mut pump, closed_addrs)
+    lines.push("closed-releasechunks error ${msg}")
+    let msg: str = xdpp_t_recycle_err(mut pump)
+    lines.push("closed-recycle error ${msg}")
+    let msg: str = xdpp_t_poll_err(mut pump, 0i64, POLLIN)
+    lines.push("closed-poll error ${msg}")
+    let msg: str = xdpp_t_kick_err(mut pump)
+    lines.push("closed-kick error ${msg}")
+    let stats: str = XdpRingPump.stats_json(mut pump)?
+    lines.push("closed-stats ${stats}")
+    return true
+}
+
+fn xdpp_t_u64_list_json(values: Vec<u64>) -> str {
+    let out: str = "["
+    for i in 0..values.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push("${values[i]}")
+    }
+    out.push("]")
+    return out
+}
+
+fn xdpp_t_take(mut frames: Vec<XdpRxFrame>, index: u64) -> XdpRxFrame fails { XdpIoError } {
+    let frame: XdpRxFrame = try {
+        std.Vec.remove(mut frames, index)?
+    } catch {
+        std.NotFound { .. } => fail XdpIoError { msg: "missing frame ${index}" },
+    }
+    return frame
+}
+
+fn xdpp_t_sg(mut lines: Vec<str>) -> bool fails { XdpIoError } {
+    let pump: XdpRingPump = xdpp_t_pump(4u64, XDP_COPY | XDP_USE_SG)?
+    lines.push("== sg ==")
+    let stats: str = XdpRingPump.stats_json(mut pump)?
+    lines.push("stats-fresh ${stats}")
+    let posted: u64 = XdpRingPump.provide_fill(mut pump, 6u64)?
+    lines.push("fill ${posted}")
+    let head_tail: Vec<u64> = xdpp_t_fill_take(mut pump, 2u64)?
+    let head: u64 = head_tail[0]
+    let tail: u64 = head_tail[1]
+    let _: bool = xdpp_t_write_umem_text(mut pump, head, "head")
+    let _: bool = xdpp_t_write_umem_text(mut pump, tail, "tail")
+    let _: bool = xdpp_t_post_rx(mut pump, head, 4u64, XDP_PKT_CONTD)?
+    let _: bool = xdpp_t_post_rx(mut pump, tail, 4u64, 0u64)?
+    let three: Vec<u64> = xdpp_t_fill_take(mut pump, 3u64)?
+    let s1: u64 = three[0]
+    let s2: u64 = three[1]
+    let s3: u64 = three[2]
+    let _: bool = xdpp_t_write_umem_text(mut pump, s1, "a")
+    let _: bool = xdpp_t_write_umem_text(mut pump, s2, "bb")
+    let _: bool = xdpp_t_write_umem_text(mut pump, s3, "ccc")
+    let _: bool = xdpp_t_post_rx(mut pump, s1, 1u64, XDP_PKT_CONTD)?
+    let _: bool = xdpp_t_post_rx(mut pump, s2, 2u64, XDP_PKT_CONTD)?
+    let _: bool = xdpp_t_post_rx(mut pump, s3, 3u64, 0u64)?
+    let single_addr: u64 = xdpp_t_deliver_fill(mut pump, "done")?
+    lines.push("deliver-single ${single_addr}")
+    let stats: str = XdpRingPump.stats_json(mut pump)?
+    lines.push("stats-after-deliver ${stats}")
+    let chain1: Vec<XdpRxFrame> = XdpRingPump.consume_rx(mut pump, 1u64)?
+    let chain1_json: str = xdp_rx_frames_to_json(chain1)
+    lines.push("consume-chain1 ${chain1_json}")
+    let chain1_text: str = xdp_rx_frame_data_text(chain1[0])
+    lines.push("consume-chain1-data ${chain1_text}")
+    let chain1_addrs: Vec<u64> = xdp_rx_frame_chunk_addrs(chain1[0])
+    lines.push("consume-chain1-addrs ${xdpp_t_u64_list_json(chain1_addrs)}")
+    let frame_chain1: XdpRxFrame = xdpp_t_take(mut chain1, 0u64)?
+    let rest: Vec<XdpRxFrame> = XdpRingPump.consume_rx(mut pump, 4u64)?
+    let rest_json: str = xdp_rx_frames_to_json(rest)
+    lines.push("consume-rest ${rest_json}")
+    let rest_text: str = xdp_rx_frame_data_text(rest[0])
+    rest_text.push(" ")
+    rest_text.push(xdp_rx_frame_data_text(rest[1]))
+    lines.push("consume-rest-data ${rest_text}")
+    let frame_chain2: XdpRxFrame = xdpp_t_take(mut rest, 0u64)?
+    let frame_single: XdpRxFrame = xdpp_t_take(mut rest, 0u64)?
+    let stats: str = XdpRingPump.stats_json(mut pump)?
+    lines.push("stats-after-rx ${stats}")
+    let sent1: bool = XdpRingPump.transmit_frame(mut pump, frame_chain1)?
+    lines.push("tx-frame-chain1 ${xio_bool_text(sent1)}")
+    let drained: str = xdpp_t_drain_tx(mut pump)?
+    lines.push("dump-tx-1 ${drained}")
+    let recycled: u64 = XdpRingPump.recycle_completions(mut pump)?
+    lines.push("recycle-1 ${recycled}")
+    let sent2: bool = XdpRingPump.transmit_frame(mut pump, frame_chain2)?
+    lines.push("tx-frame-chain2 ${xio_bool_text(sent2)}")
+    let drained: str = xdpp_t_drain_tx(mut pump)?
+    lines.push("dump-tx-2 ${drained}")
+    let recycled: u64 = XdpRingPump.recycle_completions(mut pump)?
+    lines.push("recycle-2 ${recycled}")
+    let more: u64 = XdpRingPump.provide_fill(mut pump, 2u64)?
+    lines.push("fill-more ${more}")
+    let two: Vec<u64> = xdpp_t_fill_take(mut pump, 2u64)?
+    let dangling: u64 = two[0]
+    let spare: u64 = two[1]
+    let _: bool = xdpp_t_write_umem_text(mut pump, dangling, "half")
+    let _: bool = xdpp_t_post_rx(mut pump, dangling, 4u64, XDP_PKT_CONTD)?
+    let msg: str = xdpp_t_rx_err(mut pump, 1u64)
+    lines.push("rx-incomplete-chain error ${msg}")
+    let _: bool = xdpp_t_write_umem_text(mut pump, spare, "ok!")
+    let _: bool = xdpp_t_post_rx(mut pump, spare, 3u64, 0u64)?
+    let tail_frames: Vec<XdpRxFrame> = XdpRingPump.consume_rx(mut pump, 1u64)?
+    let tail_json: str = xdp_rx_frames_to_json(tail_frames)
+    lines.push("consume-tail ${tail_json}")
+    let tail_text: str = xdp_rx_frame_data_text(tail_frames[0])
+    lines.push("consume-tail-data ${tail_text}")
+    let frame_tail: XdpRxFrame = xdpp_t_take(mut tail_frames, 0u64)?
+    let chunks: Vec<XdpTxChunk> = []
+    chunks.push(xdpp_t_chunk(frame_single.addr, 4u64))
+    chunks.push(xdpp_t_chunk(frame_tail.addr, 3u64))
+    let sent3: bool = XdpRingPump.transmit_chunks(mut pump, chunks)?
+    lines.push("tx-chunks-two ${xio_bool_text(sent3)}")
+    let drained: str = xdpp_t_drain_tx(mut pump)?
+    lines.push("dump-tx-3 ${drained}")
+    let recycled: u64 = XdpRingPump.recycle_completions(mut pump)?
+    lines.push("recycle-3 ${recycled}")
+    let stats: str = XdpRingPump.stats_json(mut pump)?
+    lines.push("stats-final ${stats}")
+    return true
+}
+
+test "xdp_pump python parity transcript" {
+    let lines: Vec<str> = []
+    let _ok: bool = xdpp_t_ctor(mut lines)?
+    let _ok: bool = xdpp_t_single(mut lines)?
+    let _ok: bool = xdpp_t_errors(mut lines)?
+    let _ok: bool = xdpp_t_sg(mut lines)?
+    let transcript: str = std.text.join(lines, "\n")
+    transcript.push("\n")
+    let expected: str = "== ctor ==\nclosed-ctor error cannot pump a closed AF_XDP socket session\nno-umem-ctor error session has no UMEM address (0)\n== single ==\nstats-fresh {\"chunk_size\":2048,\"chunk_count\":8,\"umem_addr\":1048576,\"free_chunks\":8,\"owned_chunks\":0,\"use_sg\":false,\"fill_posted\":0,\"rx_consumed\":0,\"rx_frames\":0,\"rx_segmented_frames\":0,\"rx_bytes\":0,\"tx_submitted\":0,\"tx_descriptors\":0,\"tx_frames\":0,\"tx_segmented_frames\":0,\"tx_bytes\":0,\"completions_recycled\":0,\"chunks_freed\":0,\"alloc_failures\":0,\"kicks\":0,\"polls\":0,\"timed_out_polls\":0,\"poll_ready\":0,\"rings\":{\"fill\":{\"name\":\"fill\",\"kind\":\"addr\",\"entries\":8,\"producer\":0,\"consumer\":0,\"occupied\":0,\"free\":8,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":0,\"entries_consumed\":0},\"rx\":{\"name\":\"rx\",\"kind\":\"desc\",\"entries\":8,\"producer\":0,\"consumer\":0,\"occupied\":0,\"free\":8,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":0,\"entries_consumed\":0},\"tx\":{\"name\":\"tx\",\"kind\":\"desc\",\"entries\":2,\"producer\":0,\"consumer\":0,\"occupied\":0,\"free\":2,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":0,\"entries_consumed\":0},\"completion\":{\"name\":\"completion\",\"kind\":\"addr\",\"entries\":2,\"producer\":0,\"consumer\":0,\"occupied\":0,\"free\":2,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":0,\"entries_consumed\":0}}}\npoll-timeout {\"fd\":11,\"events\":1,\"event_names\":[\"POLLIN\"],\"revents\":0,\"flag_names\":[],\"timeout_ms\":0,\"timed_out\":true,\"ready\":false,\"rx_ready\":false,\"tx_ready\":false,\"error\":false,\"hangup\":false,\"invalid\":false}\npoll-ready {\"fd\":11,\"events\":1,\"event_names\":[\"POLLIN\"],\"revents\":1,\"flag_names\":[\"POLLIN\"],\"timeout_ms\":10,\"timed_out\":false,\"ready\":true,\"rx_ready\":true,\"tx_ready\":false,\"error\":false,\"hangup\":false,\"invalid\":false}\nfill-first 5\nstats-after-fill {\"chunk_size\":2048,\"chunk_count\":8,\"umem_addr\":1048576,\"free_chunks\":3,\"owned_chunks\":5,\"use_sg\":false,\"fill_posted\":5,\"rx_consumed\":0,\"rx_frames\":0,\"rx_segmented_frames\":0,\"rx_bytes\":0,\"tx_submitted\":0,\"tx_descriptors\":0,\"tx_frames\":0,\"tx_segmented_frames\":0,\"tx_bytes\":0,\"completions_recycled\":0,\"chunks_freed\":0,\"alloc_failures\":0,\"kicks\":1,\"polls\":2,\"timed_out_polls\":1,\"poll_ready\":1,\"rings\":{\"fill\":{\"name\":\"fill\",\"kind\":\"addr\",\"entries\":8,\"producer\":5,\"consumer\":0,\"occupied\":5,\"free\":3,\"available\":5,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":5,\"entries_consumed\":0},\"rx\":{\"name\":\"rx\",\"kind\":\"desc\",\"entries\":8,\"producer\":0,\"consumer\":0,\"occupied\":0,\"free\":8,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":0,\"entries_consumed\":0},\"tx\":{\"name\":\"tx\",\"kind\":\"desc\",\"entries\":2,\"producer\":0,\"consumer\":0,\"occupied\":0,\"free\":2,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":0,\"entries_consumed\":0},\"completion\":{\"name\":\"completion\",\"kind\":\"addr\",\"entries\":2,\"producer\":0,\"consumer\":0,\"occupied\":0,\"free\":2,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":0,\"entries_consumed\":0}}}\ndeliver 0 2048\nstats-after-deliver {\"chunk_size\":2048,\"chunk_count\":8,\"umem_addr\":1048576,\"free_chunks\":3,\"owned_chunks\":5,\"use_sg\":false,\"fill_posted\":5,\"rx_consumed\":0,\"rx_frames\":0,\"rx_segmented_frames\":0,\"rx_bytes\":0,\"tx_submitted\":0,\"tx_descriptors\":0,\"tx_frames\":0,\"tx_segmented_frames\":0,\"tx_bytes\":0,\"completions_recycled\":0,\"chunks_freed\":0,\"alloc_failures\":0,\"kicks\":1,\"polls\":2,\"timed_out_polls\":1,\"poll_ready\":1,\"rings\":{\"fill\":{\"name\":\"fill\",\"kind\":\"addr\",\"entries\":8,\"producer\":5,\"consumer\":2,\"occupied\":3,\"free\":5,\"available\":3,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":5,\"entries_consumed\":2},\"rx\":{\"name\":\"rx\",\"kind\":\"desc\",\"entries\":8,\"producer\":2,\"consumer\":0,\"occupied\":2,\"free\":6,\"available\":2,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":2,\"entries_consumed\":0},\"tx\":{\"name\":\"tx\",\"kind\":\"desc\",\"entries\":2,\"producer\":0,\"consumer\":0,\"occupied\":0,\"free\":2,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":0,\"entries_consumed\":0},\"completion\":{\"name\":\"completion\",\"kind\":\"addr\",\"entries\":2,\"producer\":0,\"consumer\":0,\"occupied\":0,\"free\":2,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":0,\"entries_consumed\":0}}}\nconsume-1 [{\"addr\":0,\"length\":5,\"options\":0,\"data_length\":5,\"segment_count\":1,\"segments\":[{\"addr\":0,\"length\":5,\"options\":0}]}]\nconsume-1-data alpha\nstats-after-rx-1 {\"chunk_size\":2048,\"chunk_count\":8,\"umem_addr\":1048576,\"free_chunks\":3,\"owned_chunks\":5,\"use_sg\":false,\"fill_posted\":5,\"rx_consumed\":1,\"rx_frames\":1,\"rx_segmented_frames\":0,\"rx_bytes\":5,\"tx_submitted\":0,\"tx_descriptors\":0,\"tx_frames\":0,\"tx_segmented_frames\":0,\"tx_bytes\":0,\"completions_recycled\":0,\"chunks_freed\":0,\"alloc_failures\":0,\"kicks\":1,\"polls\":2,\"timed_out_polls\":1,\"poll_ready\":1,\"rings\":{\"fill\":{\"name\":\"fill\",\"kind\":\"addr\",\"entries\":8,\"producer\":5,\"consumer\":2,\"occupied\":3,\"free\":5,\"available\":3,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":5,\"entries_consumed\":2},\"rx\":{\"name\":\"rx\",\"kind\":\"desc\",\"entries\":8,\"producer\":2,\"consumer\":1,\"occupied\":1,\"free\":7,\"available\":1,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":2,\"entries_consumed\":1},\"tx\":{\"name\":\"tx\",\"kind\":\"desc\",\"entries\":2,\"producer\":0,\"consumer\":0,\"occupied\":0,\"free\":2,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":0,\"entries_consumed\":0},\"completion\":{\"name\":\"completion\",\"kind\":\"addr\",\"entries\":2,\"producer\":0,\"consumer\":0,\"occupied\":0,\"free\":2,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":0,\"entries_consumed\":0}}}\nconsume-rest [{\"addr\":2048,\"length\":5,\"options\":0,\"data_length\":5,\"segment_count\":1,\"segments\":[{\"addr\":2048,\"length\":5,\"options\":0}]}]\nconsume-rest-data bravo\nstats-after-rx {\"chunk_size\":2048,\"chunk_count\":8,\"umem_addr\":1048576,\"free_chunks\":3,\"owned_chunks\":5,\"use_sg\":false,\"fill_posted\":5,\"rx_consumed\":2,\"rx_frames\":2,\"rx_segmented_frames\":0,\"rx_bytes\":10,\"tx_submitted\":0,\"tx_descriptors\":0,\"tx_frames\":0,\"tx_segmented_frames\":0,\"tx_bytes\":0,\"completions_recycled\":0,\"chunks_freed\":0,\"alloc_failures\":0,\"kicks\":1,\"polls\":2,\"timed_out_polls\":1,\"poll_ready\":1,\"rings\":{\"fill\":{\"name\":\"fill\",\"kind\":\"addr\",\"entries\":8,\"producer\":5,\"consumer\":2,\"occupied\":3,\"free\":5,\"available\":3,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":5,\"entries_consumed\":2},\"rx\":{\"name\":\"rx\",\"kind\":\"desc\",\"entries\":8,\"producer\":2,\"consumer\":2,\"occupied\":0,\"free\":8,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":2,\"entries_consumed\":2},\"tx\":{\"name\":\"tx\",\"kind\":\"desc\",\"entries\":2,\"producer\":0,\"consumer\":0,\"occupied\":0,\"free\":2,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":0,\"entries_consumed\":0},\"completion\":{\"name\":\"completion\",\"kind\":\"addr\",\"entries\":2,\"producer\":0,\"consumer\":0,\"occupied\":0,\"free\":2,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":0,\"entries_consumed\":0}}}\nconsume-empty []\nalloc 10240 12288 14336\nwrite-1 4\ntransmit-1 true\nwrite-2 4\ntransmit-2 true\nwrite-3 4\ntransmit-full false\nstats-after-tx-full {\"chunk_size\":2048,\"chunk_count\":8,\"umem_addr\":1048576,\"free_chunks\":0,\"owned_chunks\":8,\"use_sg\":false,\"fill_posted\":5,\"rx_consumed\":2,\"rx_frames\":2,\"rx_segmented_frames\":0,\"rx_bytes\":10,\"tx_submitted\":2,\"tx_descriptors\":2,\"tx_frames\":2,\"tx_segmented_frames\":0,\"tx_bytes\":8,\"completions_recycled\":0,\"chunks_freed\":0,\"alloc_failures\":0,\"kicks\":3,\"polls\":2,\"timed_out_polls\":1,\"poll_ready\":1,\"rings\":{\"fill\":{\"name\":\"fill\",\"kind\":\"addr\",\"entries\":8,\"producer\":5,\"consumer\":2,\"occupied\":3,\"free\":5,\"available\":3,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":5,\"entries_consumed\":2},\"rx\":{\"name\":\"rx\",\"kind\":\"desc\",\"entries\":8,\"producer\":2,\"consumer\":2,\"occupied\":0,\"free\":8,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":2,\"entries_consumed\":2},\"tx\":{\"name\":\"tx\",\"kind\":\"desc\",\"entries\":2,\"producer\":2,\"consumer\":0,\"occupied\":2,\"free\":0,\"available\":2,\"ring_flags\":0,\"reserve_failures\":1,\"entries_produced\":2,\"entries_consumed\":0},\"completion\":{\"name\":\"completion\",\"kind\":\"addr\",\"entries\":2,\"producer\":0,\"consumer\":0,\"occupied\":0,\"free\":2,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":0,\"entries_consumed\":0}}}\ndrain-tx-1 [[\"ping\"],[\"pong\"]]\nrecycle-1 2\nstats-after-recycle {\"chunk_size\":2048,\"chunk_count\":8,\"umem_addr\":1048576,\"free_chunks\":2,\"owned_chunks\":6,\"use_sg\":false,\"fill_posted\":5,\"rx_consumed\":2,\"rx_frames\":2,\"rx_segmented_frames\":0,\"rx_bytes\":10,\"tx_submitted\":2,\"tx_descriptors\":2,\"tx_frames\":2,\"tx_segmented_frames\":0,\"tx_bytes\":8,\"completions_recycled\":2,\"chunks_freed\":0,\"alloc_failures\":0,\"kicks\":3,\"polls\":2,\"timed_out_polls\":1,\"poll_ready\":1,\"rings\":{\"fill\":{\"name\":\"fill\",\"kind\":\"addr\",\"entries\":8,\"producer\":5,\"consumer\":2,\"occupied\":3,\"free\":5,\"available\":3,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":5,\"entries_consumed\":2},\"rx\":{\"name\":\"rx\",\"kind\":\"desc\",\"entries\":8,\"producer\":2,\"consumer\":2,\"occupied\":0,\"free\":8,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":2,\"entries_consumed\":2},\"tx\":{\"name\":\"tx\",\"kind\":\"desc\",\"entries\":2,\"producer\":2,\"consumer\":2,\"occupied\":0,\"free\":2,\"available\":0,\"ring_flags\":0,\"reserve_failures\":1,\"entries_produced\":2,\"entries_consumed\":2},\"completion\":{\"name\":\"completion\",\"kind\":\"addr\",\"entries\":2,\"producer\":2,\"consumer\":2,\"occupied\":0,\"free\":2,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":2,\"entries_consumed\":2}}}\ntransmit-retry true\nkick {\"fd\":11,\"flags\":64,\"bytes_sent\":0,\"reason\":\"manual\"}\ndrain-tx-2 [[\"snap\"]]\nrecycle-2 1\ntransmit-frame true\ndrain-tx-3 [[\"alpha\"]]\nrecycle-3 1\nrelease-chunk ok\nstats-final {\"chunk_size\":2048,\"chunk_count\":8,\"umem_addr\":1048576,\"free_chunks\":5,\"owned_chunks\":3,\"use_sg\":false,\"fill_posted\":5,\"rx_consumed\":2,\"rx_frames\":2,\"rx_segmented_frames\":0,\"rx_bytes\":10,\"tx_submitted\":4,\"tx_descriptors\":4,\"tx_frames\":4,\"tx_segmented_frames\":0,\"tx_bytes\":17,\"completions_recycled\":4,\"chunks_freed\":1,\"alloc_failures\":0,\"kicks\":6,\"polls\":2,\"timed_out_polls\":1,\"poll_ready\":1,\"rings\":{\"fill\":{\"name\":\"fill\",\"kind\":\"addr\",\"entries\":8,\"producer\":5,\"consumer\":2,\"occupied\":3,\"free\":5,\"available\":3,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":5,\"entries_consumed\":2},\"rx\":{\"name\":\"rx\",\"kind\":\"desc\",\"entries\":8,\"producer\":2,\"consumer\":2,\"occupied\":0,\"free\":8,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":2,\"entries_consumed\":2},\"tx\":{\"name\":\"tx\",\"kind\":\"desc\",\"entries\":2,\"producer\":4,\"consumer\":4,\"occupied\":0,\"free\":2,\"available\":0,\"ring_flags\":0,\"reserve_failures\":1,\"entries_produced\":4,\"entries_consumed\":4},\"completion\":{\"name\":\"completion\",\"kind\":\"addr\",\"entries\":2,\"producer\":4,\"consumer\":4,\"occupied\":0,\"free\":2,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":4,\"entries_consumed\":4}}}\n== errors ==\nfill-zero error count must be at least 1, got 0\nrx-zero error max_frames must be at least 1, got 0\nfill 4\ndeliver-one 0\nconsume-one [{\"addr\":0,\"length\":3,\"options\":0,\"data_length\":3,\"segment_count\":1,\"segments\":[{\"addr\":0,\"length\":3,\"options\":0}]}]\nconsume-one-data one\nrx-bad-addr error address 100 is not a UMEM chunk boundary\nrx-bad-options error RX descriptor for UMEM chunk 2048 has unsupported options 0x2\nrx-contd-without-sg error RX descriptor sets XDP_PKT_CONTD but bind_flags does not include XDP_USE_SG\nrx-too-long error RX descriptor length 2049 outside the 2048-byte UMEM chunk\nrx-free-owner error RX descriptor for UMEM chunk 12288 is not owned by the kernel (owner: free)\nrx-rx-owner error RX descriptor for UMEM chunk 0 is not owned by the kernel (owner: rx)\nrx-duplicate error duplicate RX descriptor for UMEM chunk 2048\nstats-after-errors {\"chunk_size\":2048,\"chunk_count\":8,\"umem_addr\":1048576,\"free_chunks\":4,\"owned_chunks\":4,\"use_sg\":false,\"fill_posted\":4,\"rx_consumed\":1,\"rx_frames\":1,\"rx_segmented_frames\":0,\"rx_bytes\":3,\"tx_submitted\":0,\"tx_descriptors\":0,\"tx_frames\":0,\"tx_segmented_frames\":0,\"tx_bytes\":0,\"completions_recycled\":0,\"chunks_freed\":0,\"alloc_failures\":0,\"kicks\":1,\"polls\":0,\"timed_out_polls\":0,\"poll_ready\":0,\"rings\":{\"fill\":{\"name\":\"fill\",\"kind\":\"addr\",\"entries\":8,\"producer\":4,\"consumer\":1,\"occupied\":3,\"free\":5,\"available\":3,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":4,\"entries_consumed\":1},\"rx\":{\"name\":\"rx\",\"kind\":\"desc\",\"entries\":8,\"producer\":9,\"consumer\":9,\"occupied\":0,\"free\":8,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":9,\"entries_consumed\":9},\"tx\":{\"name\":\"tx\",\"kind\":\"desc\",\"entries\":4,\"producer\":0,\"consumer\":0,\"occupied\":0,\"free\":4,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":0,\"entries_consumed\":0},\"completion\":{\"name\":\"completion\",\"kind\":\"addr\",\"entries\":4,\"producer\":0,\"consumer\":0,\"occupied\":0,\"free\":4,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":0,\"entries_consumed\":0}}}\nalloc-ab 8192 10240\nwrite-too-long error payload length 2049 outside the 2048-byte UMEM chunk\nwrite-free error UMEM chunk at 12288 is not owned by userspace (owner: free)\nwrite-fill error UMEM chunk at 4096 is not owned by userspace (owner: fill)\ntx-zero-len error TX length must be at least 1, got 0\ntx-too-long error TX length 2049 outside the 2048-byte UMEM chunk\ntx-options error TX options must be a 32-bit unsigned integer, got 4294967296\ntx-not-owned error UMEM chunk at 12288 is not owned by userspace (owner: free)\nwrite-a 2\ntx-a true\ndump-tx [[\"ok\"]]\nrecycle-owner error completion for UMEM chunk 4096 does not match a queued TX chunk (owner: fill)\nrecycle-duplicate error duplicate completion for UMEM chunk 8192\nrecycle-bad-addr error address 100 is not a UMEM chunk boundary\nrecycle-ok 1\nrelease-free error UMEM chunk at 12288 is not owned by userspace (owner: free)\nrelease-fill error UMEM chunk at 4096 is not owned by userspace (owner: fill)\nrelease-app ok\nrelease-chunks-empty error release_chunks requires at least one UMEM chunk\nalloc-cd 12288 14336\nrelease-chunks-dup error duplicate UMEM chunk 12288 in release_chunks\nrelease-chunks-bad error UMEM chunk at 4096 is not owned by userspace (owner: fill)\nowner-a-after-bad app\nrelease-chunks-ok ok\nowner-a-after free\ntxchunks-empty error transmit_chunks requires at least one UMEM chunk\nalloc-de 8192 10240\ntxchunks-dup error duplicate UMEM chunk 8192 in TX frame\ntxchunks-nosg error multi-buffer TX requires XDP_USE_SG in bind_flags\ntxchunks-notowned error UMEM chunk at 4096 is not owned by userspace (owner: fill)\ntxchunks-zero-len error TX length must be at least 1, got 0\ntxchunks-too-long error TX length 2049 outside the 2048-byte UMEM chunk\nalloc-exhausted 2\nalloc-none none\nstats-before-close {\"chunk_size\":2048,\"chunk_count\":8,\"umem_addr\":1048576,\"free_chunks\":0,\"owned_chunks\":8,\"use_sg\":false,\"fill_posted\":4,\"rx_consumed\":1,\"rx_frames\":1,\"rx_segmented_frames\":0,\"rx_bytes\":3,\"tx_submitted\":1,\"tx_descriptors\":1,\"tx_frames\":1,\"tx_segmented_frames\":0,\"tx_bytes\":2,\"completions_recycled\":1,\"chunks_freed\":3,\"alloc_failures\":2,\"kicks\":2,\"polls\":0,\"timed_out_polls\":0,\"poll_ready\":0,\"rings\":{\"fill\":{\"name\":\"fill\",\"kind\":\"addr\",\"entries\":8,\"producer\":4,\"consumer\":1,\"occupied\":3,\"free\":5,\"available\":3,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":4,\"entries_consumed\":1},\"rx\":{\"name\":\"rx\",\"kind\":\"desc\",\"entries\":8,\"producer\":9,\"consumer\":9,\"occupied\":0,\"free\":8,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":9,\"entries_consumed\":9},\"tx\":{\"name\":\"tx\",\"kind\":\"desc\",\"entries\":4,\"producer\":1,\"consumer\":1,\"occupied\":0,\"free\":4,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":1,\"entries_consumed\":1},\"completion\":{\"name\":\"completion\",\"kind\":\"addr\",\"entries\":4,\"producer\":6,\"consumer\":6,\"occupied\":0,\"free\":4,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":6,\"entries_consumed\":6}}}\nclosed-fill error provide_fill on a closed AF_XDP socket session\nclosed-rx error consume_rx on a closed AF_XDP socket session\nclosed-alloc error alloc_chunk on a closed AF_XDP socket session\nclosed-write error write_chunk on a closed AF_XDP socket session\nclosed-tx error transmit on a closed AF_XDP socket session\nclosed-txchunks error transmit_chunks on a closed AF_XDP socket session\nclosed-txframe error transmit_chunks on a closed AF_XDP socket session\nclosed-release error release_chunk on a closed AF_XDP socket session\nclosed-releasechunks error release_chunks on a closed AF_XDP socket session\nclosed-recycle error recycle_completions on a closed AF_XDP socket session\nclosed-poll error poll on a closed AF_XDP socket session\nclosed-kick error kick on a closed AF_XDP socket session\nclosed-stats {\"chunk_size\":2048,\"chunk_count\":8,\"umem_addr\":1048576,\"free_chunks\":0,\"owned_chunks\":8,\"use_sg\":false,\"fill_posted\":4,\"rx_consumed\":1,\"rx_frames\":1,\"rx_segmented_frames\":0,\"rx_bytes\":3,\"tx_submitted\":1,\"tx_descriptors\":1,\"tx_frames\":1,\"tx_segmented_frames\":0,\"tx_bytes\":2,\"completions_recycled\":1,\"chunks_freed\":3,\"alloc_failures\":2,\"kicks\":2,\"polls\":0,\"timed_out_polls\":0,\"poll_ready\":0,\"rings\":{\"fill\":{\"name\":\"fill\",\"kind\":\"addr\",\"entries\":8,\"producer\":4,\"consumer\":1,\"occupied\":3,\"free\":5,\"available\":3,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":4,\"entries_consumed\":1},\"rx\":{\"name\":\"rx\",\"kind\":\"desc\",\"entries\":8,\"producer\":9,\"consumer\":9,\"occupied\":0,\"free\":8,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":9,\"entries_consumed\":9},\"tx\":{\"name\":\"tx\",\"kind\":\"desc\",\"entries\":4,\"producer\":1,\"consumer\":1,\"occupied\":0,\"free\":4,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":1,\"entries_consumed\":1},\"completion\":{\"name\":\"completion\",\"kind\":\"addr\",\"entries\":4,\"producer\":6,\"consumer\":6,\"occupied\":0,\"free\":4,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":6,\"entries_consumed\":6}}}\n== sg ==\nstats-fresh {\"chunk_size\":2048,\"chunk_count\":8,\"umem_addr\":1048576,\"free_chunks\":8,\"owned_chunks\":0,\"use_sg\":true,\"fill_posted\":0,\"rx_consumed\":0,\"rx_frames\":0,\"rx_segmented_frames\":0,\"rx_bytes\":0,\"tx_submitted\":0,\"tx_descriptors\":0,\"tx_frames\":0,\"tx_segmented_frames\":0,\"tx_bytes\":0,\"completions_recycled\":0,\"chunks_freed\":0,\"alloc_failures\":0,\"kicks\":0,\"polls\":0,\"timed_out_polls\":0,\"poll_ready\":0,\"rings\":{\"fill\":{\"name\":\"fill\",\"kind\":\"addr\",\"entries\":8,\"producer\":0,\"consumer\":0,\"occupied\":0,\"free\":8,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":0,\"entries_consumed\":0},\"rx\":{\"name\":\"rx\",\"kind\":\"desc\",\"entries\":8,\"producer\":0,\"consumer\":0,\"occupied\":0,\"free\":8,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":0,\"entries_consumed\":0},\"tx\":{\"name\":\"tx\",\"kind\":\"desc\",\"entries\":4,\"producer\":0,\"consumer\":0,\"occupied\":0,\"free\":4,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":0,\"entries_consumed\":0},\"completion\":{\"name\":\"completion\",\"kind\":\"addr\",\"entries\":4,\"producer\":0,\"consumer\":0,\"occupied\":0,\"free\":4,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":0,\"entries_consumed\":0}}}\nfill 6\ndeliver-single 10240\nstats-after-deliver {\"chunk_size\":2048,\"chunk_count\":8,\"umem_addr\":1048576,\"free_chunks\":2,\"owned_chunks\":6,\"use_sg\":true,\"fill_posted\":6,\"rx_consumed\":0,\"rx_frames\":0,\"rx_segmented_frames\":0,\"rx_bytes\":0,\"tx_submitted\":0,\"tx_descriptors\":0,\"tx_frames\":0,\"tx_segmented_frames\":0,\"tx_bytes\":0,\"completions_recycled\":0,\"chunks_freed\":0,\"alloc_failures\":0,\"kicks\":1,\"polls\":0,\"timed_out_polls\":0,\"poll_ready\":0,\"rings\":{\"fill\":{\"name\":\"fill\",\"kind\":\"addr\",\"entries\":8,\"producer\":6,\"consumer\":6,\"occupied\":0,\"free\":8,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":6,\"entries_consumed\":6},\"rx\":{\"name\":\"rx\",\"kind\":\"desc\",\"entries\":8,\"producer\":6,\"consumer\":0,\"occupied\":6,\"free\":2,\"available\":6,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":6,\"entries_consumed\":0},\"tx\":{\"name\":\"tx\",\"kind\":\"desc\",\"entries\":4,\"producer\":0,\"consumer\":0,\"occupied\":0,\"free\":4,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":0,\"entries_consumed\":0},\"completion\":{\"name\":\"completion\",\"kind\":\"addr\",\"entries\":4,\"producer\":0,\"consumer\":0,\"occupied\":0,\"free\":4,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":0,\"entries_consumed\":0}}}\nconsume-chain1 [{\"addr\":0,\"length\":8,\"options\":1,\"data_length\":8,\"segment_count\":2,\"segments\":[{\"addr\":0,\"length\":4,\"options\":1},{\"addr\":2048,\"length\":4,\"options\":0}]}]\nconsume-chain1-data headtail\nconsume-chain1-addrs [0,2048]\nconsume-rest [{\"addr\":4096,\"length\":6,\"options\":1,\"data_length\":6,\"segment_count\":3,\"segments\":[{\"addr\":4096,\"length\":1,\"options\":1},{\"addr\":6144,\"length\":2,\"options\":1},{\"addr\":8192,\"length\":3,\"options\":0}]},{\"addr\":10240,\"length\":4,\"options\":0,\"data_length\":4,\"segment_count\":1,\"segments\":[{\"addr\":10240,\"length\":4,\"options\":0}]}]\nconsume-rest-data abbccc done\nstats-after-rx {\"chunk_size\":2048,\"chunk_count\":8,\"umem_addr\":1048576,\"free_chunks\":2,\"owned_chunks\":6,\"use_sg\":true,\"fill_posted\":6,\"rx_consumed\":6,\"rx_frames\":3,\"rx_segmented_frames\":2,\"rx_bytes\":18,\"tx_submitted\":0,\"tx_descriptors\":0,\"tx_frames\":0,\"tx_segmented_frames\":0,\"tx_bytes\":0,\"completions_recycled\":0,\"chunks_freed\":0,\"alloc_failures\":0,\"kicks\":1,\"polls\":0,\"timed_out_polls\":0,\"poll_ready\":0,\"rings\":{\"fill\":{\"name\":\"fill\",\"kind\":\"addr\",\"entries\":8,\"producer\":6,\"consumer\":6,\"occupied\":0,\"free\":8,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":6,\"entries_consumed\":6},\"rx\":{\"name\":\"rx\",\"kind\":\"desc\",\"entries\":8,\"producer\":6,\"consumer\":6,\"occupied\":0,\"free\":8,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":6,\"entries_consumed\":6},\"tx\":{\"name\":\"tx\",\"kind\":\"desc\",\"entries\":4,\"producer\":0,\"consumer\":0,\"occupied\":0,\"free\":4,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":0,\"entries_consumed\":0},\"completion\":{\"name\":\"completion\",\"kind\":\"addr\",\"entries\":4,\"producer\":0,\"consumer\":0,\"occupied\":0,\"free\":4,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":0,\"entries_consumed\":0}}}\ntx-frame-chain1 true\ndump-tx-1 [[\"head\",\"tail\"]]\nrecycle-1 2\ntx-frame-chain2 true\ndump-tx-2 [[\"a\",\"bb\",\"ccc\"]]\nrecycle-2 3\nfill-more 2\nrx-incomplete-chain error incomplete multi-buffer RX chain: descriptor for UMEM chunk 12288 sets XDP_PKT_CONTD with no continuation\nconsume-tail [{\"addr\":14336,\"length\":3,\"options\":0,\"data_length\":3,\"segment_count\":1,\"segments\":[{\"addr\":14336,\"length\":3,\"options\":0}]}]\nconsume-tail-data ok!\ntx-chunks-two true\ndump-tx-3 [[\"done\",\"ok!\"]]\nrecycle-3 2\nstats-final {\"chunk_size\":2048,\"chunk_count\":8,\"umem_addr\":1048576,\"free_chunks\":7,\"owned_chunks\":1,\"use_sg\":true,\"fill_posted\":8,\"rx_consumed\":7,\"rx_frames\":4,\"rx_segmented_frames\":2,\"rx_bytes\":21,\"tx_submitted\":7,\"tx_descriptors\":7,\"tx_frames\":3,\"tx_segmented_frames\":3,\"tx_bytes\":21,\"completions_recycled\":7,\"chunks_freed\":0,\"alloc_failures\":0,\"kicks\":5,\"polls\":0,\"timed_out_polls\":0,\"poll_ready\":0,\"rings\":{\"fill\":{\"name\":\"fill\",\"kind\":\"addr\",\"entries\":8,\"producer\":8,\"consumer\":8,\"occupied\":0,\"free\":8,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":8,\"entries_consumed\":8},\"rx\":{\"name\":\"rx\",\"kind\":\"desc\",\"entries\":8,\"producer\":8,\"consumer\":8,\"occupied\":0,\"free\":8,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":8,\"entries_consumed\":8},\"tx\":{\"name\":\"tx\",\"kind\":\"desc\",\"entries\":4,\"producer\":7,\"consumer\":7,\"occupied\":0,\"free\":4,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":7,\"entries_consumed\":7},\"completion\":{\"name\":\"completion\",\"kind\":\"addr\",\"entries\":4,\"producer\":7,\"consumer\":7,\"occupied\":0,\"free\":4,\"available\":0,\"ring_flags\":0,\"reserve_failures\":0,\"entries_produced\":7,\"entries_consumed\":7}}}\n"
+    assert transcript == expected
+}

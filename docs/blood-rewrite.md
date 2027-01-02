@@ -2173,10 +2173,66 @@ Known scope differences for the doctor slice:
 - `doctor_report_json` keeps non-ASCII detail text as UTF-8 rather than
   Python `json.dumps`'s ASCII escapes
 
+## Phase 4ab - AF_XDP ring packet pump (`firebreak.xdppump`) (done)
+
+Ported the modeled AF_XDP ring packet pump that sits above the xdpring ring
+view and the xdpio wakeup/readiness layer:
+
+- `blood/xdppump.blood` ports `firebreak.xdppump.XdpRingPump`: `new` (session
+  open check, UMEM address check, attach fill/rx/tx/completion rings, FIFO
+  free chunk pool), `provide_fill` (min of count / fill ring free / free pool,
+  reserve + write addrs + submit + kick), `consume_rx` (peek/validate one
+  descriptor at a time, group `XDP_PKT_CONTD` chains, owner check, UMEM read,
+  counter updates; malformed or incomplete batches release the peeked
+  descriptors and fail), `alloc_chunk`, `write_chunk`, `transmit`,
+  `transmit_chunks` (SG check, atomic reserve, contd options),
+  `transmit_frame`, `release_chunk`, `release_chunks`, `recycle_completions`
+  (validate owner tx + duplicates, release peeked, return to free pool),
+  `poll` (`poll_ready` counter), `kick`, `chunk_offset`, `owner`,
+  `free_chunks`, `owned_chunks`, `umem_length`, `kicks`, `polls`, and
+  `stats_json` (same key order and compact JSON as `XdpRingPump.stats()`)
+- `XdpRxFrame` / `XdpRxSegment` / `XdpTxChunk` plus frame helpers
+  (`xdp_rx_frame_all_segments`, `xdp_rx_frame_segment_count`,
+  `xdp_rx_frame_chunk_addrs`, `xdp_rx_frame_data_text`,
+  `xdp_rx_frame_to_json`, `xdp_rx_segment_to_json`,
+  `xdp_rx_frames_to_json`); failures reuse `XdpIoError` with the Python
+  `ValueError` / `XdpExecError` text
+- `blood/parity/make_xdp_pump_fixtures.py` drives `firebreak.xdppump` over
+  `execute_xdp_socket` with a scripted simulated kernel (the script itself
+  plays the kernel side over the mapped rings and UMEM) and writes
+  `blood/fixtures/xdp-pump.expected.txt` (ctor, single-buffer, error-path and
+  SG multi-buffer scenarios); `blood/xdppump_parity_tests.blood` replays the
+  same scripted kernel over the modeled rings and asserts the identical
+  transcript; `blood/xdppump_tests.blood` covers frame helpers, accessors and
+  single-chunk TX without SG; `tests/test_blood_xdp_pump.py` checks the
+  fixture, coverage fragments, the embedded parity transcript and
+  `blood test`
+- `blood check`, `blood test` (480 tests), `blood lint` and
+  `blood build firebreak.main` pass
+
+Known scope differences for the xdppump slice:
+
+- Blood has no libc UMEM mapping, so the UMEM is an owned byte buffer sized
+  `chunk_size * chunk_count`; tests and a simulated kernel write/read it via
+  `XdpRingPump.kernel_write_umem` / `kernel_read_umem` (the Python pump reads
+  and writes `ctypes` memory at `session.umem_addr + addr`), and the fixture
+  normalizes `stats()["umem_addr"]` to the modeled `1048576`
+- the pump owns its `XdpSocketIo` (Python takes a session plus an optional io
+  that must wrap the same session) and uses `plan.umem_addr` as the UMEM base
+  (Python uses the allocated `session.umem_addr`); the Python type/identity
+  errors (non-integer counts, non-sequence chunk lists, `io` not wrapping the
+  session) are typed away in Blood
+- `release_chunk` / `release_chunks` return `bool` (`true`) instead of `None`
+- `transmit_chunks` takes `Vec<XdpTxChunk>` where Python takes `(addr, length)`
+  tuples
+
+- The `firebreak xdp-adapter` CLI (`firebreak.xdpadapter` / `firebreak.xdpsim`)
+  stays Python-only and is the next follow-up.
+
 ## Next Blood slices
 
 1. `scan --engine gpu` and the GPU stream path
 2. `ingest --engine gpu`
 3. Executor models and the GPU batch path (`live-apply --engine gpu`, `gpu-parse`, `gpu-classify`, `gpu-bench`, `bench`)
-4. Remaining pump/executor/replay CLIs (`dpdk-burst`, `xdp-adapter`) and `--serve` for `dpdk-mq-replay` / `dpdk-adapter`
+4. Remaining pump/executor/replay CLIs (`dpdk-burst`, `xdp-adapter` - its ring packet pump model is now ported, simulated kernel and adapter CLI still to port) and `--serve` for `dpdk-mq-replay` / `dpdk-adapter`
 Until parity is reached the Python tests and benchmarks remain the source of truth for the README.
