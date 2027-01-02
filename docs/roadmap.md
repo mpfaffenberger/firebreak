@@ -490,6 +490,15 @@ follow-ups.
       executor models and the GPU batch path stay Python-only.
 - [ ] Executor models and the GPU batch path.
 
+- [x] `firebreak doctor` environment self-check in `blood/doctor.blood` and
+      `blood/main.blood` (`DoctorCheck`/`DoctorGpuProbe`/`DoctorReport`,
+      `module_check`, `gpu_check`, text/`--json` rendering and exit codes
+      byte-matched to `firebreak.setupcheck` via Python-generated fixtures in
+      `blood/doctor_parity_tests.blood`; Blood-host checks for the `blood`
+      toolchain version, `firebreak` package, host OS/arch, bundled yaml/regex
+      self-tests and nvidia-smi GPU probe) with live CLI tests in
+      `tests/test_blood_doctor.py`.
+
 ## First three tasks
 
 1. Choose the rule format and implement the CPU reference classifier + pcap replay.

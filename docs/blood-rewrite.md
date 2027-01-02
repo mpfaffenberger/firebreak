@@ -2122,6 +2122,57 @@ Closed the `--otlp-endpoint` / `--otlp-header` exporter item:
 - `blood check`, `blood test` (485 tests), `blood lint` and
   `blood build firebreak.main` pass
 
+## Phase 4ad - `firebreak doctor` environment self-check (done)
+
+Closed the `doctor` item from the not-ported list:
+
+- `blood/doctor.blood` ports the `firebreak.setupcheck` report model:
+  `DoctorCheck` / `DoctorGpuProbe` / `DoctorReport`, `doctor_report_ok`,
+  `doctor_count_status`, `doctor_exit_code`, `module_check` (`_module_check`:
+  version plus `(extra extra)` label, fail when required and warn otherwise,
+  hint passthrough), `gpu_check` (`_gpu_check`: device plus
+  ` (compute capability X)` when available, `; CPU results only` warning when
+  optional, failure with setup hint when `--require-gpu`), and the
+  `blood --version` parser and `major.minor.patch` comparison against 0.0.28
+- `render_doctor_report` and `doctor_report_json` match Python's text layout
+  (`[ok]`/`[warn]`/`[fail]` tags, padded names, indented `hint:` lines,
+  `Environment ok|failed: N ok, N warning(s), N failure(s)`) and the `--json`
+  document (`json.dumps(report.to_dict(), indent=2)` key order and layout,
+  trailing newline, `[]` for no checks, empty-string hints kept in JSON but
+  skipped in text like Python's truthiness check)
+- Blood-host checks in the same order: `blood` (required, `blood --version` or
+  `BLOOD_BIN`, >= 0.0.28), `firebreak` (required, `0.1.0 from source tree
+  (blood package)` plus build hint), `host` (optional, OS + CPU arch from
+  `std.os.host_arch_raw()`), `yaml` (required, bundled YAML package
+  self-test), `regex` (required, bundled regex compile+match self-test),
+  `gpu` (optional unless `--require-gpu`, existing `detect_gpu()` nvidia-smi
+  probe)
+- `blood/main.blood` adds `firebreak doctor [--json] [--require-gpu]` with
+  exit 0 pass / 1 failure / 2 unknown flag plus usage, and the usage line
+- `blood/parity/make_doctor_fixtures.py` builds six crafted reports and the
+  `module_check` / `gpu_check` cases from the Python oracle and generates
+  `blood/doctor_parity_tests.blood` (exact text, JSON and exit code bytes and
+  check fields); `--check` keeps the fixture current
+- `tests/test_blood_doctor.py` runs the built exe against the Python CLI: text
+  layout and shared check statuses, JSON key order/summary/check schema,
+  `--require-gpu` semantics, the missing-toolchain failure path (`BLOOD_BIN`
+  pointing at a nonexistent binary), unknown-flag exit 2 with empty stdout and
+  the parity generator `--check`
+- `blood check`, `blood test` (515 tests), `blood lint` and
+  `blood build firebreak.main` pass
+
+Known scope differences for the doctor slice:
+
+- the Blood checks describe the Blood host (toolchain, bundled yaml/regex
+  packages) instead of Python modules; check names, order and schema match
+  the Python report
+- `firebreak` reports `(blood package)` instead of the source-tree path
+  because the native binary cannot read its package root without a filesystem
+  capability, and `host` reports the target OS + CPU arch (no OS release
+  string)
+- `doctor_report_json` keeps non-ASCII detail text as UTF-8 rather than
+  Python `json.dumps`'s ASCII escapes
+
 ## Next Blood slices
 
 1. `scan --engine gpu` and the GPU stream path

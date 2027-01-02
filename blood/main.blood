@@ -275,7 +275,8 @@ fn usage() needs { std.sys.Stdio } {
                            [--rx-queues N] [--tx-queues N] [--rx-desc N] [--tx-desc N] [--rx-offloads FLAGS] [--tx-offloads FLAGS] [--rss] [--rss-hash FLAGS] [--rss-key HEX] [--port-socket ID]
                            [--dry-run] [--avail-ports N] [--fault OP[:ERRNO]]... [--json]
        firebreak dpdk-replay --rules RULES.yaml [--engine cpu] [--batch-size N] [--ring-capacity N] [--max-inflight N] [--quarantine-after N] [--verdict-map-slots N] [--mbuf-size N] [--mbuf-segments N] [--pool-size N] [--rx-desc-size N] [--tx-desc-size N] [--tx-free-thresh N] [--threads N] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] [--serve [HOST:]PORT] [--serve-seconds N] PCAPFILE
-       firebreak dpdk-adapter --rules RULES.yaml [--engine cpu] [--batch-size N] [--max-polls N] [--max-inflight N] [--quarantine-after N] [--reload INDEX=FILE]... [--verdict-map-slots N] [--mbuf-size N] [--mbuf-segments N] [--pool-size N] [--rx-queues N] [--tx-queues N] [--rx-desc-size N] [--tx-desc-size N] [--tx-free-thresh N] [--threads N] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE"
+       firebreak dpdk-adapter --rules RULES.yaml [--engine cpu] [--batch-size N] [--max-polls N] [--max-inflight N] [--quarantine-after N] [--reload INDEX=FILE]... [--verdict-map-slots N] [--mbuf-size N] [--mbuf-segments N] [--pool-size N] [--rx-queues N] [--tx-queues N] [--rx-desc-size N] [--tx-desc-size N] [--tx-free-thresh N] [--threads N] [--json] [--prometheus FILE] [--dashboard FILE] [--otlp-file FILE] PCAPFILE
+       firebreak doctor [--json] [--require-gpu]"
     )
 }
 
@@ -3065,6 +3066,9 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, s
         usage()
         return 2u8
     }
+    if args[0] == "doctor" {
+        return run_doctor(args)?
+    }
     if args[0] == "bench-suite" {
         return run_bench_suite(args)?
     }
@@ -3415,6 +3419,34 @@ fn run_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Cl
         write_stdout(body)?
     }
     0u8
+}
+
+fn run_doctor(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env } fails { CliError } {
+    let want_json: bool = false
+    let gpu_required: bool = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--json" {
+            want_json = true
+            i += 1u64
+        } else if arg == "--require-gpu" {
+            gpu_required = true
+            i += 1u64
+        } else {
+            usage()
+            return 2u8
+        }
+    }
+    let report: DoctorReport = run_doctor_checks(gpu_required)
+    if want_json {
+        write_stdout(doctor_report_json(report))?
+    } else {
+        let body: str = render_doctor_report(report)
+        body.push("\n")
+        write_stdout(body)?
+    }
+    doctor_exit_code(report)
 }
 
 fn run_nat(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net } fails { CliError } {
