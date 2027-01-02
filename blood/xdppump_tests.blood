@@ -1,0 +1,99 @@
+namespace firebreak
+
+// Focused tests for the Blood AF_XDP ring packet pump (`xdppump.blood`) that
+// complement the Python-oracle parity transcript in
+// `xdppump_parity_tests.blood`.
+
+test "xdp_rx_frame helpers mirror the python frame" {
+    let frame: XdpRxFrame = XdpRxFrame {
+        addr: 2048u64,
+        length: 3u64,
+        options: 0u64,
+        data: std.bytes.of_str("abc"),
+        segments: [],
+    }
+    assert xdp_rx_frame_segment_count(frame) == 1u64
+    let addrs: Vec<u64> = xdp_rx_frame_chunk_addrs(frame)
+    assert addrs[0] == 2048u64
+    assert xdp_rx_frame_data_text(frame) == "abc"
+    assert xdp_rx_frame_to_json(frame) == "{\"addr\":2048,\"length\":3,\"options\":0,\"data_length\":3,\"segment_count\":1,\"segments\":[{\"addr\":2048,\"length\":3,\"options\":0}]}"
+    let segment: XdpRxSegment = XdpRxSegment {
+        addr: 2048u64,
+        length: 3u64,
+        options: 1u64,
+    }
+    assert xdp_rx_segment_to_json(segment) == "{\"addr\":2048,\"length\":3,\"options\":1}"
+}
+
+test "xdp_rx_frame keeps recorded segments" {
+    let segments: Vec<XdpRxSegment> = []
+    segments.push(XdpRxSegment { addr: 0u64, length: 4u64, options: 1u64 })
+    segments.push(XdpRxSegment { addr: 2048u64, length: 4u64, options: 0u64 })
+    let frame: XdpRxFrame = XdpRxFrame {
+        addr: 0u64,
+        length: 8u64,
+        options: 1u64,
+        data: std.bytes.of_str("headtail"),
+        segments: segments,
+    }
+    assert xdp_rx_frame_segment_count(frame) == 2u64
+    let addrs: Vec<u64> = xdp_rx_frame_chunk_addrs(frame)
+    assert addrs.len() == 2u64
+    assert addrs[0] == 0u64
+    assert addrs[1] == 2048u64
+    assert xdp_rx_frame_data_text(frame) == "headtail"
+    let many: Vec<XdpRxFrame> = []
+    many.push(frame)
+    let json: str = xdp_rx_frames_to_json(many)
+    assert json == "[{\"addr\":0,\"length\":8,\"options\":1,\"data_length\":8,\"segment_count\":2,\"segments\":[{\"addr\":0,\"length\":4,\"options\":1},{\"addr\":2048,\"length\":4,\"options\":0}]}]"
+}
+
+test "xdp_ring_pump accessors and chunk bounds" {
+    let pump: XdpRingPump = xdpp_t_pump(4u64, XDP_COPY | XDP_USE_SG)?
+    assert XdpRingPump.umem_length(pump) == 16384u64
+    assert XdpRingPump.free_chunks(pump) == 8u64
+    assert XdpRingPump.owned_chunks(pump) == 0u64
+    assert XdpRingPump.kicks(pump) == 0u64
+    assert XdpRingPump.polls(pump) == 0u64
+    assert pump.use_sg
+    assert pump.umem_addr == 1048576u64
+    assert XdpRingPump.owner(pump, 0u64) == "free"
+    assert XdpRingPump.chunk_offset(pump, 2048u64)? == 2048u64
+    let msg: str = try {
+        let _offset: u64 = XdpRingPump.chunk_offset(pump, 100u64)?
+        "ok"
+    } catch {
+        XdpIoError { msg } => msg,
+    }
+    assert msg == "address 100 is not a UMEM chunk boundary"
+    let past_end: str = try {
+        let _offset: u64 = XdpRingPump.chunk_offset(pump, 16384u64)?
+        "ok"
+    } catch {
+        XdpIoError { msg } => msg,
+    }
+    assert past_end == "address 16384 is not a UMEM chunk boundary"
+}
+
+test "xdp_ring_pump single chunk tx without sg" {
+    let pump: XdpRingPump = xdpp_t_pump(4u64, XDP_COPY)?
+    let filled: u64 = XdpRingPump.provide_fill(mut pump, 1u64)?
+    assert filled == 1u64
+    let c_opt: Option<u64> = XdpRingPump.alloc_chunk(mut pump)?
+    let c: u64 = if c_opt is .Some(v) { v } else { 0u64 }
+    assert c == 2048u64
+    let payload: Vec<u8> = std.bytes.of_str("hi")
+    let written: u64 = XdpRingPump.write_chunk(mut pump, c, std.Vec.view_of(payload))?
+    assert written == 2u64
+    let chunks: Vec<XdpTxChunk> = []
+    chunks.push(xdpp_t_chunk(c, 2u64))
+    let sent: bool = XdpRingPump.transmit_chunks(mut pump, chunks)?
+    assert sent
+    let drained: str = xdpp_t_drain_tx(mut pump)?
+    assert drained == "[[\"hi\"]]"
+    let recycled: u64 = XdpRingPump.recycle_completions(mut pump)?
+    assert recycled == 1u64
+    assert XdpRingPump.owner(pump, c) == "free"
+    assert XdpRingPump.kicks(pump) == 2u64
+    assert XdpRingPump.free_chunks(pump) == 7u64
+}

@@ -479,6 +479,13 @@ follow-ups.
       transcript fixture (`blood/fixtures/xdp-io.expected.txt`) and
       in-memory Blood tests; the libc `LinuxXdpIoSyscall` boundary stays
       Python-only.
+- [x] AF_XDP ring packet pump in `blood/xdppump.blood` (`XdpRingPump` FILL
+      posting, RX frame consumption with `XDP_PKT_CONTD` chains, app TX
+      allocation/write/transmit, chunk release, completion recycling,
+      poll/kick, stats JSON and frame helpers over `xdpring`/`xdpio`) with a
+      Python oracle transcript fixture (`blood/fixtures/xdp-pump.expected.txt`)
+      and in-memory Blood tests; `firebreak.xdpadapter` / `firebreak.xdpsim`
+      and the `xdp-adapter` CLI stay Python-only.
 - [ ] Live-path telemetry exports (`--prometheus`/`--dashboard`/`--otlp-file`),
       `ingest --engine gpu`, executor models and the GPU batch path.
 - [x] OTLP/HTTP `--otlp-endpoint` exporter and `live-apply --otlp-header`

@@ -1,0 +1,126 @@
+== ctor ==
+closed-ctor error cannot pump a closed AF_XDP socket session
+no-umem-ctor error session has no UMEM address (0)
+== single ==
+stats-fresh {"chunk_size":2048,"chunk_count":8,"umem_addr":1048576,"free_chunks":8,"owned_chunks":0,"use_sg":false,"fill_posted":0,"rx_consumed":0,"rx_frames":0,"rx_segmented_frames":0,"rx_bytes":0,"tx_submitted":0,"tx_descriptors":0,"tx_frames":0,"tx_segmented_frames":0,"tx_bytes":0,"completions_recycled":0,"chunks_freed":0,"alloc_failures":0,"kicks":0,"polls":0,"timed_out_polls":0,"poll_ready":0,"rings":{"fill":{"name":"fill","kind":"addr","entries":8,"producer":0,"consumer":0,"occupied":0,"free":8,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":0,"entries_consumed":0},"rx":{"name":"rx","kind":"desc","entries":8,"producer":0,"consumer":0,"occupied":0,"free":8,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":0,"entries_consumed":0},"tx":{"name":"tx","kind":"desc","entries":2,"producer":0,"consumer":0,"occupied":0,"free":2,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":0,"entries_consumed":0},"completion":{"name":"completion","kind":"addr","entries":2,"producer":0,"consumer":0,"occupied":0,"free":2,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":0,"entries_consumed":0}}}
+poll-timeout {"fd":11,"events":1,"event_names":["POLLIN"],"revents":0,"flag_names":[],"timeout_ms":0,"timed_out":true,"ready":false,"rx_ready":false,"tx_ready":false,"error":false,"hangup":false,"invalid":false}
+poll-ready {"fd":11,"events":1,"event_names":["POLLIN"],"revents":1,"flag_names":["POLLIN"],"timeout_ms":10,"timed_out":false,"ready":true,"rx_ready":true,"tx_ready":false,"error":false,"hangup":false,"invalid":false}
+fill-first 5
+stats-after-fill {"chunk_size":2048,"chunk_count":8,"umem_addr":1048576,"free_chunks":3,"owned_chunks":5,"use_sg":false,"fill_posted":5,"rx_consumed":0,"rx_frames":0,"rx_segmented_frames":0,"rx_bytes":0,"tx_submitted":0,"tx_descriptors":0,"tx_frames":0,"tx_segmented_frames":0,"tx_bytes":0,"completions_recycled":0,"chunks_freed":0,"alloc_failures":0,"kicks":1,"polls":2,"timed_out_polls":1,"poll_ready":1,"rings":{"fill":{"name":"fill","kind":"addr","entries":8,"producer":5,"consumer":0,"occupied":5,"free":3,"available":5,"ring_flags":0,"reserve_failures":0,"entries_produced":5,"entries_consumed":0},"rx":{"name":"rx","kind":"desc","entries":8,"producer":0,"consumer":0,"occupied":0,"free":8,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":0,"entries_consumed":0},"tx":{"name":"tx","kind":"desc","entries":2,"producer":0,"consumer":0,"occupied":0,"free":2,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":0,"entries_consumed":0},"completion":{"name":"completion","kind":"addr","entries":2,"producer":0,"consumer":0,"occupied":0,"free":2,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":0,"entries_consumed":0}}}
+deliver 0 2048
+stats-after-deliver {"chunk_size":2048,"chunk_count":8,"umem_addr":1048576,"free_chunks":3,"owned_chunks":5,"use_sg":false,"fill_posted":5,"rx_consumed":0,"rx_frames":0,"rx_segmented_frames":0,"rx_bytes":0,"tx_submitted":0,"tx_descriptors":0,"tx_frames":0,"tx_segmented_frames":0,"tx_bytes":0,"completions_recycled":0,"chunks_freed":0,"alloc_failures":0,"kicks":1,"polls":2,"timed_out_polls":1,"poll_ready":1,"rings":{"fill":{"name":"fill","kind":"addr","entries":8,"producer":5,"consumer":2,"occupied":3,"free":5,"available":3,"ring_flags":0,"reserve_failures":0,"entries_produced":5,"entries_consumed":2},"rx":{"name":"rx","kind":"desc","entries":8,"producer":2,"consumer":0,"occupied":2,"free":6,"available":2,"ring_flags":0,"reserve_failures":0,"entries_produced":2,"entries_consumed":0},"tx":{"name":"tx","kind":"desc","entries":2,"producer":0,"consumer":0,"occupied":0,"free":2,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":0,"entries_consumed":0},"completion":{"name":"completion","kind":"addr","entries":2,"producer":0,"consumer":0,"occupied":0,"free":2,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":0,"entries_consumed":0}}}
+consume-1 [{"addr":0,"length":5,"options":0,"data_length":5,"segment_count":1,"segments":[{"addr":0,"length":5,"options":0}]}]
+consume-1-data alpha
+stats-after-rx-1 {"chunk_size":2048,"chunk_count":8,"umem_addr":1048576,"free_chunks":3,"owned_chunks":5,"use_sg":false,"fill_posted":5,"rx_consumed":1,"rx_frames":1,"rx_segmented_frames":0,"rx_bytes":5,"tx_submitted":0,"tx_descriptors":0,"tx_frames":0,"tx_segmented_frames":0,"tx_bytes":0,"completions_recycled":0,"chunks_freed":0,"alloc_failures":0,"kicks":1,"polls":2,"timed_out_polls":1,"poll_ready":1,"rings":{"fill":{"name":"fill","kind":"addr","entries":8,"producer":5,"consumer":2,"occupied":3,"free":5,"available":3,"ring_flags":0,"reserve_failures":0,"entries_produced":5,"entries_consumed":2},"rx":{"name":"rx","kind":"desc","entries":8,"producer":2,"consumer":1,"occupied":1,"free":7,"available":1,"ring_flags":0,"reserve_failures":0,"entries_produced":2,"entries_consumed":1},"tx":{"name":"tx","kind":"desc","entries":2,"producer":0,"consumer":0,"occupied":0,"free":2,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":0,"entries_consumed":0},"completion":{"name":"completion","kind":"addr","entries":2,"producer":0,"consumer":0,"occupied":0,"free":2,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":0,"entries_consumed":0}}}
+consume-rest [{"addr":2048,"length":5,"options":0,"data_length":5,"segment_count":1,"segments":[{"addr":2048,"length":5,"options":0}]}]
+consume-rest-data bravo
+stats-after-rx {"chunk_size":2048,"chunk_count":8,"umem_addr":1048576,"free_chunks":3,"owned_chunks":5,"use_sg":false,"fill_posted":5,"rx_consumed":2,"rx_frames":2,"rx_segmented_frames":0,"rx_bytes":10,"tx_submitted":0,"tx_descriptors":0,"tx_frames":0,"tx_segmented_frames":0,"tx_bytes":0,"completions_recycled":0,"chunks_freed":0,"alloc_failures":0,"kicks":1,"polls":2,"timed_out_polls":1,"poll_ready":1,"rings":{"fill":{"name":"fill","kind":"addr","entries":8,"producer":5,"consumer":2,"occupied":3,"free":5,"available":3,"ring_flags":0,"reserve_failures":0,"entries_produced":5,"entries_consumed":2},"rx":{"name":"rx","kind":"desc","entries":8,"producer":2,"consumer":2,"occupied":0,"free":8,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":2,"entries_consumed":2},"tx":{"name":"tx","kind":"desc","entries":2,"producer":0,"consumer":0,"occupied":0,"free":2,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":0,"entries_consumed":0},"completion":{"name":"completion","kind":"addr","entries":2,"producer":0,"consumer":0,"occupied":0,"free":2,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":0,"entries_consumed":0}}}
+consume-empty []
+alloc 10240 12288 14336
+write-1 4
+transmit-1 true
+write-2 4
+transmit-2 true
+write-3 4
+transmit-full false
+stats-after-tx-full {"chunk_size":2048,"chunk_count":8,"umem_addr":1048576,"free_chunks":0,"owned_chunks":8,"use_sg":false,"fill_posted":5,"rx_consumed":2,"rx_frames":2,"rx_segmented_frames":0,"rx_bytes":10,"tx_submitted":2,"tx_descriptors":2,"tx_frames":2,"tx_segmented_frames":0,"tx_bytes":8,"completions_recycled":0,"chunks_freed":0,"alloc_failures":0,"kicks":3,"polls":2,"timed_out_polls":1,"poll_ready":1,"rings":{"fill":{"name":"fill","kind":"addr","entries":8,"producer":5,"consumer":2,"occupied":3,"free":5,"available":3,"ring_flags":0,"reserve_failures":0,"entries_produced":5,"entries_consumed":2},"rx":{"name":"rx","kind":"desc","entries":8,"producer":2,"consumer":2,"occupied":0,"free":8,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":2,"entries_consumed":2},"tx":{"name":"tx","kind":"desc","entries":2,"producer":2,"consumer":0,"occupied":2,"free":0,"available":2,"ring_flags":0,"reserve_failures":1,"entries_produced":2,"entries_consumed":0},"completion":{"name":"completion","kind":"addr","entries":2,"producer":0,"consumer":0,"occupied":0,"free":2,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":0,"entries_consumed":0}}}
+drain-tx-1 [["ping"],["pong"]]
+recycle-1 2
+stats-after-recycle {"chunk_size":2048,"chunk_count":8,"umem_addr":1048576,"free_chunks":2,"owned_chunks":6,"use_sg":false,"fill_posted":5,"rx_consumed":2,"rx_frames":2,"rx_segmented_frames":0,"rx_bytes":10,"tx_submitted":2,"tx_descriptors":2,"tx_frames":2,"tx_segmented_frames":0,"tx_bytes":8,"completions_recycled":2,"chunks_freed":0,"alloc_failures":0,"kicks":3,"polls":2,"timed_out_polls":1,"poll_ready":1,"rings":{"fill":{"name":"fill","kind":"addr","entries":8,"producer":5,"consumer":2,"occupied":3,"free":5,"available":3,"ring_flags":0,"reserve_failures":0,"entries_produced":5,"entries_consumed":2},"rx":{"name":"rx","kind":"desc","entries":8,"producer":2,"consumer":2,"occupied":0,"free":8,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":2,"entries_consumed":2},"tx":{"name":"tx","kind":"desc","entries":2,"producer":2,"consumer":2,"occupied":0,"free":2,"available":0,"ring_flags":0,"reserve_failures":1,"entries_produced":2,"entries_consumed":2},"completion":{"name":"completion","kind":"addr","entries":2,"producer":2,"consumer":2,"occupied":0,"free":2,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":2,"entries_consumed":2}}}
+transmit-retry true
+kick {"fd":11,"flags":64,"bytes_sent":0,"reason":"manual"}
+drain-tx-2 [["snap"]]
+recycle-2 1
+transmit-frame true
+drain-tx-3 [["alpha"]]
+recycle-3 1
+release-chunk ok
+stats-final {"chunk_size":2048,"chunk_count":8,"umem_addr":1048576,"free_chunks":5,"owned_chunks":3,"use_sg":false,"fill_posted":5,"rx_consumed":2,"rx_frames":2,"rx_segmented_frames":0,"rx_bytes":10,"tx_submitted":4,"tx_descriptors":4,"tx_frames":4,"tx_segmented_frames":0,"tx_bytes":17,"completions_recycled":4,"chunks_freed":1,"alloc_failures":0,"kicks":6,"polls":2,"timed_out_polls":1,"poll_ready":1,"rings":{"fill":{"name":"fill","kind":"addr","entries":8,"producer":5,"consumer":2,"occupied":3,"free":5,"available":3,"ring_flags":0,"reserve_failures":0,"entries_produced":5,"entries_consumed":2},"rx":{"name":"rx","kind":"desc","entries":8,"producer":2,"consumer":2,"occupied":0,"free":8,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":2,"entries_consumed":2},"tx":{"name":"tx","kind":"desc","entries":2,"producer":4,"consumer":4,"occupied":0,"free":2,"available":0,"ring_flags":0,"reserve_failures":1,"entries_produced":4,"entries_consumed":4},"completion":{"name":"completion","kind":"addr","entries":2,"producer":4,"consumer":4,"occupied":0,"free":2,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":4,"entries_consumed":4}}}
+== errors ==
+fill-zero error count must be at least 1, got 0
+rx-zero error max_frames must be at least 1, got 0
+fill 4
+deliver-one 0
+consume-one [{"addr":0,"length":3,"options":0,"data_length":3,"segment_count":1,"segments":[{"addr":0,"length":3,"options":0}]}]
+consume-one-data one
+rx-bad-addr error address 100 is not a UMEM chunk boundary
+rx-bad-options error RX descriptor for UMEM chunk 2048 has unsupported options 0x2
+rx-contd-without-sg error RX descriptor sets XDP_PKT_CONTD but bind_flags does not include XDP_USE_SG
+rx-too-long error RX descriptor length 2049 outside the 2048-byte UMEM chunk
+rx-free-owner error RX descriptor for UMEM chunk 12288 is not owned by the kernel (owner: free)
+rx-rx-owner error RX descriptor for UMEM chunk 0 is not owned by the kernel (owner: rx)
+rx-duplicate error duplicate RX descriptor for UMEM chunk 2048
+stats-after-errors {"chunk_size":2048,"chunk_count":8,"umem_addr":1048576,"free_chunks":4,"owned_chunks":4,"use_sg":false,"fill_posted":4,"rx_consumed":1,"rx_frames":1,"rx_segmented_frames":0,"rx_bytes":3,"tx_submitted":0,"tx_descriptors":0,"tx_frames":0,"tx_segmented_frames":0,"tx_bytes":0,"completions_recycled":0,"chunks_freed":0,"alloc_failures":0,"kicks":1,"polls":0,"timed_out_polls":0,"poll_ready":0,"rings":{"fill":{"name":"fill","kind":"addr","entries":8,"producer":4,"consumer":1,"occupied":3,"free":5,"available":3,"ring_flags":0,"reserve_failures":0,"entries_produced":4,"entries_consumed":1},"rx":{"name":"rx","kind":"desc","entries":8,"producer":9,"consumer":9,"occupied":0,"free":8,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":9,"entries_consumed":9},"tx":{"name":"tx","kind":"desc","entries":4,"producer":0,"consumer":0,"occupied":0,"free":4,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":0,"entries_consumed":0},"completion":{"name":"completion","kind":"addr","entries":4,"producer":0,"consumer":0,"occupied":0,"free":4,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":0,"entries_consumed":0}}}
+alloc-ab 8192 10240
+write-too-long error payload length 2049 outside the 2048-byte UMEM chunk
+write-free error UMEM chunk at 12288 is not owned by userspace (owner: free)
+write-fill error UMEM chunk at 4096 is not owned by userspace (owner: fill)
+tx-zero-len error TX length must be at least 1, got 0
+tx-too-long error TX length 2049 outside the 2048-byte UMEM chunk
+tx-options error TX options must be a 32-bit unsigned integer, got 4294967296
+tx-not-owned error UMEM chunk at 12288 is not owned by userspace (owner: free)
+write-a 2
+tx-a true
+dump-tx [["ok"]]
+recycle-owner error completion for UMEM chunk 4096 does not match a queued TX chunk (owner: fill)
+recycle-duplicate error duplicate completion for UMEM chunk 8192
+recycle-bad-addr error address 100 is not a UMEM chunk boundary
+recycle-ok 1
+release-free error UMEM chunk at 12288 is not owned by userspace (owner: free)
+release-fill error UMEM chunk at 4096 is not owned by userspace (owner: fill)
+release-app ok
+release-chunks-empty error release_chunks requires at least one UMEM chunk
+alloc-cd 12288 14336
+release-chunks-dup error duplicate UMEM chunk 12288 in release_chunks
+release-chunks-bad error UMEM chunk at 4096 is not owned by userspace (owner: fill)
+owner-a-after-bad app
+release-chunks-ok ok
+owner-a-after free
+txchunks-empty error transmit_chunks requires at least one UMEM chunk
+alloc-de 8192 10240
+txchunks-dup error duplicate UMEM chunk 8192 in TX frame
+txchunks-nosg error multi-buffer TX requires XDP_USE_SG in bind_flags
+txchunks-notowned error UMEM chunk at 4096 is not owned by userspace (owner: fill)
+txchunks-zero-len error TX length must be at least 1, got 0
+txchunks-too-long error TX length 2049 outside the 2048-byte UMEM chunk
+alloc-exhausted 2
+alloc-none none
+stats-before-close {"chunk_size":2048,"chunk_count":8,"umem_addr":1048576,"free_chunks":0,"owned_chunks":8,"use_sg":false,"fill_posted":4,"rx_consumed":1,"rx_frames":1,"rx_segmented_frames":0,"rx_bytes":3,"tx_submitted":1,"tx_descriptors":1,"tx_frames":1,"tx_segmented_frames":0,"tx_bytes":2,"completions_recycled":1,"chunks_freed":3,"alloc_failures":2,"kicks":2,"polls":0,"timed_out_polls":0,"poll_ready":0,"rings":{"fill":{"name":"fill","kind":"addr","entries":8,"producer":4,"consumer":1,"occupied":3,"free":5,"available":3,"ring_flags":0,"reserve_failures":0,"entries_produced":4,"entries_consumed":1},"rx":{"name":"rx","kind":"desc","entries":8,"producer":9,"consumer":9,"occupied":0,"free":8,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":9,"entries_consumed":9},"tx":{"name":"tx","kind":"desc","entries":4,"producer":1,"consumer":1,"occupied":0,"free":4,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":1,"entries_consumed":1},"completion":{"name":"completion","kind":"addr","entries":4,"producer":6,"consumer":6,"occupied":0,"free":4,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":6,"entries_consumed":6}}}
+closed-fill error provide_fill on a closed AF_XDP socket session
+closed-rx error consume_rx on a closed AF_XDP socket session
+closed-alloc error alloc_chunk on a closed AF_XDP socket session
+closed-write error write_chunk on a closed AF_XDP socket session
+closed-tx error transmit on a closed AF_XDP socket session
+closed-txchunks error transmit_chunks on a closed AF_XDP socket session
+closed-txframe error transmit_chunks on a closed AF_XDP socket session
+closed-release error release_chunk on a closed AF_XDP socket session
+closed-releasechunks error release_chunks on a closed AF_XDP socket session
+closed-recycle error recycle_completions on a closed AF_XDP socket session
+closed-poll error poll on a closed AF_XDP socket session
+closed-kick error kick on a closed AF_XDP socket session
+closed-stats {"chunk_size":2048,"chunk_count":8,"umem_addr":1048576,"free_chunks":0,"owned_chunks":8,"use_sg":false,"fill_posted":4,"rx_consumed":1,"rx_frames":1,"rx_segmented_frames":0,"rx_bytes":3,"tx_submitted":1,"tx_descriptors":1,"tx_frames":1,"tx_segmented_frames":0,"tx_bytes":2,"completions_recycled":1,"chunks_freed":3,"alloc_failures":2,"kicks":2,"polls":0,"timed_out_polls":0,"poll_ready":0,"rings":{"fill":{"name":"fill","kind":"addr","entries":8,"producer":4,"consumer":1,"occupied":3,"free":5,"available":3,"ring_flags":0,"reserve_failures":0,"entries_produced":4,"entries_consumed":1},"rx":{"name":"rx","kind":"desc","entries":8,"producer":9,"consumer":9,"occupied":0,"free":8,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":9,"entries_consumed":9},"tx":{"name":"tx","kind":"desc","entries":4,"producer":1,"consumer":1,"occupied":0,"free":4,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":1,"entries_consumed":1},"completion":{"name":"completion","kind":"addr","entries":4,"producer":6,"consumer":6,"occupied":0,"free":4,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":6,"entries_consumed":6}}}
+== sg ==
+stats-fresh {"chunk_size":2048,"chunk_count":8,"umem_addr":1048576,"free_chunks":8,"owned_chunks":0,"use_sg":true,"fill_posted":0,"rx_consumed":0,"rx_frames":0,"rx_segmented_frames":0,"rx_bytes":0,"tx_submitted":0,"tx_descriptors":0,"tx_frames":0,"tx_segmented_frames":0,"tx_bytes":0,"completions_recycled":0,"chunks_freed":0,"alloc_failures":0,"kicks":0,"polls":0,"timed_out_polls":0,"poll_ready":0,"rings":{"fill":{"name":"fill","kind":"addr","entries":8,"producer":0,"consumer":0,"occupied":0,"free":8,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":0,"entries_consumed":0},"rx":{"name":"rx","kind":"desc","entries":8,"producer":0,"consumer":0,"occupied":0,"free":8,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":0,"entries_consumed":0},"tx":{"name":"tx","kind":"desc","entries":4,"producer":0,"consumer":0,"occupied":0,"free":4,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":0,"entries_consumed":0},"completion":{"name":"completion","kind":"addr","entries":4,"producer":0,"consumer":0,"occupied":0,"free":4,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":0,"entries_consumed":0}}}
+fill 6
+deliver-single 10240
+stats-after-deliver {"chunk_size":2048,"chunk_count":8,"umem_addr":1048576,"free_chunks":2,"owned_chunks":6,"use_sg":true,"fill_posted":6,"rx_consumed":0,"rx_frames":0,"rx_segmented_frames":0,"rx_bytes":0,"tx_submitted":0,"tx_descriptors":0,"tx_frames":0,"tx_segmented_frames":0,"tx_bytes":0,"completions_recycled":0,"chunks_freed":0,"alloc_failures":0,"kicks":1,"polls":0,"timed_out_polls":0,"poll_ready":0,"rings":{"fill":{"name":"fill","kind":"addr","entries":8,"producer":6,"consumer":6,"occupied":0,"free":8,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":6,"entries_consumed":6},"rx":{"name":"rx","kind":"desc","entries":8,"producer":6,"consumer":0,"occupied":6,"free":2,"available":6,"ring_flags":0,"reserve_failures":0,"entries_produced":6,"entries_consumed":0},"tx":{"name":"tx","kind":"desc","entries":4,"producer":0,"consumer":0,"occupied":0,"free":4,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":0,"entries_consumed":0},"completion":{"name":"completion","kind":"addr","entries":4,"producer":0,"consumer":0,"occupied":0,"free":4,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":0,"entries_consumed":0}}}
+consume-chain1 [{"addr":0,"length":8,"options":1,"data_length":8,"segment_count":2,"segments":[{"addr":0,"length":4,"options":1},{"addr":2048,"length":4,"options":0}]}]
+consume-chain1-data headtail
+consume-chain1-addrs [0,2048]
+consume-rest [{"addr":4096,"length":6,"options":1,"data_length":6,"segment_count":3,"segments":[{"addr":4096,"length":1,"options":1},{"addr":6144,"length":2,"options":1},{"addr":8192,"length":3,"options":0}]},{"addr":10240,"length":4,"options":0,"data_length":4,"segment_count":1,"segments":[{"addr":10240,"length":4,"options":0}]}]
+consume-rest-data abbccc done
+stats-after-rx {"chunk_size":2048,"chunk_count":8,"umem_addr":1048576,"free_chunks":2,"owned_chunks":6,"use_sg":true,"fill_posted":6,"rx_consumed":6,"rx_frames":3,"rx_segmented_frames":2,"rx_bytes":18,"tx_submitted":0,"tx_descriptors":0,"tx_frames":0,"tx_segmented_frames":0,"tx_bytes":0,"completions_recycled":0,"chunks_freed":0,"alloc_failures":0,"kicks":1,"polls":0,"timed_out_polls":0,"poll_ready":0,"rings":{"fill":{"name":"fill","kind":"addr","entries":8,"producer":6,"consumer":6,"occupied":0,"free":8,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":6,"entries_consumed":6},"rx":{"name":"rx","kind":"desc","entries":8,"producer":6,"consumer":6,"occupied":0,"free":8,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":6,"entries_consumed":6},"tx":{"name":"tx","kind":"desc","entries":4,"producer":0,"consumer":0,"occupied":0,"free":4,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":0,"entries_consumed":0},"completion":{"name":"completion","kind":"addr","entries":4,"producer":0,"consumer":0,"occupied":0,"free":4,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":0,"entries_consumed":0}}}
+tx-frame-chain1 true
+dump-tx-1 [["head","tail"]]
+recycle-1 2
+tx-frame-chain2 true
+dump-tx-2 [["a","bb","ccc"]]
+recycle-2 3
+fill-more 2
+rx-incomplete-chain error incomplete multi-buffer RX chain: descriptor for UMEM chunk 12288 sets XDP_PKT_CONTD with no continuation
+consume-tail [{"addr":14336,"length":3,"options":0,"data_length":3,"segment_count":1,"segments":[{"addr":14336,"length":3,"options":0}]}]
+consume-tail-data ok!
+tx-chunks-two true
+dump-tx-3 [["done","ok!"]]
+recycle-3 2
+stats-final {"chunk_size":2048,"chunk_count":8,"umem_addr":1048576,"free_chunks":7,"owned_chunks":1,"use_sg":true,"fill_posted":8,"rx_consumed":7,"rx_frames":4,"rx_segmented_frames":2,"rx_bytes":21,"tx_submitted":7,"tx_descriptors":7,"tx_frames":3,"tx_segmented_frames":3,"tx_bytes":21,"completions_recycled":7,"chunks_freed":0,"alloc_failures":0,"kicks":5,"polls":0,"timed_out_polls":0,"poll_ready":0,"rings":{"fill":{"name":"fill","kind":"addr","entries":8,"producer":8,"consumer":8,"occupied":0,"free":8,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":8,"entries_consumed":8},"rx":{"name":"rx","kind":"desc","entries":8,"producer":8,"consumer":8,"occupied":0,"free":8,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":8,"entries_consumed":8},"tx":{"name":"tx","kind":"desc","entries":4,"producer":7,"consumer":7,"occupied":0,"free":4,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":7,"entries_consumed":7},"completion":{"name":"completion","kind":"addr","entries":4,"producer":7,"consumer":7,"occupied":0,"free":4,"available":0,"ring_flags":0,"reserve_failures":0,"entries_produced":7,"entries_consumed":7}}}
