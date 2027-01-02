@@ -2342,10 +2342,61 @@ pointer-bearing syscall payload bytes reflect the simulated address space (like
 the `xdp-load` document); the `xdp-adapter` CLI and `firebreak.xdpsim`
 simulated kernel remain Python-only follow-ups.
 
+## Phase 4ag: GPU header parser and classifier kernel model + `gpu-parse`/`gpu-classify`
+
+- `blood/gpu.blood` ports `firebreak.gpu`'s rule-table compiler, frame packer
+  and both CUDA kernels as deterministic host-executed models:
+  - `GpuRuleRow` / `GpuRuleTable` / `gpu_compile_rule_table`: the int64
+    12-column meta row layout (`action`, `predicates` bits 1/2/4/8/16/32,
+    `src_network`/`src_mask`, `dst_network`/`dst_mask`, `protocol`,
+    `src_port_lo/hi`, `dst_port_lo/hi`, `tcp_flags`) and rule names in file
+    order
+  - `GpuPackedFrames` / `gpu_pack_frames`: row-major zero-padded frame matrix,
+    `width = max(1, max frame len)` and per-frame lengths (empty input keeps
+    `count = 0`, `width = 1`)
+  - `gpu_parse_headers` / `gpu_parse_frames`: Ethernet/VLAN/stacked-VLAN,
+    IPv4 IHL/options and total-length clamping, fragment handling, TCP/UDP
+    ports and TCP flags, `-1` absent markers and `parsed`/`parsed_count`
+  - `gpu_classify_packed` / `gpu_classify_frames`: unparsed default verdicts,
+    first-match predicate evaluation, `action` indices, FNV-1a flow hashes
+    (`flow_hash`), per-rule hits and `default_hits`
+- `blood/gpu_cli.blood` + `blood/main.blood` add
+  `firebreak gpu-parse [--threads N] [--json] PCAPFILE` and
+  `firebreak gpu-classify --rules RULES.yaml [--threads N] [--json] PCAPFILE`
+  with Python-identical text and `indent=2` JSON output (document key order,
+  protocol/endpoint formatting, `flags=0xNN` suffixes, `GPU:`/`Packets:`/
+  `Parsed:`/`Unparsed:` and `Default (...)`/`Rule ...` summaries, usage and
+  error exit codes)
+- the GPU identity comes from the existing `detect_gpu()` nvidia-smi probe
+  (`GPU: <name>` / `"gpu": "<name>"`, `unknown`/`null` when absent); non-empty
+  batches require a detected GPU and fail with Python's `GpuUnavailableError`
+  message (exit 2), while empty pcaps skip the probe like the Python reference
+- Known scope differences: the kernels execute as host-executed Blood models
+  instead of launching Numba CUDA, so the CLI works without a CUDA toolchain
+  once the GPU is detected; `--threads` is validated and accepted but does not
+  change the model result (kernel results are thread-count independent);
+  `gpu-bench` and `--engine gpu` on other CLIs stay Python-only
+- Parity verification:
+  - `blood/parity/make_gpu_fixtures.py` runs the Python reference CUDA kernels
+    on the RTX 3090 over `sample-us.pcap` and a 24-frame synthetic flavor pcap
+    (`blood/fixtures/gpu-flavors.pcap`, covering VLANs, IPv4 options, fragments,
+    truncation, TSO total length 0, zero-length frames, port/flag boundaries,
+    odd protocols) plus the two rule fixtures (`gpu-rules.yaml`,
+    `gpu-rules-mark.yaml`), and writes `blood/gpu_parity_tests.blood` with the
+    expected `blood/fixtures/gpu-kernels.expected.txt` transcript (table rows,
+    packed matrix hex, header fields, verdicts, flow hashes and hits)
+  - `blood/gpu_tests.blood` covers constants, empty batches, compiled rule rows
+    and an unparsed zero-length frame default verdict
+  - `tests/test_blood_gpu.py` compares Blood stdout byte-for-byte with
+    `python -m firebreak` for text/`--json` on the shared and GPU fixtures,
+    `--threads`, `-r`, empty pcaps and error exit codes/messages
+- `blood check`, `blood test`, `blood lint` and
+  `blood build firebreak.main` pass
+
 ## Next Blood slices
 
 1. `scan --engine gpu` and the GPU stream path
 2. `ingest --engine gpu`
-3. Executor models and the GPU batch path (`live-apply --engine gpu`, `gpu-parse`, `gpu-classify`, `gpu-bench`, `bench`)
+3. Executor models and the GPU batch path (`live-apply --engine gpu`, `gpu-bench`, `bench`)
 4. Remaining pump/executor/replay CLIs (`xdp-adapter` - its ring packet pump model and reloadable verdict program path are now ported, simulated kernel and adapter CLI still to port)
 Until parity is reached the Python tests and benchmarks remain the source of truth for the README.

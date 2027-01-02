@@ -1,0 +1,12 @@
+version: 1
+default_action: mark
+rules:
+  - name: ack-psh
+    action: log
+    tcp_flags: [ack, psh]
+  - name: catch-src
+    action: accept
+    src: 192.168.0.0/16
+  - name: catch-all-port
+    action: drop
+    dst_port: 1-65535

@@ -1,0 +1,27 @@
+version: 1
+default_action: drop
+rules:
+  - name: admin-https
+    action: accept
+    src: 10.1.0.0/16
+    dst: 192.168.1.0/24
+    protocol: tcp
+    src_port: 40000-40010
+    dst_port: 443
+    tcp_flags: syn
+  - name: dns-udp
+    action: accept
+    protocol: udp
+    dst_port: 53
+  - name: syn-only
+    action: drop
+    tcp_flags: syn
+  - name: odd-proto
+    action: log
+    protocol: 47
+  - name: internal-net
+    action: mark
+    src: 10.0.0.0/8
+  - name: tail-web
+    action: log
+    dst_port: 80-443

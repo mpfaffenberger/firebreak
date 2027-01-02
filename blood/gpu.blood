@@ -1,0 +1,491 @@
+namespace firebreak
+
+// GPU header-parser and classifier kernel model.
+//
+// Mirrors `firebreak.gpu`'s Numba CUDA kernels (`_parse_headers_kernel` and
+// `_classify_kernel`) bit for bit. Blood runs the same integer algorithm on
+// the host (a deterministic model, like the ported AF_XDP/DPDK models) and
+// keeps the rule-table and packed-batch layouts of the Python reference so
+// results can be compared field by field.
+
+pub const GPU_RULE_META_COLUMNS: u64 = 12u64
+pub const GPU_COL_ACTION: u64 = 0u64
+pub const GPU_COL_PREDICATES: u64 = 1u64
+pub const GPU_COL_SRC_NETWORK: u64 = 2u64
+pub const GPU_COL_SRC_MASK: u64 = 3u64
+pub const GPU_COL_DST_NETWORK: u64 = 4u64
+pub const GPU_COL_DST_MASK: u64 = 5u64
+pub const GPU_COL_PROTOCOL: u64 = 6u64
+pub const GPU_COL_SRC_PORT_LO: u64 = 7u64
+pub const GPU_COL_SRC_PORT_HI: u64 = 8u64
+pub const GPU_COL_DST_PORT_LO: u64 = 9u64
+pub const GPU_COL_DST_PORT_HI: u64 = 10u64
+pub const GPU_COL_TCP_FLAGS: u64 = 11u64
+
+pub const GPU_SRC_PREDICATE: i64 = 1i64
+pub const GPU_DST_PREDICATE: i64 = 2i64
+pub const GPU_PROTOCOL_PREDICATE: i64 = 4i64
+pub const GPU_SRC_PORT_PREDICATE: i64 = 8i64
+pub const GPU_DST_PORT_PREDICATE: i64 = 16i64
+pub const GPU_TCP_FLAGS_PREDICATE: i64 = 32i64
+
+pub const GPU_THREADS_DEFAULT: u64 = 256u64
+pub const GPU_UNAVAILABLE_MSG: str = "no CUDA device or Numba CUDA toolchain available; see docs/gpu-environment.md"
+
+/// One rule as the packed int64 meta row the classifier kernel reads.
+@derive(Copy)
+pub struct GpuRuleRow {
+    pub action: i64
+    pub predicates: i64
+    pub src_network: i64
+    pub src_mask: i64
+    pub dst_network: i64
+    pub dst_mask: i64
+    pub protocol: i64
+    pub src_port_lo: i64
+    pub src_port_hi: i64
+    pub dst_port_lo: i64
+    pub dst_port_hi: i64
+    pub tcp_flags: i64
+}
+
+pub struct GpuRuleTable {
+    pub rows: Vec<GpuRuleRow>
+    pub rule_names: Vec<str>
+}
+
+pub struct GpuPackedFrames {
+    pub count: u64
+    pub width: u64
+    pub matrix: Vec<u8>
+    pub lengths: Vec<u64>
+}
+
+/// One frame's parsed header fields, as the parse kernel writes them.
+@derive(Copy)
+pub struct GpuHeaderFields {
+    pub parsed: u8
+    pub src_ip: u32
+    pub dst_ip: u32
+    pub protocol: u8
+    pub src_port: i64
+    pub dst_port: i64
+    pub tcp_flags: i64
+}
+
+pub struct GpuHeaderBatch {
+    pub count: u64
+    pub width: u64
+    pub parsed: Vec<u8>
+    pub src_ip: Vec<u32>
+    pub dst_ip: Vec<u32>
+    pub protocol: Vec<u8>
+    pub src_port: Vec<i64>
+    pub dst_port: Vec<i64>
+    pub tcp_flags: Vec<i64>
+    pub parsed_count: u64
+}
+
+@derive(Copy)
+pub struct GpuVerdictFields {
+    pub rule_index: i64
+    pub action: u8
+}
+
+pub struct GpuVerdictBatch {
+    pub count: u64
+    pub headers: GpuHeaderBatch
+    pub rule_names: Vec<str>
+    pub rule_index: Vec<i64>
+    pub action: Vec<u8>
+    pub flow_hash: Vec<u64>
+    pub rule_hits: Vec<u64>
+    pub default_hits: u64
+}
+
+/// Zero-pad each frame to the widest frame, mirroring `pack_frames`.
+pub fn gpu_pack_frames(frames: Vec<RawFrame>) -> GpuPackedFrames {
+    let count: u64 = frames.len()
+    if count == 0u64 {
+        return GpuPackedFrames {
+            count: 0u64,
+            width: 1u64,
+            matrix: [],
+            lengths: [],
+        }
+    }
+    let max_len: u64 = 0u64
+    for i in 0..count {
+        let n: u64 = frames[i].data.len()
+        if n > max_len {
+            max_len = n
+        }
+    }
+    let width: u64 = if max_len < 1u64 { 1u64 } else { max_len }
+    let matrix: Vec<u8> = Vec.filled(count * width, 0u8)
+    let lengths: Vec<u64> = []
+    for i in 0..count {
+        let n: u64 = frames[i].data.len()
+        lengths.push(n)
+        for j in 0..n {
+            matrix[i * width + j] = frames[i].data[j]
+        }
+    }
+    GpuPackedFrames {
+        count: count,
+        width: width,
+        matrix: matrix,
+        lengths: lengths,
+    }
+}
+
+/// Build the int64 rule-meta rows, mirroring `compile_rule_table`.
+pub fn gpu_compile_rule_table(ruleset: RuleSet) -> GpuRuleTable {
+    let rows: Vec<GpuRuleRow> = []
+    let rule_names: Vec<str> = []
+    let n: u64 = ruleset.rules.len()
+    for i in 0..n {
+        let action: i64 = ruleset.rules[i].action.to_i64()
+        let predicates: i64 = 0i64
+        let src_network: i64 = 0i64
+        let src_mask: i64 = 0i64
+        let dst_network: i64 = 0i64
+        let dst_mask: i64 = 0i64
+        let protocol: i64 = 0i64
+        let src_port_lo: i64 = 0i64
+        let src_port_hi: i64 = 0i64
+        let dst_port_lo: i64 = 0i64
+        let dst_port_hi: i64 = 0i64
+        let tcp_flags: i64 = 0i64
+        let src_opt: Option<Cidr> = ruleset.rules[i].src
+        if src_opt is .Some(cidr) {
+            predicates = predicates | GPU_SRC_PREDICATE
+            src_network = cidr.network.to_u64().to_i64()
+            src_mask = cidr.mask.to_u64().to_i64()
+        }
+        let dst_opt: Option<Cidr> = ruleset.rules[i].dst
+        if dst_opt is .Some(cidr) {
+            predicates = predicates | GPU_DST_PREDICATE
+            dst_network = cidr.network.to_u64().to_i64()
+            dst_mask = cidr.mask.to_u64().to_i64()
+        }
+        let proto_opt: Option<u8> = ruleset.rules[i].protocol
+        if proto_opt is .Some(proto) {
+            predicates = predicates | GPU_PROTOCOL_PREDICATE
+            protocol = proto.to_i64()
+        }
+        let src_port_opt: Option<PortRange> = ruleset.rules[i].src_port
+        if src_port_opt is .Some(port_range) {
+            predicates = predicates | GPU_SRC_PORT_PREDICATE
+            src_port_lo = port_range.start.to_u64().to_i64()
+            src_port_hi = port_range.end.to_u64().to_i64()
+        }
+        let dst_port_opt: Option<PortRange> = ruleset.rules[i].dst_port
+        if dst_port_opt is .Some(port_range) {
+            predicates = predicates | GPU_DST_PORT_PREDICATE
+            dst_port_lo = port_range.start.to_u64().to_i64()
+            dst_port_hi = port_range.end.to_u64().to_i64()
+        }
+        let flags_opt: Option<u8> = ruleset.rules[i].tcp_flags
+        if flags_opt is .Some(flags) {
+            predicates = predicates | GPU_TCP_FLAGS_PREDICATE
+            tcp_flags = flags.to_i64()
+        }
+        rows.push(GpuRuleRow {
+            action: action,
+            predicates: predicates,
+            src_network: src_network,
+            src_mask: src_mask,
+            dst_network: dst_network,
+            dst_mask: dst_mask,
+            protocol: protocol,
+            src_port_lo: src_port_lo,
+            src_port_hi: src_port_hi,
+            dst_port_lo: dst_port_lo,
+            dst_port_hi: dst_port_hi,
+            tcp_flags: tcp_flags,
+        })
+        rule_names.push(ruleset.rules[i].name.clone())
+    }
+    GpuRuleTable {
+        rows: rows,
+        rule_names: rule_names,
+    }
+}
+
+priv fn gpu_parse_row(packed: GpuPackedFrames, row: u64) -> GpuHeaderFields {
+    let empty: GpuHeaderFields = GpuHeaderFields {
+        parsed: 0u8,
+        src_ip: 0u32,
+        dst_ip: 0u32,
+        protocol: 0u8,
+        src_port: -1i64,
+        dst_port: -1i64,
+        tcp_flags: -1i64,
+    }
+    let n: u64 = packed.lengths[row]
+    if n < 14u64 {
+        return empty
+    }
+    let base: u64 = row * packed.width
+    let ethertype: u64 = (packed.matrix[base + 12u64].to_u64() << 8u64)
+        | packed.matrix[base + 13u64].to_u64()
+    let offset: u64 = 14u64
+    while ethertype == 0x8100u64 || ethertype == 0x88A8u64 {
+        if n < offset + 4u64 {
+            return empty
+        }
+        ethertype = (packed.matrix[base + offset + 2u64].to_u64() << 8u64)
+            | packed.matrix[base + offset + 3u64].to_u64()
+        offset += 4u64
+    }
+    if ethertype != 0x0800u64 {
+        return empty
+    }
+    let ip_len: u64 = n - offset
+    if ip_len < 20u64 {
+        return empty
+    }
+    let first: u8 = packed.matrix[base + offset]
+    if (first >> 4u8) != 4u8 {
+        return empty
+    }
+    let ihl: u64 = (first & 0x0Fu8).to_u64() * 4u64
+    if ihl < 20u64 || ip_len < ihl {
+        return empty
+    }
+    let total_length: u64 = (packed.matrix[base + offset + 2u64].to_u64() << 8u64)
+        | packed.matrix[base + offset + 3u64].to_u64()
+    if total_length != 0u64 && total_length < ihl {
+        return empty
+    }
+    let ip_bytes_len: u64 = if total_length >= ihl {
+        if total_length < ip_len {
+            total_length
+        } else {
+            ip_len
+        }
+    } else {
+        ip_len
+    }
+    let l4_len: u64 = ip_bytes_len - ihl
+    let proto: u64 = packed.matrix[base + offset + 9u64].to_u64()
+    let frag_field: u64 = (packed.matrix[base + offset + 6u64].to_u64() << 8u64)
+        | packed.matrix[base + offset + 7u64].to_u64()
+    let frag_offset: u64 = (frag_field & 0x1FFFu64) * 8u64
+    let sport: i64 = -1i64
+    let dport: i64 = -1i64
+    let flags: i64 = -1i64
+    if frag_offset == 0u64 {
+        let l4: u64 = offset + ihl
+        if proto == 6u64 {
+            if l4_len < 20u64 {
+                return empty
+            }
+            let data_offset: u64 = (packed.matrix[base + l4 + 12u64].to_u64() >> 4u64) * 4u64
+            if data_offset < 20u64 {
+                return empty
+            }
+            sport = ((packed.matrix[base + l4].to_u64() << 8u64)
+                | packed.matrix[base + l4 + 1u64].to_u64()).to_i64()
+            dport = ((packed.matrix[base + l4 + 2u64].to_u64() << 8u64)
+                | packed.matrix[base + l4 + 3u64].to_u64()).to_i64()
+            flags = packed.matrix[base + l4 + 13u64].to_i64()
+        } else if proto == 17u64 {
+            if l4_len < 8u64 {
+                return empty
+            }
+            sport = ((packed.matrix[base + l4].to_u64() << 8u64)
+                | packed.matrix[base + l4 + 1u64].to_u64()).to_i64()
+            dport = ((packed.matrix[base + l4 + 2u64].to_u64() << 8u64)
+                | packed.matrix[base + l4 + 3u64].to_u64()).to_i64()
+        }
+    }
+    let src_ip: u32 = ((packed.matrix[base + offset + 12u64].to_u64() << 24u64)
+        | (packed.matrix[base + offset + 13u64].to_u64() << 16u64)
+        | (packed.matrix[base + offset + 14u64].to_u64() << 8u64)
+        | packed.matrix[base + offset + 15u64].to_u64()).to_u32()
+    let dst_ip: u32 = ((packed.matrix[base + offset + 16u64].to_u64() << 24u64)
+        | (packed.matrix[base + offset + 17u64].to_u64() << 16u64)
+        | (packed.matrix[base + offset + 18u64].to_u64() << 8u64)
+        | packed.matrix[base + offset + 19u64].to_u64()).to_u32()
+    GpuHeaderFields {
+        parsed: 1u8,
+        src_ip: src_ip,
+        dst_ip: dst_ip,
+        protocol: proto.to_u8(),
+        src_port: sport,
+        dst_port: dport,
+        tcp_flags: flags,
+    }
+}
+
+/// Model of `_parse_headers_kernel`: one output row per frame.
+pub fn gpu_parse_headers(packed: GpuPackedFrames) -> GpuHeaderBatch {
+    let count: u64 = packed.count
+    let parsed: Vec<u8> = Vec.filled(count, 0u8)
+    let src_ip: Vec<u32> = Vec.filled(count, 0u32)
+    let dst_ip: Vec<u32> = Vec.filled(count, 0u32)
+    let protocol: Vec<u8> = Vec.filled(count, 0u8)
+    let src_port: Vec<i64> = Vec.filled(count, -1i64)
+    let dst_port: Vec<i64> = Vec.filled(count, -1i64)
+    let tcp_flags: Vec<i64> = Vec.filled(count, -1i64)
+    let parsed_count: u64 = 0u64
+    for row in 0..count {
+        let fields: GpuHeaderFields = gpu_parse_row(packed, row)
+        parsed[row] = fields.parsed
+        src_ip[row] = fields.src_ip
+        dst_ip[row] = fields.dst_ip
+        protocol[row] = fields.protocol
+        src_port[row] = fields.src_port
+        dst_port[row] = fields.dst_port
+        tcp_flags[row] = fields.tcp_flags
+        if fields.parsed != 0u8 {
+            parsed_count += 1u64
+        }
+    }
+    GpuHeaderBatch {
+        count: count,
+        width: packed.width,
+        parsed: parsed,
+        src_ip: src_ip,
+        dst_ip: dst_ip,
+        protocol: protocol,
+        src_port: src_port,
+        dst_port: dst_port,
+        tcp_flags: tcp_flags,
+        parsed_count: parsed_count,
+    }
+}
+
+priv fn gpu_classify_row(
+    headers: GpuHeaderBatch,
+    table: GpuRuleTable,
+    default_action: u8,
+    row: u64,
+) -> GpuVerdictFields {
+    if headers.parsed[row] == 0u8 {
+        return GpuVerdictFields {
+            rule_index: -1i64,
+            action: default_action,
+        }
+    }
+    let s_addr: i64 = headers.src_ip[row].to_u64().to_i64()
+    let d_addr: i64 = headers.dst_ip[row].to_u64().to_i64()
+    let proto: i64 = headers.protocol[row].to_i64()
+    let sport: i64 = headers.src_port[row]
+    let dport: i64 = headers.dst_port[row]
+    let flags: i64 = headers.tcp_flags[row]
+    let n: u64 = table.rows.len()
+    for index in 0..n {
+        let meta: GpuRuleRow = table.rows[index]
+        let predicates: i64 = meta.predicates
+        let ok: bool = true
+        if (predicates & GPU_SRC_PREDICATE) != 0i64
+            && (s_addr & meta.src_mask) != meta.src_network {
+            ok = false
+        }
+        if (predicates & GPU_DST_PREDICATE) != 0i64
+            && (d_addr & meta.dst_mask) != meta.dst_network {
+            ok = false
+        }
+        if (predicates & GPU_PROTOCOL_PREDICATE) != 0i64 && proto != meta.protocol {
+            ok = false
+        }
+        if (predicates & GPU_SRC_PORT_PREDICATE) != 0i64
+            && (sport < 0i64 || sport < meta.src_port_lo || sport > meta.src_port_hi) {
+            ok = false
+        }
+        if (predicates & GPU_DST_PORT_PREDICATE) != 0i64
+            && (dport < 0i64 || dport < meta.dst_port_lo || dport > meta.dst_port_hi) {
+            ok = false
+        }
+        if (predicates & GPU_TCP_FLAGS_PREDICATE) != 0i64
+            && (proto != 6i64 || flags < 0i64 || (flags & meta.tcp_flags) != meta.tcp_flags) {
+            ok = false
+        }
+        if ok {
+            return GpuVerdictFields {
+                rule_index: index.to_i64(),
+                action: meta.action.to_u8(),
+            }
+        }
+    }
+    GpuVerdictFields {
+        rule_index: -1i64,
+        action: default_action,
+    }
+}
+
+/// Model of `_classify_kernel` plus its host-side hit counts.
+pub fn gpu_classify_packed(
+    packed: GpuPackedFrames,
+    table: GpuRuleTable,
+    default_action: u8,
+) -> GpuVerdictBatch {
+    let headers: GpuHeaderBatch = gpu_parse_headers(packed)
+    let count: u64 = headers.count
+    let rule_index: Vec<i64> = Vec.filled(count, -1i64)
+    let action: Vec<u8> = Vec.filled(count, default_action)
+    let hashes: Vec<u64> = Vec.filled(count, 0u64)
+    let rule_count: u64 = table.rows.len()
+    let rule_hits: Vec<u64> = Vec.filled(rule_count, 0u64)
+    let default_hits: u64 = 0u64
+    for row in 0..count {
+        let fields: GpuVerdictFields = gpu_classify_row(headers, table, default_action, row)
+        rule_index[row] = fields.rule_index
+        action[row] = fields.action
+        if fields.rule_index >= 0i64 {
+            let hit: u64 = fields.rule_index.to_u64()
+            rule_hits[hit] += 1u64
+        } else {
+            default_hits += 1u64
+        }
+        let sport: i64 = headers.src_port[row]
+        let dport: i64 = headers.dst_port[row]
+        let sport_opt: Option<u16> = if sport < 0i64 {
+            .None
+        } else {
+            .Some(sport.to_u16())
+        }
+        let dport_opt: Option<u16> = if dport < 0i64 {
+            .None
+        } else {
+            .Some(dport.to_u16())
+        }
+        hashes[row] = flow_hash(
+            .Some(headers.src_ip[row]),
+            .Some(headers.dst_ip[row]),
+            .Some(headers.protocol[row]),
+            sport_opt,
+            dport_opt,
+        )
+    }
+    let rule_names: Vec<str> = []
+    for index in 0..rule_count {
+        rule_names.push(table.rule_names[index].clone())
+    }
+    GpuVerdictBatch {
+        count: count,
+        headers: headers,
+        rule_names: rule_names,
+        rule_index: rule_index,
+        action: action,
+        flow_hash: hashes,
+        rule_hits: rule_hits,
+        default_hits: default_hits,
+    }
+}
+
+/// Convenience: parse a frame list straight from pcap records.
+pub fn gpu_parse_frames(frames: Vec<RawFrame>) -> GpuHeaderBatch {
+    let packed: GpuPackedFrames = gpu_pack_frames(frames)
+    gpu_parse_headers(packed)
+}
+
+/// Convenience: classify a frame list straight from pcap records.
+pub fn gpu_classify_frames(frames: Vec<RawFrame>, ruleset: RuleSet) -> GpuVerdictBatch {
+    let packed: GpuPackedFrames = gpu_pack_frames(frames)
+    let table: GpuRuleTable = gpu_compile_rule_table(ruleset)
+    gpu_classify_packed(packed, table, ruleset.default_action)
+}

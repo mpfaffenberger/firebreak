@@ -519,6 +519,15 @@ follow-ups.
       toolchain version, `firebreak` package, host OS/arch, bundled yaml/regex
       self-tests and nvidia-smi GPU probe) with live CLI tests in
       `tests/test_blood_doctor.py`.
+- [x] GPU header-parser and classifier kernel model plus `firebreak gpu-parse`
+      and `firebreak gpu-classify` in `blood/gpu.blood` and
+      `blood/gpu_cli.blood` (int64 12-column rule table, padded frame matrix,
+      deterministic host models of the Numba CUDA parse/classify kernels,
+      first-match predicates, FNV-1a flow hashes and hit counters; text and
+      `--json` output byte-matched to `python -m firebreak`) with a Python
+      CUDA-oracle transcript fixture in `blood/gpu_parity_tests.blood` and CLI
+      parity tests in `tests/test_blood_gpu.py`; `gpu-bench` and the
+      `--engine gpu` paths stay Python-only.
 
 - [x] Reloadable XDP verdict program path in `blood/xdpreload.blood`
       (`program_session_loader` / `ProgramSessionLoader` and
