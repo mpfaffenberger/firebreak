@@ -2514,11 +2514,49 @@ CUDA execution or timing), and device availability is the `nvidia-smi` probe
 used by `detect_gpu()` rather than Numba's `cuda.is_available()`; `gpu-bench`,
 `stream-scan --engine gpu` and the remaining `--engine gpu` commands stay
 Python-only follow-ups (gpu-parse/gpu-classify are tracked by #260).
+## Phase 4aj - `firebreak xdp-adapter` CLI and `xdp_adapter_*` telemetry (done)
 
+Ported the CPU `xdp-adapter` CLI over the already-ported simulated AF_XDP
+kernel and fused pump adapter:
+
+- `blood/xdpadapter_cli.blood`: `firebreak xdp-adapter` argument surface
+  (`--rules`/`-r`, `--engine cpu`, `--batch-size`, `--max-polls`, `--idle-polls`,
+  `--max-inflight`, `--quarantine-after`, `--reload INDEX=FILE`, `--verdict-map-slots`,
+  `--chunk-size`, `--chunks`, `--rx-ring-size`, `--tx-ring-size`,
+  `--segment-bytes`, `--threads`, `--json`, `--prometheus`, `--dashboard`,
+  `--otlp-file`, `--serve [HOST:]PORT`, `--serve-seconds`), rule/reload rule
+  loading, pcap replay through `sim_xdp_io_new` / `XdpRingPump` /
+  `XdpPumpAdapter`, reload index validation, session close, text rendering
+  (decisions with generation when reloads are present, live-path lines,
+  `Adapter:`/`Pump:`/`Segments:`/`Simulated kernel:`/`Verdict shim:` lines)
+  and pretty `--json` output in Python key order; pump ring stats report the
+  Python userspace-only `entries_produced` (fill/tx) and `entries_consumed`
+  (rx/completion) counters
+- `blood/xdpadapter_telemetry.blood`: `xdp_adapter_metrics` with the 61
+  `firebreak_xdp_adapter_*` specs/samples (`engine` label) matching
+  `firebreak.telemetry.xdp_adapter_metrics(include_build_info=False)`; wired
+  into `--prometheus`, `--dashboard`, `--otlp-file` and `--serve`
+- `blood/main.blood`: `xdp-adapter` usage line and dispatch
+- `--engine gpu` and `--verdict-program` return exit code 2 with explicit
+  "not available in the Blood port yet" errors; the adapter verdict-program
+  path remains a follow-up (the model path is ported in `xdpreload.blood`)
+
+Parity verification:
+
+- `tests/test_blood_xdp_adapter_cli.py`: 49 cases comparing stdout, stderr and
+  exit codes against `python -m firebreak xdp-adapter` (text, `--json`
+  normalized for `umem_addr`, reloads, verdict shim, segmented frames, long
+  replay, error cases, `--prometheus`/`--dashboard`/`--otlp-file` exports with
+  timestamp normalization)
+- `tests/test_blood_serve.py`: `xdp-adapter` added to the `--serve` CLI matrix
+  (endpoint line, `/metrics`, `/`, `/dashboard`, `/healthz`, 404/405/HEAD and
+  `--serve-seconds` parity)
+- `blood check`, `blood test`, `blood lint` and `blood build firebreak.main`
+  pass
 ## Next Blood slices
 
 1. `stream-scan --engine gpu` and the GPU stream path (`scan --engine gpu` landed in Phase 4ai)
 2. `ingest --engine gpu`
 3. Executor models and the GPU batch path (`live-apply --engine gpu`, `gpu-bench`, `bench`)
-4. Remaining pump/executor/replay CLIs (`xdp-adapter` CLI - its ring packet pump, simulated kernel, reloadable verdict program path and adapter source/sink/run loop are ported; the CLI flags, telemetry exports and adapter verdict-program wiring remain)
+4. Remaining pump/executor/replay CLIs and the `xdp-adapter --verdict-program` adapter wiring
 Until parity is reached the Python tests and benchmarks remain the source of truth for the README.
