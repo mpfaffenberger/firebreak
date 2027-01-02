@@ -1,0 +1,25 @@
+0 1000.000000 tcp 10.0.0.1:1234 -> 10.0.0.2:80 http-get content offset=2 len=5 severity=high
+1 1000.000001 tcp 10.0.0.1:1234 -> 10.0.0.2:8080 host-header content offset=0 len=5 severity=low
+2 1000.000002 tcp 10.0.0.1:1234 -> 10.0.0.2:8080 host-header content offset=2 len=5 severity=low
+3 1000.000003 udp 10.0.0.1:5353 -> 10.0.0.2:9999 magic-bytes hex offset=0 len=4 severity=high
+4 1000.000004 tcp 10.0.0.1:1234 -> 10.0.0.2:80 syn-payload content offset=5 len=3 severity=medium
+4 1000.000004 tcp 10.0.0.1:1234 -> 10.0.0.2:80 ab-pair content offset=0 len=2 severity=low
+4 1000.000004 tcp 10.0.0.1:1234 -> 10.0.0.2:80 aba-run content offset=0 len=3 severity=info
+7 1000.000007 icmp 10.0.0.1 -> 10.1.2.3 internal-src content offset=10 len=8 severity=critical
+9 1000.000009 tcp 10.0.0.1:1234 -> 10.1.2.3:81 internal-src content offset=0 len=8 severity=critical
+10 1000.000010 tcp 10.0.0.1 -> 10.1.2.3 magic-bytes hex offset=0 len=4 severity=high
+13 1000.000013 tcp 10.0.0.1:1234 -> 10.0.0.2:80 ab-pair content offset=2 len=2 severity=low
+13 1000.000013 tcp 10.0.0.1:1234 -> 10.0.0.2:80 aba-run content offset=2 len=3 severity=info
+14 1000.000014 tcp 10.0.0.1:1234 -> 10.0.0.2:8000 host-header content offset=0 len=5 severity=low
+
+Packets: 17 (10 with matches, 2 unparsed)
+Matches: 13
+Alerts: 13 (info 2, low 5, medium 1, high 3, critical 2)
+Signature http-get (content, severity=high): 1 matches
+Signature host-header (content, severity=low): 3 matches
+Signature magic-bytes (hex, severity=high): 2 matches
+Signature syn-payload (content, severity=medium): 1 matches
+Signature ab-pair (content, severity=low): 2 matches
+Signature internal-src (content, severity=critical): 2 matches
+Signature aba-run (content, severity=info): 2 matches
+Signature never-long (content, severity=info): 0 matches

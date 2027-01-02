@@ -1,0 +1,147 @@
+namespace firebreak
+
+fn gst_frame(hex_text: str, index: u64, ts_sec: u64, ts_frac: u64) -> Packet {
+    let data: Vec<u8> = std.enc.hex_decode_vec(hex_text) catch { std.Malformed { .. } => [] }
+    let len: u64 = data.len()
+    parse_frame(data, index, ts_sec, ts_frac, TS_RES_MICROS, len)
+}
+
+const GST_TCP_GET_HEX: str = "02000000000202000000000108004500003d00010000400600000a0000010a00000204d20050000000000000000050180000000000007878474554202f61646d696e20485454502f312e31"
+const GST_TCP_SYN_HEX: str = "02000000000202000000000108004500002e00010000400600000a0000010a0000029c401f900000000000000000500200000000000053594e204142"
+const GST_TCP_HOST_HEX: str = "02000000000202000000000108004500003400010000400600000a0000010a0000029c411f40000000000000000050180000000000007878484f53543a2065646765"
+const GST_TCP_HIGH_HEX: str = "02000000000202000000000108004500003200010000400600000a0000010a0000029c421f9100000000000000005018000000000000484f53543a2068696768"
+const GST_UDP_MAGIC_HEX: str = "02000000000202000000000108004500002200010000401100000a0000010a0000021388270f000e00006162deadbeef"
+const GST_ICMP_INTERNAL_HEX: str = "02000000000202000000000108004500002800010000400100000a0909090a01010108000000000000007878494e5445524e414c7878"
+const GST_VLAN_INTERNAL_HEX: str = "0200000000020200000000018100006408004500003000010000400600000a0101010a0102039c43005100000000000000005018000000000000494e5445524e414c"
+const GST_FRAG_MAGIC_HEX: str = "02000000000202000000000108004500001800010001400600000a0000010a000002deadbeef"
+const GST_TCP_EMPTY_HEX: str = "02000000000202000000000108004500002800010000400600000a0000010a00000204d2005000000000000000005018000000000000"
+const GST_ARP_HEX: str = "02000000000202000000000108060001080006040001"
+
+const GST_YAML: str = "version: 1\nsignatures:\n  - name: http-get\n    content: \"GET /\"\n    protocol: tcp\n    dst_port: 80\n    severity: high\n  - name: host-header\n    content: \"Host:\"\n    nocase: true\n    protocol: tcp\n    dst_port: 8000-8080\n    severity: low\n  - name: magic-bytes\n    hex: \"de ad be ef\"\n    severity: high\n  - name: syn-payload\n    content: \"SYN\"\n    protocol: tcp\n    tcp_flags: syn\n  - name: ab-pair\n    content: \"AB\"\n  - name: internal-src\n    content: \"INTERNAL\"\n    src: 10.0.0.0/8\n    dst: 10.1.0.0/16\n    severity: critical\n  - name: aba-run\n    content: \"ABA\"\n  - name: never-long\n    content: \"never-appears-needle\"\n"
+
+const GST_REGEX_YAML: str = "version: 1\nsignatures:\n  - name: ssh-banner\n    regex: '^SSH-2\\.0-'\n  - name: literal-only\n    content: \"GET /\"\n  - name: auth-basic-regex\n    regex: 'Authorization: Basic '"
+
+const GST_EMPTY_YAML: str = "version: 1\nsignatures: []\n"
+
+fn gst_packets() -> Vec<Packet> {
+    let packets: Vec<Packet> = []
+    packets.push(gst_frame(GST_TCP_GET_HEX, 0u64, 1000u64, 0u64))
+    packets.push(gst_frame(GST_TCP_SYN_HEX, 1u64, 1001u64, 1000u64))
+    packets.push(gst_frame(GST_TCP_HOST_HEX, 2u64, 1002u64, 2000u64))
+    packets.push(gst_frame(GST_TCP_HIGH_HEX, 3u64, 1003u64, 3000u64))
+    packets.push(gst_frame(GST_UDP_MAGIC_HEX, 4u64, 1004u64, 4000u64))
+    packets.push(gst_frame(GST_ICMP_INTERNAL_HEX, 5u64, 1005u64, 5000u64))
+    packets.push(gst_frame(GST_VLAN_INTERNAL_HEX, 6u64, 1006u64, 6000u64))
+    packets.push(gst_frame(GST_FRAG_MAGIC_HEX, 7u64, 1007u64, 7000u64))
+    packets.push(gst_frame(GST_TCP_EMPTY_HEX, 8u64, 1008u64, 8000u64))
+    packets.push(gst_frame(GST_ARP_HEX, 9u64, 1009u64, 9000u64))
+    packets
+}
+
+fn gst_compile_msg(doc: str) -> str {
+    let sigset: SignatureSet = try { parse_signatures_text(doc, "<test>")? } catch {
+        SignatureError { message } => return "parse: ${message}",
+    }
+    let _t: LiteralSignatureTable = try { compile_literal_signatures(sigset)? } catch {
+        GpuSignatureError { msg } => return msg,
+    }
+    return "no-error"
+}
+
+fn gst_new_msg(doc: str, threads: u64, batch: u64) -> str {
+    let sigset: SignatureSet = try { parse_signatures_text(doc, "<test>")? } catch {
+        SignatureError { message } => return "parse: ${message}",
+    }
+    let _s: GpuSignatureScanner = try { new_gpu_signature_scanner(sigset, threads, batch)? } catch {
+        GpuSignatureError { msg } => return msg,
+    }
+    return "no-error"
+}
+
+fn gst_scan_result(doc: str, packets: Vec<Packet>, threads: u64, batch: u64, gpu_available: bool) -> str {
+    let sigset: SignatureSet = try { parse_signatures_text(doc, "<test>")? } catch {
+        SignatureError { message } => return "parse: ${message}",
+    }
+    let scanner: GpuSignatureScanner = try { new_gpu_signature_scanner(sigset, threads, batch)? } catch {
+        GpuSignatureError { msg } => return "error: ${msg}",
+    }
+    let matches: Vec<GpuSignatureMatch> = try { gpu_scanner_scan_packets(mut scanner, packets, gpu_available)? } catch {
+        GpuSignatureError { msg } => return "error: ${msg}",
+    }
+    return "ok:${matches.len()}:batches=${scanner.batches}:packets=${scanner.packets}:unparsed=${scanner.unparsed}"
+}
+
+test "gpu literal table layout" {
+    let sigset = parse_signatures_text(GST_YAML, "<test>")?
+    let table: LiteralSignatureTable = compile_literal_signatures(sigset)?
+    assert table.signatures.len() == 8u64
+    assert table.width == 20u64
+    assert table.lengths[0] == 5u64
+    assert table.lengths[1] == 5u64
+    assert table.lengths[2] == 4u64
+    assert table.lengths[3] == 3u64
+    assert table.lengths[4] == 2u64
+    assert table.lengths[5] == 8u64
+    assert table.lengths[6] == 3u64
+    assert table.lengths[7] == 20u64
+    assert table.nocase[0] == false
+    assert table.nocase[1] == true
+    assert table.nocase[2] == false
+    // nocase content rows are stored lowercased: "host:".
+    assert gs_table_pattern(table, 1u64, 0u64) == 104u8
+    assert gs_table_pattern(table, 1u64, 1u64) == 111u8
+    assert gs_table_pattern(table, 1u64, 4u64) == 58u8
+    assert gs_table_pattern(table, 1u64, 5u64) == 0u8
+    // hex rows keep their bytes and are never folded.
+    assert gs_table_pattern(table, 2u64, 0u64) == 222u8
+    assert gs_table_pattern(table, 2u64, 3u64) == 239u8
+    assert gs_table_pattern(table, 2u64, 4u64) == 0u8
+    // case-sensitive content rows keep their bytes.
+    assert gs_table_pattern(table, 0u64, 0u64) == 71u8
+    assert gs_table_pattern(table, 0u64, 4u64) == 47u8
+    assert table.patterns.len() == 160u64
+}
+
+test "gpu scanner rejects regex signatures" {
+    assert gst_compile_msg(GST_REGEX_YAML) == "GPU signature scanning supports only literal 'content'/'hex' signatures; regex signatures are CPU-only: ssh-banner, auth-basic-regex"
+    assert gst_compile_msg(GST_YAML) == "no-error"
+}
+
+test "gpu scanner validates thread and batch sizes" {
+    assert gst_new_msg(GST_YAML, 0u64, 4u64) == "threads_per_block must be at least 1, got 0"
+    assert gst_new_msg(GST_YAML, 4u64, 0u64) == "batch_size must be at least 1, got 0"
+    assert gst_new_msg(GST_YAML, 1u64, 1u64) == "no-error"
+}
+
+test "gpu scanner needs device only for non-empty batches" {
+    let packets = gst_packets()
+    let empty_packets: Vec<Packet> = []
+    assert gst_scan_result(GST_YAML, packets, 64u64, 3u64, false) == "error: no CUDA device or Numba CUDA toolchain available; see docs/gpu-environment.md"
+    assert gst_scan_result(GST_EMPTY_YAML, packets, 64u64, 3u64, false) == "ok:0:batches=0:packets=10:unparsed=1"
+    assert gst_scan_result(GST_YAML, empty_packets, 64u64, 3u64, false) == "ok:0:batches=0:packets=0:unparsed=0"
+    assert gst_scan_result(GST_YAML, packets, 64u64, 3u64, true) == "ok:8:batches=4:packets=10:unparsed=1"
+    assert gst_scan_result(GST_YAML, packets, 1u64, 1u64, true) == "ok:8:batches=10:packets=10:unparsed=1"
+    assert gst_scan_result(GST_YAML, packets, 256u64, 256u64, true) == "ok:8:batches=1:packets=10:unparsed=1"
+}
+
+test "gpu model matches cpu scanner on crafted frames" {
+    let sigset = parse_signatures_text(GST_YAML, "<test>")?
+    let packets = gst_packets()
+    let cpu: ScanRun = scan_run(sigset.clone(), packets.clone())
+    let gpu: ScanRun = gpu_scan_run(move sigset, move packets, 3u64, 64u64, true)?
+    assert cpu.engine == "cpu-signatures"
+    assert gpu.engine == "gpu-signatures"
+    assert gpu.summary.packets == 10u64
+    assert gpu.summary.unparsed == 1u64
+    assert gpu.summary.packets_with_matches == 7u64
+    assert gpu.summary.total_matches == 8u64
+    assert gpu.matches.len() == 8u64
+    assert gpu.alerts.len() == 8u64
+    assert render_scan_text(cpu) == render_scan_text(gpu)
+    let gpu_json: str = render_scan_json(gpu, "pcap", "sigs")
+    let cpu_json: str = render_scan_json(cpu, "pcap", "sigs")
+    assert std.text.contains(gpu_json, "\"engine\": \"gpu-signatures\"")
+    assert std.text.contains(cpu_json, "\"engine\": \"cpu-signatures\"")
+    assert std.text.contains(gpu_json, "\"signature\": \"syn-payload\"")
+    assert std.text.contains(gpu_json, "\"offset\": 10")
+}

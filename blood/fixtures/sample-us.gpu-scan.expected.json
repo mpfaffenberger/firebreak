@@ -1,0 +1,85 @@
+{
+  "engine": "gpu-signatures",
+  "pcap": "blood/fixtures/sample-us.pcap",
+  "signature_file": "blood/fixtures/gpu-scan-signatures.yaml",
+  "packets": 18,
+  "unparsed": 4,
+  "packets_with_matches": 0,
+  "total_matches": 0,
+  "total_alerts": 0,
+  "severity_counts": {
+    "info": 0,
+    "low": 0,
+    "medium": 0,
+    "high": 0,
+    "critical": 0
+  },
+  "signatures": [
+    {
+      "name": "http-get",
+      "kind": "content",
+      "pattern": "GET /",
+      "severity": "high",
+      "description": "Cleartext HTTP request",
+      "matches": 0
+    },
+    {
+      "name": "host-header",
+      "kind": "content",
+      "pattern": "Host:",
+      "severity": "low",
+      "description": "HTTP Host header on an alternate port",
+      "matches": 0
+    },
+    {
+      "name": "magic-bytes",
+      "kind": "hex",
+      "pattern": "de ad be ef",
+      "severity": "high",
+      "description": "Raw magic marker",
+      "matches": 0
+    },
+    {
+      "name": "syn-payload",
+      "kind": "content",
+      "pattern": "SYN",
+      "severity": "medium",
+      "description": "SYN payload marker",
+      "matches": 0
+    },
+    {
+      "name": "ab-pair",
+      "kind": "content",
+      "pattern": "AB",
+      "severity": "low",
+      "description": "Two-byte canary",
+      "matches": 0
+    },
+    {
+      "name": "internal-src",
+      "kind": "content",
+      "pattern": "INTERNAL",
+      "severity": "critical",
+      "description": "Internal-only marker",
+      "matches": 0
+    },
+    {
+      "name": "aba-run",
+      "kind": "content",
+      "pattern": "ABA",
+      "severity": "info",
+      "description": "Overlapping run marker",
+      "matches": 0
+    },
+    {
+      "name": "never-long",
+      "kind": "content",
+      "pattern": "never-appears-needle",
+      "severity": "info",
+      "description": "Unused long literal for table padding",
+      "matches": 0
+    }
+  ],
+  "matches": [],
+  "alerts": []
+}

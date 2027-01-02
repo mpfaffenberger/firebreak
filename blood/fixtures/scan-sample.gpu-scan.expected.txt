@@ -1,0 +1,13 @@
+0 1700000100.100000 tcp 10.0.0.5:53000 -> 93.184.216.34:80 http-get content offset=0 len=5 severity=high
+
+Packets: 8 (1 with matches, 1 unparsed)
+Matches: 1
+Alerts: 1 (info 0, low 0, medium 0, high 1, critical 0)
+Signature http-get (content, severity=high): 1 matches
+Signature host-header (content, severity=low): 0 matches
+Signature magic-bytes (hex, severity=high): 0 matches
+Signature syn-payload (content, severity=medium): 0 matches
+Signature ab-pair (content, severity=low): 0 matches
+Signature internal-src (content, severity=critical): 0 matches
+Signature aba-run (content, severity=info): 0 matches
+Signature never-long (content, severity=info): 0 matches

@@ -827,6 +827,7 @@ pub struct ScanMatchRow {
 /// Result of one CPU signature scan run, shared by the text, `--json` and
 /// `--alerts` output modes.
 pub struct ScanRun {
+    pub engine: str
     pub summary: ScannerSummary
     pub alerts: Vec<Alert>
     pub severity_counts: Vec<u64>
@@ -876,6 +877,73 @@ pub fn scan_run(move signatures: SignatureSet, move packets: Vec<Packet>) -> Sca
     let alerts: Vec<Alert> = log.alerts
     let severity_counts: Vec<u64> = log.severity_counts
     ScanRun {
+        engine: SIGNATURE_ENGINE.clone(),
+        summary: total,
+        alerts: alerts,
+        severity_counts: severity_counts,
+        matches: rows,
+    }
+}
+
+/// Run the GPU literal signature scanner host model once over parsed packets,
+/// collecting the same scanner counters, alert records and JSON match rows as
+/// `scan_run` (engine `gpu-signatures`).
+pub fn gpu_scan_run(
+    move signatures: SignatureSet,
+    move packets: Vec<Packet>,
+    batch_size: u64,
+    threads_per_block: u64,
+    gpu_available: bool,
+) -> ScanRun fails { GpuSignatureError } {
+    let scanner: GpuSignatureScanner = new_gpu_signature_scanner(
+        signatures,
+        threads_per_block,
+        batch_size,
+    )?
+    let matches: Vec<GpuSignatureMatch> = gpu_scanner_scan_packets(mut scanner, packets, gpu_available)?
+    let log: AlertLog = new_alert_log()
+    let rows: Vec<ScanMatchRow> = []
+    for i in 0..matches.len() {
+        let m: GpuSignatureMatch = matches[i]
+        let packet: Packet = packets[m.packet_pos]
+        let sig_name: str = scanner.table.signatures[m.signature_index].name.clone()
+        let sig_kind: str = kind_name(scanner.table.signatures[m.signature_index].kind)
+        let proto: str = if packet.parsed {
+            protocol_name(packet.protocol)
+        } else {
+            "unparsed"
+        }
+        rows.push(ScanMatchRow {
+            index: packet.index,
+            timestamp: timestamp_text(packet),
+            protocol: proto,
+            parsed: packet.parsed,
+            src_ip: packet.src_ip,
+            src_port: packet.src_port,
+            dst_ip: packet.dst_ip,
+            dst_port: packet.dst_port,
+            signature: sig_name.clone(),
+            kind: sig_kind.clone(),
+            offset: m.offset,
+            length: m.length,
+        })
+        let _id: u64 = alert_log_record(
+            mut log,
+            scanner.signatures.view_of(),
+            SignatureMatch {
+                signature: sig_name,
+                kind: sig_kind,
+                offset: m.offset,
+                length: m.length,
+            },
+            packet,
+        )
+    }
+    let total: ScannerSummary = gpu_scanner_summary(scanner)
+    let alerts: Vec<Alert> = log.alerts
+    let severity_counts: Vec<u64> = log.severity_counts
+    ScanRun {
+        engine: GS_ENGINE.clone(),
         summary: total,
         alerts: alerts,
         severity_counts: severity_counts,
@@ -1073,7 +1141,9 @@ pub fn format_alerts_jsonl(alerts: [Alert]) -> str {
 /// (`firebreak scan --json`, pretty-printed with two-space indents).
 pub fn render_scan_json(run: ScanRun, pcap_path: str, signatures_path: str) -> str {
     let out = std.bytes.Bytes.new()
-    out.push_str("{\n  \"engine\": \"cpu-signatures\",\n  \"pcap\": ")
+    out.push_str("{\n  \"engine\": ")
+    push_json_string(mut out, run.engine)
+    out.push_str(",\n  \"pcap\": ")
     push_json_string(mut out, pcap_path)
     out.push_str(",\n  \"signature_file\": ")
     push_json_string(mut out, signatures_path)
@@ -1685,7 +1755,10 @@ fn run_stream_scan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
     0u8
 }
 
-fn run_scan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net } fails { CliError } {
+fn run_scan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Process } fails { CliError } {
+    let engine_gpu: bool = false
+    let batch_size: u64 = GS_DEFAULT_BATCH_SIZE
+    let threads: u64 = GS_DEFAULT_THREADS
     let signatures_path: Option<str> = .None
     let pcap_path: Option<str> = .None
     let alerts_path: Option<str> = .None
@@ -1771,12 +1844,8 @@ fn run_scan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clo
                 return 2u8
             }
             if engine == "gpu" {
-                fail CliError {
-                    msg: "GPU engine is not available in the Blood port; use --engine cpu",
-                    code: 2u8,
-                }
-            }
-            if engine != "cpu" {
+                engine_gpu = true
+            } else if engine != "cpu" {
                 fail CliError {
                     msg: "argument --engine: invalid choice: '${engine}' (choose from 'cpu', 'gpu')",
                     code: 2u8,
@@ -1793,7 +1862,7 @@ fn run_scan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clo
                 usage()
                 return 2u8
             }
-            let _batch_size: u64 = parse_live_positive(batch_value, "--batch-size")?
+            batch_size = parse_live_positive(batch_value, "--batch-size")?
             i += 2u64
         } else if arg == "--threads" {
             if i + 1u64 >= args.len() {
@@ -1805,7 +1874,7 @@ fn run_scan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clo
                 usage()
                 return 2u8
             }
-            let _threads: u64 = parse_live_positive(threads_value, "--threads")?
+            threads = parse_live_positive(threads_value, "--threads")?
             i += 2u64
         } else if arg == "--json" {
             want_json = true
@@ -1880,11 +1949,28 @@ fn run_scan(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clo
     let packets: Vec<Packet> = parse_pcap_bytes(data) catch {
         PcapError { msg } => fail CliError { msg: msg, code: 2u8 },
     }
-    let run: ScanRun = scan_run(move signatures, move packets)
+    let run: ScanRun = if engine_gpu {
+        let gpu_available: bool = if packets.len() > 0u64 && signatures.signatures.len() > 0u64 {
+            detect_gpu() is .Some(_)
+        } else {
+            false
+        }
+        gpu_scan_run(
+            move signatures,
+            move packets,
+            batch_size,
+            threads,
+            gpu_available,
+        ) catch {
+            GpuSignatureError { msg } => fail CliError { msg: msg, code: 2u8 },
+        }
+    } else {
+        scan_run(move signatures, move packets)
+    }
     let need_metrics: bool = prometheus_path is .Some(_) || dashboard_path is .Some(_) || otlp_path is .Some(_) || serve_set
     let samples: Vec<Metric> = []
     if need_metrics {
-        samples = signature_metrics(run.summary, run.severity_counts, SIGNATURE_ENGINE)
+        samples = signature_metrics(run.summary, run.severity_counts, run.engine)
     }
     if alerts_path is .Some(path) {
         let jsonl: str = format_alerts_jsonl(run.alerts.view_of())

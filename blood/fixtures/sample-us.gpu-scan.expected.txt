@@ -1,0 +1,11 @@
+Packets: 18 (0 with matches, 4 unparsed)
+Matches: 0
+Alerts: 0 (info 0, low 0, medium 0, high 0, critical 0)
+Signature http-get (content, severity=high): 0 matches
+Signature host-header (content, severity=low): 0 matches
+Signature magic-bytes (hex, severity=high): 0 matches
+Signature syn-payload (content, severity=medium): 0 matches
+Signature ab-pair (content, severity=low): 0 matches
+Signature internal-src (content, severity=critical): 0 matches
+Signature aba-run (content, severity=info): 0 matches
+Signature never-long (content, severity=info): 0 matches

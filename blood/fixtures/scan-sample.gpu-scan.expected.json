@@ -1,0 +1,117 @@
+{
+  "engine": "gpu-signatures",
+  "pcap": "blood/fixtures/scan-sample.pcap",
+  "signature_file": "blood/fixtures/gpu-scan-signatures.yaml",
+  "packets": 8,
+  "unparsed": 1,
+  "packets_with_matches": 1,
+  "total_matches": 1,
+  "total_alerts": 1,
+  "severity_counts": {
+    "info": 0,
+    "low": 0,
+    "medium": 0,
+    "high": 1,
+    "critical": 0
+  },
+  "signatures": [
+    {
+      "name": "http-get",
+      "kind": "content",
+      "pattern": "GET /",
+      "severity": "high",
+      "description": "Cleartext HTTP request",
+      "matches": 1
+    },
+    {
+      "name": "host-header",
+      "kind": "content",
+      "pattern": "Host:",
+      "severity": "low",
+      "description": "HTTP Host header on an alternate port",
+      "matches": 0
+    },
+    {
+      "name": "magic-bytes",
+      "kind": "hex",
+      "pattern": "de ad be ef",
+      "severity": "high",
+      "description": "Raw magic marker",
+      "matches": 0
+    },
+    {
+      "name": "syn-payload",
+      "kind": "content",
+      "pattern": "SYN",
+      "severity": "medium",
+      "description": "SYN payload marker",
+      "matches": 0
+    },
+    {
+      "name": "ab-pair",
+      "kind": "content",
+      "pattern": "AB",
+      "severity": "low",
+      "description": "Two-byte canary",
+      "matches": 0
+    },
+    {
+      "name": "internal-src",
+      "kind": "content",
+      "pattern": "INTERNAL",
+      "severity": "critical",
+      "description": "Internal-only marker",
+      "matches": 0
+    },
+    {
+      "name": "aba-run",
+      "kind": "content",
+      "pattern": "ABA",
+      "severity": "info",
+      "description": "Overlapping run marker",
+      "matches": 0
+    },
+    {
+      "name": "never-long",
+      "kind": "content",
+      "pattern": "never-appears-needle",
+      "severity": "info",
+      "description": "Unused long literal for table padding",
+      "matches": 0
+    }
+  ],
+  "matches": [
+    {
+      "index": 0,
+      "timestamp": "1700000100.100000",
+      "protocol": "tcp",
+      "src": "10.0.0.5",
+      "src_port": 53000,
+      "dst": "93.184.216.34",
+      "dst_port": 80,
+      "signature": "http-get",
+      "kind": "content",
+      "offset": 0,
+      "length": 5
+    }
+  ],
+  "alerts": [
+    {
+      "alert_id": 1,
+      "index": 0,
+      "timestamp": "1700000100.100000",
+      "protocol": "tcp",
+      "src": "10.0.0.5",
+      "src_port": 53000,
+      "dst": "93.184.216.34",
+      "dst_port": 80,
+      "signature": "http-get",
+      "severity": "high",
+      "description": "Cleartext HTTP request",
+      "kind": "content",
+      "pattern": "GET /",
+      "offset": 0,
+      "length": 5
+    }
+  ]
+}

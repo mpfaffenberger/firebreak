@@ -132,16 +132,40 @@ def test_blood_cli_scan_engine_option_errors_match_python(
         assert expected in stderr
 
 
-def test_blood_cli_scan_gpu_engine_reports_out_of_scope(blood_exe):
-    extra = ["--signatures", SIGNATURES, "--engine", "gpu", SAMPLE]
-    result = _run_scan([str(blood_exe)], extra)
-    assert result.returncode == 2
-    assert result.stdout == b""
-    stderr = _normalize_newlines(result.stderr.decode("utf-8"))
-    assert (
-        "GPU engine is not available in the Blood port; use --engine cpu"
-        in stderr
-    )
+def test_blood_cli_scan_gpu_engine_matches_python(blood_exe):
+    extra = [
+        "--signatures",
+        "blood/fixtures/gpu-scan-signatures.yaml",
+        "--engine",
+        "gpu",
+        "--batch-size",
+        "2",
+        "--threads",
+        "64",
+        "--json",
+        "blood/fixtures/gpu-scan-sample.pcap",
+    ]
+    results = []
+    for cmd in ([sys.executable, "-m", "firebreak"], [str(blood_exe)]):
+        result = _run_scan(cmd, extra)
+        results.append(
+            (
+                result.returncode,
+                result.stdout,
+                _normalize_newlines(result.stderr.decode("utf-8")),
+            )
+        )
+    assert results[0][0] == results[1][0]
+    if results[0][0] == 0:
+        py_out = _normalize_newlines(results[0][1].decode("utf-8"))
+        blood_out = _normalize_newlines(results[1][1].decode("utf-8"))
+        assert py_out == blood_out
+        assert '"engine": "gpu-signatures"' in py_out
+    else:
+        assert results[0][0] == 2
+        assert results[0][1] == b"" and results[1][1] == b""
+        assert results[0][2] == results[1][2]
+        assert "no CUDA device or Numba CUDA toolchain available" in results[0][2]
 
 
 def test_blood_cli_scan_engine_option_missing_value_fails(blood_exe):

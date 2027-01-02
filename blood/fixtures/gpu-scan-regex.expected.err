@@ -1,0 +1,1 @@
+error: GPU signature scanning supports only literal 'content'/'hex' signatures; regex signatures are CPU-only: auth-basic-regex
