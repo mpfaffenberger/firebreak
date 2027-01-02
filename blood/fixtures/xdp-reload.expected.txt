@@ -1,0 +1,82 @@
+== generation-switch ==
+state: generation=1 reloads=0 load_failures=0 close_failures=0 closed=false sessions=1 active=0
+session[0]: ifindex=1 map_slots=16 generation=1 fds=100,101,102 closed=false active=true
+kernel: open_fds=3 maps=1 programs=1 links=1 closed_fds=0 failed_calls=0
+doc: ifindex=1 generation=1 fds=100,101,102 closed=false reloads=0 load_failures=0 closed_sessions=0 last_load_error=none program=23insn/184b/map_fd=100/slots=16/mask=15/gen=1/value=16 program_hex=15011200000000006116080000000000b707000001000000bf62000000000000570200000f000000632afcff0000000018110000640000000000000000000000bfa200000000000007020000fcffffff85000000010000001500070000000000bf0900000000000061930400000000005d6304000000000061930800000000005d7302000000000061930000000000001503020002000000b7000000010000009500000000000000b7000000020000009500000000000000 disasm=22:0000: jeq r1, 0, 0019|0022: exit map=firebreak_vmap/16/15/4/16 load_program=firebreak_xdp/23/184/GPL calls=BPF_MAP_CREATE:72,BPF_PROG_LOAD:72,BPF_LINK_CREATE:16 generations=1:100,101,102,false,true
+-- apply
+g1 i0 pass -> index=0 action=2 flags=0 reason=0
+lookup[0][0]: frame=0 action=2 generation=1 flags=0
+counters: applied=1 passed=1 verdict_drops=0 dropped=0 logged=0 marked=0 mark_ignored=0 published=1 map_overwrites=0 fail_closed_drops=0
+g2 i1 drop+log -> index=1 action=1 flags=1 reason=1
+state: generation=2 reloads=1 load_failures=0 close_failures=0 closed=false sessions=2 active=1
+session[0]: ifindex=1 map_slots=16 generation=1 fds=100,101,102 closed=true active=false
+session[1]: ifindex=1 map_slots=16 generation=2 fds=103,104,105 closed=false active=true
+map[100][0]: frame=0 action=2 generation=1 flags=0
+lookup[1][1]: frame=1 action=1 generation=2 flags=1
+counters: applied=2 passed=1 verdict_drops=1 dropped=1 logged=1 marked=0 mark_ignored=0 published=2 map_overwrites=0 fail_closed_drops=0
+stats: map_slots=16 map_overwrites=0 published=2 invalid_decisions=0 fail_closed_drops=0 missing_verdicts=0 stale_verdicts=0 mismatched_verdicts=0 invalid_actions=0
+g3 i2 pass+mark -> index=2 action=2 flags=2 reason=0
+lookup[2][2]: frame=2 action=2 generation=3 flags=2
+lookup[2][3]: none
+counters: applied=3 passed=2 verdict_drops=1 dropped=1 logged=1 marked=1 mark_ignored=0 published=3 map_overwrites=0 fail_closed_drops=0
+stats: map_slots=16 map_overwrites=0 published=3 invalid_decisions=0 fail_closed_drops=0 missing_verdicts=0 stale_verdicts=0 mismatched_verdicts=0 invalid_actions=0
+kernel: open_fds=3 maps=3 programs=3 links=3 closed_fds=6 failed_calls=0
+doc: ifindex=1 generation=3 fds=106,107,108 closed=false reloads=2 load_failures=0 closed_sessions=2 last_load_error=none program=23insn/184b/map_fd=106/slots=16/mask=15/gen=3/value=16 program_hex=15011200000000006116080000000000b707000003000000bf62000000000000570200000f000000632afcff00000000181100006a0000000000000000000000bfa200000000000007020000fcffffff85000000010000001500070000000000bf0900000000000061930400000000005d6304000000000061930800000000005d7302000000000061930000000000001503020002000000b7000000010000009500000000000000b7000000020000009500000000000000 disasm=22:0000: jeq r1, 0, 0019|0022: exit map=firebreak_vmap/16/15/4/16 load_program=firebreak_xdp/23/184/GPL calls=BPF_MAP_CREATE:72,BPF_PROG_LOAD:72,BPF_LINK_CREATE:16,BPF_MAP_UPDATE_ELEM:32,BPF_MAP_LOOKUP_ELEM:32,BPF_MAP_LOOKUP_ELEM:32,BPF_MAP_LOOKUP_ELEM:32 generations=1:100,101,102,true,false;2:103,104,105,true,false;3:106,107,108,false,true
+-- close
+close fds: 108,107,106
+state: generation=3 reloads=2 load_failures=0 close_failures=0 closed=true sessions=3 active=2
+counters: applied=3 passed=2 verdict_drops=1 dropped=1 logged=1 marked=1 mark_ignored=0 published=3 map_overwrites=0 fail_closed_drops=0
+kernel: open_fds=0 maps=3 programs=3 links=3 closed_fds=9 failed_calls=0
+after-close i3 pass -> index=3 action=1 flags=1 reason=6
+counters: applied=4 passed=2 verdict_drops=1 dropped=2 logged=2 marked=1 mark_ignored=0 published=3 map_overwrites=0 fail_closed_drops=1
+stats: map_slots=16 map_overwrites=0 published=3 invalid_decisions=0 fail_closed_drops=1 missing_verdicts=0 stale_verdicts=0 mismatched_verdicts=0 invalid_actions=0
+close again: 
+== reload-errors ==
+state: generation=1 reloads=0 load_failures=0 close_failures=0 closed=false sessions=1 active=0
+kernel: open_fds=3 maps=1 programs=1 links=1 closed_fds=0 failed_calls=0
+g2 loadfail -> index=0 action=1 flags=1 reason=6
+state: generation=1 reloads=0 load_failures=1 close_failures=0 closed=false sessions=1 active=0
+last_load_error: BPF_PROG_LOAD failed: Input/output error (errno 5, EIO)
+kernel: open_fds=3 maps=2 programs=1 links=1 closed_fds=1 failed_calls=1
+session[0]: ifindex=1 map_slots=16 generation=1 fds=100,101,102 closed=false active=true
+g2 loadfail retry -> index=1 action=1 flags=1 reason=6
+state: generation=1 reloads=0 load_failures=1 close_failures=0 closed=false sessions=1 active=0
+last_load_error: BPF_PROG_LOAD failed: Input/output error (errno 5, EIO)
+kernel: open_fds=3 maps=2 programs=1 links=1 closed_fds=1 failed_calls=1
+g3 recovered -> index=2 action=2 flags=0 reason=0
+state: generation=3 reloads=1 load_failures=1 close_failures=0 closed=false sessions=2 active=1
+last_load_error: BPF_PROG_LOAD failed: Input/output error (errno 5, EIO)
+session[1]: ifindex=1 map_slots=16 generation=3 fds=104,105,106 closed=false active=true
+kernel: open_fds=3 maps=3 programs=2 links=2 closed_fds=4 failed_calls=1
+g4 wrong-slots -> index=3 action=1 flags=1 reason=6
+state: generation=3 reloads=1 load_failures=2 close_failures=0 closed=false sessions=2 active=1
+last_load_error: loader returned 8 map slots, expected 16
+kernel: open_fds=3 maps=4 programs=3 links=3 closed_fds=7 failed_calls=1
+g5 wrong-ifindex -> index=4 action=1 flags=1 reason=6
+state: generation=3 reloads=1 load_failures=3 close_failures=0 closed=false sessions=2 active=1
+last_load_error: loader returned ifindex 2, expected 1
+kernel: open_fds=3 maps=5 programs=4 links=4 closed_fds=10 failed_calls=1
+-- invalid generation
+ctor g-big error: generation must be an unsigned 32-bit integer, got 4294967296
+apply g-big error: generation must be an unsigned 32-bit integer, got 4294967296
+state: generation=3 reloads=1 load_failures=3 close_failures=0 closed=false sessions=2 active=1
+-- initial load failure
+ctor load error: BPF_MAP_CREATE failed: Operation not permitted (errno 1, EPERM)
+kernel: open_fds=0 maps=0 programs=0 links=0 closed_fds=0 failed_calls=1
+== close-errors ==
+g2 after-external-link-close -> index=0 action=2 flags=0 reason=0
+state: generation=2 reloads=1 load_failures=0 close_failures=1 closed=false sessions=2 active=1
+last_load_error: close
+session[0]: ifindex=1 map_slots=16 generation=1 fds=100,101,102 closed=true active=false
+session[1]: ifindex=1 map_slots=16 generation=2 fds=103,104,105 closed=false active=true
+kernel: open_fds=3 maps=2 programs=2 links=2 closed_fds=3 failed_calls=0
+close fds: 105,104,103
+state: generation=2 reloads=1 load_failures=0 close_failures=1 closed=true sessions=2 active=1
+kernel: open_fds=0 maps=2 programs=2 links=2 closed_fds=6 failed_calls=0
+-- close aggregation
+close error: close
+state: generation=1 reloads=0 load_failures=0 close_failures=1 closed=true sessions=1 active=0
+session[0]: ifindex=1 map_slots=16 generation=1 fds=100,101,102 closed=true active=true
+kernel: open_fds=0 maps=1 programs=1 links=1 closed_fds=3 failed_calls=0
+close again: 
+state: generation=1 reloads=0 load_failures=0 close_failures=1 closed=true sessions=1 active=0

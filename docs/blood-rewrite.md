@@ -2302,10 +2302,50 @@ Parity verification:
 - `blood check`, `blood test`, `blood lint` and `blood build firebreak.main`
   pass
 
+## Phase 4af: reloadable XDP verdict program path
+
+Ported Python's `program_session_loader` and `ReloadableProgramVerdictPath`
+(`firebreak.xdpload`) to `blood/xdpreload.blood`:
+
+- `program_session_loader` captures the `load_xdp_program` parameters in a
+  `ProgramSessionLoader` struct (Blood has no closures) and
+  `program_session_loader_load` performs the load for a generation.
+- `ReloadableProgramVerdictPath` (`new_reloadable_program_verdict_path`,
+  `rpvp_apply`, `rpvp_close`, `rpvp_stats`, `rpvp_counters`,
+  `rpvp_session_info`, `rpvp_lookup`, `rpvp_active_program_hex`,
+  `rpvp_active_disassembly`, `render_rpvp_json`) switches to a freshly loaded
+  program/map when a decision carries a new generation, closes the previous
+  session, caches failed generations so the same generation is not retried,
+  rejects loader returns whose generation/map_slots/ifindex disagree with the
+  first session (closing the rejected session), keeps the old session active
+  and drops frames fail-closed with `program-error` on reload failure, records
+  old-session close failures without blocking the switch, aggregates close
+  errors across sessions in `rpvp_close`, and renders the `to_dict()` session +
+  generation history document.
+- `blood/parity/make_xdp_reload_fixtures.py` drives the Python oracle and
+  writes `blood/fixtures/xdp-reload.expected.txt`; the Blood transcript test in
+  `blood/xdp_reload_parity_tests.blood` replays the same scenario (generation
+  switch/stats/close/post-close fail-closed, load failure + no-retry cache,
+  loader map_slots/ifindex mismatch, invalid generation via constructor and
+  apply, initial load failure, close failure at switch, close aggregation) and
+  matches byte-for-byte. `blood/xdp_reload_tests.blood` covers the rendered
+  JSON document fields (program hex, disassembly, load map/program/buffers/
+  calls, generations, `last_load_error`).
+- `tests/test_blood_xdp_reload.py` verifies the fixture is current and the
+  Blood parity test embeds it; `blood check`, `blood test` and `blood lint`
+  pass.
+
+Known scope differences for this slice: Blood has no closures, so a loader is
+`ProgramSessionLoader` and the wrong-generation/not-a-session loader-return
+checks are defensive only; `render_rpvp_json` buffer addresses and
+pointer-bearing syscall payload bytes reflect the simulated address space (like
+the `xdp-load` document); the `xdp-adapter` CLI and `firebreak.xdpsim`
+simulated kernel remain Python-only follow-ups.
+
 ## Next Blood slices
 
 1. `scan --engine gpu` and the GPU stream path
 2. `ingest --engine gpu`
 3. Executor models and the GPU batch path (`live-apply --engine gpu`, `gpu-parse`, `gpu-classify`, `gpu-bench`, `bench`)
-4. Remaining pump/executor/replay CLIs (`xdp-adapter` - its ring packet pump model is now ported, simulated kernel and adapter CLI still to port)
+4. Remaining pump/executor/replay CLIs (`xdp-adapter` - its ring packet pump model and reloadable verdict program path are now ported, simulated kernel and adapter CLI still to port)
 Until parity is reached the Python tests and benchmarks remain the source of truth for the README.

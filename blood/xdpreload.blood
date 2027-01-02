@@ -1,0 +1,714 @@
+namespace firebreak
+
+// Reloadable XDP verdict program path: a Blood port of Python's
+// `firebreak.xdpload.ReloadableProgramVerdictPath` and
+// `program_session_loader`. The Python reloadable path accepts a loader
+// closure; Blood has no closures, so `ProgramSessionLoader` captures the
+// `load_xdp_program` parameters and `program_session_loader_load` performs
+// the load.
+//
+// Semantics mirror the Python oracle:
+// * a decision from another policy generation loads a fresh program + verdict
+//   map from the loader, closes the previous session, and applies against the
+//   new path;
+// * a failed reload (or a loader returned map_slots/ifindex mismatch) closes
+//   the new session, records `load_failures` / `last_load_error` /
+//   `failed_generation`, keeps the old session active, and drops the frame
+//   fail-closed with `program-error`; the same failed generation is not
+//   retried until a different generation is requested;
+// * a close failure on the old session records `close_failures` and
+//   `last_load_error` but still switches to the new session;
+// * `rpvp_apply` after close (or with a closed active session) drops
+//   fail-closed with `program-error`, counting only `own_applied` and
+//   `extra_fail_closed`;
+// * `rpvp_close` marks the path closed first, attempts every open session,
+//   and aggregates close errors into one `XdpSessionError` (exec kind).
+
+/// Captured `load_xdp_program` parameters; the Blood stand-in for Python's
+/// `program_session_loader` closure.
+pub struct ProgramSessionLoader {
+    pub ifindex: u64
+    pub map_slots: u64
+    pub map_flags: u64
+    pub map_name: str
+    pub license: str
+    pub prog_name: str
+    pub prog_flags: u64
+    pub verify: bool
+}
+
+pub fn program_session_loader(
+    ifindex: u64,
+    map_slots: u64,
+    map_flags: u64,
+    map_name: str,
+    license: str,
+    prog_name: str,
+    prog_flags: u64,
+    verify: bool,
+) -> ProgramSessionLoader {
+    ProgramSessionLoader {
+        ifindex: ifindex,
+        map_slots: map_slots,
+        map_flags: map_flags,
+        map_name: map_name.clone(),
+        license: license.clone(),
+        prog_name: prog_name.clone(),
+        prog_flags: prog_flags,
+        verify: verify,
+    }
+}
+
+pub fn clone_program_session_loader(loader: ProgramSessionLoader) -> ProgramSessionLoader {
+    ProgramSessionLoader {
+        ifindex: loader.ifindex,
+        map_slots: loader.map_slots,
+        map_flags: loader.map_flags,
+        map_name: loader.map_name.clone(),
+        license: loader.license.clone(),
+        prog_name: loader.prog_name.clone(),
+        prog_flags: loader.prog_flags,
+        verify: loader.verify,
+    }
+}
+
+/// `program_session_loader(generation)`: load one verdict program + map.
+pub fn program_session_loader_load(
+    loader: ProgramSessionLoader,
+    mut kernel: SimBpfKernel,
+    generation: u64,
+) -> XdpProgramSession fails { XdpSessionError } {
+    load_xdp_program(
+        mut kernel,
+        loader.ifindex,
+        loader.map_slots,
+        generation,
+        loader.map_flags,
+        loader.map_name,
+        loader.license,
+        loader.prog_name,
+        loader.prog_flags,
+        loader.verify,
+    )?
+}
+
+/// Python `ReloadableProgramVerdictPath`.
+pub struct ReloadableProgramVerdictPath {
+    pub loader: ProgramSessionLoader
+    pub paths: Vec<ProgramVerdictPath>
+    pub active_index: u64
+    pub reloads: u64
+    pub load_failures: u64
+    pub close_failures: u64
+    pub last_load_error: Option<str>
+    pub failed_generation: Option<u64>
+    pub own_applied: u64
+    pub extra_fail_closed: u64
+    pub closed: bool
+}
+
+/// Flattened counters across every loaded generation plus the reloadable
+/// wrapper's own fail-closed decisions (Python properties `applied` ..
+/// `fail_closed_drops`).
+pub struct ReloadableVerdictCounters {
+    pub applied: u64
+    pub passed: u64
+    pub verdict_drops: u64
+    pub dropped: u64
+    pub logged: u64
+    pub marked: u64
+    pub mark_ignored: u64
+    pub published: u64
+    pub map_overwrites: u64
+    pub fail_closed_drops: u64
+    pub invalid_decisions: u64
+    pub missing_verdicts: u64
+    pub stale_verdicts: u64
+    pub mismatched_verdicts: u64
+    pub invalid_actions: u64
+}
+
+/// Copyable snapshot of one loaded session (Python `path.sessions[i]`
+/// fields).
+pub struct ReloadableSessionInfo {
+    pub index: u64
+    pub ifindex: u64
+    pub map_slots: u64
+    pub generation: u64
+    pub map_fd: u64
+    pub prog_fd: u64
+    pub link_fd: u64
+    pub closed: bool
+    pub active: bool
+    pub map_name: str
+    pub prog_name: str
+    pub license: str
+    pub plan_insn_count: u64
+    pub plan_program_size: u64
+    pub plan_value_size: u64
+    pub insn_count: u64
+    pub program_size: u64
+}
+
+fn rpvp_check_loaded(
+    mut kernel: SimBpfKernel,
+    loader: ProgramSessionLoader,
+    generation: u64,
+    have_first: bool,
+    first_map_slots: u64,
+    first_ifindex: u64,
+) -> XdpProgramSession fails { XdpSessionError } {
+    let session: XdpProgramSession = program_session_loader_load(
+        loader,
+        mut kernel,
+        generation,
+    )?
+    let err: Option<str> = .None
+    if session.program.generation != generation {
+        err = .Some(
+            "loader returned program generation ${session.program.generation}, expected ${generation}",
+        )
+    }
+    if err is .None && have_first {
+        if session.plan.map_slots != first_map_slots {
+            err = .Some(
+                "loader returned ${session.plan.map_slots} map slots, expected ${first_map_slots}",
+            )
+        } else if session.plan.ifindex != first_ifindex {
+            err = .Some(
+                "loader returned ifindex ${session.plan.ifindex}, expected ${first_ifindex}",
+            )
+        }
+    }
+    if err is .Some(message) {
+        let _closed: Vec<u64> = try {
+            let closed_now: Vec<u64> = xdp_session_close(mut session, mut kernel)?
+            closed_now
+        } catch {
+            XdpSessionError { kind, command, errno, msg } => {
+                let none: Vec<u64> = []
+                none
+            }
+        }
+        fail xdp_session_value_error(message)
+    }
+    session
+}
+
+fn rpvp_fail_closed(
+    mut path: ReloadableProgramVerdictPath,
+    index: u64,
+) -> XdpActionResult {
+    path.own_applied += 1u64
+    path.extra_fail_closed += 1u64
+    XdpActionResult {
+        index: index,
+        action: XDP_ACTION_DROP,
+        flags: VERDICT_FLAG_LOG,
+        reason: XDP_REASON_PROGRAM_ERROR,
+    }
+}
+
+fn rpvp_switch(
+    mut path: ReloadableProgramVerdictPath,
+    mut kernel: SimBpfKernel,
+    generation: u64,
+) -> bool {
+    if path.failed_generation is .Some(failed) {
+        if failed == generation {
+            return false
+        }
+    }
+    let have_first: bool = path.paths.len() > 0u64
+    let first_map_slots: u64 = 0u64
+    let first_ifindex: u64 = 0u64
+    if have_first {
+        first_map_slots = path.paths[0u64].session.plan.map_slots
+        first_ifindex = path.paths[0u64].session.plan.ifindex
+    }
+    let loaded: XdpProgramSession = rpvp_check_loaded(
+        mut kernel,
+        path.loader,
+        generation,
+        have_first,
+        first_map_slots,
+        first_ifindex,
+    ) catch {
+        XdpSessionError { kind, command, errno, msg } => {
+            path.load_failures += 1u64
+            path.last_load_error = .Some(msg.clone())
+            path.failed_generation = .Some(generation)
+            return false
+        }
+    }
+    let new_path: ProgramVerdictPath = new_program_verdict_path(
+        loaded,
+        .Some(generation),
+    ) catch {
+        XdpSessionError { kind, command, errno, msg } => {
+            path.load_failures += 1u64
+            path.last_load_error = .Some(msg.clone())
+            path.failed_generation = .Some(generation)
+            return false
+        }
+    }
+    let old_index: u64 = path.active_index
+    let _old_closed: Vec<u64> = try {
+        let closed_now: Vec<u64> = xdp_session_close(
+            mut path.paths[old_index].session,
+            mut kernel,
+        )?
+        closed_now
+    } catch {
+        XdpSessionError { kind, command, errno, msg } => {
+            path.close_failures += 1u64
+            path.last_load_error = .Some(msg.clone())
+            let none: Vec<u64> = []
+            none
+        }
+    }
+    path.paths.push(new_path)
+    path.active_index = path.paths.len() - 1u64
+    path.reloads += 1u64
+    path.failed_generation = .None
+    true
+}
+
+pub fn new_reloadable_program_verdict_path(
+    mut kernel: SimBpfKernel,
+    loader: ProgramSessionLoader,
+    generation: u64,
+) -> ReloadableProgramVerdictPath fails { XdpSessionError } {
+    xdp_check_uint32("generation", generation)?
+    let session: XdpProgramSession = rpvp_check_loaded(
+        mut kernel,
+        loader,
+        generation,
+        false,
+        0u64,
+        0u64,
+    )?
+    let path: ProgramVerdictPath = new_program_verdict_path(session, .Some(generation))?
+    let paths: Vec<ProgramVerdictPath> = [path]
+    ReloadableProgramVerdictPath {
+        loader: clone_program_session_loader(loader),
+        paths: paths,
+        active_index: 0u64,
+        reloads: 0u64,
+        load_failures: 0u64,
+        close_failures: 0u64,
+        last_load_error: .None,
+        failed_generation: .None,
+        own_applied: 0u64,
+        extra_fail_closed: 0u64,
+        closed: false,
+    }
+}
+
+pub fn rpvp_apply(
+    mut path: ReloadableProgramVerdictPath,
+    mut kernel: SimBpfKernel,
+    decision: LiveDecision,
+    generation: Option<u64>,
+) -> XdpActionResult fails { XdpSessionError } {
+    let active_generation: u64 = path.paths[path.active_index].generation
+    if generation is .Some(value) {
+        active_generation = value
+    }
+    xdp_check_uint32("generation", active_generation)?
+    if path.closed || path.paths[path.active_index].session.closed {
+        return rpvp_fail_closed(mut path, decision.index)
+    }
+    if active_generation != path.paths[path.active_index].generation {
+        if !rpvp_switch(mut path, mut kernel, active_generation) {
+            return rpvp_fail_closed(mut path, decision.index)
+        }
+    }
+    pvp_apply(
+        mut path.paths[path.active_index],
+        mut kernel,
+        decision,
+        .Some(active_generation),
+    )?
+}
+
+pub fn rpvp_counters(path: ReloadableProgramVerdictPath) -> ReloadableVerdictCounters {
+    let applied: u64 = path.own_applied
+    let passed: u64 = 0u64
+    let verdict_drops: u64 = 0u64
+    let dropped: u64 = path.extra_fail_closed
+    let logged: u64 = path.extra_fail_closed
+    let marked: u64 = 0u64
+    let mark_ignored: u64 = 0u64
+    let published: u64 = 0u64
+    let map_overwrites: u64 = 0u64
+    let fail_closed_drops: u64 = path.extra_fail_closed
+    let invalid_decisions: u64 = 0u64
+    let missing_verdicts: u64 = 0u64
+    let stale_verdicts: u64 = 0u64
+    let mismatched_verdicts: u64 = 0u64
+    let invalid_actions: u64 = 0u64
+    for i in 0..path.paths.len() {
+        applied += path.paths[i].applied
+        passed += path.paths[i].passed
+        verdict_drops += path.paths[i].verdict_drops
+        dropped += path.paths[i].dropped
+        logged += path.paths[i].logged
+        marked += path.paths[i].marked
+        mark_ignored += path.paths[i].mark_ignored
+        published += path.paths[i].published
+        map_overwrites += path.paths[i].map_overwrites
+        fail_closed_drops += path.paths[i].fail_closed_drops
+        invalid_decisions += path.paths[i].invalid_decisions
+        missing_verdicts += path.paths[i].missing_verdicts
+        stale_verdicts += path.paths[i].stale_verdicts
+        mismatched_verdicts += path.paths[i].mismatched_verdicts
+        invalid_actions += path.paths[i].invalid_actions
+    }
+    ReloadableVerdictCounters {
+        applied: applied,
+        passed: passed,
+        verdict_drops: verdict_drops,
+        dropped: dropped,
+        logged: logged,
+        marked: marked,
+        mark_ignored: mark_ignored,
+        published: published,
+        map_overwrites: map_overwrites,
+        fail_closed_drops: fail_closed_drops,
+        invalid_decisions: invalid_decisions,
+        missing_verdicts: missing_verdicts,
+        stale_verdicts: stale_verdicts,
+        mismatched_verdicts: mismatched_verdicts,
+        invalid_actions: invalid_actions,
+    }
+}
+
+pub fn rpvp_stats(path: ReloadableProgramVerdictPath) -> ProgramVerdictStats {
+    let counters: ReloadableVerdictCounters = rpvp_counters(path)
+    ProgramVerdictStats {
+        map_slots: path.paths[path.active_index].session.plan.map_slots,
+        map_overwrites: counters.map_overwrites,
+        published: counters.published,
+        invalid_decisions: counters.invalid_decisions,
+        fail_closed_drops: counters.fail_closed_drops,
+        missing_verdicts: counters.missing_verdicts,
+        stale_verdicts: counters.stale_verdicts,
+        mismatched_verdicts: counters.mismatched_verdicts,
+        invalid_actions: counters.invalid_actions,
+    }
+}
+
+pub fn rpvp_generation(path: ReloadableProgramVerdictPath) -> u64 {
+    path.paths[path.active_index].generation
+}
+
+pub fn rpvp_reloads(path: ReloadableProgramVerdictPath) -> u64 {
+    path.reloads
+}
+
+pub fn rpvp_load_failures(path: ReloadableProgramVerdictPath) -> u64 {
+    path.load_failures
+}
+
+pub fn rpvp_close_failures(path: ReloadableProgramVerdictPath) -> u64 {
+    path.close_failures
+}
+
+pub fn rpvp_last_load_error(path: ReloadableProgramVerdictPath) -> Option<str> {
+    if path.last_load_error is .Some(msg) {
+        return .Some(msg.clone())
+    }
+    .None
+}
+
+pub fn rpvp_closed(path: ReloadableProgramVerdictPath) -> bool {
+    path.closed || path.paths[path.active_index].session.closed
+}
+
+pub fn rpvp_session_count(path: ReloadableProgramVerdictPath) -> u64 {
+    path.paths.len()
+}
+
+pub fn rpvp_active_index(path: ReloadableProgramVerdictPath) -> u64 {
+    path.active_index
+}
+
+pub fn rpvp_session_info(
+    path: ReloadableProgramVerdictPath,
+    index: u64,
+) -> ReloadableSessionInfo {
+    let session: XdpProgramSession = path.paths[index].session
+    ReloadableSessionInfo {
+        index: index,
+        ifindex: session.plan.ifindex,
+        map_slots: session.plan.map_slots,
+        generation: session.program.generation,
+        map_fd: session.map_fd,
+        prog_fd: session.prog_fd,
+        link_fd: session.link_fd,
+        closed: session.closed,
+        active: index == path.active_index,
+        map_name: session.plan.map_name.clone(),
+        prog_name: session.plan.prog_name.clone(),
+        license: session.plan.license.clone(),
+        plan_insn_count: session.plan.insn_count,
+        plan_program_size: session.plan.program_size,
+        plan_value_size: session.plan.value_size,
+        insn_count: session.program.instructions.len(),
+        program_size: session.program_bytes.len(),
+    }
+}
+
+pub fn rpvp_call_count(path: ReloadableProgramVerdictPath) -> u64 {
+    path.paths[path.active_index].session.calls.len()
+}
+
+pub fn rpvp_call_name(path: ReloadableProgramVerdictPath, index: u64) -> str {
+    path.paths[path.active_index].session.calls[index].name.clone()
+}
+
+pub fn rpvp_call_length(path: ReloadableProgramVerdictPath, index: u64) -> u64 {
+    path.paths[path.active_index].session.calls[index].payload.len()
+}
+
+pub fn rpvp_lookup(
+    mut path: ReloadableProgramVerdictPath,
+    mut kernel: SimBpfKernel,
+    session_index: u64,
+    frame: u64,
+) -> Option<XdpVerdictEntry> fails { XdpSessionError } {
+    xdp_session_lookup(
+        mut path.paths[session_index].session,
+        mut kernel,
+        frame,
+    )?
+}
+
+pub fn rpvp_close(
+    mut path: ReloadableProgramVerdictPath,
+    mut kernel: SimBpfKernel,
+) -> Vec<u64> fails { XdpSessionError } {
+    path.closed = true
+    let closed: Vec<u64> = []
+    let errors: Vec<str> = []
+    for i in 0..path.paths.len() {
+        if path.paths[i].session.closed {
+            continue
+        }
+        let fds: Vec<u64> = try {
+            let closed_now: Vec<u64> = xdp_session_close(
+                mut path.paths[i].session,
+                mut kernel,
+            )?
+            closed_now
+        } catch {
+            XdpSessionError { kind, command, errno, msg } => {
+                path.close_failures += 1u64
+                errors.push(msg.clone())
+                let none: Vec<u64> = []
+                none
+            }
+        }
+        for j in 0..fds.len() {
+            closed.push(fds[j])
+        }
+    }
+    if errors.len() > 0u64 {
+        let text: str = "failed to close loaded XDP program sessions: "
+        for i in 0..errors.len() {
+            if i > 0u64 {
+                text.push("; ")
+            }
+            text.push(errors[i])
+        }
+        fail xdp_session_exec_error(text)
+    }
+    closed
+}
+
+pub fn rpvp_active_program_hex(path: ReloadableProgramVerdictPath) -> str {
+    xa_bytes_hex(path.paths[path.active_index].session.program_bytes)
+}
+
+pub fn rpvp_active_disassembly(path: ReloadableProgramVerdictPath) -> Vec<str> {
+    let lines: Vec<str> = try {
+        let disassembled: Vec<str> = disassemble_bpf(
+            path.paths[path.active_index].session.program.instructions,
+        )?
+        disassembled
+    } catch {
+        XdpProgramError { msg } => {
+            let none: Vec<str> = []
+            none
+        }
+    }
+    lines
+}
+
+fn rpvp_push_opt_str(mut out: std.bytes.Bytes, value: Option<str>) {
+    if value is .Some(text) {
+        bpf_push_json_string(mut out, text)
+    } else {
+        out.push_str("null")
+    }
+}
+
+fn rpvp_push_bool(mut out: std.bytes.Bytes, value: bool) {
+    if value {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+}
+
+/// Pretty JSON document for Python `ReloadableProgramVerdictPath.to_dict()`:
+/// the active session document plus `reloads`, `load_failures`,
+/// `closed_sessions`, `last_load_error`, and per-generation `generations`.
+/// Buffer addresses and pointer-bearing syscall payload bytes reflect this
+/// host's simulated address space, matching the Blood `xdp-load` document
+/// convention.
+pub fn render_rpvp_json(path: ReloadableProgramVerdictPath) -> str {
+    let out = std.bytes.Bytes.new()
+    let active: XdpProgramSession = path.paths[path.active_index].session
+    let closed_sessions: u64 = 0u64
+    for i in 0..path.paths.len() {
+        if path.paths[i].session.closed {
+            closed_sessions += 1u64
+        }
+    }
+    let disassembly: Vec<str> = try {
+        let lines: Vec<str> = disassemble_bpf(active.program.instructions)?
+        lines
+    } catch {
+        XdpProgramError { msg } => {
+            let none: Vec<str> = []
+            none
+        }
+    }
+    let program_size: u64 = active.program_bytes.len()
+    let insn_count: u64 = active.program.instructions.len()
+    out.push_str("{\n")
+    xl_kv_u64(mut out, 2u64, "ifindex", active.plan.ifindex, true)
+    xl_kv_u64(mut out, 2u64, "generation", active.program.generation, true)
+    xl_kv_u64(mut out, 2u64, "map_fd", active.map_fd, true)
+    xl_kv_u64(mut out, 2u64, "prog_fd", active.prog_fd, true)
+    xl_kv_u64(mut out, 2u64, "link_fd", active.link_fd, true)
+    out.push_str("  \"closed\": ")
+    rpvp_push_bool(mut out, active.closed)
+    out.push_str(",\n")
+    out.push_str("  \"program\": {\n")
+    xl_kv_u64(mut out, 4u64, "map_fd", active.program.map_fd, true)
+    xl_kv_u64(mut out, 4u64, "map_slots", active.program.map_slots, true)
+    xl_kv_u64(
+        mut out,
+        4u64,
+        "slot_mask",
+        active.program.map_slots - 1u64,
+        true,
+    )
+    xl_kv_u64(mut out, 4u64, "generation", active.program.generation, true)
+    xl_kv_u64(mut out, 4u64, "value_size", active.program.value_size, true)
+    xl_kv_u64(mut out, 4u64, "insn_count", insn_count, true)
+    xl_kv_u64(mut out, 4u64, "program_size", program_size, true)
+    xl_kv_str(
+        mut out,
+        4u64,
+        "program_hex",
+        xa_bytes_hex(active.program_bytes),
+        true,
+    )
+    out.push_str("    \"disassembly\": ")
+    xl_push_str_array(mut out, 4u64, disassembly, false)
+    out.push_str("  },\n")
+    out.push_str("  \"load\": {\n")
+    xl_kv_u64(mut out, 4u64, "ifindex", active.plan.ifindex, true)
+    xl_kv_u64(mut out, 4u64, "map_fd", active.map_fd, true)
+    xl_kv_u64(mut out, 4u64, "prog_fd", active.prog_fd, true)
+    xl_kv_u64(mut out, 4u64, "link_fd", active.link_fd, true)
+    out.push_str("    \"closed\": ")
+    rpvp_push_bool(mut out, active.closed)
+    out.push_str(",\n")
+    out.push_str("    \"map\": {\n")
+    xl_kv_str(mut out, 6u64, "name", active.plan.map_name, true)
+    xl_kv_u64(mut out, 6u64, "slots", active.plan.map_slots, true)
+    xl_kv_u64(mut out, 6u64, "slot_mask", active.plan.map_slots - 1u64, true)
+    xl_kv_u64(mut out, 6u64, "key_size", 4u64, true)
+    xl_kv_u64(mut out, 6u64, "value_size", active.plan.value_size, false)
+    out.push_str("    },\n")
+    out.push_str("    \"program\": {\n")
+    xl_kv_str(mut out, 6u64, "name", active.plan.prog_name, true)
+    xl_kv_u64(mut out, 6u64, "insn_count", active.plan.insn_count, true)
+    xl_kv_u64(mut out, 6u64, "program_size", active.plan.program_size, true)
+    xl_kv_str(mut out, 6u64, "license", active.plan.license, false)
+    out.push_str("    },\n")
+    out.push_str("    \"buffers\": {\n")
+    xl_kv_u64(mut out, 6u64, "insns_addr", active.insns_addr, true)
+    xl_kv_u64(mut out, 6u64, "insns_size", active.insns_size, true)
+    xl_kv_u64(mut out, 6u64, "license_addr", active.license_addr, true)
+    xl_kv_u64(mut out, 6u64, "license_size", active.license_size, false)
+    out.push_str("    },\n")
+    out.push_str("    \"calls\": ")
+    if active.calls.len() == 0u64 {
+        out.push_str("[]\n")
+    } else {
+        out.push_str("[\n")
+        for i in 0..active.calls.len() {
+            out.push_str("      {\n")
+            xl_kv_u64(mut out, 8u64, "command", active.calls[i].command, true)
+            xl_kv_str(mut out, 8u64, "name", active.calls[i].name.clone(), true)
+            xl_kv_u64(mut out, 8u64, "length", active.calls[i].payload.len(), true)
+            xl_kv_str(
+                mut out,
+                8u64,
+                "payload_hex",
+                xa_bytes_hex(active.calls[i].payload),
+                false,
+            )
+            out.push_str("      }")
+            if i + 1u64 < active.calls.len() {
+                out.push_str(",\n")
+            } else {
+                out.push_byte(10u8)
+            }
+        }
+        out.push_str("    ]\n")
+    }
+    out.push_str("  },\n")
+    xl_kv_u64(mut out, 2u64, "reloads", path.reloads, true)
+    xl_kv_u64(mut out, 2u64, "load_failures", path.load_failures, true)
+    xl_kv_u64(mut out, 2u64, "closed_sessions", closed_sessions, true)
+    out.push_str("  \"last_load_error\": ")
+    rpvp_push_opt_str(mut out, path.last_load_error)
+    out.push_str(",\n")
+    out.push_str("  \"generations\": ")
+    if path.paths.len() == 0u64 {
+        out.push_str("[]\n")
+    } else {
+        out.push_str("[\n")
+        for i in 0..path.paths.len() {
+            out.push_str("    {\n")
+            let session: XdpProgramSession = path.paths[i].session
+            xl_kv_u64(mut out, 6u64, "generation", session.program.generation, true)
+            xl_kv_u64(mut out, 6u64, "map_fd", session.map_fd, true)
+            xl_kv_u64(mut out, 6u64, "prog_fd", session.prog_fd, true)
+            xl_kv_u64(mut out, 6u64, "link_fd", session.link_fd, true)
+            out.push_str("      \"closed\": ")
+            rpvp_push_bool(mut out, session.closed)
+            out.push_str(",\n")
+            out.push_str("      \"active\": ")
+            rpvp_push_bool(mut out, i == path.active_index)
+            out.push_byte(10u8)
+            out.push_str("    }")
+            if i + 1u64 < path.paths.len() {
+                out.push_str(",\n")
+            } else {
+                out.push_byte(10u8)
+            }
+        }
+        out.push_str("  ]\n")
+    }
+    out.push_str("}")
+    out.push_byte(10u8)
+    out.to_str() ?? ""
+}
